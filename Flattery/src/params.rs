@@ -40,14 +40,6 @@ pub enum ProcessDomain {
     MS,
 }
 
-#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
-pub enum DifferenceMode {
-    #[name = "Reduce"]
-    Reduce,
-    #[name = "Amplify"]
-    Amplify,
-}
-
 use crate::strength::StrengthNode;
 use nih_plug_vizia::ViziaState;
 use std::sync::{Arc, Mutex};
@@ -57,26 +49,17 @@ pub struct FlatteryParams {
     #[persist = "editor-state"]
     pub editor_state: Arc<ViziaState>,
 
-    #[persist = "boost-nodes"]
-    pub boost_nodes: Arc<Mutex<Vec<StrengthNode>>>,
-
-    #[persist = "cut-nodes"]
-    pub cut_nodes: Arc<Mutex<Vec<StrengthNode>>>,
+    #[persist = "contrast-nodes"]
+    pub nodes: Arc<Mutex<Vec<StrengthNode>>>,
 
     #[id = "fft_size"]
     pub fft_size: EnumParam<FftSize>,
 
-    #[id = "strength_boost"]
-    pub strength_boost: FloatParam,
+    #[id = "contrast_db"]
+    pub contrast_db: FloatParam,
 
-    #[id = "strength_cut"]
-    pub strength_cut: FloatParam,
-
-    #[id = "max_boost_db"]
-    pub max_boost_db: FloatParam,
-
-    #[id = "max_cut_db"]
-    pub max_cut_db: FloatParam,
+    #[id = "max_change_db"]
+    pub max_change_db: FloatParam,
 
     #[id = "output_gain_db"]
     pub output_gain_db: FloatParam,
@@ -89,9 +72,6 @@ pub struct FlatteryParams {
 
     #[id = "neighbor_radius"]
     pub neighbor_radius: IntParam,
-
-    #[id = "amplify_mode"]
-    pub amplify_mode: EnumParam<DifferenceMode>,
 
     #[id = "attack_ms"]
     pub attack_ms: FloatParam,
@@ -108,12 +88,6 @@ pub struct FlatteryParams {
     #[id = "max_operate_db"]
     pub max_operate_db: FloatParam,
 
-    #[id = "low_cut_hz"]
-    pub low_cut_hz: FloatParam,
-
-    #[id = "high_cut_hz"]
-    pub high_cut_hz: FloatParam,
-
     #[id = "tilt"]
     pub tilt: FloatParam,
 
@@ -127,24 +101,19 @@ pub struct FlatteryParams {
 impl FlatteryParams {
     pub fn process_settings(&self) -> crate::dsp::EngineSettings {
         crate::dsp::EngineSettings {
+            contrast_db: self.contrast_db.value() as f64,
+            max_change_db: self.max_change_db.value() as f64,
             fft_size: self.fft_size.value().size(),
             bypassed: self.bypass.value(),
-            low_cut_hz: self.low_cut_hz.value() as f64,
-            high_cut_hz: self.high_cut_hz.value() as f64,
             tilt: self.tilt.value() as f64,
             tilt_frequency_hz: self.tilt_freq_hz.value() as f64,
-            max_boost_db: self.max_boost_db.value() as f64,
-            max_cut_db: self.max_cut_db.value() as f64,
             output_gain_db: self.output_gain_db.value() as f64,
             mid_side: self.ms_mode.value() == ProcessDomain::MS,
             input_rms_ms: self.input_rms_ms.value() as f64,
             minimum_operating_db: self.min_operate_db.value() as f64,
             maximum_operating_db: self.max_operate_db.value() as f64,
-            boost_strength: self.strength_boost.value() as f64,
-            cut_strength: self.strength_cut.value() as f64,
             stereo_link: self.stereo_link.value() as f64,
             neighbor_radius: self.neighbor_radius.value() as usize,
-            amplify: self.amplify_mode.value() == DifferenceMode::Amplify,
             attack_ms: self.attack_ms.value() as f64,
             release_ms: self.release_ms.value() as f64,
         }
@@ -160,45 +129,22 @@ impl Default for FlatteryParams {
                     crate::ui::graph::WINDOW_H as u32,
                 )
             }),
-            boost_nodes: Arc::new(Mutex::new(Vec::new())),
-            cut_nodes: Arc::new(Mutex::new(Vec::new())),
+            nodes: Arc::new(Mutex::new(Vec::new())),
             fft_size: EnumParam::new("FFT Size", FftSize::Fft512),
 
-            strength_boost: FloatParam::new(
-                "Strength Boost",
-                35.0,
+            contrast_db: FloatParam::new(
+                "Overall contrast",
+                0.0,
                 FloatRange::Linear {
-                    min: 0.0,
-                    max: 200.0,
-                },
-            )
-            .with_unit(" %")
-            .with_value_to_string(formatters::v2s_f32_rounded(0)),
-
-            strength_cut: FloatParam::new(
-                "Strength Cut",
-                35.0,
-                FloatRange::Linear {
-                    min: 0.0,
-                    max: 200.0,
-                },
-            )
-            .with_unit(" %")
-            .with_value_to_string(formatters::v2s_f32_rounded(0)),
-
-            max_boost_db: FloatParam::new(
-                "Max Boost",
-                12.0,
-                FloatRange::Linear {
-                    min: 0.0,
-                    max: 48.0,
+                    min: -crate::strength::CONTRAST_RANGE_DB as f32,
+                    max: crate::strength::CONTRAST_RANGE_DB as f32,
                 },
             )
             .with_unit(" dB")
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
 
-            max_cut_db: FloatParam::new(
-                "Max Cut",
+            max_change_db: FloatParam::new(
+                "Max change",
                 12.0,
                 FloatRange::Linear {
                     min: 0.0,
@@ -238,8 +184,6 @@ impl Default for FlatteryParams {
                 1,
                 IntRange::Linear { min: 1, max: 12 },
             ),
-
-            amplify_mode: EnumParam::new("Difference Mode", DifferenceMode::Reduce),
 
             attack_ms: FloatParam::new(
                 "Attack",
@@ -310,30 +254,6 @@ impl Default for FlatteryParams {
             .with_unit(" dB")
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
 
-            low_cut_hz: FloatParam::new(
-                "Low Cut",
-                20.0,
-                FloatRange::Skewed {
-                    min: 10.0,
-                    max: 20000.0,
-                    factor: FloatRange::skew_factor(-2.0),
-                },
-            )
-            .with_unit(" Hz")
-            .with_value_to_string(formatters::v2s_f32_rounded(0)),
-
-            high_cut_hz: FloatParam::new(
-                "High Cut",
-                20000.0,
-                FloatRange::Skewed {
-                    min: 20.0,
-                    max: 20000.0,
-                    factor: FloatRange::skew_factor(-2.0),
-                },
-            )
-            .with_unit(" Hz")
-            .with_value_to_string(formatters::v2s_f32_rounded(0)),
-
             tilt: FloatParam::new(
                 "Tilt",
                 0.0,
@@ -359,5 +279,88 @@ impl Default for FlatteryParams {
 
             bypass: BoolParam::new("Bypass", false),
         }
+    }
+}
+
+/// The old curves weighted upward and downward corrections independently. Use
+/// their mean for the signed contrast curve and its shared gain cap.
+pub(crate) fn migrate_state(state: &mut PluginState) {
+    use crate::strength::CONTRAST_RANGE_DB;
+    use nih_plug::wrapper::state::ParamValue;
+    use pleasant_dsp::units::linear_to_db;
+    #[derive(serde::Deserialize)]
+    struct OldNode {
+        freq: f64,
+        q: f64,
+        weight: f64,
+        #[serde(default = "crate::strength::default_node_radius")]
+        radius: usize,
+    }
+
+    if !state.params.contains_key("strength_boost")
+        && !state.fields.contains_key("cut-nodes")
+        && !state.fields.contains_key("boost-nodes")
+    {
+        return;
+    }
+    let mut take = |key: &str, fallback| match state.params.remove(key) {
+        Some(ParamValue::F32(v)) if v.is_finite() => f64::from(v),
+        _ => fallback,
+    };
+    let boost_cap = take("max_boost_db", 12.0);
+    let cut_cap = take("max_cut_db", 12.0);
+    let cap = (boost_cap + cut_cap) * 0.5;
+    let strength_boost = take("strength_boost", 35.0);
+    let strength_cut = take("strength_cut", 35.0);
+    let boost = if boost_cap > 0.0 {
+        strength_boost * 0.005
+    } else {
+        0.0
+    };
+    let cut = if cut_cap > 0.0 {
+        strength_cut * 0.005
+    } else {
+        0.0
+    };
+    let sign = if matches!(
+        state.params.remove("amplify_mode"),
+        Some(ParamValue::I32(1))
+    ) {
+        1.0
+    } else {
+        -1.0
+    };
+    let base_ratio = 1.0 + sign * (boost + cut);
+    let to_db = |ratio| linear_to_db(ratio).clamp(-CONTRAST_RANGE_DB, CONTRAST_RANGE_DB);
+    let base_db = to_db(base_ratio);
+    state
+        .params
+        .entry("contrast_db".into())
+        .or_insert(ParamValue::F32(base_db as f32));
+    state
+        .params
+        .entry("max_change_db".into())
+        .or_insert(ParamValue::F32(cap as f32));
+    state.params.remove("low_cut_hz");
+    state.params.remove("high_cut_hz");
+    let mut nodes = Vec::new();
+    for (key, strength) in [("boost-nodes", boost), ("cut-nodes", cut)] {
+        if let Some(old) = state
+            .fields
+            .remove(key)
+            .and_then(|json| serde_json::from_str::<Vec<OldNode>>(&json).ok())
+        {
+            for old_node in old {
+                let db = to_db(base_ratio + sign * strength * (old_node.weight - 1.0)) - base_db;
+                let mut node = StrengthNode::new(nodes.len() as u64 + 1, old_node.freq, db);
+                node.q = old_node.q;
+                node.radius = old_node.radius;
+                node.sanitize();
+                nodes.push(node);
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&nodes) {
+        state.fields.entry("contrast-nodes".into()).or_insert(json);
     }
 }

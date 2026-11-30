@@ -1,6 +1,40 @@
 //! Implementation details for the parameter management.
 
 use super::{Param, ParamFlags, ParamMut};
+use std::sync::Arc;
+
+type ResolveLinkedParam = dyn Fn() -> (Arc<dyn Send + Sync>, ParamPtr) + Send + Sync;
+
+/// An instance-owned handle for a parameter whose values belong to a selectable bank.
+///
+/// The template supplies fixed host metadata. The resolver returns a lease on the
+/// bank so a concurrent bank change cannot invalidate an in-flight parameter access.
+pub struct LinkedParam {
+    template: ParamPtr,
+    resolve: Box<ResolveLinkedParam>,
+}
+
+impl LinkedParam {
+    /// # Safety
+    ///
+    /// The template must outlive this handle. Every resolved pointer must be backed
+    /// by the returned owner and point to the same parameter type as the template.
+    /// Neither pointer may itself be linked.
+    pub unsafe fn new(
+        template: ParamPtr,
+        resolve: impl Fn() -> (Arc<dyn Send + Sync>, ParamPtr) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            template,
+            resolve: Box::new(resolve),
+        }
+    }
+
+    /// The owner of this handle must keep it alive while this pointer is used.
+    pub fn as_ptr(&self) -> ParamPtr {
+        ParamPtr::Linked(self)
+    }
+}
 
 /// Internal pointers to parameters. This is an implementation detail used by the wrappers for type
 /// erasure.
@@ -12,6 +46,7 @@ pub enum ParamPtr {
     /// Since we can't encode the actual enum here, this inner parameter struct contains all of the
     /// relevant information from the enum so it can be type erased.
     EnumParam(*const super::enums::EnumParamInner),
+    Linked(*const LinkedParam),
 }
 
 // These pointers only point to fields on structs kept in an `Arc<dyn Params>`, and the caller
@@ -24,7 +59,7 @@ unsafe impl Sync for ParamPtr {}
 /// can't have an `.as_param()` function since the return type would differ depending on the
 /// underlying parameter type, so instead we need to type erase all of the functions individually.
 macro_rules! param_ptr_forward(
-    ($vis:vis unsafe fn $method:ident(&self $(, $arg_name:ident: $arg_ty:ty)*) $(-> $ret:ty)?) => {
+    ($kind:ident, $vis:vis unsafe fn $method:ident(&self $(, $arg_name:ident: $arg_ty:ty)*) $(-> $ret:ty)?) => {
         /// Calls the corresponding method on the underlying [`Param`] object.
         ///
         /// # Safety
@@ -37,46 +72,47 @@ macro_rules! param_ptr_forward(
                 ParamPtr::IntParam(p) => (**p).$method($($arg_name),*),
                 ParamPtr::BoolParam(p) => (**p).$method($($arg_name),*),
                 ParamPtr::EnumParam(p) => (**p).$method($($arg_name),*),
+                ParamPtr::Linked(p) => param_ptr_forward!(@$kind &**p, $method($($arg_name),*)),
             }
         }
     };
-    // XXX: Is there a way to combine these two? Hygienic macros don't let you call `&self` without
-    //      it being defined in the macro.
-    ($vis:vis unsafe fn $method:ident(&mut self $(, $arg_name:ident: $arg_ty:ty)*) $(-> $ret:ty)?) => {
-        /// Calls the corresponding method on the underlying [`Param`] object.
-        ///
-        /// # Safety
-        ///
-        /// Calling this function is only safe as long as the object this [`ParamPtr`] was created
-        /// for is still alive.
-        $vis unsafe fn $method(&mut self $(, $arg_name: $arg_ty)*) $(-> $ret)? {
-            match self {
-                ParamPtr::FloatParam(p) => (**p).$method($($arg_name),*),
-                ParamPtr::IntParam(p) => (**p).$method($($arg_name),*),
-                ParamPtr::BoolParam(p) => (**p).$method($($arg_name),*),
-                ParamPtr::EnumParam(p) => (**p).$method($($arg_name),*),
-            }
-        }
+
+    (@template $linked:expr, $method:ident($($args:expr),*)) => {
+        $linked.template.$method($($args),*)
     };
+    (@value $linked:expr, $method:ident($($args:expr),*)) => {{
+        let (_owner, target) = ($linked.resolve)();
+        target.$method($($args),*)
+    }};
 );
 
 impl ParamPtr {
-    param_ptr_forward!(pub unsafe fn name(&self) -> &str);
-    param_ptr_forward!(pub unsafe fn unit(&self) -> &'static str);
-    param_ptr_forward!(pub unsafe fn poly_modulation_id(&self) -> Option<u32>);
-    param_ptr_forward!(pub unsafe fn modulated_normalized_value(&self) -> f32);
-    param_ptr_forward!(pub unsafe fn unmodulated_normalized_value(&self) -> f32);
-    param_ptr_forward!(pub unsafe fn default_normalized_value(&self) -> f32);
-    param_ptr_forward!(pub unsafe fn step_count(&self) -> Option<usize>);
-    param_ptr_forward!(pub unsafe fn previous_normalized_step(&self, from: f32, finer: bool) -> f32);
-    param_ptr_forward!(pub unsafe fn next_normalized_step(&self, from: f32, finer: bool) -> f32);
-    param_ptr_forward!(pub unsafe fn normalized_value_to_string(&self, normalized: f32, include_unit: bool) -> String);
-    param_ptr_forward!(pub unsafe fn string_to_normalized_value(&self, string: &str) -> Option<f32>);
-    param_ptr_forward!(pub unsafe fn flags(&self) -> ParamFlags);
+    pub(crate) unsafe fn with_value_target<T>(self, use_target: impl FnOnce(ParamPtr) -> T) -> T {
+        match self {
+            ParamPtr::Linked(p) => {
+                let (_owner, target) = ((*p).resolve)();
+                use_target(target)
+            }
+            _ => use_target(self),
+        }
+    }
 
-    param_ptr_forward!(pub(crate) unsafe fn set_normalized_value(&self, normalized: f32) -> bool);
-    param_ptr_forward!(pub(crate) unsafe fn modulate_value(&self, modulation_offset: f32) -> bool);
-    param_ptr_forward!(pub(crate) unsafe fn update_smoother(&self, sample_rate: f32, reset: bool));
+    param_ptr_forward!(template, pub unsafe fn name(&self) -> &str);
+    param_ptr_forward!(template, pub unsafe fn unit(&self) -> &'static str);
+    param_ptr_forward!(template, pub unsafe fn poly_modulation_id(&self) -> Option<u32>);
+    param_ptr_forward!(value, pub unsafe fn modulated_normalized_value(&self) -> f32);
+    param_ptr_forward!(value, pub unsafe fn unmodulated_normalized_value(&self) -> f32);
+    param_ptr_forward!(template, pub unsafe fn default_normalized_value(&self) -> f32);
+    param_ptr_forward!(template, pub unsafe fn step_count(&self) -> Option<usize>);
+    param_ptr_forward!(template, pub unsafe fn previous_normalized_step(&self, from: f32, finer: bool) -> f32);
+    param_ptr_forward!(template, pub unsafe fn next_normalized_step(&self, from: f32, finer: bool) -> f32);
+    param_ptr_forward!(template, pub unsafe fn normalized_value_to_string(&self, normalized: f32, include_unit: bool) -> String);
+    param_ptr_forward!(template, pub unsafe fn string_to_normalized_value(&self, string: &str) -> Option<f32>);
+    param_ptr_forward!(template, pub unsafe fn flags(&self) -> ParamFlags);
+
+    param_ptr_forward!(value, pub(crate) unsafe fn set_normalized_value(&self, normalized: f32) -> bool);
+    param_ptr_forward!(value, pub(crate) unsafe fn modulate_value(&self, modulation_offset: f32) -> bool);
+    param_ptr_forward!(value, pub(crate) unsafe fn update_smoother(&self, sample_rate: f32, reset: bool));
 
     // These functions involve casts since the plugin formats only do floating point types, so we
     // can't generate them with the macro:
@@ -96,6 +132,7 @@ impl ParamPtr {
             ParamPtr::IntParam(p) => (**p).modulated_plain_value() as f32,
             ParamPtr::BoolParam(p) => (**p).modulated_normalized_value(),
             ParamPtr::EnumParam(p) => (**p).modulated_plain_value() as f32,
+            ParamPtr::Linked(_) => self.with_value_target(|target| target.modulated_plain_value()),
         }
     }
 
@@ -118,6 +155,9 @@ impl ParamPtr {
             ParamPtr::IntParam(p) => (**p).unmodulated_plain_value() as f32,
             ParamPtr::BoolParam(p) => (**p).unmodulated_normalized_value(),
             ParamPtr::EnumParam(p) => (**p).unmodulated_plain_value() as f32,
+            ParamPtr::Linked(_) => {
+                self.with_value_target(|target| target.unmodulated_plain_value())
+            }
         }
     }
 
@@ -133,6 +173,7 @@ impl ParamPtr {
             ParamPtr::IntParam(p) => (**p).default_plain_value() as f32,
             ParamPtr::BoolParam(p) => (**p).modulated_normalized_value(),
             ParamPtr::EnumParam(p) => (**p).default_plain_value() as f32,
+            ParamPtr::Linked(p) => (**p).template.default_plain_value(),
         }
     }
 
@@ -149,6 +190,7 @@ impl ParamPtr {
             ParamPtr::IntParam(p) => (**p).preview_normalized(plain as i32),
             ParamPtr::BoolParam(_) => plain,
             ParamPtr::EnumParam(p) => (**p).preview_normalized(plain as i32),
+            ParamPtr::Linked(p) => (**p).template.preview_normalized(plain),
         }
     }
 
@@ -165,6 +207,7 @@ impl ParamPtr {
             ParamPtr::IntParam(p) => (**p).preview_plain(normalized) as f32,
             ParamPtr::BoolParam(_) => normalized,
             ParamPtr::EnumParam(p) => (**p).preview_plain(normalized) as f32,
+            ParamPtr::Linked(p) => (**p).template.preview_plain(normalized),
         }
     }
 }

@@ -2,7 +2,12 @@ use super::*;
 
 pub(super) const WIDTH: f32 = appearance::ENVELOPE_GRAPH_W;
 pub(super) const HEIGHT: f32 = appearance::ENVELOPE_GRAPH_H;
-pub(super) const LOOK_BAR: (f32, f32, f32, f32) = (12.0, 8.0, WIDTH - 24.0, 30.0);
+pub(super) const LOOK_BAR: (f32, f32, f32, f32) = (
+    12.0,
+    8.0,
+    WIDTH - 24.0 - appearance::PRESERVATION_W - 6.0,
+    30.0,
+);
 pub(super) const GRAPH: (f32, f32, f32, f32) = (12.0, 50.0, WIDTH - 24.0, HEIGHT - 96.0);
 pub(super) const LABEL_H: f32 = 36.0;
 

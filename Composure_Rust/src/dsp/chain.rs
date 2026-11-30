@@ -2,14 +2,13 @@ use std::sync::Arc;
 
 use crate::dsp::constants::{clamp_gr_db, MIN_DETECTOR_DB};
 use crate::dsp::core_math::db_to_linear;
+use crate::dsp::dsp_utils::{decode_stereo, encode_stereo};
 use crate::dsp::envelope::{EnvelopeEngine, EnvelopeParams};
 use crate::dsp::filters::DetectionFilters;
 use crate::dsp::gain_reduction::calculate_gain_reduction_from_db;
 use crate::dsp::graph_snapshot::GraphSnapshot;
-use crate::dsp::harmonics::{
-    apply_harmonic_stereo, compute_harmonic_modulation, HarmonicParams, HarmonicProcessor,
-};
-use crate::dsp::lookahead::LookaheadBuffer;
+use crate::dsp::harmonics::{compute_harmonic_modulation, HarmonicParams, HarmonicStage};
+use crate::dsp::lookahead::{CutHistory, LookaheadBuffer};
 use crate::dsp::param_smooth::{smooth_envelope_params, smooth_step, PARAM_SMOOTH_MS};
 use crate::dsp::param_sync::BlockParamState;
 use crate::dsp::rms::RmsDetector;
@@ -33,6 +32,8 @@ pub struct ChainParams {
     pub use_sidechain: bool,
     pub harmonic_params: HarmonicParams,
     pub harmonics_on: bool,
+    pub harmonic_quality: crate::params::HarmonicQuality,
+    pub transient_preservation: bool,
     pub hold_ms: f64,
 }
 
@@ -58,6 +59,8 @@ impl Default for ChainParams {
                 harmonic_amount: 1.0,
             },
             harmonics_on: true,
+            harmonic_quality: Default::default(),
+            transient_preservation: false,
             hold_ms: 0.0,
         }
     }
@@ -71,7 +74,10 @@ pub struct ProcessingChain {
     snapshot: Arc<GraphSnapshot>,
     envelope: EnvelopeEngine,
     lookahead: LookaheadBuffer,
-    harmonics: HarmonicProcessor,
+    audition_delay: LookaheadBuffer,
+    cut_history: CutHistory,
+    feedback_key: bool,
+    harmonics: HarmonicStage,
     params: ChainParams,
     final_prev_l: f64,
     final_prev_r: f64,
@@ -116,7 +122,10 @@ impl ProcessingChain {
             snapshot,
             envelope: EnvelopeEngine::new(),
             lookahead: LookaheadBuffer::new(srate),
-            harmonics: HarmonicProcessor::new(srate),
+            audition_delay: LookaheadBuffer::new(srate),
+            cut_history: CutHistory::new(srate),
+            feedback_key: false,
+            harmonics: HarmonicStage::new(srate),
             params: ChainParams::default(),
             final_prev_l: 0.0,
             final_prev_r: 0.0,
@@ -178,9 +187,8 @@ impl ProcessingChain {
         self.target_input_offset_db = p.input_offset_db;
         self.target_harmonics = p.harmonic_params;
         self.lookahead.update_delay_ms(p.lookahead_ms);
-        if self.params.mid_side_mode != p.mid_side_mode {
-            self.harmonics.reset();
-        }
+        self.audition_delay.update_delay_ms(p.lookahead_ms);
+        self.harmonics.set_quality(p.harmonic_quality);
         self.params = p;
         self.rms.update_rms_targets(p.rms_size_ms);
         self.snap_smoothed_params();
@@ -295,13 +303,15 @@ impl ProcessingChain {
             self.param_smooth_counter = (PARAM_SMOOTH_MS * self.srate / 1000.0).ceil() as usize;
         }
         self.lookahead.update_delay_ms(block.target_lookahead_ms);
+        self.audition_delay
+            .update_delay_ms(block.target_lookahead_ms);
+        self.params.transient_preservation = block.transient_preservation;
+        self.params.harmonic_quality = block.harmonic_quality;
 
         self.params.detection_feedback = block.detection_feedback;
         self.params.rms_normalization = block.rms_normalization;
         self.params.rms_size_ms = block.rms_size_ms;
-        if self.params.mid_side_mode != block.mid_side_mode {
-            self.harmonics.reset();
-        }
+        self.harmonics.set_quality(block.harmonic_quality);
         self.params.mid_side_mode = block.mid_side_mode;
         self.params.sc_adjust_preview = block.sc_adjust_preview;
         self.params.use_sidechain = block.use_sidechain;
@@ -374,7 +384,7 @@ impl ProcessingChain {
     }
 
     pub fn latency_changed(&mut self) -> Option<u32> {
-        let latency = self.lookahead.latency_samples();
+        let latency = self.latency_samples();
         if latency != self.reported_latency_samples {
             self.reported_latency_samples = latency;
             Some(latency)
@@ -384,7 +394,7 @@ impl ProcessingChain {
     }
 
     pub fn latency_samples(&self) -> u32 {
-        self.lookahead.latency_samples()
+        self.lookahead.latency_samples() + self.harmonics.latency_samples()
     }
 
     pub fn meter_detector_db(&self) -> f64 {
@@ -409,6 +419,9 @@ impl ProcessingChain {
         self.rms.reset();
         self.envelope.reset();
         self.lookahead.reset();
+        self.audition_delay.reset();
+        self.cut_history.reset();
+        self.listen_crossfade = 0.0;
         self.harmonics.reset();
         self.final_prev_l = 0.0;
         self.final_prev_r = 0.0;
@@ -439,30 +452,22 @@ impl ProcessingChain {
         self.listen_crossfade += (target - self.listen_crossfade) * self.listen_fade_coeff;
     }
 
-    fn processing_channels(mid_side: bool, left: f64, right: f64) -> (f64, f64) {
-        if mid_side {
-            ((left + right) * 0.5, (left - right) * 0.5)
-        } else {
-            (left, right)
-        }
-    }
-
     fn prepare_detection_inputs(
         &mut self,
         left: f64,
         right: f64,
         sidechain: Option<(f64, f64)>,
     ) -> (f64, f64) {
-        let internal = if self.params.detection_feedback {
+        let external = sidechain.filter(|_| self.params.use_sidechain);
+        self.feedback_key = external.is_none() && self.params.detection_feedback;
+        let internal = if self.feedback_key {
             (self.final_prev_l, self.final_prev_r)
         } else {
-            Self::processing_channels(self.params.mid_side_mode, left, right)
+            (left, right)
         };
-        let detector = if self.params.use_sidechain {
-            sidechain.unwrap_or(internal)
-        } else {
-            internal
-        };
+        let (key_l, key_r) = external.unwrap_or(internal);
+        let [l, r] = encode_stereo([key_l, key_r], self.params.mid_side_mode);
+        let detector = (l, r);
         let peak = left
             .abs()
             .max(right.abs())
@@ -492,8 +497,8 @@ impl ProcessingChain {
 
         (detect_l, detect_r) = self.filters.apply(detect_l, detect_r);
         [detect_l, detect_r] = self.detector_eq.process([detect_l, detect_r]);
-        self.preview_detect_l = detect_l;
-        self.preview_detect_r = detect_r;
+        [self.preview_detect_l, self.preview_detect_r] =
+            decode_stereo([detect_l, detect_r], p.mid_side_mode);
         self.rms.smooth_coefficients();
 
         let (_detector_level, detector_level_db) =
@@ -511,7 +516,13 @@ impl ProcessingChain {
         self.block_detector_max_db = self.block_detector_max_db.max(curve_input_db);
         self.block_input_max_db = self.block_input_max_db.max(detector_level_db);
 
-        let target_gr_db = gr_result.target_gr_db;
+        let target_gr_db = if p.transient_preservation && !self.feedback_key {
+            self.cut_history
+                .protect(gr_result.target_gr_db, self.lookahead.protection_window())
+        } else {
+            self.cut_history.reset();
+            gr_result.target_gr_db
+        };
         self.last_target_gr_db = target_gr_db;
 
         let can_skip_envelope = target_gr_db.abs() < 0.01
@@ -566,53 +577,37 @@ impl ProcessingChain {
     ) -> (f64, f64) {
         let p = &self.params;
         let (left, right) = self.lookahead.process(left, right);
-        let (audio_l, audio_r) = Self::processing_channels(p.mid_side_mode, left, right);
-
-        let (mut processed_l, mut processed_r) = if current_gr_db.abs() < 1e-6 {
+        if current_gr_db.abs() < 1e-6 {
             self.cached_gr_db = 0.0;
             self.cached_gr_lin = 1.0;
-            (audio_l, audio_r)
-        } else {
-            if (current_gr_db - self.cached_gr_db).abs() > 1e-7 {
-                self.cached_gr_lin = db_to_linear(current_gr_db);
-                self.cached_gr_db = current_gr_db;
-            }
-            (audio_l * self.cached_gr_lin, audio_r * self.cached_gr_lin)
-        };
-
-        let hp = &p.harmonic_params;
-        if p.harmonics_on && hp.mix > 0.0001 && target_gr_db.abs() > 0.0001 {
-            let (combined_factor, intensity, _envelope_amount) =
-                compute_harmonic_modulation(target_gr_db, self.envelope.global_smoothed_gain_db);
-            (processed_l, processed_r) = apply_harmonic_stereo(
-                &mut self.harmonics,
-                processed_l,
-                processed_r,
-                hp,
-                combined_factor,
-                intensity,
-            );
-        } else {
-            self.harmonics.track_dry(processed_l, processed_r);
+        } else if (current_gr_db - self.cached_gr_db).abs() > 1e-7 {
+            self.cached_gr_lin = db_to_linear(current_gr_db);
+            self.cached_gr_db = current_gr_db;
         }
-
-        let final_l = processed_l * p.makeup_gain_linear;
-        let final_r = processed_r * p.makeup_gain_linear;
-
-        let (mut out_l, mut out_r) = if p.mid_side_mode {
-            (final_l + final_r, final_l - final_r)
-        } else {
-            (final_l, final_r)
-        };
-
+        let clean = [left * self.cached_gr_lin, right * self.cached_gr_lin];
+        let preview = [self.preview_detect_l, self.preview_detect_r];
+        let (preview_l, preview_r) = self.audition_delay.process(preview[0], preview[1]);
+        let (factor, intensity, _) = compute_harmonic_modulation(target_gr_db, current_gr_db);
+        let (output, aligned_preview) = self.harmonics.process(
+            clean,
+            [preview_l, preview_r],
+            p.mid_side_mode,
+            p.harmonics_on.then_some(&p.harmonic_params),
+            (factor, intensity),
+            self.srate,
+        );
+        let [mut out_l, mut out_r] = output.map(|x| x * p.makeup_gain_linear);
         self.final_prev_l = out_l;
         self.final_prev_r = out_r;
-
-        let lf = self.listen_crossfade;
-        if lf > 0.001 {
-            let om = 1.0 - lf;
-            out_l = out_l * om + self.preview_detect_l * lf;
-            out_r = out_r * om + self.preview_detect_r * lf;
+        if self.listen_crossfade > 0.001 {
+            // The internal feedback key already includes the program delay.
+            let key = if self.feedback_key {
+                preview
+            } else {
+                aligned_preview
+            };
+            out_l += self.listen_crossfade * (key[0] - out_l);
+            out_r += self.listen_crossfade * (key[1] - out_r);
         }
 
         (out_l, out_r)
@@ -956,8 +951,9 @@ mod tests {
         assert_eq!(dry, (0.25, 0.25));
 
         chain.params.harmonics_on = true;
-        let wet = chain.apply_gain_and_output(0.25, 0.25, 0.0, -6.0);
-        assert!((wet.0 - dry.0).abs() > 1e-6);
+        // Let the causal oversampling filter fill after toggling the stage on.
+        assert!((0..32)
+            .any(|_| (chain.apply_gain_and_output(0.25, 0.25, 0.0, -6.0).0 - dry.0).abs() > 1e-6));
     }
 
     #[test]

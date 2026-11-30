@@ -118,8 +118,7 @@ fn benchmark_legacy_and_prepared_curve_allocations() {
     });
     let shared = Arc::new(Shared::new());
     let mut engine = Engine::new(Arc::clone(&shared), 48000.0);
-    shared.publish_nodes(true, Arc::clone(&nodes));
-    shared.publish_nodes(false, nodes);
+    shared.publish_nodes(nodes);
     let mut settings = FlatteryParams::default().process_settings();
     settings.fft_size = 8192;
     let engine_counts = allocations_and_frees(|| {
@@ -130,7 +129,7 @@ fn benchmark_legacy_and_prepared_curve_allocations() {
     assert_eq!(legacy_counts, (8192, 8192));
     assert_eq!(prepared_counts, (0, 0));
     assert_eq!(engine_counts, (0, 0));
-    println!("FFT 8192, two 2-node curves, allocations/frees: legacy hop {legacy_counts:?}; prepared rebuild {prepared_counts:?}; complete engine with FFT/node changes {engine_counts:?}");
+    println!("FFT 8192, 2-node curve, allocations/frees: legacy hop {legacy_counts:?}; prepared rebuild {prepared_counts:?}; complete engine with FFT/node changes {engine_counts:?}");
 }
 
 fn nodes(count: usize) -> Arc<[StrengthNode]> {
@@ -152,16 +151,14 @@ fn hops_curve_replacements_and_fft_changes_do_not_allocate_or_free() {
     engine.set_display_enabled(true);
     // Publish outside the measured audio region; snapshots may contain any node count.
     for count in [2, 1024, 0, 7] {
-        shared.publish_nodes(true, nodes(count));
-        shared.publish_nodes(false, nodes(count));
+        shared.publish_nodes(nodes(count));
         assert_no_allocations_or_frees(|| {
             for _ in 0..settings.fft_size * 2 {
                 std::hint::black_box(engine.tick(0.2, -0.1, &settings));
             }
         });
     }
-    shared.publish_nodes(true, nodes(2));
-    shared.publish_nodes(false, nodes(2));
+    shared.publish_nodes(nodes(2));
     for fft_size in [128, 256, 512, 1024, 2048, 4096, 8192, 128] {
         settings.fft_size = fft_size;
         assert_no_allocations_or_frees(|| {
@@ -182,19 +179,17 @@ fn hops_curve_replacements_and_fft_changes_do_not_allocate_or_free() {
 #[test]
 fn a_full_retirement_queue_keeps_current_snapshot_without_reclamation() {
     let shared = Shared::new();
-    let mut readers: Vec<_> = (0..9)
-        .map(|_| shared.node_snapshot(true).unwrap())
-        .collect();
-    shared.publish_nodes(true, nodes(16));
+    let mut readers: Vec<_> = (0..9).map(|_| shared.node_snapshot().unwrap()).collect();
+    shared.publish_nodes(nodes(16));
     assert_no_allocations_or_frees(|| {
         for reader in &mut readers[..8] {
-            assert!(shared.refresh_node_snapshot(true, reader));
+            assert!(shared.refresh_node_snapshot(reader));
         }
-        assert!(!shared.refresh_node_snapshot(true, &mut readers[8]));
+        assert!(!shared.refresh_node_snapshot(&mut readers[8]));
     });
-    shared.publish_nodes(true, nodes(32));
+    shared.publish_nodes(nodes(32));
     assert_no_allocations_or_frees(|| {
-        assert!(shared.refresh_node_snapshot(true, &mut readers[8]));
+        assert!(shared.refresh_node_snapshot(&mut readers[8]));
     });
     assert_eq!(readers[8].nodes().len(), 32);
 }
@@ -202,7 +197,7 @@ fn a_full_retirement_queue_keeps_current_snapshot_without_reclamation() {
 #[test]
 fn racing_publication_reclaims_snapshots_only_on_the_publisher() {
     let shared = Arc::new(Shared::new());
-    let mut current = shared.node_snapshot(true).unwrap();
+    let mut current = shared.node_snapshot().unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let done = Arc::new(AtomicBool::new(false));
     let publisher = {
@@ -212,7 +207,7 @@ fn racing_publication_reclaims_snapshots_only_on_the_publisher() {
         thread::spawn(move || {
             barrier.wait();
             for count in 0..2000 {
-                shared.publish_nodes(true, nodes(count % 31 + 1));
+                shared.publish_nodes(nodes(count % 31 + 1));
                 thread::yield_now();
             }
             done.store(true, Ordering::Release);
@@ -221,10 +216,10 @@ fn racing_publication_reclaims_snapshots_only_on_the_publisher() {
     barrier.wait();
     assert_no_allocations_or_frees(|| {
         while !done.load(Ordering::Acquire) {
-            shared.refresh_node_snapshot(true, &mut current);
+            shared.refresh_node_snapshot(&mut current);
             std::hint::spin_loop();
         }
-        shared.refresh_node_snapshot(true, &mut current);
+        shared.refresh_node_snapshot(&mut current);
     });
     publisher.join().unwrap();
     assert!(!current.nodes().is_empty());

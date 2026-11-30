@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "afterimage",
+    "afterimage/xtask",
     "chordboard",
     "chordboard/xtask",
     "pleasant-curves",
@@ -23,24 +25,24 @@ members = [
     "Flattery/xtask",
     "Tape Stop",
     "Tape Stop/xtask",
-    "openwurli-ui",
-    "openwurli-ui/xtask",
-    "stage73",
-    "stage73/xtask",
-    "clavinet-d6",
-    "hohner-duo",
-    "electra-piano",
-    "storytone",
-    "neo-bechstein",
-    "vintage-vibe-64",
-    "rhodes-mk8",
-    "roadmaster",
-    "baldwin-electropiano",
-    "pianet-n",
-    "cp80",
-    "cp80/xtask",
+    "electric-pianos/openwurli-ui",
+    "electric-pianos/openwurli-ui/xtask",
+    "electric-pianos/stage73",
+    "electric-pianos/stage73/xtask",
+    "electric-pianos/clavinet-d6",
+    "electric-pianos/hohner-duo",
+    "electric-pianos/electra-piano",
+    "electric-pianos/storytone",
+    "electric-pianos/neo-bechstein",
+    "electric-pianos/vintage-vibe-64",
+    "electric-pianos/rhodes-mk8",
+    "electric-pianos/roadmaster",
+    "electric-pianos/baldwin-electropiano",
+    "electric-pianos/pianet-n",
+    "electric-pianos/cp80",
+    "electric-pianos/cp80/xtask",
 ]
-exclude = ["scd-rust", "openwurli-ui/vendor/openwurli-dsp"]
+exclude = ["scd-rust", "electric-pianos/openwurli-ui/vendor/openwurli-dsp"]
 resolver = "2"
 
 [patch."https://github.com/RustAudio/baseview.git"]

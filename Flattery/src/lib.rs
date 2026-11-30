@@ -31,16 +31,11 @@ impl Default for Flattery {
 
 impl Flattery {
     fn publish_node_snapshots(&self) {
-        for (boost, nodes) in [
-            (true, &self.params.boost_nodes),
-            (false, &self.params.cut_nodes),
-        ] {
-            let snapshot: Arc<[strength::StrengthNode]> = match nodes.lock() {
-                Ok(nodes) => Arc::from(nodes.clone()),
-                Err(poisoned) => Arc::from(poisoned.into_inner().clone()),
-            };
-            self.shared.publish_nodes(boost, snapshot);
+        let mut nodes = self.params.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        for node in nodes.iter_mut() {
+            node.sanitize();
         }
+        self.shared.publish_nodes(Arc::from(nodes.as_slice()));
     }
 }
 
@@ -71,6 +66,10 @@ impl Plugin for Flattery {
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    fn filter_state(state: &mut PluginState) {
+        params::migrate_state(state);
     }
 
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {

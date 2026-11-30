@@ -15,6 +15,7 @@ BINARY_NAME="$6"
 FORMATS="$7"
 PREVIOUS_NAME="${8:-}"
 
+SCRIPT_DIR="${0:A:h}"
 cd "$WORKSPACE"
 export CARGO_TARGET_DIR="$WORKSPACE/target"
 BUNDLED_DIR="$CARGO_TARGET_DIR/bundled"
@@ -68,3 +69,5 @@ for format in ${(s:,:)FORMATS}; do
   fi
   echo "Installed $installed_bundle"
 done
+
+"$SCRIPT_DIR/prune-build-objects.sh" "$WORKSPACE" || echo "Could not prune old build objects" >&2

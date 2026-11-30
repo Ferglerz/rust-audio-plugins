@@ -1,14 +1,47 @@
 //! Harmonic processing ported from `08_harmonic_models.jsfx-inc`.
 
-use super::dsp_utils::{flush_denormal, linear_oversample_avg};
+use super::dsp_utils::flush_denormal;
 
-const HARMONIC_OVERSAMPLE: usize = 2;
 const DC_BLOCK_HZ: f64 = 8.0;
 const MAX_HARMONIC_EXCITATION: f64 = 1.0;
+
+// Two polyphase allpass branches form a minimum-phase half-band filter.
+// Each section implements (a + z^-1) / (1 + a*z^-1) at the host rate.
+const EVEN: [f64; 3] = [0.036681502163648, 0.561098969787919, 0.892260818003879];
+const ODD: [f64; 3] = [0.274631759379454, 0.769741833862266, 0.962094548378084];
+
+#[derive(Debug, Clone, Default)]
+struct HalfBand2x {
+    up: [[f64; 3]; 2],
+    down: [[f64; 3]; 2],
+    previous_odd: f64,
+}
+
+fn allpass(mut x: f64, state: &mut [f64; 3], coefficients: &[f64; 3]) -> f64 {
+    for (memory, &a) in state.iter_mut().zip(coefficients) {
+        let y = a * x + *memory;
+        *memory = x - a * y;
+        x = y;
+    }
+    x
+}
+
+impl HalfBand2x {
+    fn process(&mut self, input: f64, shape: impl Fn(f64) -> f64) -> f64 {
+        let even = shape(allpass(input, &mut self.up[0], &EVEN));
+        let odd = shape(allpass(input, &mut self.up[1], &ODD));
+        // At the even decimation phase the odd branch is one host sample behind.
+        let output = 0.5 * (allpass(even, &mut self.down[0], &EVEN) + self.previous_odd);
+        self.previous_odd = allpass(odd, &mut self.down[1], &ODD);
+        output
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HarmonicProcessor {
     pub prev: [f64; 2],
+    filters: [HalfBand2x; 2],
+    running: [bool; 2],
     dc_state: [f64; 2],
     dc_coeff: f64,
 }
@@ -31,18 +64,36 @@ impl HarmonicProcessor {
 
     pub fn reset(&mut self) {
         self.prev = [0.0; 2];
-        self.dc_state = [0.0; 2];
-    }
-
-    pub(crate) fn track_dry(&mut self, left: f64, right: f64) {
-        self.prev = [left, right];
+        self.filters = Default::default();
+        self.running = [false; 2];
         self.dc_state = [0.0; 2];
     }
 
     pub fn flush_denormals(&mut self) {
-        for v in self.prev.iter_mut().chain(self.dc_state.iter_mut()) {
+        for filter in &mut self.filters {
+            flush_denormal(&mut filter.previous_odd);
+            for v in filter.up.iter_mut().chain(&mut filter.down).flatten() {
+                flush_denormal(v);
+            }
+        }
+        for v in &mut self.dc_state {
             flush_denormal(v);
         }
+    }
+
+    fn residual(&mut self, ch: usize, input: f64, excitation: Option<Excitation>) -> f64 {
+        self.prev[ch] = input;
+        let Some(excitation) = excitation else {
+            if self.running[ch] {
+                self.filters[ch] = Default::default();
+                self.dc_state[ch] = 0.0;
+                self.running[ch] = false;
+            }
+            return 0.0;
+        };
+        self.running[ch] = true;
+        let wet = self.filters[ch].process(input, |x| excitation.shape(x, asymmetric_square));
+        dc_block_sample(wet, &mut self.dc_state[ch], self.dc_coeff)
     }
 }
 
@@ -74,6 +125,30 @@ const TRANSFORMER_COEFFS: HarmonicModelCoeffs = HarmonicModelCoeffs {
     x5: 0.0,
 };
 
+fn asymmetric_square(x: f64, coeffs: HarmonicModelCoeffs) -> f64 {
+    x * x
+        * if x > 0.0 {
+            coeffs.pos_asym
+        } else {
+            coeffs.neg_asym
+        }
+}
+
+fn smooth_asymmetric_square(x: f64, coeffs: HarmonicModelCoeffs) -> f64 {
+    const WIDTH: f64 = 0.5;
+    if x.abs() >= WIDTH {
+        return asymmetric_square(x, coeffs);
+    }
+    // The polarity-dependent square contains x * |x|, whose curvature jumps
+    // at zero. This odd quintic matches its value, slope and curvature at
+    // both ends of the join, reducing harmonics that fold even at 4x.
+    let t = x / WIDTH;
+    let t2 = t * t;
+    let signed_square = WIDTH * WIDTH * t * (0.375 + t2 * (0.75 - 0.125 * t2));
+    0.5 * ((coeffs.pos_asym + coeffs.neg_asym) * x * x
+        + (coeffs.pos_asym - coeffs.neg_asym) * signed_square)
+}
+
 fn harmonic_residual(
     driven: f64,
     amount: f64,
@@ -81,6 +156,7 @@ fn harmonic_residual(
     even_boost: f64,
     odd_boost: f64,
     coeffs: HarmonicModelCoeffs,
+    square: impl Fn(f64, HarmonicModelCoeffs) -> f64,
 ) -> f64 {
     let scaled_saturation = amount * combined_factor;
     // Post-gain expansion can exceed full scale. Limit only the input to the
@@ -94,28 +170,21 @@ fn harmonic_residual(
         1.0 + odd_boost * 0.01
     };
     let even_boost_factor = 1.0 + even_boost * 0.01;
-    let asymmetric_factor = if x > 0.0 {
-        coeffs.pos_asym
-    } else {
-        coeffs.neg_asym
-    };
-
     let x2 = x * x;
-    let x3 = x2 * x;
     let x4 = x2 * x2;
-    let x5 = x3 * x2;
+    let asymmetric_x2 = square(x, coeffs);
 
-    let mut result = x2 * scaled_saturation * coeffs.x2 * even_boost_factor * asymmetric_factor;
+    let mut result = asymmetric_x2 * scaled_saturation * coeffs.x2 * even_boost_factor;
 
     if coeffs.x4 > 0.0 {
         result += x4 * scaled_saturation * coeffs.x4 * even_boost_factor;
     }
     if odd_boost > 0.0 {
         if coeffs.x3 > 0.0 {
-            result += x3 * scaled_saturation * coeffs.x3 * odd_boost_factor * asymmetric_factor;
+            result += asymmetric_x2 * x * scaled_saturation * coeffs.x3 * odd_boost_factor;
         }
         if coeffs.x5 > 0.0 {
-            result += x5 * scaled_saturation * coeffs.x5 * odd_boost_factor * asymmetric_factor;
+            result += asymmetric_x2 * x * x2 * scaled_saturation * coeffs.x5 * odd_boost_factor;
         }
     }
 
@@ -137,6 +206,7 @@ pub fn apply_enhanced_tube_processing(
             even_boost,
             odd_boost,
             TUBE_COEFFS,
+            asymmetric_square,
         )
 }
 
@@ -156,6 +226,7 @@ pub fn apply_enhanced_transformer_processing(
             even_boost,
             odd_boost,
             TRANSFORMER_COEFFS,
+            asymmetric_square,
         )
 }
 
@@ -197,45 +268,56 @@ pub fn apply_harmonic_processing(
     combined_factor: f64,
     intensity: f64,
 ) -> f64 {
-    let ch = channel as usize;
-    let prev = processor.prev[ch];
-    processor.prev[ch] = input;
-
-    let drive_factor = (params.drive / 100.0) * 0.5;
-    let harmonic_amount_driven = params.harmonic_amount * drive_factor;
-    if params.mix <= 0.0001
-        || harmonic_amount_driven == 0.0
-        || combined_factor == 0.0
-        || intensity == 0.0
-    {
-        processor.dc_state[ch] = 0.0;
-        return input;
-    }
-
-    let coeffs = if params.harmonic_type == 0 {
-        TUBE_COEFFS
+    let excitation = Excitation::new(params, combined_factor, intensity);
+    let wet = processor.residual(channel as usize, input, excitation);
+    if wet == 0.0 {
+        input
     } else {
-        TRANSFORMER_COEFFS
-    };
-    // Integrate just the nonlinear terms. This cancels the matching
-    // interpolated clean reference at every oversampling point.
-    let residual = linear_oversample_avg(prev, input, HARMONIC_OVERSAMPLE, |x| {
+        input + wet
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Excitation {
+    amount: f64,
+    even: f64,
+    odd: f64,
+    output: f64,
+    model: &'static HarmonicModelCoeffs,
+}
+
+impl Excitation {
+    fn new(p: &HarmonicParams, factor: f64, intensity: f64) -> Option<Self> {
+        if p.mix <= 0.0001 || p.drive == 0.0 || p.harmonic_amount == 0.0 {
+            return None;
+        }
+        Some(Self {
+            amount: p.drive * 0.005 * p.harmonic_amount * factor,
+            even: p.even_boost,
+            odd: p.odd_boost,
+            output: p.mix * intensity,
+            model: if p.harmonic_type == 0 {
+                &TUBE_COEFFS
+            } else {
+                &TRANSFORMER_COEFFS
+            },
+        })
+    }
+    fn shape(self, x: f64, square: impl Fn(f64, HarmonicModelCoeffs) -> f64) -> f64 {
         harmonic_residual(
             x,
-            harmonic_amount_driven,
-            combined_factor,
-            params.even_boost,
-            params.odd_boost,
-            coeffs,
-        )
-    });
-    let wet_delta = dc_block_sample(
-        intensity * residual,
-        &mut processor.dc_state[ch],
-        processor.dc_coeff,
-    );
-    input + params.mix * wet_delta
+            self.amount,
+            1.0,
+            self.even,
+            self.odd,
+            *self.model,
+            square,
+        ) * self.output
+    }
 }
+
+mod quality;
+pub(super) use quality::HarmonicStage;
 
 pub fn compute_harmonic_modulation(
     target_gr_db: f64,
@@ -255,7 +337,8 @@ mod tests {
 
     #[test]
     fn odd_harmonics_fade_in_across_the_first_control_step() {
-        let residual = |odd| harmonic_residual(0.8, 1.0, 1.0, 0.0, odd, TUBE_COEFFS);
+        let residual =
+            |odd| harmonic_residual(0.8, 1.0, 1.0, 0.0, odd, TUBE_COEFFS, asymmetric_square);
         assert!((residual(0.5) - 0.5 * (residual(0.0) + residual(1.0))).abs() < 1e-12);
     }
 
@@ -287,19 +370,6 @@ mod tests {
         assert!((xfmr - tube).abs() > 1e-6);
     }
 
-    #[test]
-    fn oversample_matches_helper() {
-        let mut processor = HarmonicProcessor::new(48_000.0);
-        processor.prev[0] = 0.1;
-        let out = apply_harmonic_processing(&mut processor, 0, 0.8, &params(0), 1.0, 1.0);
-        let wet_avg = linear_oversample_avg(0.1, 0.8, HARMONIC_OVERSAMPLE, |x| {
-            apply_enhanced_tube_processing(x, 0.5, 1.0, 100.0, 100.0)
-        });
-        let clean_avg = linear_oversample_avg(0.1, 0.8, HARMONIC_OVERSAMPLE, |x| x);
-        let expected = 0.8 + (wet_avg - clean_avg);
-        assert!((out - expected).abs() < 1e-9);
-    }
-
     fn params(harmonic_type: u8) -> HarmonicParams {
         HarmonicParams {
             harmonic_type,
@@ -308,6 +378,47 @@ mod tests {
             even_boost: 100.0,
             odd_boost: 100.0,
             harmonic_amount: 1.0,
+        }
+    }
+
+    #[test]
+    fn stereo_oversampling_matches_independent_channel_processors() {
+        let mut stereo = HarmonicProcessor::new(48_000.0);
+        let mut mono = [
+            HarmonicProcessor::new(48_000.0),
+            HarmonicProcessor::new(48_000.0),
+        ];
+        for i in 0..128 {
+            let x = (0.2 * i as f64).sin();
+            let (l, r) = apply_harmonic_stereo(&mut stereo, x, -x, &params(1), 2.0, 1.0);
+            assert_eq!(
+                l,
+                apply_harmonic_processing(&mut mono[0], 0, x, &params(1), 2.0, 1.0)
+            );
+            assert_eq!(
+                r,
+                apply_harmonic_processing(&mut mono[1], 0, -x, &params(1), 2.0, 1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_oversampled_residual_is_mixed_with_the_current_clean_sample() {
+        let mut full = HarmonicProcessor::new(48_000.0);
+        let mut half = HarmonicProcessor::new(48_000.0);
+        let p = params(0);
+        for i in 0..128 {
+            let x = (0.2 * i as f64).sin();
+            let wet = apply_harmonic_processing(&mut full, 0, x, &p, 2.0, 1.0);
+            let mixed = apply_harmonic_processing(
+                &mut half,
+                0,
+                x,
+                &HarmonicParams { mix: 0.5, ..p },
+                2.0,
+                1.0,
+            );
+            assert!((mixed - (x + 0.5 * (wet - x))).abs() < 1e-12);
         }
     }
 
@@ -369,29 +480,6 @@ mod tests {
                 assert!((left - sample).abs() < 3.0);
                 assert!((right + sample).abs() < 3.0);
             }
-        }
-    }
-
-    #[test]
-    fn oversamples_nonlinear_residual_and_preserves_clean_center_sample() {
-        let input = 0.8;
-        let previous = 0.1;
-        for (harmonic_type, coeffs) in [(0, TUBE_COEFFS), (1, TRANSFORMER_COEFFS)] {
-            let mut processor = HarmonicProcessor::new(48_000.0);
-            processor.prev[0] = previous;
-            let params = HarmonicParams {
-                mix: 0.5,
-                ..params(harmonic_type)
-            };
-            let residual = [0.275_f64, 0.625].map(|x| {
-                coeffs.x2 * x.powi(2)
-                    + coeffs.x3 * x.powi(3)
-                    + coeffs.x4 * x.powi(4)
-                    + coeffs.x5 * x.powi(5)
-            });
-            let expected = input + params.mix * (residual[0] + residual[1]) * 0.5;
-            let out = apply_harmonic_processing(&mut processor, 0, input, &params, 1.0, 1.0);
-            assert!((out - expected).abs() < 1e-12);
         }
     }
 

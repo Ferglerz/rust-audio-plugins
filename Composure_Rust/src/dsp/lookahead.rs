@@ -10,6 +10,84 @@ pub fn buffer_size_for_srate(srate: f64) -> usize {
     (needed + 1).next_power_of_two()
 }
 
+/// Circular range-minimum tree. A delay edit or new deepest cut costs at
+/// most logarithmic work, even with two seconds of distinct previous cuts.
+pub(super) struct CutHistory {
+    tree: Vec<f64>,
+    capacity: usize,
+    next: usize,
+    valid: usize,
+}
+
+impl CutHistory {
+    pub fn new(srate: f64) -> Self {
+        let capacity = buffer_size_for_srate(srate);
+        Self {
+            tree: vec![0.0; 2 * capacity],
+            capacity,
+            next: 0,
+            valid: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        // Only the most recent 'valid' leaves are ever queried.
+        self.valid = 0;
+    }
+
+    fn minimum(&self, start: usize, end: usize) -> f64 {
+        let mut left = self.capacity + start;
+        let mut right = self.capacity + end;
+        let mut cut = 0.0_f64;
+        while left < right {
+            if left % 2 == 1 {
+                cut = cut.min(self.tree[left]);
+                left += 1;
+            }
+            if right % 2 == 1 {
+                right -= 1;
+                cut = cut.min(self.tree[right]);
+            }
+            left /= 2;
+            right /= 2;
+        }
+        cut
+    }
+
+    pub fn protect(&mut self, target: f64, delay: usize) -> f64 {
+        let index = self.next;
+        let mut node = self.capacity + index;
+        let mut cut = target.min(0.0);
+        while self.tree[node] != cut {
+            self.tree[node] = cut;
+            if node == 1 {
+                break;
+            }
+            cut = cut.min(self.tree[node ^ 1]);
+            node /= 2;
+        }
+        self.next = (index + 1) & (self.capacity - 1);
+        self.valid = (self.valid + 1).min(self.capacity);
+        if delay == 0 {
+            return target;
+        }
+
+        let length = (delay + 1).min(self.valid);
+        let end = index + 1;
+        let minimum = if end >= length {
+            self.minimum(end - length, end)
+        } else {
+            self.minimum(self.capacity - (length - end), self.capacity)
+                .min(self.minimum(0, end))
+        };
+        if minimum < 0.0 {
+            minimum
+        } else {
+            target
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LookaheadBuffer {
     buffer_l: Vec<f64>,
@@ -63,6 +141,15 @@ impl LookaheadBuffer {
 
     pub fn latency_samples(&self) -> u32 {
         self.delay_samples as u32
+    }
+
+    /// Cover both audible taps while a delay edit is crossfading.
+    pub(super) fn protection_window(&self) -> usize {
+        if self.crossfade_remaining > 0 {
+            self.tap_delay.max(self.delay_from)
+        } else {
+            self.tap_delay.max(self.delay_samples)
+        }
     }
 
     fn read_delayed(&self, delay: usize) -> (f64, f64) {
@@ -128,6 +215,33 @@ mod tests {
         assert_eq!(la.buffer_l.as_ptr(), left);
         assert_eq!(la.buffer_r.as_ptr(), right);
         assert_eq!(la.latency_samples(), 48);
+    }
+
+    #[test]
+    fn protection_tracks_overlapping_cuts_and_growing_or_shrinking_delay() {
+        let mut history = CutHistory::new(1000.0);
+        let mut samples = Vec::new();
+        let storage = history.tree.as_ptr();
+        for i in 0..8000_usize {
+            let target = match i % 73 {
+                0 => -12.0,
+                14 => -3.0,
+                48 => -6.0,
+                61 => 4.0,
+                _ => 0.0,
+            };
+            samples.push(target);
+            let window = [0, 12, 165, 2000, 15][(i / 37) % 5];
+            let expected = samples[i.saturating_sub(window)..=i]
+                .iter()
+                .copied()
+                .filter(|v| *v < 0.0)
+                .fold(target, f64::min);
+            assert_eq!(history.protect(target, window), expected);
+        }
+        assert_eq!(history.tree.as_ptr(), storage);
+        history.reset();
+        assert_eq!(history.protect(3.0, 2000), 3.0);
     }
 
     #[test]

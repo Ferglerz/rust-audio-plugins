@@ -1,6 +1,7 @@
 //! Reduced cross-key mechanical transfer through a single lossy support mode.
 use crate::instrument::rotate;
 use std::f64::consts::TAU;
+use std::ops::Range;
 
 /// Free receiver mode at a physical key, with two pickup-bus observation weights.
 pub struct ReceiverSpec {
@@ -24,7 +25,8 @@ struct Receiver {
 }
 
 pub struct Sympathetic<const N: usize> {
-    low: u8,
+    notes: Range<u8>,
+    all_keys: u128,
     undamped: u128,
     choked: u128,
     choke_samples: u32,
@@ -50,9 +52,36 @@ impl<const N: usize> Sympathetic<N> {
         spec: impl Fn(usize) -> ReceiverSpec,
     ) -> Self {
         assert!(N < 128 && usize::from(low) + N <= 128);
+        Self::with_key_range(
+            rate,
+            low..low + N as u8,
+            undamped,
+            frame_hz,
+            bandwidth_hz,
+            transfer_per_second,
+            spec,
+        )
+    }
+
+    /// Use a shorter physical key range than the bank's reserved capacity.
+    pub fn with_key_range(
+        rate: f64,
+        notes: Range<u8>,
+        undamped: u128,
+        frame_hz: f64,
+        bandwidth_hz: f64,
+        transfer_per_second: f64,
+        spec: impl Fn(usize) -> ReceiverSpec,
+    ) -> Self {
+        let count = notes.len();
+        assert!(notes.start <= notes.end && notes.end <= 128 && count <= N && count < 128);
+        let all_keys = (1 << count) - 1;
         let radius = (-TAU * bandwidth_hz / rate).exp();
         let (s, c) = (TAU * frame_hz / rate).sin_cos();
         let keys = std::array::from_fn(|i| {
+            if i >= count {
+                return Receiver::default();
+            }
             let spec = spec(i);
             let (s, c) = (TAU * spec.hz / rate).sin_cos();
             let r = (-spec.decay / rate).exp();
@@ -64,8 +93,9 @@ impl<const N: usize> Sympathetic<N> {
             }
         });
         Self {
-            low,
-            undamped,
+            notes,
+            all_keys,
+            undamped: undamped & all_keys,
             choked: 0,
             choke_samples: (0.005 * rate).ceil() as u32,
             keys,
@@ -105,14 +135,15 @@ impl<const N: usize> Sympathetic<N> {
     }
 
     pub fn held(&mut self, note: u8, held: bool) {
-        if (self.low..self.low + N as u8).contains(&note) {
-            let bit = 1 << (note - self.low);
+        if self.notes.contains(&note) {
+            let i = usize::from(note - self.notes.start);
+            let bit = 1 << i;
             if held {
                 self.held |= bit;
                 // A choke silences the previous excitation. The new hammer
                 // can again drive any physically undamped receiver.
                 self.choked = 0;
-                self.keys[usize::from(note - self.low)].choke_left = 0;
+                self.keys[i].choke_left = 0;
             } else {
                 self.held &= !bit;
             }
@@ -125,10 +156,11 @@ impl<const N: usize> Sympathetic<N> {
         self.pedal = on;
     }
     pub fn choke(&mut self, note: u8) {
-        if (self.low..self.low + N as u8).contains(&note) {
-            let bit = 1 << (note - self.low);
+        if self.notes.contains(&note) {
+            let i = usize::from(note - self.notes.start);
+            let bit = 1 << i;
             if self.choked & bit == 0 {
-                self.keys[usize::from(note - self.low)].choke_left = self.choke_samples;
+                self.keys[i].choke_left = self.choke_samples;
             }
             self.choked |= bit;
             self.held &= !bit;
@@ -138,13 +170,23 @@ impl<const N: usize> Sympathetic<N> {
         self.tails != 0
     }
     pub fn drive(&mut self, note: u8, velocity: f64) {
-        if (self.low..self.low + N as u8).contains(&note) {
-            let i = note - self.low;
+        if self.notes.contains(&note) {
+            let i = note - self.notes.start;
             self.keys[usize::from(i)].drive = velocity;
             self.inputs |= 1 << i;
         }
     }
     pub fn tick(&mut self) -> [f64; 2] {
+        let mut output = [0.; 2];
+        self.tick_receivers(|_, velocity, pickup| {
+            output[0] += velocity * pickup[0];
+            output[1] += velocity * pickup[1];
+        });
+        output
+    }
+
+    /// Observe each receiver separately when pickup routing is per key.
+    pub fn tick_receivers(&mut self, mut observe: impl FnMut(u8, f64, [f64; 2])) {
         let mut sources = self.inputs;
         let mut frame = 0.;
         while sources != 0 {
@@ -167,7 +209,7 @@ impl<const N: usize> Sympathetic<N> {
             frame += k.source.1;
         }
         let open = (if self.pedal {
-            (1 << N) - 1
+            self.all_keys
         } else {
             self.held | self.undamped
         }) & !self.choked;
@@ -182,7 +224,6 @@ impl<const N: usize> Sympathetic<N> {
         }
         self.tails = receivers;
         self.age = self.age.wrapping_add(1);
-        let mut output = [0.; 2];
         while receivers != 0 {
             let i = receivers.trailing_zeros() as usize;
             receivers &= receivers - 1;
@@ -202,15 +243,13 @@ impl<const N: usize> Sympathetic<N> {
                 k.velocity *= gain;
             }
             (k.position, k.velocity) = rotate(k.position, k.velocity, k.rotation.0, k.rotation.1);
-            output[0] += k.velocity * k.pickup[0];
-            output[1] += k.velocity * k.pickup[1];
+            observe(self.notes.start + i as u8, k.velocity, k.pickup);
             if self.age == 0 && k.velocity.abs() + k.position.abs() < 1e-7 {
                 k.position = 0.;
                 k.velocity = 0.;
                 self.tails &= !bit;
             }
         }
-        output
     }
 }
 

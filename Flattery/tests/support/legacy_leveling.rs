@@ -38,7 +38,8 @@ impl LevelingProcessor {
         }
         self.median_buf
             .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        self.median_buf[len / 2]
+        // Each radius supplies an even number of neighbors in dB.
+        0.5 * (self.median_buf[len / 2 - 1] + self.median_buf[len / 2])
     }
 
     fn collect_neighbor_median_target(&mut self, mags: &[f64], bin: usize, radius: usize) -> f64 {
@@ -205,17 +206,23 @@ impl LevelingProcessor {
             let target_gain_link = (delta_link * scale_link).clamp(-max_cut_db, max_boost_db);
 
             // Smooth gains
-            let c_l = if target_gain_l > self.smoothed_gain_db_l[k] {
+            let c_l = if target_gain_l.abs() > self.smoothed_gain_db_l[k].abs()
+                || target_gain_l * self.smoothed_gain_db_l[k] < 0.0
+            {
                 att_coeff
             } else {
                 rel_coeff
             };
-            let c_r = if target_gain_r > self.smoothed_gain_db_r[k] {
+            let c_r = if target_gain_r.abs() > self.smoothed_gain_db_r[k].abs()
+                || target_gain_r * self.smoothed_gain_db_r[k] < 0.0
+            {
                 att_coeff
             } else {
                 rel_coeff
             };
-            let c_link = if target_gain_link > self.smoothed_gain_db_link[k] {
+            let c_link = if target_gain_link.abs() > self.smoothed_gain_db_link[k].abs()
+                || target_gain_link * self.smoothed_gain_db_link[k] < 0.0
+            {
                 att_coeff
             } else {
                 rel_coeff

@@ -1,0 +1,43 @@
+[package]
+name = "openwurli-dsp"
+version = "0.9.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hal0zer0/openwurli"
+authors = ["hal0zer0"]
+description = "Wurlitzer 200A DSP library — modal synthesis, preamp circuit simulation, tremolo, and a framework-agnostic WurliEngine for plugin/CLI/embedded hosts"
+
+[features]
+default = ["legacy-power-amp"]
+# Opt-in melange 12-node DK preamp solver. Default (no feature) uses the
+# hand-written 9-node solver on the drawn topology (dk_preamp_legacy.rs),
+# 1.6-7× faster depending on workload.
+melange-preamp = []
+legacy-power-amp = []
+# Compile both upstream circuits for the wrapper's saved Fast/Heavy selection.
+runtime-models = []
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(melange_precise_exp)'] }
+unused_variables = "allow"
+
+[lints.clippy]
+# Melange-generated solvers (gen_preamp.rs, gen_tremolo.rs) emit idiomatic
+# MNA/NR code that triggers these lints. Suppressing crate-wide is simpler
+# than patching generated output.
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+approx_constant = "allow"
+absurd_extreme_comparisons = "allow"
+identity_op = "allow"
+erasing_op = "allow"
+unnecessary_cast = "allow"
+
+[dependencies]
+pleasant-dsp = { path = "../../../../pleasant-dsp" }
+wide = "=0.7.33"
+melange-primitives = { git = "https://github.com/hal0zer0/melange", rev = "7ecb36c" }
+
+[dev-dependencies]
+hound = "3.5"
+midly = "0.5"

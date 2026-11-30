@@ -22,6 +22,18 @@ where
         .top(Pixels(appearance::ENVELOPE_GRAPH_Y))
         .width(Pixels(appearance::ENVELOPE_GRAPH_W))
         .height(Pixels(appearance::ENVELOPE_GRAPH_H));
+    positioned_switch(
+        cx,
+        params,
+        |p| &p.transient_preservation,
+        appearance::PRESERVATION_RECT,
+    );
+    positioned_switch(
+        cx,
+        params,
+        |p| &p.harmonic_quality,
+        appearance::QUALITY_RECT,
+    );
     super::graph_pages::build_toggle(
         cx,
         (
@@ -183,11 +195,20 @@ where
     P: Param + 'static,
     F: Fn(&Arc<ComposureParams>) -> &P + Copy + 'static,
 {
+    positioned_switch(cx, params, map, (pos.0, pos.1, theme::SWITCH_SLOT_W, 28.0));
+}
+
+fn positioned_switch<L, P, F>(cx: &mut Context, params: L, map: F, rect: (f32, f32, f32, f32))
+where
+    L: Lens<Target = Arc<ComposureParams>> + Clone + 'static,
+    P: Param + 'static,
+    F: Fn(&Arc<ComposureParams>) -> &P + Copy + 'static,
+{
     ImageSwitch::new(cx, params, map)
         .class("image-switch")
         .position_type(PositionType::SelfDirected)
-        .left(Pixels(pos.0))
-        .top(Pixels(pos.1))
-        .width(Pixels(theme::SWITCH_SLOT_W))
-        .height(Pixels(28.0));
+        .left(Pixels(rect.0))
+        .top(Pixels(rect.1))
+        .width(Pixels(rect.2))
+        .height(Pixels(rect.3));
 }

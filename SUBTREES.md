@@ -8,7 +8,7 @@ All plugins and the shared UI are Git subtrees with their full histories:
 - `pleasant-ui/`: https://github.com/Ferglerz/pleasant-ui.git
 - `scd-rust/`: https://github.com/Ferglerz/scd-rust.git
 - `Composure_Rust/`: https://github.com/Ferglerz/Composure_Rust.git
-- `openwurli-ui/`: https://github.com/Ferglerz/openwurli-ui.git
+- `electric-pianos/openwurli-ui/`: https://github.com/Ferglerz/openwurli-ui.git
 - `chordboard/`: https://github.com/Ferglerz/Chordboard.git
 - `Fundament/`: https://github.com/Ferglerz/Fundament.git
 
@@ -44,7 +44,7 @@ git subtree pull --prefix="Tape Stop" tape-stop main
 git subtree pull --prefix=pleasant-ui pleasant-ui main
 git subtree pull --prefix=scd-rust scd-rust main
 git subtree pull --prefix=Composure_Rust composure main
-git subtree pull --prefix=openwurli-ui openwurli-ui main
+git subtree pull --prefix=electric-pianos/openwurli-ui openwurli-ui main
 git subtree pull --prefix=chordboard chordboard main
 git subtree pull --prefix=Fundament fundament main
 ```
@@ -58,7 +58,7 @@ git subtree push --prefix="Tape Stop" tape-stop main
 git subtree push --prefix=pleasant-ui pleasant-ui main
 git subtree push --prefix=scd-rust scd-rust main
 git subtree push --prefix=Composure_Rust composure main
-git subtree push --prefix=openwurli-ui openwurli-ui main
+git subtree push --prefix=electric-pianos/openwurli-ui openwurli-ui main
 git subtree push --prefix=chordboard chordboard main
 git subtree push --prefix=Fundament fundament main
 ```
@@ -73,9 +73,31 @@ A normal `git push origin main` publishes audio-plugins only. Subtree pushes
 export only the selected folder and do not include changes to sibling folders.
 Publishing coordinated changes to separate repositories takes separate pushes.
 
-`openwurli-ui` is the independent plugin wrapper. Its OpenWurli DSP dependency
-is vendored under `openwurli-ui/vendor/openwurli-dsp`, including the upstream
-SIMD updates. It travels with the plugin subtree; it is not a separate subtree.
+`electric-pianos/` groups the Electric Pianos wrapper and its instrument
+crates. The wrapper subtree includes the vendored OpenWurli DSP and its
+upstream SIMD updates.
+
+### Electric Pianos subtree relocation
+
+Before the first wrapper export from the new prefix, register the move so
+future exports continue the old wrapper history. Run this once from a clean
+checkout at the commit that moves `openwurli-ui/` into `electric-pianos/`.
+The registration merge keeps the workspace tree and adds the relocated
+wrapper's export history as a parent.
+
+```sh
+relocation=$(git rev-parse HEAD)
+prefix=electric-pianos/openwurli-ui
+previous_checkout=$(mktemp -d)
+git worktree add --detach "$previous_checkout" "$relocation^1"
+previous=$(git -C "$previous_checkout" subtree split --prefix=openwurli-ui)
+git worktree remove "$previous_checkout"
+wrapper_tree=$(git rev-parse "$relocation:$prefix")
+relocated=$(git commit-tree "$wrapper_tree" -p "$previous" -m 'Relocate the Electric Pianos wrapper')
+git merge --no-ff -s ours "$relocated" \
+  -m 'Register the relocated Electric Pianos subtree' \
+  -m "$(printf 'git-subtree-dir: %s\ngit-subtree-mainline: %s\ngit-subtree-split: %s' "$prefix" "$relocation" "$relocated")"
+```
 
 ## Cargo workspaces and shared code
 
@@ -83,11 +105,9 @@ The original plugins and `pleasant-ui` use the root Cargo workspace.
 `scd-rust` retains its separate Cargo workspace; run its Cargo commands from
 `scd-rust/`.
 
-All plugins use the shared `pleasant-ui/` directory. Standalone plugin checkouts
-currently require a sibling `pleasant-ui/` checkout. OpenWurli UI and Stage 73
-also use the sibling `pleasant-dsp/` crate for instrument DSP and MIDI events. Root Cargo dependency
-patches also remain part of the integrated build configuration; subtree export
-does not automatically include them in standalone plugin repositories.
+All plugins use the shared `pleasant-ui/` directory. The Electric Pianos
+instrument crates also use the root `pleasant-dsp/` crate for instrument DSP.
+Root Cargo dependency patches remain part of the integrated build configuration.
 
 The patched NIH-plug, baseview, and Vizia runtime sources currently live under
 `Damian Channel Strip/vendor/`. Keeping those sources inside Damian's subtree

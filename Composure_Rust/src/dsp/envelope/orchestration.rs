@@ -154,17 +154,6 @@ mod input_rate_tests {
     }
 }
 
-fn smooth_linear_envelope_pair(
-    db_per_sample: f64,
-    current: &mut f64,
-    current_before: &mut f64,
-    target: f64,
-    target_before: f64,
-) {
-    *current = apply_linear_envelope_smoothing(db_per_sample, *current, target);
-    *current_before =
-        apply_linear_envelope_smoothing(db_per_sample, *current_before, target_before);
-}
 use super::EnvelopeParams;
 
 const MIN_SPEED_RATIO: f64 = 0.03125;
@@ -172,13 +161,14 @@ const MAX_SPEED_RATIO: f64 = 8.0;
 
 #[derive(Debug, Clone, Copy)]
 struct ReleaseRuntimeCache {
-    use_linear_release: bool,
+    exponential_mix: f64,
 }
 
 impl ReleaseRuntimeCache {
     fn from_params(p: &EnvelopeParams) -> Self {
+        let t = ((p.input_dependence + p.gr_dependence - 25.0) / 50.0).clamp(0.0, 1.0);
         Self {
-            use_linear_release: p.input_dependence + p.gr_dependence <= 50.0,
+            exponential_mix: t * t * (3.0 - 2.0 * t),
         }
     }
 }
@@ -338,70 +328,53 @@ impl EnvelopeEngine {
                 current_gr_abs_before_strength,
                 is_negative_gr,
             );
-            let measure_activity =
-                self.activity_metering && (self.global_smoothed_gain_db - target_gr_db).abs() > EPS;
-            if measure_activity {
-                let input = fixed + input_effect;
-                let gr = fixed + gr_effect;
-                if input != fixed || gr != fixed {
-                    let speed = |coefficient: f64| {
-                        let ratio = (1.0 - coefficient.clamp(EPS, 1.0 - EPS))
-                            / (1.0 - self.release.release_coeff.clamp(EPS, 1.0 - EPS));
-                        if self.release_cache.use_linear_release {
-                            ratio.clamp(MIN_SPEED_RATIO, MAX_SPEED_RATIO)
-                        } else {
-                            ratio
-                        }
-                    };
-                    let fixed_speed = speed(fixed);
-                    if input != fixed {
-                        self.input_dependence_activity = (speed(input) / fixed_speed).log2();
-                    }
-                    if gr != fixed {
-                        self.gr_dependence_activity = (speed(gr) / fixed_speed).log2();
-                    }
-                }
-            }
-            let rel_coef_use = self.release.apply_input_rate(
+            let coefficient = self.release.apply_input_rate(
                 &self.params,
                 base_rel_coef,
                 (self.prev_detector_db - self.current_detector_level_db) * self.detector_rate_scale,
             );
-
-            if self.release_cache.use_linear_release {
-                let c_ref = self.release.release_coeff.clamp(EPS, 1.0 - EPS);
-                let c_use = rel_coef_use.clamp(EPS, 1.0 - EPS);
-                let mut linear_speed_ratio = (1.0 - c_use) / (1.0 - c_ref);
-                linear_speed_ratio = linear_speed_ratio.clamp(MIN_SPEED_RATIO, MAX_SPEED_RATIO);
-                if measure_activity && rel_coef_use != base_rel_coef {
-                    let base_speed_ratio = ((1.0 - base_rel_coef.clamp(EPS, 1.0 - EPS))
-                        / (1.0 - c_ref))
-                        .clamp(MIN_SPEED_RATIO, MAX_SPEED_RATIO);
-                    self.input_rate_activity = (linear_speed_ratio / base_speed_ratio).log2();
+            let mix = self.release_cache.exponential_mix;
+            let reference_step = 1.0 - self.release.release_coeff;
+            let db_per_sample = self.release.linear_release_db_per_sample;
+            // Both laws advance from the same envelope value. Meter their actual
+            // per-sample movement, including speed limits and the final step.
+            let advance = |current: f64, target: f64, c: f64| {
+                if mix == 1.0 {
+                    return apply_envelope_smoothing(c, current, target);
                 }
-                let linear_db_per_sample =
-                    self.release.linear_release_db_per_sample * linear_speed_ratio;
-                smooth_linear_envelope_pair(
-                    linear_db_per_sample,
-                    &mut self.global_smoothed_gain_db,
-                    &mut self.global_smoothed_gain_db_before_strength,
-                    target_gr_db,
-                    target_gr_db_before_strength,
-                );
-            } else {
-                if measure_activity && rel_coef_use != base_rel_coef {
-                    let speed = (1.0 - rel_coef_use.clamp(EPS, 1.0 - EPS))
-                        / (1.0 - base_rel_coef.clamp(EPS, 1.0 - EPS));
-                    self.input_rate_activity = speed.log2();
+                let speed = ((1.0 - c) / reference_step).clamp(MIN_SPEED_RATIO, MAX_SPEED_RATIO);
+                let linear =
+                    apply_linear_envelope_smoothing(db_per_sample * speed, current, target);
+                if mix == 0.0 {
+                    return linear;
                 }
-                smooth_envelope_pair(
-                    rel_coef_use,
-                    &mut self.global_smoothed_gain_db,
-                    &mut self.global_smoothed_gain_db_before_strength,
-                    target_gr_db,
-                    target_gr_db_before_strength,
-                );
+                let exponential = apply_envelope_smoothing(c, current, target);
+                linear + (exponential - linear) * mix
+            };
+            let current = self.global_smoothed_gain_db;
+            if self.activity_metering && (current - target_gr_db).abs() > EPS {
+                let speed = |c| (advance(current, target_gr_db, c) - current).abs().max(EPS);
+                if input_effect != 0.0 || gr_effect != 0.0 {
+                    let fixed_speed = speed(fixed);
+                    if input_effect != 0.0 {
+                        self.input_dependence_activity =
+                            (speed(fixed + input_effect) / fixed_speed).log2();
+                    }
+                    if gr_effect != 0.0 {
+                        self.gr_dependence_activity =
+                            (speed(fixed + gr_effect) / fixed_speed).log2();
+                    }
+                }
+                if coefficient != base_rel_coef {
+                    self.input_rate_activity = (speed(coefficient) / speed(base_rel_coef)).log2();
+                }
             }
+            self.global_smoothed_gain_db = advance(current, target_gr_db, coefficient);
+            self.global_smoothed_gain_db_before_strength = advance(
+                self.global_smoothed_gain_db_before_strength,
+                target_gr_db_before_strength,
+                coefficient,
+            );
         }
 
         self.global_smoothed_gain_db

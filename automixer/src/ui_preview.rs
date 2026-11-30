@@ -24,6 +24,7 @@ fn render_previews(pulls_only: bool) {
         ("gain-midi", false, false, false),
         ("gain-setup", false, true, false),
         ("spectral", true, false, false),
+        ("spectral-audition", true, false, false),
         ("spectral-pull-steady", true, false, false),
         ("spectral-pull-transient", true, false, false),
         ("spectral-page2", true, false, false),
@@ -62,7 +63,7 @@ fn render_previews(pulls_only: bool) {
             host_bypassed.registration.slot().cloned(),
             host_bypassed.registration.token,
         );
-        params.bypass = BoolParam::new("Bypass this microphone", true).make_bypass();
+        params.set_test_bypass(true);
         host_bypassed.params = Arc::new(params);
         host_bypassed
             .registration
@@ -70,6 +71,14 @@ fn render_previews(pulls_only: bool) {
             .unwrap()
             .bind_editor_params(host_bypassed.registration.token, &host_bypassed.params);
         instances[3].params.toggle_strip_bypass();
+        if mode_name == "spectral-audition" {
+            instances[0].params.request_group("Monitor Mix");
+            network
+                .params
+                .spectral_audition
+                .store(true, Ordering::Relaxed);
+        }
+        let reductions = [1.5_f32, 5.2, 9.8, 0.0, 16.5, 0.0, 18.0, 18.0];
         for (i, name) in [
             "HOST", "ALICE", "BOB", "CHOIR L", "CHOIR R", "ENSEMBLE", "GUEST", "SPARE",
         ]
@@ -83,7 +92,7 @@ fn render_previews(pulls_only: bool) {
                 label: format!("Input {}", i + 1),
             });
             let input = [-21.0, -26.0, -31.0, -23.0, -43.0, -36.0, -57.0, -60.0][i];
-            let reduction = [1.5, 5.2, 9.8, 0.0, 16.5, 0.0, 18.0, 18.0][i];
+            let reduction = reductions[i];
             slot.input_db.store(input, Ordering::Relaxed);
             slot.output_db.store(input - reduction, Ordering::Relaxed);
             slot.reduction_db.store(reduction, Ordering::Relaxed);
@@ -129,7 +138,10 @@ fn render_previews(pulls_only: bool) {
                         Some(&network.slots[i]),
                         i,
                         instances[i].params.bypassed(),
-                        crate::spectral::Settings::from_params(&network.params, i),
+                        crate::spectral::Settings {
+                            gain: 10.0_f32.powf(-reductions[i] / 20.0),
+                            ..crate::spectral::Settings::from_params(&network.params, i)
+                        },
                     );
                 }
             }

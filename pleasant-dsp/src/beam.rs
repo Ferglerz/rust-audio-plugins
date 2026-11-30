@@ -1,6 +1,30 @@
 //! Modal observations of a struck beam, in physical displacement coordinates.
 use crate::instrument::rotate;
 use std::f64::consts::TAU;
+
+/// Advance a hammer in unilateral Hertz contact, returning its new state and
+/// the contact force in newtons. The state holds position and velocity in SI
+/// units. The beam displacement is evaluated only while a hammer is present.
+#[inline]
+pub fn step_hammer_contact(
+    hammer: Option<(f64, f64)>,
+    hit_displacement: impl FnOnce() -> f64,
+    stiffness: f64,
+    mass_kg: f64,
+    step_s: f64,
+) -> (Option<(f64, f64)>, f64) {
+    let Some((position, velocity)) = hammer else {
+        return (None, 0.);
+    };
+    let compression = position - hit_displacement();
+    if compression < 0. {
+        return (None, 0.);
+    }
+    let force = stiffness * compression * compression.sqrt();
+    let velocity = velocity - step_s * force / mass_kg;
+    (Some((position + step_s * velocity, velocity)), force)
+}
+
 pub struct BeamMode {
     omega: f64,
     sin: f64,

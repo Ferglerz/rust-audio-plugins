@@ -214,11 +214,13 @@ impl EnvelopeView {
             self.lookahead
                 .normalized_value_to_string(self.lookahead.unmodulated_normalized_value(), true)
         );
-        if bar_x < LOOK_BAR.0 + LOOK_BAR.2 * 0.5 {
-            d.text(bar_x + 10.0, LOOK_BAR.1 + 20.0, &text, 11.0, GOLD);
-        } else {
-            d.text_right(bar_x - 10.0, LOOK_BAR.1 + 20.0, &text, 11.0, GOLD);
-        }
+        d.text_centered(
+            LOOK_BAR.0 + LOOK_BAR.2 * 0.5,
+            LOOK_BAR.1 + 20.0,
+            &text,
+            11.0,
+            GOLD,
+        );
 
         for (hit, name) in [
             (EnvelopeHit::AttackLength, "ATTACK"),

@@ -77,12 +77,17 @@ impl GenericUi {
         PsRef: AsRef<Ps> + 'static,
         Ps: Params + 'static,
     {
+        if matches!(param_ptr, ParamPtr::Linked(_)) {
+            Label::new(cx, unsafe { param_ptr.name() }).class("widget");
+            return;
+        }
         unsafe {
             match param_ptr {
                 ParamPtr::FloatParam(p) => ParamSlider::new(cx, params, move |_| &*p),
                 ParamPtr::IntParam(p) => ParamSlider::new(cx, params, move |_| &*p),
                 ParamPtr::BoolParam(p) => ParamSlider::new(cx, params, move |_| &*p),
                 ParamPtr::EnumParam(p) => ParamSlider::new(cx, params, move |_| &*p),
+                ParamPtr::Linked(_) => unreachable!(),
             }
         }
         .set_style(match unsafe { param_ptr.step_count() } {

@@ -68,6 +68,7 @@ pub struct SpectrumBus {
     valid: AtomicBool,
     power: [AtomicF32; BANDS],
     cut: [AtomicF32; BANDS],
+    peak: AtomicF32,
     owners: [AtomicU64; BANDS],
     attributed: [AtomicF32; BANDS],
     transient: AtomicF32,
@@ -79,6 +80,7 @@ impl Default for SpectrumBus {
             valid: AtomicBool::new(false),
             power: std::array::from_fn(|_| AtomicF32::new(0.0)),
             cut: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            peak: AtomicF32::new(0.0),
             owners: std::array::from_fn(|_| AtomicU64::new(0)),
             attributed: std::array::from_fn(|_| AtomicF32::new(0.0)),
             transient: AtomicF32::new(0.0),
@@ -89,12 +91,29 @@ impl SpectrumBus {
     pub fn clear(&self) {
         self.valid.store(false, SeqCst);
     }
+    #[cfg(test)]
     fn publish(
         &self,
         power: &[f32; BANDS],
         cut: &[f32; BANDS],
         sources: &[Contribution; BANDS],
         transient: f32,
+    ) {
+        self.publish_with_peak(
+            power,
+            cut,
+            sources,
+            transient,
+            cut.iter().copied().fold(0.0, f32::max),
+        );
+    }
+    fn publish_with_peak(
+        &self,
+        power: &[f32; BANDS],
+        cut: &[f32; BANDS],
+        sources: &[Contribution; BANDS],
+        transient: f32,
+        peak: f32,
     ) {
         self.sequence.fetch_add(1, SeqCst);
         for i in 0..BANDS {
@@ -104,6 +123,7 @@ impl SpectrumBus {
             self.attributed[i].store(sources[i].db, SeqCst);
         }
         self.transient.store(transient, SeqCst);
+        self.peak.store(peak, SeqCst);
         self.sequence.fetch_add(1, SeqCst);
         self.valid.store(true, SeqCst);
     }
@@ -138,8 +158,13 @@ impl SpectrumBus {
         })
     }
 
-    pub(crate) fn read_cut(&self) -> Option<[f32; BANDS]> {
-        self.read_frame(|_| std::array::from_fn(|i| self.cut[i].load(SeqCst)))
+    pub(crate) fn read_cut(&self) -> Option<([f32; BANDS], f32)> {
+        self.read_frame(|_| {
+            (
+                std::array::from_fn(|i| self.cut[i].load(SeqCst)),
+                self.peak.load(SeqCst),
+            )
+        })
     }
 
     pub(crate) fn read_pulls(&self) -> Option<PullSnapshot> {
@@ -203,6 +228,7 @@ fn smoothed_source(taps: [Contribution; 3], smooth: f32) -> Contribution {
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub amount: f32,
+    pub audition: bool,
     pub gain: f32,
     pub blend: f32,
     pub cap: f32,
@@ -216,6 +242,9 @@ impl Settings {
     pub fn from_params(p: &SharedParams, mic: usize) -> Self {
         Self {
             amount: p.spectral_amount.value() * 0.01,
+            audition: p
+                .spectral_audition
+                .load(std::sync::atomic::Ordering::Relaxed),
             gain: 1.0,
             blend: p.mics[mic].eq_blend.value() * 0.01,
             cap: p.spectral_cut.value(),
@@ -261,6 +290,7 @@ pub struct Spectral {
     output: [Vec<f32>; 2],
     gain_delay: Vec<f32>,
     minimum_gain: f32,
+    audition_mix: f32,
     channels: usize,
     window: Vec<f32>,
     positions: Vec<f32>,
@@ -305,6 +335,7 @@ impl Spectral {
             output: std::array::from_fn(|_| vec![0.0; FFT_SIZE]),
             gain_delay: vec![1.0; FFT_SIZE],
             minimum_gain: 1.0,
+            audition_mix: 0.0,
             channels,
             window: (0..FFT_SIZE)
                 .map(|i| {
@@ -341,6 +372,7 @@ impl Spectral {
         }
         self.gain_delay.fill(1.0);
         self.minimum_gain = 1.0;
+        self.audition_mix = 0.0;
         self.cursor = 0;
         self.hop = 0;
         self.power.fill(0.0);
@@ -375,9 +407,14 @@ impl Spectral {
         } else {
             input
         };
+        let target = u8::from(settings.audition) as f32;
+        let step = 1.0 / (self.rate * 0.020).max(1.0);
+        self.audition_mix += (target - self.audition_mix).clamp(-step, step);
         let mut output = [0.0; 2];
         for ch in 0..self.channels {
-            let out = self.output[ch][self.cursor] * gain;
+            let wet = self.output[ch][self.cursor];
+            let dry = self.input[ch][self.cursor];
+            let out = (wet * (1.0 - self.audition_mix) + dry * self.audition_mix) * gain;
             self.output[ch][self.cursor] = 0.0;
             self.input[ch][self.cursor] = input[ch];
             output[ch] = out;
@@ -397,8 +434,12 @@ impl Spectral {
             if let Some(slot) = slot {
                 slot.input_db.store(input_db, SeqCst);
                 slot.output_db.store(db(self.output_energy), SeqCst);
-                slot.reduction_db
-                    .store(self.peak_cut - 20.0 * self.minimum_gain.log10(), SeqCst);
+                let broadband_reduction = if self.minimum_gain < 1.0 {
+                    -20.0 * self.minimum_gain.log10()
+                } else {
+                    0.0
+                };
+                slot.reduction_db.store(broadband_reduction, SeqCst);
             }
             self.minimum_gain = 1.0;
             self.input_energy = 0.0;
@@ -574,6 +615,16 @@ impl Spectral {
             };
             self.eq[band] += (desired_eq - self.eq[band]) * (1.0 - (-dt / eq_ms).exp());
         }
+        let audible_cut = |cut: f32| {
+            if self.audition_mix == 0.0 {
+                cut
+            } else if self.audition_mix == 1.0 || cut <= 0.0 {
+                0.0
+            } else {
+                let wet = 10.0_f32.powf(-cut / 20.0);
+                -20.0 * (wet + (1.0 - wet) * self.audition_mix).log10()
+            }
+        };
         self.peak_cut = 0.0;
         for bin in 0..=FFT_SIZE / 2 {
             let hz = bin as f32 * self.rate / FFT_SIZE as f32;
@@ -604,11 +655,12 @@ impl Spectral {
                 }
             }
         }
+        self.peak_cut = audible_cut(self.peak_cut);
         if enabled {
             let displayed: [f32; BANDS] = std::array::from_fn(|i| {
                 let hz = centers[i];
                 if hz >= settings.low && hz <= settings.high && hz < self.rate * 0.5 {
-                    self.cut[i]
+                    audible_cut(self.cut[i])
                 } else {
                     0.0
                 }
@@ -634,8 +686,13 @@ impl Spectral {
                     source
                 });
                 let transient = self.transient.update(input_db, dt);
-                slot.spectrum
-                    .publish(&self.power, &displayed, &sources, transient);
+                slot.spectrum.publish_with_peak(
+                    &self.power,
+                    &displayed,
+                    &sources,
+                    transient,
+                    self.peak_cut,
+                );
             }
         } else {
             self.transient = Transient::default();
@@ -863,6 +920,66 @@ mod tests {
         }
         engine.reset();
         assert!(engine.gain_delay.iter().all(|gain| *gain == 1.0));
+    }
+
+    #[test]
+    fn audition_bypasses_ducking_and_eq_at_the_same_latency_and_broadband_gain() {
+        let network = weighted_network(12.0, 0.0);
+        let source = network.register();
+        let receiver = network.register();
+        let source_slot = source.slot().unwrap();
+        let receiver_slot = receiver.slot().unwrap();
+        source_slot.publish(0.1, true, true);
+        receiver_slot.publish(0.1, true, true);
+        let mut peer = Spectral::new(48_000.0, 128);
+        let mut engine = Spectral::new(48_000.0, 128);
+        let input = |n| [tone(n, 43) + tone(n, 256) * 0.25, -tone(n, 43) * 0.5];
+        let mut wet_difference = 0.0_f32;
+
+        for n in 0..FFT_SIZE * 14 {
+            let audition = (FFT_SIZE * 7..FFT_SIZE * 11).contains(&n);
+            let config = Settings {
+                blend: 1.0,
+                gain: 0.5,
+                audition,
+                ..settings()
+            };
+            peer.process(
+                [tone(n, 43) * 0.25 + tone(n, 256); 2],
+                &network,
+                Some(source_slot),
+                0,
+                false,
+                config,
+            );
+            let actual = engine.process(input(n), &network, Some(receiver_slot), 1, false, config);
+            if n >= FFT_SIZE * 5 {
+                let dry = input(n - FFT_SIZE).map(|sample| sample * 0.5);
+                let difference = (actual[0] - dry[0]).abs().max((actual[1] - dry[1]).abs());
+                if engine.audition_mix == 1.0 {
+                    assert_eq!(actual, dry);
+                } else if engine.audition_mix == 0.0 && !audition {
+                    wet_difference = wet_difference.max(difference);
+                }
+            }
+            if n == FFT_SIZE * 6 - 1 || n == FFT_SIZE * 10 - 1 || n == FFT_SIZE * 14 - 1 {
+                let (_, peak) = receiver_slot.spectrum.read_cut().unwrap();
+                assert_eq!(
+                    receiver_slot.reduction_db.load(SeqCst),
+                    -20.0 * 0.5_f32.log10()
+                );
+                if audition {
+                    assert_eq!(peak, 0.0);
+                    assert!(engine.cut.iter().any(|&cut| cut > 0.1));
+                    assert!(engine.eq.iter().any(|&eq| eq.abs() > 0.1));
+                } else {
+                    assert!(peak > 0.1);
+                }
+            }
+        }
+        assert!(wet_difference > 0.01);
+        receiver_slot.withdraw();
+        assert!(receiver_slot.spectrum.read_cut().is_none());
     }
 
     #[test]

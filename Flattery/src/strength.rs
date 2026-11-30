@@ -1,13 +1,15 @@
-use pleasant_dsp::axis::bell_influence;
+use pleasant_dsp::units::db_to_linear;
+use pleasant_eq::{BandCoefficients, BandSettings, EqShape};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const STRENGTH_REST_PX: f32 = 10.0;
+pub const CONTRAST_RANGE_DB: f64 = 24.0;
+// The control contour is independent of the audio sample rate and FFT resolution.
+pub(crate) const CURVE_RATE: f64 = 96_000.0;
 pub const NODE_HIT_R: f32 = 16.0;
-pub const MIN_NODE_Q: f64 = 3.0;
+pub const MIN_NODE_Q: f64 = 0.15;
 pub const MAX_NODE_Q: f64 = 18.0;
-pub const DEFAULT_NODE_Q: f64 = 6.0;
-const WEIGHT_MAX: f64 = 8.0;
+pub const DEFAULT_NODE_Q: f64 = 1.0;
 
 pub fn q_to_norm(q: f64) -> f64 {
     let q = q.clamp(MIN_NODE_Q, MAX_NODE_Q);
@@ -19,44 +21,54 @@ pub fn norm_to_q(norm: f64) -> f64 {
     (MIN_NODE_Q.ln() + norm * (MAX_NODE_Q.ln() - MIN_NODE_Q.ln())).exp()
 }
 
-pub fn q_to_width_pct(q: f64) -> f64 {
-    (1.0 - q_to_norm(q)) * 100.0
-}
-
-pub fn width_pct_to_q(pct: f64) -> f64 {
-    norm_to_q(1.0 - pct.clamp(0.0, 100.0) / 100.0)
-}
-
-pub fn default_node_q() -> f64 {
-    DEFAULT_NODE_Q
-}
-
 pub fn default_node_radius() -> usize {
     1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Polarity {
-    Boost,
-    Cut,
+pub enum BandShape {
+    Bell,
+    LowShelf,
+    HighShelf,
+}
+
+impl BandShape {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Bell => Self::LowShelf,
+            Self::LowShelf => Self::HighShelf,
+            Self::HighShelf => Self::Bell,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bell => "Bell",
+            Self::LowShelf => "Low shelf",
+            Self::HighShelf => "High shelf",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrengthNode {
     pub id: u64,
     pub freq: f64,
-    /// 1.0 sits on the global rest line; 0.0 sits on 0 dB. May exceed 1.0 toward max boost/cut.
-    pub weight: f64,
+    pub gain_db: f64,
+    pub shape: BandShape,
+    pub enabled: bool,
     pub q: f64,
     pub radius: usize,
 }
 
 impl StrengthNode {
-    pub fn new(id: u64, freq: f64, weight: f64) -> Self {
+    pub fn new(id: u64, freq: f64, gain_db: f64) -> Self {
         let mut node = Self {
             id,
             freq,
-            weight,
+            gain_db,
+            shape: BandShape::Bell,
+            enabled: true,
             q: DEFAULT_NODE_Q,
             radius: default_node_radius(),
         };
@@ -68,11 +80,11 @@ impl StrengthNode {
         if !self.freq.is_finite() {
             self.freq = 1000.0;
         }
-        self.freq = self.freq.clamp(10.0, 22050.0);
-        if !self.weight.is_finite() {
-            self.weight = 1.0;
+        self.freq = self.freq.clamp(20.0, 20000.0);
+        if !self.gain_db.is_finite() {
+            self.gain_db = 0.0;
         }
-        self.weight = self.weight.clamp(0.0, WEIGHT_MAX);
+        self.gain_db = self.gain_db.clamp(-CONTRAST_RANGE_DB, CONTRAST_RANGE_DB);
         if !self.q.is_finite() {
             self.q = DEFAULT_NODE_Q;
         }
@@ -85,35 +97,31 @@ pub fn next_node_id(nodes: &[StrengthNode]) -> u64 {
     nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1
 }
 
-/// Per-bin multiplier. Empty = flat 1.0 (global strength).
-///
-/// Each node is an independent bell, summed around the rest line so neighbors
-/// do not pull a spline through each other.
-pub fn weight_at(nodes: &[StrengthNode], freq: f64) -> f64 {
-    if nodes.is_empty() {
-        return 1.0;
+impl StrengthNode {
+    pub fn coefficients(&self) -> BandCoefficients {
+        let kind = match self.shape {
+            BandShape::Bell => EqShape::Bell,
+            BandShape::LowShelf => EqShape::LowShelf,
+            BandShape::HighShelf => EqShape::HighShelf,
+        };
+        BandCoefficients::prepare(
+            &BandSettings {
+                shape: kind,
+                frequency_hz: self.freq,
+                gain_db: self.gain_db,
+                q: self.q,
+                ..BandSettings::default()
+            },
+            CURVE_RATE,
+        )
     }
-    let mut w = 1.0;
-    for node in nodes {
-        let inf = bell_influence(freq, node.freq, node.q);
-        w += (node.weight - 1.0) * inf;
-    }
-    w.max(0.0)
 }
 
-pub fn fill_bin_weights(
-    nodes: &[StrengthNode],
-    bin_count: usize,
-    bin_hz: f64,
-    _min_freq: f64,
-    _max_freq: f64,
-    out: &mut [f64],
-) {
-    let n = bin_count.min(out.len());
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
-        let freq = (k as f64 + 0.5) * bin_hz;
-        *slot = weight_at(nodes, freq);
-    }
+pub fn response_db(coefficients: &[BandCoefficients], freq: f64) -> f64 {
+    coefficients
+        .iter()
+        .map(|c| c.response_db(freq.min(CURVE_RATE * 0.5), CURVE_RATE))
+        .sum()
 }
 
 /// A published curve keeps weight summation in persisted order and prepares a
@@ -122,12 +130,18 @@ pub fn fill_bin_weights(
 pub struct PreparedStrengthCurve {
     nodes: Arc<[StrengthNode]>,
     radius_order: Box<[usize]>,
+    coefficients: Box<[BandCoefficients]>,
 }
 
 impl PreparedStrengthCurve {
     pub fn new(nodes: Arc<[StrengthNode]>) -> Self {
         let radius_order = sorted_radius_indices(&nodes);
         Self {
+            coefficients: nodes
+                .iter()
+                .filter(|n| n.enabled)
+                .map(StrengthNode::coefficients)
+                .collect(),
             nodes,
             radius_order,
         }
@@ -138,7 +152,11 @@ impl PreparedStrengthCurve {
     }
 
     pub fn fill_bin_weights(&self, bin_count: usize, bin_hz: f64, out: &mut [f64]) {
-        fill_bin_weights(&self.nodes, bin_count, bin_hz, 10.0, 22050.0, out);
+        for (k, slot) in out.iter_mut().take(bin_count).enumerate() {
+            *slot = db_to_linear(
+                response_db(&self.coefficients, (k as f64 + 0.5) * bin_hz).clamp(-120.0, 120.0),
+            );
+        }
     }
 
     pub fn radius_at(&self, freq: f64, default_radius: usize) -> f64 {
@@ -164,7 +182,7 @@ impl PreparedStrengthCurve {
 }
 
 fn sorted_radius_indices(nodes: &[StrengthNode]) -> Box<[usize]> {
-    let mut order: Vec<_> = (0..nodes.len()).collect();
+    let mut order: Vec<_> = (0..nodes.len()).filter(|&i| nodes[i].enabled).collect();
     // Stable sorting preserves the old interpolation behavior at duplicate frequencies.
     order.sort_by(|&a, &b| {
         nodes[a]
@@ -187,11 +205,8 @@ fn radius_at_ordered(
     freq: f64,
     default_radius: usize,
 ) -> f64 {
-    if nodes.is_empty() {
+    if order.is_empty() {
         return default_radius as f64;
-    }
-    if nodes.len() == 1 {
-        return nodes[0].radius as f64;
     }
 
     let first = &nodes[order[0]];
@@ -252,56 +267,5 @@ fn fill_ordered_bin_radii(
         let freq = (k as f64 + 0.5) * bin_hz;
         let r = radius_at_ordered(nodes, order, freq, default_radius).round();
         *slot = (r as usize).clamp(1, 12);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn node(id: u64, freq: f64, weight: f64) -> StrengthNode {
-        StrengthNode::new(id, freq, weight)
-    }
-
-    #[test]
-    fn empty_curve_is_unity() {
-        assert_eq!(weight_at(&[], 1000.0), 1.0);
-        assert_eq!(weight_at(&[], 80.0), 1.0);
-    }
-
-    #[test]
-    fn single_node_dips_at_center_and_holds_edges() {
-        let nodes = [node(1, 1000.0, 0.0)];
-        let mid = weight_at(&nodes, 1000.0);
-        let low = weight_at(&nodes, 20.0);
-        let high = weight_at(&nodes, 20000.0);
-        assert!(mid < 0.15, "expected a dip at the node, got {mid}");
-        assert!(low > 0.85, "low edge should stay near 1, got {low}");
-        assert!(high > 0.85, "high edge should stay near 1, got {high}");
-    }
-
-    #[test]
-    fn distant_nodes_do_not_tie_the_midband() {
-        let nodes = [node(1, 80.0, 0.0), node(2, 12000.0, 0.0)];
-        let mid = weight_at(&nodes, 1000.0);
-        assert!(mid > 0.7, "bells should not drag 1 kHz toward 0, got {mid}");
-    }
-
-    #[test]
-    fn weights_are_clamped() {
-        let nodes = [node(1, 1000.0, 40.0)];
-        let w = weight_at(&nodes, 1000.0);
-        assert!(w <= WEIGHT_MAX + 1e-9);
-    }
-
-    #[test]
-    fn fill_bin_weights_matches_weight_at() {
-        let nodes = [node(1, 1800.0, 0.25)];
-        let bin_hz = 44100.0 / 512.0;
-        let mut out = vec![0.0; 256];
-        fill_bin_weights(&nodes, 256, bin_hz, 10.0, 22050.0, &mut out);
-        let k = (1800.0 / bin_hz).floor() as usize;
-        let expected = weight_at(&nodes, (k as f64 + 0.5) * bin_hz);
-        assert!((out[k] - expected).abs() < 1e-9);
     }
 }

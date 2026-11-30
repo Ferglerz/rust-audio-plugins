@@ -333,3 +333,17 @@ fn labels_sit_under_the_graph_without_overlap() {
     );
     assert_eq!(EnvelopeView::label_hit((0.0, 0.0)), None);
 }
+
+#[test]
+fn preservation_switch_has_its_own_hit_area_beside_lookahead() {
+    let (x, y, w, h) = appearance::PRESERVATION_RECT;
+    let x = x - appearance::ENVELOPE_GRAPH_X;
+    let y = y - appearance::ENVELOPE_GRAPH_Y;
+    assert!(x > LOOK_BAR.0 + LOOK_BAR.2 && x + w <= WIDTH);
+    assert_eq!((y, h), (LOOK_BAR.1, LOOK_BAR.3));
+    let (qx, qy, qw, qh) = appearance::QUALITY_RECT;
+    let knobs = super::super::layout::ControlLayout::pleasant();
+    assert!(qy >= knobs.harmonic_odd.1 + appearance::HARMONIC_KNOB_H);
+    assert!(qy + qh <= appearance::ENV_Y + appearance::HARM_H);
+    assert!(qx >= appearance::HARM_X && qx + qw <= appearance::HARM_X + appearance::HARM_W);
+}

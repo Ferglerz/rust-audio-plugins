@@ -1,9 +1,15 @@
-use crate::network::{Network, Slot, CAPACITY};
+use crate::network::{Network, Registration, Slot, TrackLabels, CAPACITY};
+use arc_swap::{ArcSwap, ArcSwapOption};
+use nih_plug::params::internals::LinkedParam;
 use nih_plug::prelude::*;
 use nih_plug_vizia::ViziaState;
-use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Deref,
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 pub fn float(name: &str, default: f32, min: f32, max: f32, unit: &'static str) -> FloatParam {
@@ -125,6 +131,7 @@ pub struct SharedParams {
     /// Off by default. Enabling spectral processing reports FFT latency.
     #[id = "sbypass"]
     pub spectral_bypass: BoolParam,
+    pub spectral_audition: AtomicBool,
     #[id = "samount"]
     pub spectral_amount: FloatParam,
     #[id = "scut"]
@@ -160,6 +167,7 @@ impl Default for SharedParams {
         Self {
             gain_bypass: BoolParam::new("Bypass gain sharing", false),
             spectral_bypass: BoolParam::new("Bypass spectral", true).non_automatable(),
+            spectral_audition: AtomicBool::new(false),
             spectral_amount: float("Spectral duck amount", 100.0, 0.0, 100.0, " %"),
             spectral_cut: float("Spectral max cut", 9.0, 0.0, 24.0, " dB"),
             spectral_low: float("Spectral low frequency", 80.0, 20.0, 20000.0, " Hz"),
@@ -200,66 +208,300 @@ impl SharedParams {
 }
 
 #[derive(Params)]
-pub struct AutomixerParams {
+pub struct LocalParams {
     #[persist = "editor-state"]
     pub editor_state: Arc<ViziaState>,
     #[id = "mic"]
     pub mic: IntParam,
-    // Low 7 bits hold the one-based mixer number. The upper bits hold the
-    // one-based hardware input it was assigned against, or zero if unknown.
+    // Low 7 bits hold the one-based mixer number, followed by the hardware input.
     #[persist = "auto-mic"]
     pub auto_mic: AtomicU32,
-    slot: Option<Arc<Slot>>,
     #[id = "bypass"]
     pub bypass: BoolParam,
     #[persist = "strip-bypass"]
     strip_bypass: AtomicBool,
+}
+
+#[derive(Clone)]
+pub struct GroupName {
+    pub label: String,
+    pub key: String,
+}
+
+impl GroupName {
+    fn new(name: &str) -> Self {
+        let label = name.trim().chars().take(28).collect::<String>();
+        let key = label.to_lowercase();
+        if key.is_empty() || key == "default" {
+            Self {
+                label: "Default".into(),
+                key: String::new(),
+            }
+        } else {
+            Self { label, key }
+        }
+    }
+}
+
+struct GroupRequest {
+    name: GroupName,
+    saved: Option<Arc<SharedParams>>,
+}
+
+pub struct Membership {
+    pub network: Arc<Network>,
+    pub index: Option<usize>,
+    pub token: u64,
+    pub name: GroupName,
+}
+
+struct ParameterBank {
+    shared: Arc<SharedParams>,
+    pointers: Vec<ParamPtr>,
+    indices: HashMap<ParamPtr, usize>,
+}
+
+impl ParameterBank {
+    fn new(shared: Arc<SharedParams>) -> Self {
+        let pointers: Vec<_> = shared
+            .param_map()
+            .into_iter()
+            .map(|(_, ptr, _)| ptr)
+            .collect();
+        let indices = pointers
+            .iter()
+            .enumerate()
+            .map(|(index, ptr)| (*ptr, index))
+            .collect();
+        Self {
+            shared,
+            pointers,
+            indices,
+        }
+    }
+}
+
+#[derive(Params)]
+struct SavedParams {
+    #[nested]
+    local: Arc<LocalParams>,
     #[nested(group = "Linked mixer")]
+    shared: Arc<SharedParams>,
+    #[persist = "active-link-group"]
+    active_name: Mutex<String>,
+    #[persist = "requested-link-group"]
+    requested_name: Mutex<String>,
+}
+
+pub struct AutomixerParams {
+    local: Arc<LocalParams>,
+    #[cfg(test)]
     pub shared: Arc<SharedParams>,
+    handles: Vec<(String, LinkedParam, String)>,
+    bank: Arc<ArcSwap<ParameterBank>>,
+    binding: Arc<ArcSwapOption<MicBinding>>,
+    pub membership: ArcSwapOption<Membership>,
+    pub host_labels: Mutex<TrackLabels>,
+    request: Mutex<GroupRequest>,
+    restoring: Arc<AtomicBool>,
+}
+
+struct MicBinding {
+    slot: Arc<Slot>,
+    token: u64,
+}
+
+impl MicBinding {
+    fn pin(&self, id: i32) {
+        if id > 0 && self.slot.owner.load(Ordering::Acquire) == self.token {
+            self.slot.withdraw();
+            self.slot.mic.store(id as usize - 1, Ordering::Release);
+            self.slot.assigned.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Deref for AutomixerParams {
+    type Target = LocalParams;
+    fn deref(&self) -> &LocalParams {
+        &self.local
+    }
 }
 
 impl AutomixerParams {
     pub fn new(shared: Arc<SharedParams>, slot: Option<Arc<Slot>>, token: u64) -> Self {
-        let callback_slot = slot.clone();
+        let binding = Arc::new(ArcSwapOption::new(
+            slot.map(|slot| Arc::new(MicBinding { slot, token })),
+        ));
+        let restoring = Arc::new(AtomicBool::new(false));
+        let callback_binding = binding.clone();
+        let callback_restoring = restoring.clone();
+        let bank = Arc::new(ArcSwap::from_pointee(ParameterBank::new(shared.clone())));
+        static METADATA: OnceLock<SharedParams> = OnceLock::new();
+        let handles = METADATA
+            .get_or_init(SharedParams::default)
+            .param_map()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, template, group))| {
+                let bank = bank.clone();
+                // Both banks use the same SharedParams layout. The metadata is held
+                // for this handle's lifetime and each lookup leases the current bank.
+                let handle = unsafe {
+                    LinkedParam::new(template, move || {
+                        let current = bank.load_full();
+                        let ptr = current.pointers[index];
+                        (current, ptr)
+                    })
+                };
+                (
+                    id,
+                    handle,
+                    format!("Linked mixer/{group}")
+                        .trim_end_matches('/')
+                        .to_owned(),
+                )
+            })
+            .collect();
+
         Self {
-            auto_mic: AtomicU32::new(0),
-            slot,
-            editor_state: ViziaState::new_screen_sized("Automixer", || (1120, 922 + pleasant_ui::draw::TOOLTIP_HEIGHT as u32)),
-            mic: IntParam::new(
-                "This microphone (0 = Auto)",
-                0,
-                IntRange::Linear {
-                    min: 0,
-                    max: CAPACITY as i32,
-                },
-            )
-            .non_automatable()
-            .with_value_to_string(Arc::new(|id| {
-                if id == 0 {
-                    "Auto".into()
-                } else {
-                    id.to_string()
-                }
-            }))
-            .with_string_to_value(Arc::new(|value| {
-                if value.trim().eq_ignore_ascii_case("auto") {
-                    Some(0)
-                } else {
-                    value.trim().parse().ok()
-                }
-            }))
-            .with_callback(Arc::new(move |id| {
-                if let Some(slot) = &callback_slot {
-                    if id > 0 && slot.owner.load(Ordering::Acquire) == token {
-                        slot.withdraw();
-                        slot.mic.store(id as usize - 1, Ordering::Release);
-                        slot.assigned.store(true, Ordering::Release);
+            local: Arc::new(LocalParams {
+                auto_mic: AtomicU32::new(0),
+                editor_state: ViziaState::new_screen_sized("Automixer", || {
+                    (1120, 922 + pleasant_ui::draw::TOOLTIP_HEIGHT as u32)
+                }),
+                mic: IntParam::new(
+                    "This microphone (0 = Auto)",
+                    0,
+                    IntRange::Linear {
+                        min: 0,
+                        max: CAPACITY as i32,
+                    },
+                )
+                .non_automatable()
+                .with_value_to_string(Arc::new(|id| {
+                    if id == 0 {
+                        "Auto".into()
+                    } else {
+                        id.to_string()
                     }
-                }
-            })),
-            bypass: BoolParam::new("Bypass this microphone", false).make_bypass(),
-            strip_bypass: AtomicBool::new(false),
-            shared,
+                }))
+                .with_string_to_value(Arc::new(|value| {
+                    if value.trim().eq_ignore_ascii_case("auto") {
+                        Some(0)
+                    } else {
+                        value.trim().parse().ok()
+                    }
+                }))
+                .with_callback(Arc::new(move |id| {
+                    if !callback_restoring.load(Ordering::Acquire) {
+                        if let Some(binding) = callback_binding.load().as_ref() {
+                            binding.pin(id);
+                        }
+                    }
+                })),
+                bypass: BoolParam::new("Bypass this microphone", false).make_bypass(),
+                strip_bypass: AtomicBool::new(false),
+            }),
+            #[cfg(test)]
+            shared: shared.clone(),
+            handles,
+            bank,
+            binding,
+            membership: ArcSwapOption::empty(),
+            host_labels: Mutex::default(),
+            request: Mutex::new(GroupRequest {
+                name: GroupName::new(""),
+                saved: None,
+            }),
+            restoring,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_bypass(&mut self, bypass: bool) {
+        Arc::get_mut(&mut self.local).unwrap().bypass =
+            BoolParam::new("Bypass this microphone", bypass).make_bypass();
+    }
+
+    pub fn route(&self, shared: &SharedParams, pointer: ParamPtr) -> Option<ParamPtr> {
+        let bank = self.bank.load();
+        let index = if std::ptr::eq(shared, bank.shared.as_ref()) {
+            bank.indices.get(&pointer).copied()
+        } else {
+            shared
+                .param_map()
+                .iter()
+                .position(|(_, ptr, _)| *ptr == pointer)
+        };
+        index.map(|index| self.handles[index].1.as_ptr())
+    }
+
+    pub fn bind(self: &Arc<Self>, registration: &Registration, name: GroupName) {
+        let bank = self.bank.load();
+        if !Arc::ptr_eq(&bank.shared, &registration.network.params) {
+            self.bank.store(Arc::new(ParameterBank::new(
+                registration.network.params.clone(),
+            )));
+        }
+        let labels = self.host_labels.lock().unwrap_or_else(|e| e.into_inner());
+        self.binding.store(registration.slot().map(|slot| {
+            *slot.labels.lock().unwrap_or_else(|e| e.into_inner()) = labels.clone();
+            slot.bind_editor_params(registration.token, self);
+            Arc::new(MicBinding {
+                slot: slot.clone(),
+                token: registration.token,
+            })
+        }));
+        self.membership.store(Some(Arc::new(Membership {
+            network: registration.network.clone(),
+            index: registration.index,
+            token: registration.token,
+            name,
+        })));
+    }
+
+    pub fn requested_group(&self) -> GroupName {
+        self.request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .name
+            .clone()
+    }
+
+    pub fn request_group(&self, name: &str) {
+        let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        request.name = GroupName::new(name);
+        request.saved = None;
+    }
+
+    pub fn take_requested_group(&self) -> (GroupName, Option<Arc<SharedParams>>) {
+        let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        (request.name.clone(), request.saved.take())
+    }
+
+    fn state_bank(&self) -> SavedParams {
+        let membership = self.membership.load();
+        let request = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = request.saved.as_ref() {
+            return SavedParams {
+                local: self.local.clone(),
+                shared: saved.clone(),
+                active_name: Mutex::new(request.name.label.clone()),
+                requested_name: Mutex::new(request.name.label.clone()),
+            };
+        }
+        SavedParams {
+            local: self.local.clone(),
+            shared: membership.as_ref().map_or_else(
+                || self.bank.load().shared.clone(),
+                |membership| membership.network.params.clone(),
+            ),
+            active_name: Mutex::new(membership.as_ref().map_or_else(
+                || GroupName::new("").label,
+                |membership| membership.name.label.clone(),
+            )),
+            requested_name: Mutex::new(request.name.label.clone()),
         }
     }
 
@@ -276,8 +518,14 @@ impl AutomixerParams {
     }
 
     pub fn prepare_mic_assignment(&self, network: &Network, index: usize, token: u64) {
-        let Some(slot) = &self.slot else { return };
-        if self.mic.value() != 0 {
+        let Some(slot) = network.slots.get(index) else {
+            return;
+        };
+        let pinned = self.mic.value();
+        if pinned != 0 {
+            if let Some(binding) = self.binding.load().as_ref() {
+                binding.pin(pinned);
+            }
             return;
         }
         let preferred = slot
@@ -305,8 +553,57 @@ impl AutomixerParams {
     }
 
     pub fn mic_index(&self) -> Option<usize> {
-        self.slot
+        self.binding
+            .load()
             .as_ref()
-            .map(|slot| slot.mic.load(Ordering::Acquire))
+            .map(|binding| binding.slot.mic.load(Ordering::Acquire))
+    }
+}
+
+unsafe impl Params for AutomixerParams {
+    fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
+        let mut map = self.local.param_map();
+        map.extend(
+            self.handles
+                .iter()
+                .map(|(id, handle, group)| (id.clone(), handle.as_ptr(), group.clone())),
+        );
+        map
+    }
+
+    fn state_save_params(&self) -> Option<Arc<dyn Params>> {
+        Some(Arc::new(self.state_bank()))
+    }
+
+    fn serialize_fields(&self) -> BTreeMap<String, String> {
+        self.state_bank().serialize_fields()
+    }
+
+    fn deserialize_fields(&self, fields: &BTreeMap<String, String>) {
+        self.local.deserialize_fields(fields);
+    }
+
+    fn load_state(&self, state: &PluginState, sample_rate: Option<f32>) -> bool {
+        let staged = SavedParams {
+            local: self.local.clone(),
+            shared: Arc::default(),
+            active_name: Mutex::new(String::new()),
+            requested_name: Mutex::new(String::new()),
+        };
+        self.restoring.store(true, Ordering::Release);
+        state.apply_to(&staged, sample_rate);
+        self.restoring.store(false, Ordering::Release);
+        let active = GroupName::new(&staged.active_name.into_inner().unwrap());
+        let requested = if state.fields.contains_key("requested-link-group") {
+            GroupName::new(&staged.requested_name.into_inner().unwrap())
+        } else {
+            active.clone()
+        };
+        let saved = (active.key == requested.key).then_some(staged.shared);
+        *self.request.lock().unwrap_or_else(|e| e.into_inner()) = GroupRequest {
+            name: requested,
+            saved,
+        };
+        true
     }
 }

@@ -1,0 +1,746 @@
+use crate::{
+    analysis::{Analyzer, WetBands, WetSpectrum},
+    memory::{Memory, Track, TRACKS},
+    phrase::{Bounce, Note, Phrase, Random, Reply, MELODY_RANGE, PARTIALS},
+    space::Space,
+};
+use crossbeam_queue::ArrayQueue;
+use pleasant_dsp::interpolation::linear_f32;
+use std::sync::Arc;
+
+const VOICES: usize = 12;
+pub const ROWS: usize = 180;
+pub const FRAME_RATE: usize = 30;
+
+#[derive(Clone, Copy, Default)]
+pub struct Trace {
+    pub hz: f32,
+    pub level: f32,
+    pub memory: f32,
+}
+#[derive(Clone, Copy, Default)]
+pub struct Emission {
+    pub hz: f32,
+    pub level: f32,
+    pub attack: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Frame {
+    pub number: u64,
+    pub wet: WetBands,
+    pub tracks: [Trace; TRACKS],
+    pub grains: [Emission; VOICES],
+}
+pub type History = ArrayQueue<Frame>;
+
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub decay: f32,
+    pub melody: f32,
+    pub motion: f32,
+    pub mix: f32,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            decay: 16.,
+            melody: 0.15,
+            motion: 0.25,
+            mix: 0.3,
+        }
+    }
+}
+
+struct Grain {
+    audio: Vec<f32>,
+    length: usize,
+    pos: f32,
+    step: f32,
+    elapsed: usize,
+    duration: usize,
+    reply_source_hz: f32,
+    tail_level: f32,
+    tail_step: f32,
+    focus: f32,
+    focus_step: f32,
+    inverse_attack: f32,
+    inverse_release: f32,
+    gains: [f32; 2],
+    hz: f32,
+    meter: f32,
+    attack: bool,
+}
+impl Grain {
+    fn new(rate: f32) -> Self {
+        Self {
+            audio: vec![0.; (rate * 0.135).ceil() as usize],
+            length: 0,
+            pos: 0.,
+            step: 1.,
+            inverse_attack: 0.,
+            elapsed: 0,
+            duration: 0,
+            reply_source_hz: 0.,
+            tail_level: 1.,
+            tail_step: 0.,
+            focus: 1.,
+            focus_step: 0.,
+            inverse_release: 0.,
+            gains: [0.; 2],
+            hz: 0.,
+            meter: 0.,
+            attack: false,
+        }
+    }
+    fn cloud(&mut self, track: &Track, age: f32, pan: f32, gain: f32, offset: f32) {
+        self.length = track.cloud_clip(&mut self.audio, age, offset);
+        self.begin(track.hz, 1., pan, gain, 0.065 + 0.435 * age);
+    }
+    fn reply(&mut self, note: &Note, multiple: f32, pan: f32, gain: f32, rate: f32, decay: f32) {
+        // A periodic table sustains the measured partials without replaying attack transients.
+        let period = 256.min(self.audio.len() - 1);
+        self.length = period + 1;
+        let hz = note.hz * multiple;
+        let mut partials = [1.; PARTIALS];
+        partials[1..].copy_from_slice(&note.harmonics);
+        for (i, level) in partials.iter_mut().enumerate() {
+            if hz * (i + 1) as f32 >= 0.48 * rate {
+                *level = 0.;
+            }
+        }
+        let power = partials.iter().map(|a| a * a).sum::<f32>().sqrt().max(1.);
+        self.audio[..period].fill(0.);
+        for (i, amplitude) in partials.into_iter().enumerate().filter(|(_, a)| *a > 0.) {
+            let delta = std::f32::consts::TAU * (i + 1) as f32 / period as f32;
+            let (sin, cos) = delta.sin_cos();
+            let (mut x, mut y) = (1., 0.);
+            for sample in &mut self.audio[..period] {
+                *sample += y * amplitude / power;
+                (x, y) = (x * cos - y * sin, y * cos + x * sin);
+            }
+        }
+        self.audio[period] = self.audio[0];
+        self.begin(note.hz, multiple, pan, gain * note.accent, 0.1);
+        self.reply_source_hz = note.hz;
+        self.step = period as f32 * hz / rate;
+        self.duration = (note.gate as usize).clamp((0.04 * rate) as usize, (decay * rate) as usize);
+        let samples = self.duration as f32;
+        self.inverse_attack = 1. / (0.018 * rate).min(0.4 * samples).max(1.);
+        self.inverse_release = 1. / (0.060 * rate).min(0.6 * samples).max(1.);
+    }
+    fn begin(&mut self, hz: f32, multiple: f32, pan: f32, gain: f32, attack_fraction: f32) {
+        self.pos = 0.;
+        self.elapsed = 0;
+        self.duration = (self.length as f32 / multiple).ceil() as usize;
+        self.reply_source_hz = 0.;
+        self.tail_level = 1.;
+        self.tail_step = 0.;
+        self.focus = 1.;
+        self.focus_step = 0.;
+        self.step = multiple;
+        self.inverse_attack = 1. / (self.duration as f32 * attack_fraction).max(1.);
+        self.inverse_release = 1. / (self.duration as f32 * (1. - attack_fraction)).max(1.);
+        self.hz = hz * multiple;
+        self.gains = [
+            (0.5 - 0.5 * pan).sqrt() * gain,
+            (0.5 + 0.5 * pan).sqrt() * gain,
+        ];
+        self.meter = 0.;
+        self.attack = true;
+    }
+
+    // Preserve a short voice that ends and is reused between display frames.
+    fn emit(&mut self, row: &mut [Emission; VOICES]) {
+        if self.meter < 1e-6 {
+            return;
+        }
+        let matching = row
+            .iter()
+            .position(|e| (e.hz - self.hz).abs() < self.hz * 0.005);
+        if let Some(i) = matching.or_else(|| row.iter().position(|e| e.level == 0.)) {
+            row[i].hz = self.hz;
+            row[i].level = row[i].level.max(self.meter);
+            row[i].attack |= self.attack;
+        }
+        self.meter = 0.;
+        self.attack = false;
+    }
+
+    fn add(&mut self, bus: &mut [f32; 2], melody: f32) {
+        if self.length == 0 {
+            return;
+        }
+        let end = self.length.saturating_sub(1) as f32;
+        if self.reply_source_hz > 0. && self.pos >= end {
+            self.pos -= end;
+        }
+        let index = self.pos as usize;
+        if self.elapsed >= self.duration || index + 1 >= self.length {
+            self.length = 0;
+            return;
+        }
+        let ramp = (self.elapsed as f32 * self.inverse_attack)
+            .min((self.duration - self.elapsed) as f32 * self.inverse_release)
+            .min(1.);
+        let envelope = ramp * ramp * (3. - 2. * ramp);
+        let wave = linear_f32(self.audio[index], self.audio[index + 1], self.pos.fract());
+        let gain = if self.reply_source_hz > 0. {
+            melody
+        } else {
+            1.
+        };
+        let sample = wave * envelope * self.tail_level * self.focus * gain;
+        self.tail_level = (self.tail_level + self.tail_step).max(0.);
+        if self.tail_level < 1e-7 && self.tail_step < 0. {
+            self.length = 0;
+        }
+        self.focus = (self.focus + self.focus_step).clamp(0., 1.);
+        self.elapsed += 1;
+        for (out, gain) in bus.iter_mut().zip(self.gains) {
+            *out += gain * sample;
+        }
+        self.meter = self
+            .meter
+            .max(sample.abs() * self.gains[0].max(self.gains[1]));
+        self.pos += self.step;
+    }
+}
+
+pub struct Engine {
+    analyzer: Analyzer,
+    wet_meter: WetSpectrum,
+    wet_low: [f32; 2],
+    wet_low_coeff: f32,
+    treble_share: f32,
+    pub mono_output: bool,
+    pub(crate) memory: Memory,
+    pub(crate) phrase: Phrase,
+    bounce: Bounce,
+    rng: Random,
+    space: Space,
+    grains: [Grain; VOICES],
+    pub rate: f32,
+    clock: u64,
+    last_peak: Option<u64>,
+    cloud_in: usize,
+    release: f32,
+    history: Arc<History>,
+    row_samples: usize,
+    row_in: usize,
+    row_number: u64,
+    emissions: [Emission; VOICES],
+}
+
+impl Engine {
+    pub fn new(rate: f32, history: Arc<History>) -> Self {
+        let analyzer = Analyzer::new(rate);
+        let row_samples = (rate / FRAME_RATE as f32).round() as usize;
+        Self {
+            memory: Memory::new(rate, analyzer.hop),
+            analyzer,
+            wet_meter: WetSpectrum::new(rate),
+            wet_low: [0.; 2],
+            treble_share: 0.5,
+            wet_low_coeff: 1. - (-std::f32::consts::TAU * 480. / rate).exp(),
+            mono_output: false,
+            phrase: Phrase::new(rate),
+            bounce: Default::default(),
+            rng: Default::default(),
+            space: Space::new(rate),
+            grains: std::array::from_fn(|_| Grain::new(rate)),
+            rate,
+            clock: 0,
+            last_peak: None,
+            cloud_in: 0,
+            release: 0.,
+            history,
+            row_samples,
+            row_in: row_samples,
+            row_number: 0,
+            emissions: [Emission::default(); VOICES],
+        }
+    }
+    pub fn reset(&mut self) {
+        self.analyzer.reset();
+        self.memory.reset();
+        self.space.reset();
+        self.phrase.reset();
+        self.wet_meter.reset();
+        self.wet_low.fill(0.);
+        self.treble_share = 0.5;
+        self.bounce = Bounce::default();
+        self.rng = Random::default();
+        self.clock = 0;
+        self.last_peak = None;
+        self.cloud_in = 0;
+        self.release = 0.;
+        self.row_number = 0;
+        self.emissions.fill(Emission::default());
+        self.row_in = self.row_samples;
+        for g in &mut self.grains {
+            g.length = 0;
+            g.meter = 0.;
+        }
+        while self.history.pop().is_some() {}
+        self.history.force_push(Frame::default());
+    }
+    fn analyze(&mut self, s: Settings) {
+        let peaks = self.analyzer.peaks();
+        let onsets = self.memory.update(&peaks, &self.analyzer);
+        let dt = self.analyzer.hop as f32 / self.rate;
+        // Follow the balance either side of the wet shelf. Hold the last
+        // voicing through silence while Decay releases the tail.
+        let mut high_power = 0.;
+        let mut power = 0.;
+        for peak in peaks {
+            let energy = peak.level * peak.level;
+            let hz2 = peak.hz * peak.hz;
+            high_power += energy * hz2 / (hz2 + 480. * 480.);
+            power += energy;
+        }
+        if power > 0. {
+            self.treble_share +=
+                (1. - (-dt / 0.12).exp()) * (high_power / power - self.treble_share);
+        }
+        self.phrase.observe(self.clock, onsets, &self.memory);
+        self.space
+            .harmony
+            .observe(self.memory.settled_pitches(peaks[0].level), dt);
+        if peaks[0].level > 0. {
+            self.last_peak = Some(self.clock);
+        }
+        self.release = self.last_peak.map_or(0., |sample| {
+            let age = (self.clock - sample) as f32 / self.rate;
+            if age >= s.decay {
+                0.
+            } else {
+                0.001_f32.powf(age / s.decay)
+            }
+        });
+        // A long reply follows Decay automation between onsets. New input
+        // can start fresh voices without swelling an already released one.
+        for g in &mut self.grains {
+            if g.length > 0 && g.reply_source_hz > 0. {
+                let focus = self.memory.reply_focus(g.reply_source_hz);
+                g.focus_step =
+                    (focus - g.focus) * (1. - (-dt / 0.08).exp()) / self.analyzer.hop as f32;
+                g.tail_step = (self.release - g.tail_level).min(0.) / self.analyzer.hop as f32;
+            }
+        }
+        self.bounce.advance(
+            self.analyzer.hop as f32 / self.rate,
+            s.motion,
+            &mut self.rng,
+        );
+        self.space.set_decay(s.decay);
+    }
+
+    fn launch_cloud(&mut self, s: Settings) -> usize {
+        let tracks = &self.memory.tracks;
+        let total = tracks.iter().map(|t| t.weight).sum::<f32>();
+        let mut draw = self.rng.unit() * total;
+        let picked = tracks.iter().find(|t| {
+            draw -= t.weight;
+            t.weight > 0. && draw <= 0.
+        });
+        let jitter = 0.88 + 0.24 * self.rng.unit();
+        let age = picked.map_or(0., |t| t.texture_age(s.decay));
+        let spacing = (0.048 - 0.020 * age) * jitter;
+        if let Some(track) = picked.filter(|_| total > 0.00002) {
+            // Leave room for a whole chord to answer on its original onset.
+            if let Some(voice) = self.grains[..VOICES - crate::analysis::PEAKS]
+                .iter_mut()
+                .find(|v| v.length == 0)
+            {
+                voice.emit(&mut self.emissions);
+                let duration = 0.058 + 0.077 * age;
+                let compensated = 0.64 * (spacing / duration).sqrt();
+                voice.cloud(
+                    track,
+                    age,
+                    self.bounce.x * s.motion,
+                    compensated * self.release,
+                    self.rng.unit(),
+                );
+            }
+        }
+        (self.rate * spacing).round().max(1.) as usize
+    }
+
+    fn launch_reply(&mut self, reply: Reply, s: Settings) {
+        if reply.rest || s.melody <= 0. {
+            return;
+        }
+        let notes = self.phrase.event(reply.event).notes();
+        let gain = 1.8 / (notes.len().max(1) as f32).sqrt();
+        for note in notes {
+            if note.accent <= 0. {
+                continue;
+            }
+            let Some(voice) = self.grains.iter_mut().rev().find(|v| v.length == 0) else {
+                break;
+            };
+            let multiple = if MELODY_RANGE.contains(&(note.hz * reply.multiple))
+                && note.hz * reply.multiple < 0.425 * self.rate
+            {
+                reply.multiple
+            } else {
+                1.
+            };
+            voice.emit(&mut self.emissions);
+            voice.reply(
+                note,
+                multiple,
+                self.bounce.x * s.motion,
+                gain,
+                self.rate,
+                s.decay,
+            );
+            voice.tail_level = self.release;
+            voice.focus = self.memory.reply_focus(note.hz);
+        }
+    }
+
+    fn publish(&mut self) {
+        self.row_number += 1;
+        let tracks = std::array::from_fn(|i| {
+            let t = &self.memory.tracks[i];
+            Trace {
+                hz: t.hz,
+                level: t.live,
+                memory: t.weight * self.release,
+            }
+        });
+        for grain in &mut self.grains {
+            grain.emit(&mut self.emissions);
+        }
+        let grains = std::mem::take(&mut self.emissions);
+        self.history.force_push(Frame {
+            number: self.row_number,
+            wet: self.wet_meter.frame(),
+            tracks,
+            grains,
+        });
+    }
+
+    pub fn tick(&mut self, input: [f32; 2], s: Settings) -> [f32; 2] {
+        let input = input.map(|v| if v.is_finite() { v } else { 0. });
+        self.clock += 1;
+        if self.analyzer.push(input) {
+            self.analyze(s);
+        }
+        if self.release > 0. {
+            if self.cloud_in == 0 {
+                self.cloud_in = self.launch_cloud(s);
+            }
+            if let Some(reply) = self
+                .phrase
+                .due(self.clock, &self.bounce, s.motion, &mut self.rng)
+            {
+                self.launch_reply(reply, s);
+            }
+        }
+        self.cloud_in = self.cloud_in.saturating_sub(1);
+        let mut grain_bus = [0.; 2];
+        for grain in &mut self.grains {
+            grain.add(&mut grain_bus, s.melody);
+        }
+        let excitation = std::array::from_fn(|i| 0.23 * input[i] + 0.85 * grain_bus[i]);
+        let wash = self.space.tick(excitation);
+        let wet = std::array::from_fn(|i| {
+            let sample = wash[i] + 0.65 * grain_bus[i];
+            self.wet_low[i] += self.wet_low_coeff * (sample - self.wet_low[i]);
+            let high = sample - self.wet_low[i];
+            high * (0.94 + 0.16 * self.treble_share)
+                + self.wet_low[i] * (0.55 - 0.20 * self.treble_share)
+        });
+        self.wet_meter.push(if self.mono_output {
+            [(wet[0] + wet[1]) * 0.5; 2]
+        } else {
+            wet
+        });
+        self.row_in -= 1;
+        if self.row_in == 0 {
+            self.publish();
+            self.row_in = self.row_samples;
+        }
+        if s.mix == 0. {
+            return input;
+        }
+        std::array::from_fn(|i| input[i] * (1. - s.mix) + wet[i] * s.mix)
+    }
+
+    pub fn tail_samples(&self, seconds: f32) -> u32 {
+        // Grains can excite the network for one RT60 after release; allow a
+        // further two RT60s for the last injection to fall below -120 dB.
+        ((3. * seconds + 0.25) * self.rate).ceil() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn melody_renders_source_overtones_above_its_fundamental_range() {
+        let rate = 48000.;
+        for overtone in [0., 0.45] {
+            let mut engine = Engine::new(rate, Arc::new(History::new(ROWS)));
+            for i in 0..60000 {
+                let phase = TAU * 1200. * i as f32 / rate;
+                let x = if i < 28800 {
+                    0.24 * (phase.sin()
+                        + overtone * (2. * phase).sin()
+                        + 0.3 * (phase * 0.125).sin())
+                } else {
+                    0.
+                };
+                engine.tick(
+                    [x; 2],
+                    Settings {
+                        melody: 0.,
+                        ..Settings::default()
+                    },
+                );
+            }
+            let notes = engine.phrase.event(0).notes();
+            assert_eq!(notes.len(), 1);
+            engine.launch_reply(
+                Reply {
+                    event: 0,
+                    multiple: 2.,
+                    rest: false,
+                },
+                Settings {
+                    melody: 1.,
+                    ..Settings::default()
+                },
+            );
+            let voice = &mut engine.grains[VOICES - 1];
+            assert!((voice.hz - 1200.).abs() < 2.);
+            let mut sums = [[0.; 2]; 2];
+            let mut previous = 0.;
+            let mut max_step = 0f32;
+            let mut peak = 0f32;
+            for i in 0..=voice.duration {
+                let mut bus = [0.; 2];
+                voice.add(&mut bus, 1.);
+                max_step = max_step.max((bus[0] - previous).abs());
+                previous = bus[0];
+                peak = peak.max(bus[0].abs());
+                if (4800..14400).contains(&i) {
+                    for (k, sum) in sums.iter_mut().enumerate() {
+                        let (sin, cos) =
+                            (TAU * voice.hz * (1 + k) as f32 * i as f32 / rate).sin_cos();
+                        sum[0] += sin * bus[0];
+                        sum[1] += cos * bus[0];
+                    }
+                }
+            }
+            let [fundamental, second] = sums.map(|s| s[0].hypot(s[1]));
+            let ratio = second / fundamental;
+            assert!(
+                (ratio - overtone).abs() < 0.08,
+                "second harmonic ratio {ratio}"
+            );
+            assert!(
+                max_step < peak * (0.17 + overtone * 0.32),
+                "step {max_step} peak {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_grain_pitches_match_rendered_harmonics() {
+        let rate = 48000.;
+        let history = Arc::new(History::new(ROWS));
+        let mut e = Engine::new(rate, history.clone());
+        let s = Settings {
+            melody: 1.,
+            motion: 1.,
+            ..Settings::default()
+        };
+        for i in 0..48000 {
+            let x = 0.24 * (TAU * 440. * i as f32 / rate).sin();
+            e.tick([x, x], s);
+        }
+        for _ in 0..36000 {
+            e.tick([0.; 2], s);
+        }
+        for step in [1., 2., 3.] {
+            for g in &mut e.grains {
+                g.length = 0;
+                g.meter = 0.;
+            }
+            e.launch_reply(
+                Reply {
+                    event: 0,
+                    multiple: step,
+                    rest: false,
+                },
+                s,
+            );
+            let voice = e
+                .grains
+                .iter_mut()
+                .rev()
+                .find(|g| g.length > 0 && (g.hz - 440. * step).abs() < 7.)
+                .unwrap();
+            let marker_hz = voice.hz;
+            let mut analyzer = Analyzer::new(rate);
+            let mut measured = 0.;
+            let mut loudest = 0.;
+            while voice.length > 0 {
+                let mut stereo = [0.; 2];
+                voice.add(&mut stereo, 1.);
+                if analyzer.push(stereo) {
+                    let peak = analyzer.peaks()[0];
+                    if peak.level > loudest {
+                        measured = peak.hz;
+                        loudest = peak.level;
+                    }
+                }
+            }
+            let expected = 440. * step;
+            while history.pop().is_some() {}
+            e.publish();
+            let marker = history
+                .pop()
+                .unwrap()
+                .grains
+                .into_iter()
+                .find(|e| e.hz == marker_hz)
+                .unwrap();
+            assert!(
+                marker.level > 0.01 && (marker.hz - measured).abs() < 4.,
+                "step {step}: marker {} measured {measured}, level {}",
+                marker.hz,
+                marker.level
+            );
+            assert!(
+                (measured - expected).abs() < 3.,
+                "measured {measured}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn first_audible_reply_preserves_pitch_gaps_and_accents() {
+        let rate = 48000.;
+        let mut engine = Engine::new(rate, Arc::new(History::new(ROWS)));
+        let s = Settings {
+            melody: 1.,
+            motion: 1.,
+            mix: 1.,
+            ..Default::default()
+        };
+        let mut heard = Vec::new();
+        for i in 0..(rate * 3.4) as usize {
+            let t = i as f32 / rate;
+            let mut sample = 0.;
+            for (at, hz, level) in [(0.1, 550., 0.22), (0.43, 330., 0.08), (0.99, 440., 0.16)] {
+                let age = t - at;
+                if (0.0..0.18).contains(&age) {
+                    let envelope = (age / 0.012).min(1.) * ((0.18 - age) / 0.014).min(1.);
+                    sample = level * envelope * (TAU * hz * age).sin();
+                }
+            }
+            engine.tick([sample; 2], s);
+            let lead = &engine.grains[VOICES - 1];
+            if lead.length > 0 && lead.elapsed == 1 {
+                let duration = lead.duration as f32 / rate;
+                assert!((0.15..0.22).contains(&duration), "note gate {duration}");
+                let peak = lead.audio[..lead.length]
+                    .iter()
+                    .fold(0f32, |p, x| p.max(x.abs()));
+                heard.push((
+                    t,
+                    lead.hz,
+                    peak * lead.gains[0].hypot(lead.gains[1]) * lead.tail_level / engine.release,
+                ));
+            }
+        }
+        assert!(heard.len() >= 3, "{heard:?}");
+        assert!((1.65..1.77).contains(&heard[0].0), "{heard:?}");
+        for ((_, hz, _), expected) in heard.iter().zip([550., 330., 440.]) {
+            assert!((hz - expected).abs() < 5.);
+        }
+        assert!((heard[1].0 - heard[0].0 - 0.33).abs() < 0.025);
+        assert!((heard[2].0 - heard[1].0 - 0.56).abs() < 0.025);
+        assert!(
+            (heard[1].2 / heard[0].2 - 0.08 / 0.22).abs() < 0.09,
+            "{heard:?}"
+        );
+        assert!(
+            (heard[2].2 / heard[0].2 - 0.16 / 0.22).abs() < 0.15,
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn shortening_decay_releases_an_already_sounding_long_reply() {
+        let rate = 44100.;
+        let mut e = Engine::new(rate, Arc::new(History::new(ROWS)));
+        let mut s = Settings {
+            decay: 60.,
+            melody: 1.,
+            ..Default::default()
+        };
+        for i in 0..4 * 44100 {
+            let x = 0.2 * (TAU * 330. * i as f32 / rate).sin();
+            e.tick([x; 2], s);
+        }
+        for _ in 0..44100 {
+            e.tick([0.; 2], s);
+        }
+        let before = &e.grains[VOICES - 1];
+        assert!(before.length > 0 && before.tail_level > 0.85 && before.duration > 3 * 44100);
+        s.decay = 2.;
+        for _ in 0..6000 {
+            e.tick([0.; 2], s);
+        }
+        let fading = &e.grains[VOICES - 1];
+        assert!(fading.length > 0 && fading.tail_level < 0.05);
+        // Allow the final 135 ms cloud grain and the analysis window to drain.
+        for _ in 0..(1.15 * rate) as usize {
+            e.tick([0.; 2], s);
+        }
+        assert!(e.grains.iter().all(|g| g.length == 0));
+    }
+
+    #[test]
+    fn release_uses_longer_softer_grains_and_decay_sets_the_transition() {
+        let rate = 48000.;
+        let mut e = Engine::new(rate, Arc::new(History::new(ROWS)));
+        for i in 0..48000 {
+            let x = 0.3 * (TAU * 330. * i as f32 / rate).sin();
+            e.tick([x; 2], Settings::default());
+        }
+        for _ in 0..48000 {
+            e.tick([0.; 2], Settings::default());
+        }
+        let track = e
+            .memory
+            .tracks
+            .iter()
+            .find(|t| (t.hz - 330.).abs() < 3.)
+            .unwrap();
+        assert!(track.texture_age(3.) > track.texture_age(30.));
+        let mut grain = Grain::new(rate);
+        grain.cloud(track, 0., 0., 1., 0.);
+        let early = 1. / grain.inverse_attack;
+        let short = grain.length;
+        grain.cloud(track, 1., 0., 1., 0.);
+        assert!(grain.length > short * 2);
+        assert!(1. / grain.inverse_attack > 8. * early);
+        assert!(grain.audio[..grain.length].iter().any(|x| x.abs() > 0.02));
+    }
+}

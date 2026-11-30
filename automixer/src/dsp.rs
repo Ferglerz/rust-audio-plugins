@@ -133,6 +133,7 @@ pub struct Engine {
     last_gain: f32,
     sample_rate: f32,
     envelope: f64,
+    output_envelope: f64,
     envelope_coeff: f64,
     drums: bool,
     drum_attack: f64,
@@ -175,6 +176,7 @@ impl Engine {
             last_gain: 1.0,
             sample_rate,
             envelope: 0.0,
+            output_envelope: 0.0,
             drums: false,
             drum_attack: (-1.0 / (sample_rate as f64 * 0.001)).exp(),
             drum_release: (-1.0 / (sample_rate as f64 * 0.003)).exp(),
@@ -201,7 +203,11 @@ impl Engine {
     }
 
     pub fn input_db(&self) -> f32 {
-        (10.0 * self.envelope.max(1e-12).log10()) as f32
+        Self::power_db(self.envelope)
+    }
+
+    fn power_db(power: f64) -> f32 {
+        (10.0 * power.max(1e-12).log10()) as f32
     }
 
     pub fn set_drums(&mut self, drums: bool) {
@@ -212,16 +218,28 @@ impl Engine {
         self.countdown = self.countdown.min(self.control_interval - 1);
     }
 
-    pub fn analyze(&mut self, power: f64) -> bool {
-        let coeff = if self.drums {
-            if power > self.envelope {
+    fn detector_coefficient(&self, power: f64, envelope: f64) -> f64 {
+        if self.drums {
+            if power > envelope {
                 self.drum_attack
             } else {
                 self.drum_release
             }
         } else {
             self.envelope_coeff
-        };
+        }
+    }
+
+    pub fn analyze_output(&mut self, power: f64) {
+        let coeff = self.detector_coefficient(power, self.output_envelope);
+        self.output_envelope += (power.min(1e12) - self.output_envelope) * (1.0 - coeff);
+        if self.output_envelope < 1e-24 {
+            self.output_envelope = 0.0;
+        }
+    }
+
+    pub fn analyze(&mut self, power: f64) -> bool {
+        let coeff = self.detector_coefficient(power, self.envelope);
         self.envelope += (power.min(1e12) - self.envelope) * (1.0 - coeff);
         if self.envelope < 1e-24 {
             self.envelope = 0.0;
@@ -305,7 +323,7 @@ impl Engine {
         if network.params.spectral_bypass.value() {
             slot.input_db.store(self.input_db(), Ordering::Relaxed);
             slot.output_db
-                .store(self.input_db() - self.reduction, Ordering::Relaxed);
+                .store(Self::power_db(self.output_envelope), Ordering::Relaxed);
             slot.reduction_db.store(self.reduction, Ordering::Relaxed);
         }
         slot.speech.store(speech, Ordering::Relaxed);

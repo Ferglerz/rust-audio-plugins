@@ -5,14 +5,12 @@ use flattery::{
 };
 use std::sync::Arc;
 
-// Deliberately uses only pre-optimization public APIs so the same workload can
-// capture the baseline and verify current engine output.
+// Exercise contrast direction, signed bands, stereo domains and FFT changes.
 pub fn run() -> Vec<[f64; 10]> {
     let shared = Arc::new(Shared::new());
     let mut engine = Engine::new(Arc::clone(&shared), 44100.0);
     let mut settings = FlatteryParams::default().process_settings();
-    settings.boost_strength = 77.0;
-    settings.cut_strength = 88.0;
+
     settings.minimum_operating_db = -75.0;
     settings.input_rms_ms = 13.0;
     settings.attack_ms = 3.0;
@@ -26,14 +24,14 @@ pub fn run() -> Vec<[f64; 10]> {
         settings.fft_size = fft_size;
         settings.mid_side = stage % 2 != 0;
         settings.stereo_link = [0.0, 50.0, 100.0][stage % 3];
-        settings.amplify = stage % 3 == 0;
+        settings.contrast_db = if stage % 3 == 0 { 6.0 } else { -6.0 };
         settings.neighbor_radius = stage + 1;
         settings.output_gain_db = stage as f64 * 0.5 - 2.0;
         engine.set_sample_rate(if stage % 2 == 0 { 44100.0 } else { 96000.0 });
         let mut nodes = vec![
-            StrengthNode::new(1, 7500.0, 0.2),
-            StrengthNode::new(2, 250.0, 2.3),
-            StrengthNode::new(3, 250.0, 0.5),
+            StrengthNode::new(1, 7500.0, -8.0),
+            StrengthNode::new(2, 250.0, 4.0),
+            StrengthNode::new(3, 250.0, -1.0),
         ];
         for (index, node) in nodes.iter_mut().enumerate() {
             node.radius = (stage + index * 4) % 12 + 1;
@@ -44,9 +42,7 @@ pub fn run() -> Vec<[f64; 10]> {
         if stage == 1 {
             nodes.truncate(1);
         }
-        shared.publish_nodes(true, Arc::from(nodes.clone()));
-        nodes.reverse();
-        shared.publish_nodes(false, Arc::from(nodes));
+        shared.publish_nodes(Arc::from(nodes));
         let mut stats = [0.0; 10];
         for i in 0..fft_size * 3 {
             let phase = sample_index as f64;

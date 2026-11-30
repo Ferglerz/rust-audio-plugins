@@ -67,6 +67,8 @@ fn hover_help(x: f32, screen_y: f32) -> &'static str {
     let standard = |pos: (f32, f32)| (pos.0, pos.1, theme::KNOB_SIZE, theme::KNOB_SIZE);
     let harmonic = |pos: (f32, f32)| (pos.0, pos.1, HARMONIC_KNOB_W, HARMONIC_KNOB_H);
     for (rect, text) in [
+        (PRESERVATION_RECT, "Transient Preservation holds cuts until the delayed peak passes. Works with feedforward detection or an external sidechain."),
+        (QUALITY_RECT, "Low Latency keeps the clean signal immediate. High Quality uses 4× filtering and adds 64 samples of latency."),
         (standard(l.rms_knob), "RMS: set the detector's averaging time. Drag to adjust; click the value to type."),
         ((l.strength_knob.0, l.strength_knob.1, STRENGTH_KNOB_SIZE, STRENGTH_KNOB_H), "Strength: scale the gain change produced by the transfer curve. Shift for fine adjustment."),
         (standard(l.offset_knob), "Offset: shift the input level used by the transfer curve. Click the value to type."),

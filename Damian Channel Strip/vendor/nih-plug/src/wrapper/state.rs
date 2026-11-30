@@ -89,43 +89,61 @@ pub(crate) unsafe fn serialize_object<'a, P: Plugin>(
     // We'll serialize parameter values as a simple `string_param_id: display_value` map.
     // NOTE: If the plugin is being modulated (and the plugin is a CLAP plugin in Bitwig Studio),
     //       then this should save the values without any modulation applied to it
-    let params: BTreeMap<_, _> = params_iter
-        .into_iter()
-        .map(|(param_id_str, param_ptr)| match param_ptr {
-            ParamPtr::FloatParam(p) => (
-                param_id_str.clone(),
-                ParamValue::F32((*p).unmodulated_plain_value()),
-            ),
-            ParamPtr::IntParam(p) => (
-                param_id_str.clone(),
-                ParamValue::I32((*p).unmodulated_plain_value()),
-            ),
-            ParamPtr::BoolParam(p) => (
-                param_id_str.clone(),
-                ParamValue::Bool((*p).unmodulated_plain_value()),
-            ),
-            ParamPtr::EnumParam(p) => (
-                // Enums are either serialized based on the active variant's index (which may not be
-                // the same as the discriminator), or a custom set stable string ID. The latter
-                // allows the variants to be reordered.
-                param_id_str.clone(),
-                match (*p).unmodulated_plain_id() {
-                    Some(id) => ParamValue::String(id.to_owned()),
-                    None => ParamValue::I32((*p).unmodulated_plain_value()),
-                },
-            ),
-        })
-        .collect();
-
-    // The plugin can also persist arbitrary fields alongside its parameters. This is useful for
-    // storing things like sample data.
-    let fields = plugin_params.serialize_fields();
+    let snapshot = plugin_params.state_save_params();
+    let snapshot_map = snapshot.as_ref().map(|params| params.param_map());
+    let snapshot_iter = snapshot_map
+        .as_ref()
+        .map(|map| map.iter().map(|(id, ptr, _)| (id, *ptr)));
+    let params: BTreeMap<_, _> = if let Some(iter) = snapshot_iter {
+        read_values(iter)
+    } else {
+        read_values(params_iter)
+    };
+    let fields = snapshot
+        .as_ref()
+        .unwrap_or(&plugin_params)
+        .serialize_fields();
 
     PluginState {
         version: String::from(P::VERSION),
         params,
         fields,
     }
+}
+
+unsafe fn read_values<'a>(
+    params_iter: impl IntoIterator<Item = (&'a String, ParamPtr)>,
+) -> BTreeMap<String, ParamValue> {
+    params_iter
+        .into_iter()
+        .map(|(param_id_str, param_ptr)| {
+            param_ptr.with_value_target(|target| match target {
+                ParamPtr::FloatParam(p) => (
+                    param_id_str.clone(),
+                    ParamValue::F32((*p).unmodulated_plain_value()),
+                ),
+                ParamPtr::IntParam(p) => (
+                    param_id_str.clone(),
+                    ParamValue::I32((*p).unmodulated_plain_value()),
+                ),
+                ParamPtr::BoolParam(p) => (
+                    param_id_str.clone(),
+                    ParamValue::Bool((*p).unmodulated_plain_value()),
+                ),
+                ParamPtr::EnumParam(p) => (
+                    // Enums are either serialized based on the active variant's index (which may not be
+                    // the same as the discriminator), or a custom set stable string ID. The latter
+                    // allows the variants to be reordered.
+                    param_id_str.clone(),
+                    match (*p).unmodulated_plain_id() {
+                        Some(id) => ParamValue::String(id.to_owned()),
+                        None => ParamValue::I32((*p).unmodulated_plain_value()),
+                    },
+                ),
+                ParamPtr::Linked(_) => unreachable!(),
+            })
+        })
+        .collect()
 }
 
 /// Serialize a plugin's state to a vector containing JSON data. This can (and should) be shared
@@ -181,6 +199,31 @@ pub(crate) unsafe fn deserialize_object<P: Plugin>(
     P::filter_state(state);
 
     let sample_rate = current_buffer_config.map(|c| c.sample_rate);
+    if !plugin_params.load_state(state, sample_rate) {
+        apply_values(state, plugin_params.as_ref(), params_getter, sample_rate);
+    }
+    true
+}
+
+impl PluginState {
+    /// Apply parameter values and persistent fields to a plugin-owned staging bank.
+    pub fn apply_to(&self, params: &dyn Params, sample_rate: Option<f32>) {
+        let map: HashMap<_, _> = params
+            .param_map()
+            .into_iter()
+            .map(|(id, ptr, _)| (id, ptr))
+            .collect();
+        // The Params contract keeps the pointers valid for the life of the bank.
+        unsafe { apply_values(self, params, |id| map.get(id).copied(), sample_rate) };
+    }
+}
+
+unsafe fn apply_values(
+    state: &PluginState,
+    plugin_params: &dyn Params,
+    params_getter: impl Fn(&str) -> Option<ParamPtr>,
+    sample_rate: Option<f32>,
+) {
     for (param_id_str, param_value) in &state.params {
         let param_ptr = match params_getter(param_id_str.as_str()) {
             Some(ptr) => ptr,
@@ -190,7 +233,7 @@ pub(crate) unsafe fn deserialize_object<P: Plugin>(
             }
         };
 
-        match (param_ptr, param_value) {
+        param_ptr.with_value_target(|target| match (target, param_value) {
             (ParamPtr::FloatParam(p), ParamValue::F32(v)) => {
                 (*p).set_plain_value(*v);
             }
@@ -223,7 +266,7 @@ pub(crate) unsafe fn deserialize_object<P: Plugin>(
                     param_ptr,
                 );
             }
-        }
+        });
 
         // Make sure everything starts out in sync
         if let Some(sample_rate) = sample_rate {
@@ -234,8 +277,6 @@ pub(crate) unsafe fn deserialize_object<P: Plugin>(
     // The plugin can also persist arbitrary fields alongside its parameters. This is useful for
     // storing things like sample data.
     plugin_params.deserialize_fields(&state.fields);
-
-    true
 }
 
 /// Deserialize a plugin's state from a vector containing (compressed) JSON data. Doesn't load the

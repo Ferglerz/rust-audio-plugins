@@ -47,6 +47,14 @@ pub const ENVELOPE_GRAPH_X: f32 = ENV_X + 10.0;
 pub const ENVELOPE_GRAPH_Y: f32 = ENV_Y + MODULE_HEADER_H + 8.0;
 pub const ENVELOPE_GRAPH_W: f32 = ENV_W - 20.0;
 pub const ENVELOPE_GRAPH_H: f32 = 240.0;
+pub const PRESERVATION_W: f32 = 180.0;
+pub const PRESERVATION_RECT: (f32, f32, f32, f32) = (
+    ENVELOPE_GRAPH_X + ENVELOPE_GRAPH_W - 12.0 - PRESERVATION_W,
+    ENVELOPE_GRAPH_Y + 8.0,
+    PRESERVATION_W,
+    30.0,
+);
+pub const QUALITY_RECT: (f32, f32, f32, f32) = (HARM_X + 10.0, 359.0, HARM_W - 20.0, 56.0);
 pub const ENVELOPE_CONTROLS_Y: f32 = ENVELOPE_GRAPH_Y + ENVELOPE_GRAPH_H + 12.0;
 pub const ENVELOPE_H: f32 = 469.0;
 pub const PROG_Y: f32 = ENV_Y + ENVELOPE_H + MODULE_GAP;
@@ -266,7 +274,7 @@ pub fn draw_control(
                     true,
                     if norm > 0.0 { GOLD } else { TEAL },
                 );
-            } else if param.name() == "Adaptive" {
+            } else if matches!(param.name(), "Adaptive" | "Transient Preservation") {
                 button(
                     &mut d,
                     (0.0, 0.0, w, h),

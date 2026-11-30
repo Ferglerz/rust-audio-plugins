@@ -6,7 +6,7 @@ use crate::{
         leveling::LevelingProcessor,
         ring_buffer::{AnalysisRing, DelayLine},
         telemetry::Shared,
-        tilt::{apply_tilt_compensation, calculate_tilt_multiplier_scaled},
+        tilt::calculate_tilt_multiplier_scaled,
     },
     strength::PreparedStrengthCurve,
 };
@@ -22,22 +22,17 @@ const FFT_SIZES: [usize; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
 pub struct EngineSettings {
     pub fft_size: usize,
     pub bypassed: bool,
-    pub low_cut_hz: f64,
-    pub high_cut_hz: f64,
     pub tilt: f64,
     pub tilt_frequency_hz: f64,
-    pub max_boost_db: f64,
-    pub max_cut_db: f64,
+    pub contrast_db: f64,
+    pub max_change_db: f64,
     pub output_gain_db: f64,
     pub mid_side: bool,
     pub input_rms_ms: f64,
     pub minimum_operating_db: f64,
     pub maximum_operating_db: f64,
-    pub boost_strength: f64,
-    pub cut_strength: f64,
     pub stereo_link: f64,
     pub neighbor_radius: usize,
-    pub amplify: bool,
     pub attack_ms: f64,
     pub release_ms: f64,
 }
@@ -62,12 +57,9 @@ pub struct Engine {
     window_samples_r: Vec<f64>,
     target_gains: Vec<f64>,
     target_gains_r: Vec<f64>,
-    boost_weights: Vec<f64>,
-    cut_weights: Vec<f64>,
-    boost_radii: Vec<usize>,
-    cut_radii: Vec<usize>,
-    boost_nodes: Arc<PreparedStrengthCurve>,
-    cut_nodes: Arc<PreparedStrengthCurve>,
+    contrast_ratios: Vec<f64>,
+    radii: Vec<usize>,
+    nodes: Arc<PreparedStrengthCurve>,
     curve_grid: Option<(usize, u64)>,
     curve_default_radius: Option<usize>,
     display_enabled: bool,
@@ -94,8 +86,11 @@ impl Engine {
             .filter(|size| *size != fft_size)
             .map(FftAnalyzer::new)
             .collect();
-        let boost_nodes = shared.node_snapshot(true).expect("initial boost node lock");
-        let cut_nodes = shared.node_snapshot(false).expect("initial cut node lock");
+        shared
+            .sample_rate
+            .store(sample_rate as f32, Ordering::Relaxed);
+        shared.fft_size.store(fft_size, Ordering::Relaxed);
+        let nodes = shared.node_snapshot().unwrap_or_default();
 
         Self {
             shared,
@@ -117,12 +112,9 @@ impl Engine {
             window_samples_r: vec![0.0; MAX_FFT_SIZE],
             target_gains: vec![1.0; MAX_FFT_SIZE / 2],
             target_gains_r: vec![1.0; MAX_FFT_SIZE / 2],
-            boost_weights: vec![1.0; MAX_FFT_SIZE / 2],
-            cut_weights: vec![1.0; MAX_FFT_SIZE / 2],
-            boost_radii: vec![1; MAX_FFT_SIZE / 2],
-            cut_radii: vec![1; MAX_FFT_SIZE / 2],
-            boost_nodes,
-            cut_nodes,
+            contrast_ratios: vec![1.0; MAX_FFT_SIZE / 2],
+            radii: vec![1; MAX_FFT_SIZE / 2],
+            nodes,
             curve_grid: None,
             curve_default_radius: None,
             display_enabled: true,
@@ -171,41 +163,23 @@ impl Engine {
     }
 
     fn update_strength_curves(&mut self, default_radius: usize) -> bool {
-        let boost_changed = self
-            .shared
-            .refresh_node_snapshot(true, &mut self.boost_nodes);
-        let cut_changed = self
-            .shared
-            .refresh_node_snapshot(false, &mut self.cut_nodes);
+        let changed = self.shared.refresh_node_snapshot(&mut self.nodes);
         let grid = (self.fft_size, self.sample_rate.to_bits());
         let grid_changed = self.curve_grid != Some(grid);
         let radius_changed = self.curve_default_radius != Some(default_radius);
         let half = self.fft_size / 2;
         let bin_hz = self.sample_rate / self.fft_size as f64;
-        for (curve, changed, weights, radii) in [
-            (
-                &self.boost_nodes,
-                boost_changed,
-                &mut self.boost_weights,
-                &mut self.boost_radii,
-            ),
-            (
-                &self.cut_nodes,
-                cut_changed,
-                &mut self.cut_weights,
-                &mut self.cut_radii,
-            ),
-        ] {
-            if changed || grid_changed {
-                curve.fill_bin_weights(half, bin_hz, weights);
-            }
-            if changed || grid_changed || radius_changed {
-                curve.fill_bin_radii(half, bin_hz, default_radius, radii);
-            }
+        if changed || grid_changed {
+            self.nodes
+                .fill_bin_weights(half, bin_hz, &mut self.contrast_ratios);
+        }
+        if changed || grid_changed || radius_changed {
+            self.nodes
+                .fill_bin_radii(half, bin_hz, default_radius, &mut self.radii);
         }
         self.curve_grid = Some(grid);
         self.curve_default_radius = Some(default_radius);
-        boost_changed || cut_changed
+        changed
     }
 
     pub fn set_fft_size(&mut self, new_size: usize) {
@@ -265,12 +239,8 @@ impl Engine {
         let bypassed = settings.bypassed;
         self.shared.is_bypassed.store(bypassed, Ordering::Relaxed);
 
-        let low_cut_hz = settings.low_cut_hz;
-        let high_cut_hz = settings.high_cut_hz;
         let tilt = settings.tilt;
         let tilt_freq_hz = settings.tilt_frequency_hz;
-        let max_boost_db = settings.max_boost_db;
-        let max_cut_db = settings.max_cut_db;
         let output_gain_db = settings.output_gain_db;
 
         // Push to analysis rings
@@ -307,17 +277,11 @@ impl Engine {
                 frame_dt,
             );
 
-            let low_cut_bin = (low_cut_hz / bin_hz.max(1e-6)).floor() as usize;
-            let high_cut_bin = (high_cut_hz / bin_hz.max(1e-6)).floor() as usize;
-
             let min_operate_lin = db_to_linear(settings.minimum_operating_db);
             let max_operate_lin = db_to_linear(settings.maximum_operating_db);
 
-            let str_boost = settings.boost_strength;
-            let str_cut = settings.cut_strength;
             let stereo_link = settings.stereo_link;
             let default_radius = settings.neighbor_radius;
-            let amplify = settings.amplify;
             let att_ms = settings.attack_ms;
             let rel_ms = settings.release_ms;
 
@@ -339,23 +303,16 @@ impl Engine {
                 &self.analyzer.mag_l,
                 &self.analyzer.mag_r,
                 half,
-                &self.boost_radii[..half],
-                &self.cut_radii[..half],
-                amplify,
+                &self.radii[..half],
+                &self.contrast_ratios[..half],
+                db_to_linear(settings.contrast_db),
                 stereo_link,
-                str_boost,
-                str_cut,
-                max_boost_db,
-                max_cut_db,
-                low_cut_bin,
-                high_cut_bin,
+                settings.max_change_db,
                 min_operate_lin,
                 max_operate_lin,
                 att_ms,
                 rel_ms,
                 frame_dt,
-                &self.boost_weights[..half],
-                &self.cut_weights[..half],
             );
 
             // Map leveler gains to filter bank
@@ -383,33 +340,23 @@ impl Engine {
                         self.leveler.smoothed_gain_db_r[bin_idx],
                     ),
                 ] {
-                    let tilted_gain_db =
-                        (raw_gain_db * tilt_mult_scaled).clamp(-max_cut_db, max_boost_db);
-                    *target = apply_tilt_compensation(
-                        db_to_linear(tilted_gain_db),
-                        tilt_mult_scaled,
-                        tilt_amount,
-                    );
+                    let db = (raw_gain_db * tilt_mult_scaled)
+                        .clamp(-settings.max_change_db, settings.max_change_db);
+                    *target = db_to_linear(db);
                 }
             }
 
-            if str_boost == 0.0 && str_cut == 0.0 {
-                self.target_gains[..filter_count].fill(1.0);
-                self.target_gains_r[..filter_count].fill(1.0);
-            }
-
+            let max_ratio = db_to_linear(settings.max_change_db);
             self.filter_bank.set_filter_gains_ramped(
                 &self.target_gains[..filter_count],
                 self.sample_rate,
-                low_cut_hz,
-                high_cut_hz,
+                max_ratio,
                 ramp_samples,
             );
             self.filter_bank_r.set_filter_gains_ramped(
                 &self.target_gains_r[..filter_count],
                 self.sample_rate,
-                low_cut_hz,
-                high_cut_hz,
+                max_ratio,
                 ramp_samples,
             );
 
@@ -478,26 +425,22 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strength::{radius_at, weight_at, StrengthNode};
+    use crate::strength::{radius_at, response_db, StrengthNode};
 
     fn assert_cached_curves(engine: &Engine, default_radius: usize) {
         let bin_hz = engine.sample_rate / engine.fft_size as f64;
-        for (curve, weights, radii) in [
-            (
-                &engine.boost_nodes,
-                &engine.boost_weights,
-                &engine.boost_radii,
-            ),
-            (&engine.cut_nodes, &engine.cut_weights, &engine.cut_radii),
-        ] {
-            for k in 0..engine.fft_size / 2 {
-                let freq = (k as f64 + 0.5) * bin_hz;
-                assert_eq!(weights[k], weight_at(curve.nodes(), freq));
-                assert_eq!(
-                    radii[k],
-                    (radius_at(curve.nodes(), freq, default_radius).round() as usize).clamp(1, 12)
-                );
-            }
+        let nodes = engine.nodes.nodes();
+        let coefficients: Vec<_> = nodes.iter().map(StrengthNode::coefficients).collect();
+        for k in 0..engine.fft_size / 2 {
+            let freq = (k as f64 + 0.5) * bin_hz;
+            assert_eq!(
+                engine.contrast_ratios[k],
+                db_to_linear(response_db(&coefficients, freq))
+            );
+            assert_eq!(
+                engine.radii[k],
+                radius_at(nodes, freq, default_radius).round() as usize
+            );
         }
     }
 
@@ -511,7 +454,7 @@ mod tests {
         high.radius = 11;
         let mut low = StrengthNode::new(2, 500.0, 0.5);
         low.radius = 2;
-        shared.publish_nodes(true, Arc::from([high.clone(), low.clone()]));
+        shared.publish_nodes(Arc::from([high.clone(), low.clone()]));
         for fft_size in FFT_SIZES {
             engine.set_fft_size(fft_size);
             for sample_rate in [44100.0, 96000.0] {
@@ -524,13 +467,12 @@ mod tests {
                 }
             }
         }
-        low.weight = 0.0;
+        low.gain_db = 0.0;
         low.radius = 9;
-        shared.publish_nodes(true, Arc::from([high, low]));
-        shared.publish_nodes(false, Arc::from([StrengthNode::new(3, 1200.0, 3.0)]));
+        shared.publish_nodes(Arc::from([high, low]));
         engine.update_strength_curves(4);
         assert_cached_curves(&engine, 4);
-        shared.publish_nodes(true, Arc::from([]));
+        shared.publish_nodes(Arc::from([]));
         engine.update_strength_curves(4);
         assert_cached_curves(&engine, 4);
     }

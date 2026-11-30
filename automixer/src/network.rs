@@ -3,7 +3,8 @@
 //! editing any strip from any editor uses a valid host automation gesture.
 use crate::params::{AutomixerParams, SharedParams};
 use atomic_float::AtomicF32;
-use nih_plug::context::track::HardwareInput;
+use nih_plug::context::{track::HardwareInput, PluginApi};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock, Weak,
@@ -112,17 +113,21 @@ pub struct Network {
 
 impl Default for Network {
     fn default() -> Self {
+        Self::with_params(Arc::default())
+    }
+}
+
+impl Network {
+    fn with_params(params: Arc<SharedParams>) -> Self {
         Self {
-            params: Arc::default(),
+            params,
             slots: std::array::from_fn(|_| Arc::default()),
             token: AtomicU64::new(1),
             clock: Instant::now(),
             registration: Mutex::new(()),
         }
     }
-}
 
-impl Network {
     pub fn now_ms(&self) -> u64 {
         self.clock.elapsed().as_millis() as u64 + 1
     }
@@ -293,18 +298,47 @@ impl Drop for Registration {
     }
 }
 
-pub fn shared_network() -> Arc<Network> {
-    static NETWORK: OnceLock<Mutex<Weak<Network>>> = OnceLock::new();
-    let mut weak = NETWORK
+pub fn register_named(
+    api: PluginApi,
+    key: &str,
+    saved: Option<Arc<SharedParams>>,
+    current: &Registration,
+) -> Option<Registration> {
+    type Registry = Mutex<HashMap<String, Weak<Network>>>;
+    static CLAP: OnceLock<Registry> = OnceLock::new();
+    static VST3: OnceLock<Registry> = OnceLock::new();
+    static STANDALONE: OnceLock<Registry> = OnceLock::new();
+    let registry = match api {
+        PluginApi::Clap => &CLAP,
+        PluginApi::Vst3 => &VST3,
+        PluginApi::Standalone => &STANDALONE,
+    };
+    let mut networks = registry
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(network) = weak.upgrade() {
-        return network;
+    networks.retain(|_, network| network.strong_count() != 0);
+    if let Some(network) = networks.get(key).and_then(Weak::upgrade) {
+        let members = network
+            .slots
+            .iter()
+            .filter(|slot| slot.owner.load(Ordering::Acquire) != 0)
+            .count();
+        if members != 0 {
+            let still_member = Arc::ptr_eq(&current.network, &network) && current.index.is_some();
+            if !still_member {
+                return Some(network.register());
+            }
+            // A preset loaded on the sole member can restore its own group.
+            // Peers in a live group keep their current shared settings.
+            if saved.is_none() || members > 1 {
+                return None;
+            }
+        }
     }
-    let network = Arc::new(Network::default());
-    *weak = Arc::downgrade(&network);
-    network
+    let network = Arc::new(Network::with_params(saved.unwrap_or_default()));
+    networks.insert(key.to_owned(), Arc::downgrade(&network));
+    Some(network.register())
 }
 
 #[derive(Clone, Copy, Default)]

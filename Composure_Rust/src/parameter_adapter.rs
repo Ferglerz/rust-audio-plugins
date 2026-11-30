@@ -14,6 +14,8 @@ pub(crate) fn capture_block_state(params: &ComposureParams) -> BlockParamState {
         envelope: capture_envelope(params),
         harmonic_params: capture_harmonics(params),
         harmonics_on: params.harmonics_on.value(),
+        harmonic_quality: params.harmonic_quality.value(),
+        transient_preservation: params.transient_preservation.value(),
         detection_feedback: params.detection_mode.value() == DetectionMode::Feedback,
         rms_normalization: params.rms_normalization.value(),
         rms_size_ms: params.rms_size_ms.value() as f64,

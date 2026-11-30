@@ -11,16 +11,12 @@ mod render;
 
 use crate::{
     dsp::Shared,
-    params::{FftSize, FlatteryParams, ProcessDomain},
+    params::{FlatteryParams, ProcessDomain},
     strength::{
-        default_node_radius, next_node_id, norm_to_q, q_to_norm, q_to_width_pct, weight_at,
-        width_pct_to_q, Polarity, StrengthNode, DEFAULT_NODE_Q,
+        next_node_id, norm_to_q, q_to_norm, BandShape, StrengthNode, CONTRAST_RANGE_DB,
+        DEFAULT_NODE_Q,
     },
-    ui::graph::{
-        snap_to_bin_center, GraphLayout, AXIS_STRIP_H, COLOR_BOOST, COLOR_BOOST_HOVER, COLOR_CUT,
-        COLOR_CUT_HOVER, CURVE_HIT_DIST, EDGE_PAD, FREQ_LABEL_BASELINE_OFFSET, GRAPH_H, GRAPH_W,
-        GRAPH_X, GRAPH_Y, NODE_ROW_GAP, SIDE_W, SIDE_X, SIDE_Y, WINDOW_H, WINDOW_W,
-    },
+    ui::graph::{GraphLayout, EDGE_PAD, GRAPH_W, GRAPH_X, GRAPH_Y, SIDE_X, WINDOW_H, WINDOW_W},
 };
 use nih_plug::prelude::*;
 use nih_plug_vizia::widgets::util::ModifiersExt;
@@ -32,11 +28,10 @@ use nih_plug_vizia::{
     },
     ViziaTheming,
 };
-use pleasant_dsp::axis::{flattery_freq_to_pos, flattery_pos_to_freq};
+use pleasant_ui::graph::AxisMapping;
 use pleasant_ui::{
     draw::{Draw, KnobLayout, READABLE_LABEL_SIZE},
-    load_font_once,
-    start_frame_timer,
+    load_font_once, start_frame_timer,
     theme::{BG, COLORS, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
     value_edit::{parse_number_with_units, slider_value_rect, ValueEdit},
     FONT_JETBRAINS_MONO, FRAME_INTERVAL,
@@ -50,12 +45,13 @@ pleasant_ui::appearance_store!("Flattery");
 
 const HEADER_HEIGHT: f32 = 70.0;
 const THEME_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 72.0, 22.0, 72.0, 26.0);
-const KNOB_SIZE: f32 = 108.0;
+const KNOB_SIZE: f32 = 100.0;
 const SIDE_BTN_H: f32 = 28.0;
-const FOOTER_BTN_GAP: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliderId {
+    Overall,
+    MaxChange,
     OutputGain,
     StereoLink,
     Attack,
@@ -67,11 +63,14 @@ pub enum SliderId {
     NodeRadius,
 }
 
-const STACKED_SLIDERS: &[SliderId] = &[
+const KNOBS: &[SliderId] = &[
+    SliderId::Overall,
+    SliderId::MaxChange,
     SliderId::Attack,
     SliderId::Release,
     SliderId::InputRms,
     SliderId::StereoLink,
+    SliderId::OutputGain,
 ];
 
 const NODE_SLIDERS: &[SliderId] = &[
@@ -89,22 +88,6 @@ enum DragState {
         start_y: f32,
         start_norm: f32,
     },
-    LowCut {
-        start_x: f32,
-        start_val: f32,
-    },
-    HighCut {
-        start_x: f32,
-        start_val: f32,
-    },
-    MaxBoost {
-        start_y: f32,
-        start_val: f32,
-    },
-    MaxCut {
-        start_y: f32,
-        start_val: f32,
-    },
     OpMin {
         start_y: f32,
         start_val: f32,
@@ -113,13 +96,11 @@ enum DragState {
         start_y: f32,
         start_val: f32,
     },
-    StrengthOffset {
-        polarity: Polarity,
-        start_y: f32,
-        start_val: f32,
+    Create {
+        x: f32,
+        y: f32,
     },
     StrengthNode {
-        polarity: Polarity,
         id: u64,
         last_y: f32,
     },
@@ -131,10 +112,6 @@ enum DragState {
         start_y: f32,
         start_norm: f32,
     },
-    OutputGainKnob {
-        start_y: f32,
-        start_val: f32,
-    },
 }
 
 pub struct FlatteryView {
@@ -143,40 +120,16 @@ pub struct FlatteryView {
     layout: GraphLayout,
     font: Cell<Option<FontId>>,
     label_font: Cell<Option<FontId>>,
+    bold_font: Cell<Option<FontId>>,
     display: RefCell<probe::DisplayFrame>,
     drag: Option<DragState>,
-    hover_low_cut: bool,
-    hover_high_cut: bool,
-    hover_max_boost: bool,
-    hover_max_cut: bool,
-    hover_strength: Option<Polarity>,
-    hover_curve: Option<Polarity>,
-    hover_node: Option<(Polarity, u64)>,
-    selected: Option<(Polarity, u64)>,
-    mouse: (f32, f32),
+    stripes: RefCell<graph::BinStripes>,
+    responses: RefCell<pleasant_eq::ResponseCache>,
+    selected: Option<u64>,
+    last_graph_press: Option<u64>,
     hover: Option<(f32, f32)>,
     edit: Option<ValueEdit<SliderId>>,
     value_press: Option<pleasant_ui::pointer::ValuePress<SliderId>>,
-    graph_zoomed: bool,
-}
-
-fn fmt_hz(f: f32) -> String {
-    if f >= 1000.0 {
-        format!("{:.1}k", f / 1000.0)
-    } else {
-        format!("{:.0}Hz", f)
-    }
-}
-
-fn snapshot_nodes(params: &FlatteryParams, polarity: Polarity) -> Vec<StrengthNode> {
-    let lock = match polarity {
-        Polarity::Boost => &params.boost_nodes,
-        Polarity::Cut => &params.cut_nodes,
-    };
-    match lock.lock() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
 }
 
 pub fn quantize_time_ms(val: f32) -> f32 {

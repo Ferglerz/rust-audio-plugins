@@ -1,8 +1,7 @@
 use crate::dsp::{
     biquad::PeakingFilter,
     constants::{
-        FILTER_MAX_HZ, FILTER_MIN_HZ, MAX_FILTERS, MIN_FILTER_NOTE_SPACING, NOTES_PER_OCTAVE,
-        RATE_OF_CHANGE_THRESHOLD_DB,
+        MAX_FILTERS, MIN_FILTER_NOTE_SPACING, NOTES_PER_OCTAVE, RATE_OF_CHANGE_THRESHOLD_DB,
     },
 };
 use pleasant_dsp::units::{db_to_linear, linear_to_db};
@@ -48,9 +47,7 @@ impl FilterBank {
 
         for i in 0..pos_bin_count {
             let bin_freq = (i as f64 + 0.5) * bin_hz;
-            if (FILTER_MIN_HZ..=FILTER_MAX_HZ).contains(&bin_freq)
-                && (last_kept_hz <= 0.0 || bin_freq >= last_kept_hz * min_ratio)
-            {
+            if last_kept_hz <= 0.0 || bin_freq >= last_kept_hz * min_ratio {
                 self.filters.push(PeakingFilter::new(bin_freq));
                 last_kept_hz = bin_freq;
                 if self.filters.len() >= MAX_FILTERS {
@@ -63,80 +60,51 @@ impl FilterBank {
         self.all_unity = true;
     }
 
-    pub fn update_active_range(&mut self, low_cut_hz: f64, high_cut_hz: f64) {
-        let count = self.filters.len();
-        let start = self
-            .filters
-            .iter()
-            .position(|filter| filter.center_hz >= low_cut_hz)
-            .unwrap_or(count);
-        let end = self
-            .filters
-            .iter()
-            .rposition(|filter| filter.center_hz <= high_cut_hz)
-            .map_or(0, |index| index + 1);
-        self.active_start = start;
-        self.active_end = end.max(start);
-    }
-
-    pub fn set_filter_gains(
-        &mut self,
-        target_gains: &[f64],
-        srate: f64,
-        low_cut_hz: f64,
-        high_cut_hz: f64,
-    ) {
-        self.set_filter_gains_ramped(target_gains, srate, low_cut_hz, high_cut_hz, 0);
-    }
-
     pub(super) fn set_filter_gains_ramped(
         &mut self,
         target_gains: &[f64],
         srate: f64,
-        low_cut_hz: f64,
-        high_cut_hz: f64,
+        max_ratio: f64,
         ramp_samples: usize,
     ) {
-        self.update_active_range(low_cut_hz, high_cut_hz);
-        let mut audible = self.filters.len()..0;
+        debug_assert_eq!(self.filters.len(), target_gains.len());
+        let mut first_active = self.filters.len();
+        let mut end_active = 0;
         let mut all_unity = true;
 
-        for (i, filter) in self.filters.iter_mut().enumerate() {
-            if i >= self.active_start && i < self.active_end && i < target_gains.len() {
-                let target = target_gains[i].clamp(0.01, 1000.0);
-                let prev = filter.prev_gain_linear;
+        for (i, (filter, &target)) in self.filters.iter_mut().zip(target_gains).enumerate() {
+            let prev = filter.prev_gain_linear;
 
-                // Rate of change scaling
-                let target_db = linear_to_db(target);
-                let prev_db = linear_to_db(prev);
-                let delta_db = target_db - prev_db;
-                let delta_abs = delta_db.abs();
+            // Rate of change scaling
+            let target_db = linear_to_db(target);
+            let prev_db = linear_to_db(prev);
+            let delta_db = target_db - prev_db;
+            let delta_abs = delta_db.abs();
 
-                let scaled_gain = if delta_abs > 0.001 {
-                    let scale_factor = 1.0 - (-delta_abs / RATE_OF_CHANGE_THRESHOLD_DB).exp();
-                    let scaled_delta_db = delta_db * scale_factor;
-                    db_to_linear(prev_db + scaled_delta_db)
-                } else {
-                    prev
-                };
-
-                filter.gain_linear = scaled_gain;
-                filter.prev_gain_linear = scaled_gain;
+            let scaled_gain = if target == 1.0 {
+                1.0
+            } else if delta_abs > 0.001 {
+                let scale_factor = 1.0 - (-delta_abs / RATE_OF_CHANGE_THRESHOLD_DB).exp();
+                let scaled_delta_db = delta_db * scale_factor;
+                db_to_linear(prev_db + scaled_delta_db)
             } else {
-                filter.prev_gain_linear = filter.gain_linear;
-                filter.gain_linear = 1.0;
-            }
+                prev
+            };
+
+            let scaled_gain = scaled_gain.clamp(max_ratio.recip(), max_ratio);
+            filter.gain_linear = scaled_gain;
+            filter.prev_gain_linear = scaled_gain;
 
             filter.update_coeffs_ramped(srate, self.q, ramp_samples);
             if (filter.gain_linear - 1.0).abs() >= 0.001 || filter.ramp.is_smoothing() {
-                audible.start = audible.start.min(i);
-                audible.end = i + 1;
+                first_active = first_active.min(i);
+                end_active = i + 1;
                 all_unity = false;
             }
         }
 
-        self.active_start = audible.start.min(audible.end);
-        self.active_end = audible.end;
+        self.active_start = first_active.min(end_active);
+        self.active_end = end_active;
         self.all_unity = all_unity;
     }
 
@@ -177,14 +145,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn moving_the_cutoff_ramps_a_band_all_the_way_to_unity() {
+    fn moving_the_curve_ramps_a_band_all_the_way_to_unity() {
         let mut bank = FilterBank::new();
         bank.init_frequencies(512, 48_000.0);
-        let frequency = bank.filters[3].center_hz;
-        let targets = vec![4.0; bank.filters.len()];
-        bank.set_filter_gains(&targets, 48_000.0, frequency, frequency);
+
+        let mut targets = vec![1.0; bank.filters.len()];
+        targets[3] = 4.0;
+        bank.set_filter_gains_ramped(&targets, 48_000.0, 4.0, 0);
         let start = bank.filters[3].ramp.current();
-        bank.set_filter_gains_ramped(&targets, 48_000.0, 1.0, 2.0, 32);
+        targets[3] = 1.0;
+        bank.set_filter_gains_ramped(&targets, 48_000.0, 4.0, 32);
         assert!(!bank.all_unity);
         bank.process_mono(0.5);
         let first = bank.filters[3].ramp.current();

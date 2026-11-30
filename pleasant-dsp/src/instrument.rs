@@ -1,4 +1,6 @@
-//! Numerical and scheduling primitives shared by the two electric pianos.
+//! Numerical and scheduling primitives for physical instruments.
+
+use std::{f64::consts::PI, ops::Range};
 
 /// One quadrature oscillator step. The increments may include modal decay.
 #[inline]
@@ -14,26 +16,46 @@ pub fn rotate(sine: f64, cosine: f64, sin_inc: f64, cos_inc: f64) -> (f64, f64) 
 pub fn render_events<S, E>(
     state: &mut S,
     output: &mut [f32],
+    next: impl FnMut() -> Option<E>,
+    timestamp: impl Fn(&E) -> u32,
+    handle: impl FnMut(&mut S, &E),
+    mut render: impl FnMut(&mut S, &mut [f32]),
+) {
+    render_event_spans(
+        state,
+        output.len(),
+        next,
+        timestamp,
+        handle,
+        |state, span| {
+            render(state, &mut output[span]);
+        },
+    );
+}
+
+/// Schedule events independently of channel count, rendering only non-empty
+/// spans. Events at the same sample are applied in the order received.
+pub fn render_event_spans<S, E>(
+    state: &mut S,
+    frames: usize,
     mut next: impl FnMut() -> Option<E>,
     timestamp: impl Fn(&E) -> u32,
     mut handle: impl FnMut(&mut S, &E),
-    mut render: impl FnMut(&mut S, &mut [f32]),
+    mut render: impl FnMut(&mut S, Range<usize>),
 ) {
     let mut start = 0;
     while let Some(event) = next() {
-        let end = (timestamp(&event) as usize).clamp(start, output.len());
+        let end = (timestamp(&event) as usize).clamp(start, frames);
         if start < end {
-            render(state, &mut output[start..end]);
+            render(state, start..end);
         }
         handle(state, &event);
         start = end;
     }
-    if start < output.len() {
-        render(state, &mut output[start..]);
+    if start < frames {
+        render(state, start..frames);
     }
 }
-
-use std::f64::consts::PI;
 
 /// Blackman-windowed decimator for aligned audio and physical instrument taps.
 pub struct Decimator<const C: usize> {

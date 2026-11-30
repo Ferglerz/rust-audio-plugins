@@ -15,6 +15,8 @@ pub struct BlockParamState {
     pub envelope: EnvelopeParams,
     pub harmonic_params: HarmonicParams,
     pub harmonics_on: bool,
+    pub harmonic_quality: crate::params::HarmonicQuality,
+    pub transient_preservation: bool,
     pub detection_feedback: bool,
     pub rms_normalization: bool,
     pub rms_size_ms: f64,

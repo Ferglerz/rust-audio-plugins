@@ -1,10 +1,10 @@
 # Yamaha CP-80 physical model
 
-Electric Grand 80 implements this design as a playable CLAP and VST3. The implementation notes include the calibration results, listening comparisons and measurements still needed from hardware. [Implementation and verification](../cp80/README.md)
+Electric Grand 80 implements this design as a playable CLAP and VST3. The implementation notes include the calibration results, listening comparisons and measurements still needed from hardware. [Implementation and verification](../electric-pianos/cp80/README.md)
 
 Target the original 88-key CP-80 in Yamaha's September 1978 service documentation, serial 1001 onward. The proposed instrument is sample-free and plays A0–C8 (MIDI 21–108). Use the stereo jack outputs as the default listening reference so the original Volume control behaves as a player expects. Keep the balanced line outputs available in the offline renderer for comparison. [Yamaha service manual](https://www.synthxl.com/wp-content/uploads/2020/04/Yamaha-CP-80-Service-Manual.pdf) · [Yamaha operating manual](https://ca.yamaha.com/files/download/other_assets/9/322059/CP80E.PDF)
 
-Use Stage 73's independent ngspice comparison and held-out recording comparisons. Use OpenWurli's practice of retaining reference renders when simplifying expensive DSP. The event timing, oscillator math, editor, plugin wrappers and installer have precedents here. The hammer contact, strings, piezo network and electronics belong to the CP-80. [Stage 73 research and verification](../stage73/README.md) · [OpenWurli verification](../openwurli-ui/README.md) · [Shared instrument primitives](../pleasant-dsp/src/instrument.rs)
+Use Stage 73's independent ngspice comparison and held-out recording comparisons. Use OpenWurli's practice of retaining reference renders when simplifying expensive DSP. The event timing, oscillator math, editor, plugin wrappers and installer have precedents here. The hammer contact, strings, piezo network and electronics belong to the CP-80. [Stage 73 research and verification](../electric-pianos/stage73/README.md) · [OpenWurli verification](../electric-pianos/openwurli-ui/README.md) · [Shared instrument primitives](../pleasant-dsp/src/instrument.rs)
 
 ## Mechanical model
 

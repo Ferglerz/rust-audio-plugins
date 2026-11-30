@@ -108,6 +108,17 @@ pub enum HarmonicType {
     Transformer,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Enum)]
+pub enum HarmonicQuality {
+    #[default]
+    #[id = "low_latency"]
+    #[name = "Low Latency"]
+    LowLatency,
+    #[id = "high_quality"]
+    #[name = "High Quality"]
+    HighQuality,
+}
+
 fn gr_blend_threshold_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min, max })
         .with_unit(" dB")
@@ -239,6 +250,9 @@ pub struct ComposureParams {
     #[id = "lookahead_ms"]
     pub lookahead_ms: FloatParam,
 
+    #[id = "transient_preservation"]
+    pub transient_preservation: BoolParam,
+
     /// Use external sidechain input.
     #[id = "use_sidechain"]
     pub use_sidechain: BoolParam,
@@ -272,6 +286,9 @@ pub struct ComposureParams {
     /// Harmonic saturation model: Tube or Transformer.
     #[id = "harmonic_type"]
     pub harmonic_type: EnumParam<HarmonicType>,
+
+    #[id = "harmonic_quality"]
+    pub harmonic_quality: EnumParam<HarmonicQuality>,
 
     /// Harmonic drive amount (0–100).
     #[id = "harmonic_drive"]
@@ -479,6 +496,7 @@ impl Default for ComposureParams {
 
             detection_mode: EnumParam::new("Detection Mode", DetectionMode::Feedforward),
 
+            transient_preservation: BoolParam::new("Transient Preservation", false),
             lookahead_ms: FloatParam::new(
                 "Lookahead",
                 0.0,
@@ -530,6 +548,7 @@ impl Default for ComposureParams {
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
 
             // === HARMONICS ===
+            harmonic_quality: EnumParam::new("Harmonic Quality", HarmonicQuality::LowLatency),
             harmonics_on: BoolParam::new("Harmonics", true),
             harmonic_type: EnumParam::new("Harmonic Type", HarmonicType::Tube),
 

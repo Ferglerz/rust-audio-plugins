@@ -9,6 +9,21 @@ pub fn flush_denormal(v: &mut f64) {
     }
 }
 
+pub(super) fn encode_stereo([l, r]: [f64; 2], mid_side: bool) -> [f64; 2] {
+    if mid_side {
+        [(l + r) * 0.5, (l - r) * 0.5]
+    } else {
+        [l, r]
+    }
+}
+pub(super) fn decode_stereo([m, s]: [f64; 2], mid_side: bool) -> [f64; 2] {
+    if mid_side {
+        [m + s, m - s]
+    } else {
+        [m, s]
+    }
+}
+
 /// Piecewise-linear oversampling: max absolute value of `f` along segments from `prev` to `input`.
 pub fn linear_oversample_peak<F>(prev: f64, input: f64, steps: usize, mut f: F) -> f64
 where

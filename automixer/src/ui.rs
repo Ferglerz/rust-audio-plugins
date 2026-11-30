@@ -38,6 +38,8 @@ const MODULE_Y: f32 = 72.0;
 const MODULE_H: f32 = 124.0;
 const GAIN_MODULE: Rect = (24.0, MODULE_Y, 528.0, MODULE_H);
 const SPECTRAL_MODULE: Rect = (568.0, MODULE_Y, 528.0, MODULE_H);
+const LINK_GROUP: Rect = (154.0, MODULE_Y + 8.0, 338.0, 36.0);
+const SPECTRAL_AUDITION: Rect = (910.0, MODULE_Y + 8.0, 122.0, 36.0);
 const STRIPS_TOP: f32 = 208.0;
 const STATUS: Rect = (248.0, 14.0, 580.0, 40.0);
 
@@ -215,6 +217,7 @@ struct OpenMenu {
 enum Target {
     Parameter(Control),
     Name(usize),
+    LinkGroup,
 }
 
 #[derive(Clone, Copy)]
@@ -325,7 +328,7 @@ impl AutomixerView {
     }
 
     fn parameter(&self, id: Control) -> Parameter<'_> {
-        let p = &self.params.shared;
+        let p = &self.network.params;
         match id {
             Control::Strength => Parameter::Float(&p.strength),
             Control::SpectralBlend(i) => Parameter::Float(&p.mics[i].eq_blend),
@@ -345,16 +348,24 @@ impl AutomixerView {
             Control::Weight(i) => Parameter::Float(&p.mics[i].weight),
         }
     }
+    fn linked_ptr(&self, pointer: ParamPtr) -> ParamPtr {
+        self.params
+            .route(&self.network.params, pointer)
+            .unwrap_or(pointer)
+    }
+    fn control_ptr(&self, id: Control) -> ParamPtr {
+        self.linked_ptr(self.parameter(id).ptr())
+    }
     fn normalized(&self, id: Control) -> f32 {
         if let Control::Weight(i) = id {
-            (self.params.shared.mics[i].effective_weight() + 12.0) / 24.0
+            (self.network.params.mics[i].effective_weight() + 12.0) / 24.0
         } else {
             self.parameter(id).normalized()
         }
     }
     fn prepare_edit(&self, id: Control, normalized: f32) {
         if let Control::Weight(i) = id {
-            let mic = &self.params.shared.mics[i];
+            let mic = &self.network.params.mics[i];
             // Changed values clear MIDI from the parameter callback, when the
             // host actually applies them. A no-op base value has no callback.
             if mic.weight.preview_plain(normalized.clamp(0.0, 1.0)) == mic.weight.value() {
@@ -400,10 +411,10 @@ impl AutomixerView {
         registered.div_ceil(PER_PAGE).max(1)
     }
     fn spectral(&self) -> bool {
-        !self.params.shared.spectral_bypass.value()
+        !self.network.params.spectral_bypass.value()
     }
     fn gain_bypassed(&self) -> bool {
-        self.params.shared.gain_bypass.value()
+        self.network.params.gain_bypass.value()
     }
     fn module_power(module: Rect) -> Rect {
         (module.0 + 12.0, module.1 + 12.0, 28.0, 28.0)
@@ -448,8 +459,12 @@ impl AutomixerView {
             self.spectral()
         }
     }
-    fn toggle_bool(cx: &mut EventContext, param: &BoolParam) {
-        param::set_normalized_once(cx, param.as_ptr(), if param.value() { 0.0 } else { 1.0 });
+    fn toggle_bool(&self, cx: &mut EventContext, param: &BoolParam) {
+        param::set_normalized_once(
+            cx,
+            self.linked_ptr(param.as_ptr()),
+            if param.value() { 0.0 } else { 1.0 },
+        );
     }
     fn setup(&self) -> &[Control] {
         if self.spectral_setup {
@@ -594,7 +609,7 @@ impl AutomixerView {
     }
     fn end_drag(&mut self, cx: &mut EventContext) {
         if let Some((id, _, _)) = self.drag.take() {
-            param::end(cx, self.parameter(id).ptr());
+            param::end(cx, self.control_ptr(id));
         }
         self.press = None;
         cx.release();
@@ -611,12 +626,13 @@ impl AutomixerView {
                     .filter(|v| v.is_finite())
                 {
                     self.prepare_edit(id, value);
-                    param::set_normalized_once(cx, self.parameter(id).ptr(), value);
+                    param::set_normalized_once(cx, self.control_ptr(id), value);
                 } else {
                     edit.invalid = true;
                     self.edit = Some(edit);
                 }
             }
+            Target::LinkGroup => self.params.request_group(&edit.text),
             Target::Name(i) => {
                 let name = edit
                     .text
@@ -624,7 +640,7 @@ impl AutomixerView {
                     .chars()
                     .take(NAME_LIMIT)
                     .collect::<String>();
-                *self.params.shared.mics[i]
+                *self.network.params.mics[i]
                     .name
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = name;
@@ -674,7 +690,7 @@ impl AutomixerView {
         None
     }
     fn open_menu(&mut self, mic: usize) {
-        let current = self.params.shared.mics[mic].midi_cc.value();
+        let current = self.network.params.mics[mic].midi_cc.value();
         self.menu = Some(OpenMenu {
             mic,
             scroll: (current - CC_VISIBLE / 2).clamp(0, CC_COUNT - CC_VISIBLE),
@@ -697,11 +713,11 @@ impl AutomixerView {
             MenuKind::Channel(mic) | MenuKind::Cc(mic) => mic,
         };
         let param = match kind {
-            MenuKind::Channel(_) => &self.params.shared.mics[mic].midi_channel,
-            MenuKind::Cc(_) => &self.params.shared.mics[mic].midi_cc,
+            MenuKind::Channel(_) => &self.network.params.mics[mic].midi_channel,
+            MenuKind::Cc(_) => &self.network.params.mics[mic].midi_cc,
         };
         if let Some(value) = param.string_to_normalized_value(&index.to_string()) {
-            param::set_normalized_once(cx, param.as_ptr(), value);
+            param::set_normalized_once(cx, self.linked_ptr(param.as_ptr()), value);
         }
     }
     fn group_at(&self, point: (f32, f32)) -> Option<usize> {
@@ -724,12 +740,16 @@ impl AutomixerView {
         if self.group_at(point) != Some(mic) {
             return;
         }
-        let next = match self.params.shared.mics[mic].group.value() {
+        let next = match self.network.params.mics[mic].group.value() {
             MicGroup::Voice => 0.5,
             MicGroup::Other => 1.0,
             MicGroup::Drums => 0.0,
         };
-        param::set_normalized_once(cx, self.params.shared.mics[mic].group.as_ptr(), next);
+        param::set_normalized_once(
+            cx,
+            self.linked_ptr(self.network.params.mics[mic].group.as_ptr()),
+            next,
+        );
     }
     fn handle_event(&mut self, cx: &mut EventContext, event: &mut Event) {
         let visible = self.page_strips();
@@ -753,7 +773,7 @@ impl AutomixerView {
                 PressAction::Blocked => return,
                 PressAction::BeginDrag(press) => {
                     let initial = self.normalized(press.target);
-                    param::begin(cx, self.parameter(press.target).ptr());
+                    param::begin(cx, self.control_ptr(press.target));
                     self.drag = Some((press.target, press.origin, initial));
                 }
                 PressAction::BeginEdit(press) => {
@@ -811,15 +831,27 @@ impl AutomixerView {
                         } else if !self.menu_body().is_some_and(|body| inside(point, body)) {
                             self.menu = None;
                         }
+                    } else if inside(point, LINK_GROUP) {
+                        self.end_drag(cx);
+                        self.edit = Some(ValueEdit::new(
+                            Target::LinkGroup,
+                            LINK_GROUP,
+                            self.params.requested_group().label,
+                        ));
+                    } else if inside(point, SPECTRAL_AUDITION) && self.spectral() {
+                        self.network
+                            .params
+                            .spectral_audition
+                            .fetch_xor(true, Ordering::Relaxed);
                     } else if inside(point, THEME) {
                         prefs().toggle();
                     } else if inside(point, Self::module_power(GAIN_MODULE)) {
                         self.end_drag(cx);
-                        Self::toggle_bool(cx, &self.params.shared.gain_bypass);
+                        self.toggle_bool(cx, &self.network.params.gain_bypass);
                     } else if inside(point, Self::module_power(SPECTRAL_MODULE)) {
                         self.end_drag(cx);
                         self.menu = None;
-                        Self::toggle_bool(cx, &self.params.shared.spectral_bypass);
+                        self.toggle_bool(cx, &self.network.params.spectral_bypass);
                     } else if inside(point, Self::module_cog(SPECTRAL_MODULE)) {
                         self.setup_open = !self.setup_open || !self.spectral_setup;
                         self.spectral_setup = true;
@@ -851,7 +883,7 @@ impl AutomixerView {
                                 self.press = Some(ValuePress::new(id, value_rect, point));
                             } else {
                                 let initial = self.normalized(id);
-                                param::begin(cx, self.parameter(id).ptr());
+                                param::begin(cx, self.control_ptr(id));
                                 self.drag = Some((id, point, initial));
                             }
                             cx.capture();
@@ -867,7 +899,7 @@ impl AutomixerView {
                         inside(point, layout.name)
                     }) {
                         let mic = self.network.slots[slot].mic.load(Ordering::Acquire);
-                        let name = self.params.shared.mics[mic]
+                        let name = self.network.params.mics[mic]
                             .name
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -878,7 +910,7 @@ impl AutomixerView {
                         self.prepare_edit(id, self.parameter(id).default());
                         param::set_normalized_once(
                             cx,
-                            self.parameter(id).ptr(),
+                            self.control_ptr(id),
                             self.parameter(id).default(),
                         );
                     }
@@ -893,7 +925,7 @@ impl AutomixerView {
                         };
                         let value = initial + (point.0 - origin.0 + origin.1 - point.1) * scale;
                         self.prepare_edit(id, value);
-                        param::set_normalized(cx, self.parameter(id).ptr(), value);
+                        param::set_normalized(cx, self.control_ptr(id), value);
                     }
                 }
                 WindowEvent::MouseScroll(_, dy) if self.menu.is_some() => self.scroll_menu(*dy),
@@ -905,7 +937,7 @@ impl AutomixerView {
                             cx.modifiers().shift(),
                         );
                         self.prepare_edit(id, value);
-                        param::set_normalized_once(cx, self.parameter(id).ptr(), value);
+                        param::set_normalized_once(cx, self.control_ptr(id), value);
                     }
                 }
                 WindowEvent::MouseUp(MouseButton::Left) => {
@@ -942,7 +974,7 @@ impl AutomixerView {
 
     fn display_name(&self, mic: usize, host_name: Option<&str>) -> String {
         let fallback = format!("MIC {:02}", mic + 1);
-        let alias = self.params.shared.mics[mic]
+        let alias = self.network.params.mics[mic]
             .name
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -996,7 +1028,7 @@ impl AutomixerView {
         } else {
             None
         };
-        let p = &self.params.shared;
+        let p = &self.network.params;
         d.rect(0.0, 0.0, SIZE.0, 64.0, PANEL);
         d.text(32.0, 42.0, "AUTOMIXER", 25.0, GOLD);
         d.appearance_button(THEME, prefs().label());
@@ -1026,6 +1058,35 @@ impl AutomixerView {
         self.paint_module(d, GAIN_MODULE, "GAIN", self.gain_bypassed(), |view, d| {
             view.paint_control(d, Control::Strength, Self::strength_rect(), "STRENGTH");
         });
+        let requested = self.params.requested_group();
+        let membership = self.params.membership.load();
+        let active = membership.as_ref().map(|member| &member.name);
+        let pending = active.is_some_and(|active| active.key != requested.key);
+        let color = if pending { GOLD } else { TEXT };
+        if let Some(active) = active.filter(|_| pending) {
+            d.button(LINK_GROUP, "", true, color);
+            d.text(
+                LINK_GROUP.0 + 9.0,
+                LINK_GROUP.1 + 14.0,
+                &format!("LINK GROUP  {}", active.label),
+                10.0,
+                TEXT,
+            );
+            d.text(
+                LINK_GROUP.0 + 9.0,
+                LINK_GROUP.1 + 29.0,
+                &format!("PENDING  {}", requested.label),
+                10.0,
+                GOLD,
+            );
+        } else {
+            d.button(
+                LINK_GROUP,
+                &format!("LINK GROUP  {}", requested.label),
+                true,
+                color,
+            );
+        }
         self.paint_module(
             d,
             SPECTRAL_MODULE,
@@ -1046,6 +1107,15 @@ impl AutomixerView {
                 );
             },
         );
+        let audition = self.spectral() && p.spectral_audition.load(Ordering::Relaxed);
+        let audition_label = if audition {
+            "AUDITION · DRY"
+        } else {
+            "AUDITION"
+        };
+        if self.spectral() {
+            d.button(SPECTRAL_AUDITION, audition_label, audition, TEAL);
+        }
         let now = self.network.now_ms();
         let conflicts = self.network.conflict_mask();
         let spectral = self.spectral();
@@ -1135,7 +1205,7 @@ impl AutomixerView {
                 self.paint_control(d, Control::SpectralBlend(mic), layout.eq_blend, "EQ BLEND");
             });
             if spectral {
-                self.paint_spectrum(d, slot, layout.spectrum(), now);
+                self.paint_spectrum(d, slot, layout.spectrum(), has_meter);
             }
             let meters = layout.meter_rect(spectral);
             let bar_top = meters.1 + 16.0;
@@ -1331,7 +1401,12 @@ impl AutomixerView {
         }
         d.line(32.0, 922.0, 1088.0, 922.0, LINE, 1.0);
         d.bottom_tooltip(
-            (32.0, 922.0, SIZE.0 - 64.0, pleasant_ui::draw::TOOLTIP_HEIGHT),
+            (
+                32.0,
+                922.0,
+                SIZE.0 - 64.0,
+                pleasant_ui::draw::TOOLTIP_HEIGHT,
+            ),
             pull_hint.as_deref().unwrap_or_else(|| self.tooltip()),
             MUTED,
         );
@@ -1391,14 +1466,11 @@ impl AutomixerView {
             d.cog_icon(rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5, MUTED);
         }
     }
-    fn paint_spectrum(&self, d: &mut Draw, slot: &network::Slot, bounds: Rect, now: u64) {
-        let updated = slot.updated_ms.load(Ordering::Relaxed);
-        let snapshot = (updated != 0 && now.saturating_sub(updated) < 750)
-            .then(|| slot.spectrum.read_cut())
-            .flatten();
+    fn paint_spectrum(&self, d: &mut Draw, slot: &network::Slot, bounds: Rect, has_meter: bool) {
+        let snapshot = has_meter.then(|| slot.spectrum.read_cut()).flatten();
         let (left, top, width, height) = bounds;
         d.outline(bounds, LINE);
-        let Some(cut) = snapshot else {
+        let Some((cut, peak)) = snapshot else {
             d.text_centered(
                 left + width * 0.5,
                 top + height * 0.5 + 3.0,
@@ -1411,6 +1483,13 @@ impl AutomixerView {
         let points: [(f32, f32); crate::spectral::BANDS] =
             std::array::from_fn(|i| pulls::cut_point(bounds, i, cut[i]));
         d.poly(&points, GOLD, 1.5);
+        d.text(
+            left + 5.0,
+            top + height - 5.0,
+            &format!("CUT {:.1} dB", peak.abs()),
+            9.0,
+            GOLD,
+        );
     }
 
     fn paint_status(
@@ -1422,12 +1501,12 @@ impl AutomixerView {
         members: usize,
     ) {
         let rect = self.status_rect();
-        let gain_live = !self.gain_bypassed() && self.params.shared.strength.value() > 0.0;
+        let gain_live = !self.gain_bypassed() && self.network.params.strength.value() > 0.0;
         let spectral = self.spectral();
         let (title, color) = if members == 0 {
             ("NO MICS IN MIX".to_string(), GOLD)
         } else if spectral
-            && self.params.shared.spectral_low.value() > self.params.shared.spectral_high.value()
+            && self.network.params.spectral_low.value() > self.network.params.spectral_high.value()
         {
             ("LOW > HIGH · CHECK RANGE".to_string(), GOLD)
         } else if chorus > 0.001 && gain_live {
@@ -1469,7 +1548,7 @@ impl AutomixerView {
         d.outline(body, LINE);
         d.text(body.0 + 12.0, body.1 + 18.0, "CHANNEL", 10.0, MUTED);
         d.text(body.0 + 136.0, body.1 + 18.0, "WEIGHT CC", 10.0, MUTED);
-        let mic = &self.params.shared.mics[menu.mic];
+        let mic = &self.network.params.mics[menu.mic];
         for row in 0..CHANNELS {
             for column in 0..2 {
                 let index = if column == 0 { row } else { menu.scroll + row };
@@ -1500,10 +1579,10 @@ impl AutomixerView {
 
     fn paint_control(&self, d: &mut Draw, id: Control, rect: Rect, label: &str) {
         let normalized = self.normalized(id);
-        let value = if id == Control::Voices && self.params.shared.voices.value() == 0 {
+        let value = if id == Control::Voices && self.network.params.voices.value() == 0 {
             "OFF".to_string()
         } else if let Control::SpectralBlend(mic) = id {
-            format!("{:.0}%", self.params.shared.mics[mic].eq_blend.value())
+            format!("{:.0}%", self.network.params.mics[mic].eq_blend.value())
         } else {
             self.parameter(id).text(
                 normalized,
@@ -1551,6 +1630,7 @@ impl AutomixerView {
                 return "Invalid value. Enter a number in the control's units; Enter applies, Escape cancels.";
             }
             return match edit.target {
+                Target::LinkGroup => "Use the same name on tracks that should link. Blank selects Default. Changes apply when the host next activates or reinitializes this plugin.",
                 Target::Name(_) => "Rename this mic (28 characters maximum). Clear the name to follow the host track name. Enter applies; Escape cancels.",
                 Target::Parameter(_) => "Type a value in the control's units. Enter applies; Escape cancels.",
             };
@@ -1561,6 +1641,12 @@ impl AutomixerView {
         let Some(point) = self.hover else {
             return "Controls are shared across linked instances. Drag to adjust; click values to type; double-click to reset.";
         };
+        if inside(point, LINK_GROUP) {
+            return "Edit this microphone’s link group. A pending change applies when the host next activates or reinitializes this plugin.";
+        }
+        if self.spectral() && inside(point, SPECTRAL_AUDITION) {
+            return "Compare ducking and EQ with latency-matched dry audio across this group. Broadband gain sharing continues.";
+        }
         if self.spectral()
             && self
                 .page_strips()
@@ -1606,7 +1692,8 @@ impl AutomixerView {
             return "Open gain-sharing chorus and activity detection settings. These also apply when spectral processing is on.";
         }
         if inside(point, self.status_rect()) && self.spectral() {
-            if self.params.shared.spectral_low.value() > self.params.shared.spectral_high.value() {
+            if self.network.params.spectral_low.value() > self.network.params.spectral_high.value()
+            {
                 return "Low is above High: no spectral cuts or EQ are applied. Correct the range in spectral settings. Gain sharing continues; FFT delay remains.";
             }
             return "Gain sharing and spectral processing run together. SPECTRAL ONLY means gain sharing is bypassed or Strength is zero. IN MIX includes silent tracks; VOICE ACTIVE drives chorus.";
@@ -1647,7 +1734,7 @@ impl AutomixerView {
             };
         }
         if self.spectral() {
-            "IN / OUT: RMS dBFS. GR: gain-sharing reduction plus largest spectral cut; excludes EQ. Gold graph shows spectral cuts only. LINKED includes idle tracks."
+            "IN / OUT: RMS dBFS. GR: broadband gain-sharing reduction. The gold graph and its peak show spectral ducking before EQ. LINKED includes idle tracks."
         } else {
             "IN / OUT: RMS dBFS. GR: applied reduction, shown on a fixed 0–24 dB scale. Voice shares separately; Other and Drums share together. Spectral is bypassed."
         }
@@ -1674,21 +1761,56 @@ impl View for AutomixerView {
     }
 }
 
-pub fn create(
-    params: Arc<AutomixerParams>,
-    network: Arc<Network>,
-    local_slot: Option<usize>,
-) -> Option<Box<dyn Editor>> {
+struct RefreshMembership;
+
+struct LiveView(AutomixerView);
+
+impl View for LiveView {
+    fn element(&self) -> Option<&'static str> {
+        self.0.element()
+    }
+
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        let view = &mut self.0;
+        let membership = view.params.membership.load_full();
+        if let Some(member) = membership.as_ref() {
+            if !Arc::ptr_eq(&member.network, &view.network) || member.index != view.local_slot {
+                view.end_drag(cx);
+                pleasant_ui::value_edit::sync_text_input(cx, view.edit.is_some(), false);
+                *view =
+                    AutomixerView::new(view.params.clone(), member.network.clone(), member.index);
+            }
+        }
+        view.event(cx, event);
+    }
+
+    fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
+        self.0.draw(cx, canvas);
+    }
+}
+
+pub fn create(params: Arc<AutomixerParams>) -> Option<Box<dyn Editor>> {
     create_vizia_editor(
         params.editor_state.clone(),
         ViziaTheming::Custom,
         move |cx, _| {
-            AutomixerView::new(params.clone(), network.clone(), local_slot)
-                .build(cx, |cx| {
-                    start_frame_timer(cx, Duration::from_millis(33), |cx| cx.needs_redraw());
-                })
-                .width(Stretch(1.0))
-                .height(Stretch(1.0));
+            let membership = params
+                .membership
+                .load_full()
+                .expect("editor has a membership");
+            LiveView(AutomixerView::new(
+                params.clone(),
+                membership.network.clone(),
+                membership.index,
+            ))
+            .build(cx, |cx| {
+                start_frame_timer(cx, Duration::from_millis(33), |cx| {
+                    cx.emit(RefreshMembership);
+                    cx.needs_redraw();
+                });
+            })
+            .width(Stretch(1.0))
+            .height(Stretch(1.0));
         },
     )
 }

@@ -87,6 +87,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "afterimage"
+version = "0.2.0"
+dependencies = [
+ "crossbeam-queue",
+ "hound",
+ "nih_plug",
+ "nih_plug_vizia",
+ "pleasant-dsp",
+ "pleasant-ui",
+ "rustfft",
+]
+
+[[package]]
+name = "afterimage-xtask"
+version = "0.1.0"
+dependencies = [
+ "nih_plug_xtask",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -545,6 +565,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "automixer"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "atomic_float 1.1.0",
  "image",
  "libc",
@@ -554,6 +575,7 @@ dependencies = [
  "pleasant-ui",
  "pleasant-voice",
  "rustfft",
+ "serde_json",
 ]
 
 [[package]]
@@ -1614,9 +1636,11 @@ dependencies = [
  "nih_plug",
  "nih_plug_vizia",
  "pleasant-dsp",
+ "pleasant-eq",
  "pleasant-ui",
  "rustfft",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3070,6 +3094,7 @@ dependencies = [
  "nih_plug_vizia",
  "openwurli-dsp",
  "pianet-n",
+ "pleasant-dsp",
  "pleasant-ui",
  "rhodes-mk8",
  "roadmaster",

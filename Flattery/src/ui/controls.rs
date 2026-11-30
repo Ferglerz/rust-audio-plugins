@@ -1,175 +1,128 @@
 use super::*;
+use graph::{BAND_ROW_Y, FREQ_AXIS};
+type Rect = (f32, f32, f32, f32);
 
 impl FlatteryView {
-    pub(super) fn side_rect(idx: usize) -> (f32, f32, f32, f32) {
-        let last_bottom = Self::footer_button_row().1 - 12.0;
-        let row_step = (last_bottom - KNOB_SIZE - SIDE_Y) / 3.0;
-        (
-            SIDE_X + (SIDE_W - KNOB_SIZE) * 0.5,
-            SIDE_Y + idx as f32 * row_step,
-            KNOB_SIZE,
-            KNOB_SIZE,
-        )
+    pub(super) fn slider_rect(id: SliderId) -> Rect {
+        if let Some(i) = KNOBS.iter().position(|&knob| knob == id) {
+            return (
+                SIDE_X + (i % 2) as f32 * 111.0,
+                GRAPH_Y + (i / 2) as f32 * 120.0,
+                KNOB_SIZE,
+                KNOB_SIZE,
+            );
+        }
+        let i = NODE_SLIDERS.iter().position(|&field| field == id).unwrap();
+        let left = GRAPH_X + 118.0;
+        let width = (GRAPH_W - 118.0) / 4.0;
+        (left + width * i as f32, BAND_ROW_Y, width - 6.0, 44.0)
     }
 
-    pub(super) fn knob_value_rect(id: SliderId) -> (f32, f32, f32, f32) {
+    pub(super) fn knob_value_rect(id: SliderId) -> Rect {
         let r = Self::slider_rect(id);
-        pleasant_ui::draw::KnobLayout::new(r).value_rect(r.0 + 4.0, r.2 - 8.0)
+        KnobLayout::new(r).value_rect(r.0 + 4.0, r.2 - 8.0)
     }
 
-    pub(super) fn node_slider_rect(idx: usize) -> (f32, f32, f32, f32) {
-        let gap = 8.0;
-        let w = (GRAPH_W - gap * 3.0) / 4.0;
-        let x = GRAPH_X + idx as f32 * (w + gap);
-        (
-            x,
-            GRAPH_Y + GRAPH_H + NODE_ROW_GAP,
-            w,
-            AXIS_STRIP_H + pleasant_ui::value_edit::SLIDER_SPACING_EXTRA,
-        )
+    pub(super) fn shape_rect() -> Rect {
+        (GRAPH_X, BAND_ROW_Y + 4.0, 104.0, SIDE_BTN_H)
+    }
+    pub(super) fn fft_button_rect() -> Rect {
+        (SIDE_X + 111.0, GRAPH_Y + 370.0, KNOB_SIZE, SIDE_BTN_H)
+    }
+    pub(super) fn domain_button_rect() -> Rect {
+        (SIDE_X + 111.0, GRAPH_Y + 410.0, KNOB_SIZE, SIDE_BTN_H)
     }
 
-    pub(super) fn slider_rect(id: SliderId) -> (f32, f32, f32, f32) {
-        match id {
-            SliderId::Attack => Self::side_rect(0),
-            SliderId::Release => Self::side_rect(1),
-            SliderId::InputRms => Self::side_rect(2),
-            SliderId::StereoLink => Self::side_rect(3),
-            SliderId::OutputGain => Self::output_knob_rect(),
-            SliderId::NodeFreq => Self::node_slider_rect(0),
-            SliderId::NodeGain => Self::node_slider_rect(1),
-            SliderId::NodeQ => Self::node_slider_rect(2),
-            SliderId::NodeRadius => Self::node_slider_rect(3),
-        }
-    }
-
-    pub(super) fn output_knob_rect() -> (f32, f32, f32, f32) {
-        // Anchor the readout to the frequency labels; the controls above follow
-        // this position through footer_button_row() and side_rect().
-        let value_offset =
-            pleasant_ui::draw::KnobLayout::new((0.0, 0.0, KNOB_SIZE, KNOB_SIZE)).value_y;
-        (
-            SIDE_X + (SIDE_W - KNOB_SIZE) * 0.5,
-            GRAPH_Y + GRAPH_H + FREQ_LABEL_BASELINE_OFFSET - value_offset,
-            KNOB_SIZE,
-            KNOB_SIZE,
-        )
-    }
-
-    pub(super) fn output_knob_center() -> (f32, f32) {
-        let r = Self::output_knob_rect();
-        {
-            let layout = pleasant_ui::draw::KnobLayout::new(r);
-            (layout.cx, layout.cy)
-        }
-    }
-
-    pub(super) fn output_knob_value_rect() -> (f32, f32, f32, f32) {
-        Self::knob_value_rect(SliderId::OutputGain)
-    }
-
-    pub(super) fn footer_button_row() -> (f32, f32, f32, f32) {
-        let y = Self::output_knob_rect().1 - 12.0 - SIDE_BTN_H * 2.0 - FOOTER_BTN_GAP;
-        (
-            SIDE_X + (SIDE_W - KNOB_SIZE) * 0.5,
-            y,
-            KNOB_SIZE,
-            SIDE_BTN_H,
-        )
-    }
-
-    pub(super) fn fft_button_rect(&self) -> (f32, f32, f32, f32) {
-        Self::footer_button_row()
-    }
-
-    pub(super) fn domain_button_rect(&self) -> (f32, f32, f32, f32) {
-        let (x, y, w, h) = Self::footer_button_row();
-        (x, y + h + FOOTER_BTN_GAP, w, h)
-    }
-
-    pub(super) fn inside(px: f32, py: f32, rect: (f32, f32, f32, f32)) -> bool {
-        pleasant_ui::point_in_rect(px, py, rect)
-    }
-
-    pub(super) fn zoom_button_rects(
-        &self,
-        layout: &GraphLayout,
-    ) -> (Option<(f32, f32, f32, f32)>, Option<(f32, f32, f32, f32)>) {
-        let show_in = layout.work_is_narrow(
-            self.params.low_cut_hz.value() as f64,
-            self.params.high_cut_hz.value() as f64,
-            self.params.max_boost_db.value(),
-            self.params.max_cut_db.value(),
-        );
-        let show_out = self.graph_zoomed;
-        if !show_in && !show_out {
-            return (None, None);
-        }
-        let size = 22.0;
-        let gap = 4.0;
-        let y = layout.gy + 6.0;
-        let mut left = layout.gx + layout.gw - 6.0 - size;
-        let in_r = if show_in {
-            let r = (left, y, size, size);
-            left -= size + gap;
-            Some(r)
-        } else {
-            None
-        };
-        let out_r = if show_out {
-            Some((left, y, size, size))
-        } else {
-            None
-        };
-        (in_r, out_r)
-    }
-
-    pub(super) fn zoom_would_tighten(&self, layout: &GraphLayout) -> bool {
-        layout.zoom_would_tighten(
-            self.params.low_cut_hz.value() as f64,
-            self.params.high_cut_hz.value() as f64,
-            self.params.max_boost_db.value(),
-            self.params.max_cut_db.value(),
-            self.bin_hz(),
-        )
+    pub(super) fn inside(x: f32, y: f32, rect: Rect) -> bool {
+        pleasant_ui::point_in_rect(x, y, rect)
     }
 
     pub(super) fn control_hint(&self) -> Option<&'static str> {
         let (x, y) = self.hover?;
-        for (rect, text) in [
-            (THEME_BUTTON, "Cycle Dark, Light, and Auto appearance."),
-            (self.fft_button_rect(), "FFT size: choose spectral resolution; larger sizes add latency."),
-            (self.domain_button_rect(), "Switch between left/right and mid/side processing."),
+        for (rect, hint) in [
+            (
+                THEME_BUTTON,
+                "Cycle through Dark, Light and Auto appearance.",
+            ),
+            (
+                Self::fft_button_rect(),
+                "Choose FFT resolution. Larger sizes add latency.",
+            ),
+            (
+                Self::domain_button_rect(),
+                "Switch between left/right and mid/side processing.",
+            ),
         ] {
-            if Self::inside(x, y, rect) { return Some(text); }
-        }
-        for (id, text) in [
-            (SliderId::Attack, "Attack: set how quickly spectral gain changes begin. Drag to adjust; click the value to type."),
-            (SliderId::Release, "Release: set how quickly spectral gain returns. Shift for fine adjustment."),
-            (SliderId::InputRms, "Input RMS: set the level detector's averaging time. Click the value to type."),
-            (SliderId::StereoLink, "Stereo link: link gain changes between the two processing channels."),
-            (SliderId::OutputGain, "Output gain: drag to adjust; click the value to type; double-click to reset."),
-        ] {
-            if Self::inside(x, y, Self::slider_rect(id)) { return Some(text); }
-        }
-        if self.selected.is_some() {
-            for (id, text) in [
-                (SliderId::NodeFreq, "Selected node frequency: drag to adjust or click the value to type."),
-                (SliderId::NodeGain, "Selected node gain: drag to adjust or click the value to type."),
-                (SliderId::NodeQ, "Selected node Q: adjust the width around its center frequency."),
-                (SliderId::NodeRadius, "Selected node radius: adjust how far its influence extends."),
-            ] {
-                if Self::inside(x, y, Self::slider_rect(id)) { return Some(text); }
+            if Self::inside(x, y, rect) {
+                return Some(hint);
             }
         }
-        if self.hover_node.is_some() {
-            return Some("Drag the node to adjust its frequency and strength · Scroll to adjust width · Shift for fine adjustment");
+        if self.selected.is_some() && Self::inside(x, y, Self::shape_rect()) {
+            return Some("Choose a bell, low shelf or high shelf for the selected band.");
         }
-        if self.hover_low_cut || self.hover_high_cut {
-            return Some("Drag the frequency limit to set the processing range · Shift for fine adjustment");
+        for (id, hint) in [
+            (
+                SliderId::Overall,
+                "Shift contrast across the whole spectrum. Zero leaves the bands to shape it.",
+            ),
+            (
+                SliderId::MaxChange,
+                "Limit the boost or cut applied to each bin, in dB.",
+            ),
+            (
+                SliderId::Attack,
+                "Set the attack time of spectral gain changes.",
+            ),
+            (
+                SliderId::Release,
+                "Set the release time of spectral gain changes.",
+            ),
+            (
+                SliderId::InputRms,
+                "Set the averaging time of the input level detector.",
+            ),
+            (
+                SliderId::StereoLink,
+                "Link gain changes between the two processing channels.",
+            ),
+            (SliderId::OutputGain, "Adjust the output level."),
+            (
+                SliderId::NodeFreq,
+                "Set the selected band's center frequency.",
+            ),
+            (
+                SliderId::NodeGain,
+                "Boost to accentuate differences between neighboring bins. Cut to flatten them.",
+            ),
+            (
+                SliderId::NodeQ,
+                "Set the width or resonance of the selected band.",
+            ),
+            (
+                SliderId::NodeRadius,
+                "Choose how many neighboring bins on each side provide the reference level.",
+            ),
+        ] {
+            if (self.selected.is_some() || KNOBS.contains(&id))
+                && Self::inside(x, y, Self::slider_rect(id))
+            {
+                return Some(hint);
+            }
         }
-        if self.hover_max_boost || self.hover_max_cut {
-            return Some("Drag to set the maximum spectral boost or cut · Shift for fine adjustment");
+        if self.layout.hit_node(&self.nodes(), x, y).is_some() {
+            return Some("Drag for frequency and contrast · Shift-drag or scroll for Q · Double-click to bypass · Right-click to remove");
+        }
+        if self
+            .layout
+            .hit_op_min(x, y, self.params.min_operate_db.value())
+            || self
+                .layout
+                .hit_op_max(x, y, self.params.max_operate_db.value())
+        {
+            return Some("Drag to change the input level range for processing.");
+        }
+        if self.layout.in_graph(x, y) && self.nodes().is_empty() {
+            return Some("Click or drag to add a band · Boost to accentuate bin differences · Cut to flatten them");
         }
         None
     }
@@ -177,314 +130,106 @@ impl FlatteryView {
     pub(super) fn idle_hover(&self) -> Option<(f32, f32)> {
         pleasant_ui::idle_hover(self.hover, self.drag.is_some())
     }
-
     pub(super) fn emit_param_norm(&self, cx: &mut EventContext, ptr: ParamPtr, norm: f32) {
         pleasant_ui::param::set_normalized_once(cx, ptr, norm);
     }
 
-    pub(super) fn reset_float_param(&self, cx: &mut EventContext, p: &FloatParam) {
-        self.emit_param_norm(cx, p.as_ptr(), p.default_normalized_value());
-    }
-
-    pub(super) fn reset_host_slider(&self, cx: &mut EventContext, id: SliderId) {
-        let p = match id {
-            SliderId::OutputGain => &self.params.output_gain_db,
-            SliderId::StereoLink => &self.params.stereo_link,
+    pub(super) fn knob_param(&self, id: SliderId) -> Option<&FloatParam> {
+        Some(match id {
+            SliderId::Overall => &self.params.contrast_db,
+            SliderId::MaxChange => &self.params.max_change_db,
             SliderId::Attack => &self.params.attack_ms,
             SliderId::Release => &self.params.release_ms,
             SliderId::InputRms => &self.params.input_rms_ms,
-            _ => return,
-        };
-        self.reset_float_param(cx, p);
-    }
-
-    pub(super) fn slider_param_ptr(&self, id: SliderId) -> ParamPtr {
-        match id {
-            SliderId::OutputGain => self.params.output_gain_db.as_ptr(),
-            SliderId::StereoLink => self.params.stereo_link.as_ptr(),
-            SliderId::Attack => self.params.attack_ms.as_ptr(),
-            SliderId::Release => self.params.release_ms.as_ptr(),
-            SliderId::InputRms => self.params.input_rms_ms.as_ptr(),
-            _ => unreachable!("node sliders do not have ParamPtr"),
-        }
+            SliderId::StereoLink => &self.params.stereo_link,
+            SliderId::OutputGain => &self.params.output_gain_db,
+            _ => return None,
+        })
     }
 
     pub(super) fn get_slider_norm(&self, id: SliderId) -> f32 {
-        match id {
-            SliderId::OutputGain => self.params.output_gain_db.unmodulated_normalized_value(),
-            SliderId::StereoLink => self.params.stereo_link.unmodulated_normalized_value(),
-            SliderId::Attack => self.params.attack_ms.unmodulated_normalized_value(),
-            SliderId::Release => self.params.release_ms.unmodulated_normalized_value(),
-            SliderId::InputRms => self.params.input_rms_ms.unmodulated_normalized_value(),
-            SliderId::NodeFreq => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return flattery_freq_to_pos(node.freq, 10.0, 22050.0) as f32;
-                    }
-                }
-                0.0
-            }
-            SliderId::NodeGain => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return (node.weight as f32 / 3.0).clamp(0.0, 1.0);
-                    }
-                }
-                0.0
-            }
-            SliderId::NodeQ => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return q_to_norm(node.q) as f32;
-                    }
-                }
-                0.0
-            }
-            SliderId::NodeRadius => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return ((node.radius as f32 - 1.0) / 11.0).clamp(0.0, 1.0);
-                    }
-                }
-                0.0
-            }
+        if let Some(p) = self.knob_param(id) {
+            return p.unmodulated_normalized_value();
         }
+        self.selected_node().map_or(0.0, |node| match id {
+            SliderId::NodeFreq => FREQ_AXIS.value_to_position(node.freq) as f32,
+            SliderId::NodeGain => ((node.gain_db / CONTRAST_RANGE_DB + 1.0) * 0.5) as f32,
+            SliderId::NodeQ => q_to_norm(node.q) as f32,
+            SliderId::NodeRadius => (node.radius - 1) as f32 / 11.0,
+            _ => unreachable!(),
+        })
     }
 
     pub(super) fn slider_info(&self, id: SliderId) -> (&'static str, String, Color) {
-        match id {
-            SliderId::OutputGain => (
-                "Output gain",
-                format!("{:.1}dB", self.params.output_gain_db.value()),
-                GOLD,
-            ),
-            SliderId::StereoLink => (
-                "Stereo link",
-                format!("{:.0}%", self.params.stereo_link.value()),
-                TEAL,
-            ),
-            SliderId::Attack => {
-                let v = self.params.attack_ms.value();
-                let s = if v < 10.0 {
-                    format!("{:.1}ms", v)
-                } else {
-                    format!("{:.0}ms", v)
-                };
-                ("Attack", s, COLORS[3])
-            }
-            SliderId::Release => {
-                let v = self.params.release_ms.value();
-                let s = if v < 10.0 {
-                    format!("{:.1}ms", v)
-                } else {
-                    format!("{:.0}ms", v)
-                };
-                ("Release", s, COLORS[3])
-            }
-            SliderId::InputRms => (
-                "Input RMS",
-                format!("{:.1}ms", self.params.input_rms_ms.value()),
-                COLORS[1],
-            ),
-            SliderId::NodeFreq => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return ("Freq", fmt_hz(node.freq as f32), GOLD);
-                    }
-                }
-                ("Freq", "-".to_string(), MUTED)
-            }
-            SliderId::NodeGain => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        let color = match polarity {
-                            Polarity::Boost => COLOR_BOOST,
-                            Polarity::Cut => COLOR_CUT,
-                        };
-                        return ("Gain", format!("{:.2}x", node.weight), color);
-                    }
-                }
-                ("Gain", "-".to_string(), MUTED)
-            }
-            SliderId::NodeQ => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return (
-                            "Width",
-                            format!("{:.0}%", q_to_width_pct(node.q)),
-                            COLORS[2],
-                        );
-                    }
-                }
-                ("Width", "-".to_string(), MUTED)
-            }
-            SliderId::NodeRadius => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let nodes = snapshot_nodes(&self.params, polarity);
-                    if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
-                        return ("Radius", format!("{} bins", node.radius), COLORS[1]);
-                    }
-                }
-                ("Radius", "-".to_string(), MUTED)
-            }
+        if let Some(p) = self.knob_param(id) {
+            let (label, color) = match id {
+                SliderId::Overall => ("Overall contrast", GOLD),
+                SliderId::MaxChange => ("Max change", GOLD),
+                SliderId::Attack => ("Attack", COLORS[3]),
+                SliderId::Release => ("Release", COLORS[3]),
+                SliderId::InputRms => ("Input RMS", COLORS[1]),
+                SliderId::StereoLink => ("Stereo link", TEAL),
+                SliderId::OutputGain => ("Output gain", GOLD),
+                _ => unreachable!(),
+            };
+            return (label, p.to_string(), color);
         }
+        let Some(node) = self.selected_node() else {
+            return ("", String::new(), MUTED);
+        };
+        let (label, value) = match id {
+            SliderId::NodeFreq => ("Freq", format!("{:.0} Hz", node.freq)),
+            SliderId::NodeGain => ("Contrast", format!("{:+.1} dB", node.gain_db)),
+            SliderId::NodeQ => ("Q", format!("{:.2}", node.q)),
+            SliderId::NodeRadius => (
+                "Radius",
+                if node.radius == 1 {
+                    "1 bin".into()
+                } else {
+                    format!("{} bins", node.radius)
+                },
+            ),
+            _ => unreachable!(),
+        };
+        (label, value, graph::band_color(node.id))
     }
 
     pub(super) fn readout_at(&self, x: f32, y: f32) -> Option<SliderId> {
-        STACKED_SLIDERS
+        KNOBS
             .iter()
             .copied()
-            .chain(std::iter::once(SliderId::OutputGain))
-            .find(|id| Self::inside(x, y, Self::knob_value_rect(*id)))
+            .find(|&id| Self::inside(x, y, Self::knob_value_rect(id)))
             .or_else(|| {
                 NODE_SLIDERS
                     .iter()
                     .copied()
                     .filter(|_| self.selected.is_some())
-                    .find(|id| Self::inside(x, y, slider_value_rect(Self::slider_rect(*id))))
+                    .find(|&id| Self::inside(x, y, slider_value_rect(Self::slider_rect(id))))
             })
     }
 
-    pub(super) fn set_slider_from_x(&self, cx: &mut EventContext, id: SliderId, mouse_x: f32) {
+    pub(super) fn set_slider_from_x(&self, cx: &mut EventContext, id: SliderId, x: f32) {
         let r = Self::slider_rect(id);
-        let node = matches!(
-            id,
-            SliderId::NodeFreq | SliderId::NodeGain | SliderId::NodeQ | SliderId::NodeRadius
-        );
-        let inset = if node { 8.0 } else { 12.0 };
-        let bar_x = r.0 + inset;
-        let bar_w = (r.2 - inset * 2.0).max(1.0);
-        let raw_norm = ((mouse_x - bar_x) / bar_w).clamp(0.0, 1.0);
-        self.set_slider_norm(cx, id, raw_norm);
+        self.set_slider_norm(cx, id, (x - r.0 - 8.0) / (r.2 - 16.0));
     }
 
-    pub(super) fn set_slider_norm(&self, cx: &mut EventContext, id: SliderId, raw_norm: f32) {
-        let raw_norm = raw_norm.clamp(0.0, 1.0);
-        match id {
-            SliderId::Attack => {
-                let val = self.params.attack_ms.preview_plain(raw_norm);
-                let stepped = quantize_time_ms(val).clamp(0.1, 200.0);
-                let norm = self.params.attack_ms.preview_normalized(stepped);
-                self.emit_param_norm(cx, self.params.attack_ms.as_ptr(), norm);
-            }
-            SliderId::Release => {
-                let val = self.params.release_ms.preview_plain(raw_norm);
-                let stepped = quantize_time_ms(val).clamp(1.0, 2000.0);
-                let norm = self.params.release_ms.preview_normalized(stepped);
-                self.emit_param_norm(cx, self.params.release_ms.as_ptr(), norm);
-            }
-            SliderId::InputRms => {
-                self.emit_param_norm(cx, self.params.input_rms_ms.as_ptr(), raw_norm);
-            }
-            SliderId::StereoLink => {
-                self.emit_param_norm(cx, self.params.stereo_link.as_ptr(), raw_norm);
-            }
-            SliderId::OutputGain => {
-                self.emit_param_norm(cx, self.params.output_gain_db.as_ptr(), raw_norm);
-            }
-            SliderId::NodeFreq => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let new_freq =
-                        self.snap_hz(flattery_pos_to_freq(raw_norm as f64, 10.0, 22050.0));
-                    self.with_nodes_mut(polarity, |nodes| {
-                        if let Some(node) = nodes.iter_mut().find(|n| n.id == node_id) {
-                            node.freq = new_freq;
-                            node.sanitize();
-                        }
-                    });
-                }
-            }
-            SliderId::NodeGain => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let new_weight = raw_norm as f64 * 3.0;
-                    self.with_nodes_mut(polarity, |nodes| {
-                        if let Some(node) = nodes.iter_mut().find(|n| n.id == node_id) {
-                            node.weight = new_weight;
-                            node.sanitize();
-                        }
-                    });
-                }
-            }
-            SliderId::NodeQ => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let new_q = norm_to_q(raw_norm as f64);
-                    self.with_nodes_mut(polarity, |nodes| {
-                        if let Some(node) = nodes.iter_mut().find(|n| n.id == node_id) {
-                            node.q = new_q;
-                            node.sanitize();
-                        }
-                    });
-                }
-            }
-            SliderId::NodeRadius => {
-                if let Some((polarity, node_id)) = self.selected {
-                    let new_radius = (1.0 + raw_norm * 11.0).round() as usize;
-                    self.with_nodes_mut(polarity, |nodes| {
-                        if let Some(node) = nodes.iter_mut().find(|n| n.id == node_id) {
-                            node.radius = new_radius.clamp(1, 12);
-                        }
-                    });
-                }
-            }
+    pub(super) fn set_slider_norm(&self, cx: &mut EventContext, id: SliderId, norm: f32) {
+        let norm = norm.clamp(0.0, 1.0);
+        if let Some(p) = self.knob_param(id) {
+            let norm = if matches!(id, SliderId::Attack | SliderId::Release) {
+                p.preview_normalized(quantize_time_ms(p.preview_plain(norm)))
+            } else {
+                norm
+            };
+            self.emit_param_norm(cx, p.as_ptr(), norm);
+            return;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn startup_window_contains_the_complete_layout() {
-        let params = FlatteryParams::default();
-        let size = params.editor_state.inner_logical_size();
-        assert_eq!(size, (WINDOW_W as u32, WINDOW_H as u32));
-        let output = FlatteryView::output_knob_rect();
-        assert!(output.1 + output.3 + 32.0 <= size.1 as f32);
-    }
-
-    #[test]
-    fn graph_handles_have_clearance_inside_module() {
-        use pleasant_ui::handles::{tag_hit_rect, TagPointer};
-        let top = tag_hit_rect(GRAPH_X, GRAPH_Y, TagPointer::Down);
-        let left = tag_hit_rect(GRAPH_X, GRAPH_Y, TagPointer::Right);
-        assert!(top.1 >= 86.0 + 16.0);
-        assert!(left.0 >= 16.0 + 16.0);
-        assert!(SIDE_W - KNOB_SIZE <= 16.0);
-        let output = FlatteryView::output_knob_rect();
-        let right_padding = WINDOW_W - 16.0 - (output.0 + output.2);
-        let bottom_padding = WINDOW_H - 16.0 - (output.1 + output.3);
-        assert_eq!(right_padding, 20.0);
-        assert!(bottom_padding >= 20.0);
-    }
-
-    #[test]
-    fn vertical_knobs_and_buttons_clear_each_other_and_align_with_frequency_labels() {
-        let fft = FlatteryView::footer_button_row();
-        let output = FlatteryView::output_knob_rect();
-        let mut bottom = SIDE_Y - 8.0;
-        for id in STACKED_SLIDERS {
-            let r = FlatteryView::slider_rect(*id);
-            assert_eq!(r.0, output.0);
-            assert_eq!(r.2, fft.2);
-            assert!(r.1 >= bottom + 8.0);
-            bottom = r.1 + r.3;
-            let value = FlatteryView::knob_value_rect(*id);
-            assert!(value.1 > r.1 + r.3 * 0.5 && value.1 + value.3 <= bottom);
-        }
-        assert!(fft.1 >= bottom + 12.0);
-        assert!(fft.1 + SIDE_BTN_H * 2.0 + FOOTER_BTN_GAP + 12.0 <= output.1);
-        let output_layout = pleasant_ui::draw::KnobLayout::new(output);
-        assert_eq!(
-            output_layout.value_y,
-            GRAPH_Y + GRAPH_H + FREQ_LABEL_BASELINE_OFFSET
-        );
-        assert!(output.1 + output.3 < WINDOW_H - 32.0);
+        self.change_selected(|n| match id {
+            SliderId::NodeFreq => n.freq = FREQ_AXIS.position_to_value(norm as f64),
+            SliderId::NodeGain => n.gain_db = (2.0 * norm as f64 - 1.0) * CONTRAST_RANGE_DB,
+            SliderId::NodeQ => n.q = norm_to_q(norm as f64),
+            SliderId::NodeRadius => n.radius = 1 + (norm * 11.0).round() as usize,
+            _ => unreachable!(),
+        });
     }
 }

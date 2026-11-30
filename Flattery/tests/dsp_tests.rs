@@ -99,30 +99,6 @@ fn test_filter_bank_unity_transparency() {
 }
 
 #[test]
-fn test_filter_bank_cutoffs_outside_filter_centers() {
-    let mut bank = FilterBank::new();
-    bank.init_frequencies(512, 44100.0);
-    let targets = vec![2.0; bank.filters.len()];
-
-    assert!(bank.filters.first().unwrap().center_hz > 20.0);
-    bank.set_filter_gains(&targets, 44100.0, 10.0, 20.0);
-    assert!(bank.all_unity);
-    assert!(bank.filters.iter().all(|filter| filter.gain_linear == 1.0));
-
-    assert!(bank.filters.last().unwrap().center_hz < 20000.0);
-    bank.set_filter_gains(&targets, 44100.0, 20000.0, 20000.0);
-    assert!(bank.all_unity);
-    assert!(bank.filters.iter().all(|filter| filter.gain_linear == 1.0));
-
-    bank.set_filter_gains(&targets, 44100.0, 100.0, 1000.0);
-    assert!(!bank.all_unity);
-    for filter in &bank.filters {
-        let in_range = (100.0..=1000.0).contains(&filter.center_hz);
-        assert_eq!(filter.gain_linear > 1.0, in_range);
-    }
-}
-
-#[test]
 fn test_peaking_filter_transparency() {
     let mut filter = PeakingFilter::new(1000.0);
     filter.update_coeffs(44100.0, 10.0);
@@ -158,9 +134,9 @@ fn channel_response(stereo_link: f64, mid_side: bool) -> (f64, f64) {
     let mut settings = FlatteryParams::default().process_settings();
     settings.stereo_link = stereo_link;
     settings.mid_side = mid_side;
-    settings.boost_strength = 0.0;
-    settings.cut_strength = 100.0;
-    settings.max_cut_db = 12.0;
+    // Moderate contrast keeps the partial-link measurement away from the gain cap.
+    settings.contrast_db = -6.0;
+    settings.max_change_db = 12.0;
     settings.minimum_operating_db = -40.0;
     settings.maximum_operating_db = 0.0;
     settings.input_rms_ms = 0.0;
@@ -253,8 +229,7 @@ fn test_output_gain_change_takes_effect_on_next_sample() {
     let shared = Arc::new(Shared::new());
     let mut engine = Engine::new(shared, 44100.0);
     let mut settings = FlatteryParams::default().process_settings();
-    settings.boost_strength = 0.0;
-    settings.cut_strength = 0.0;
+    settings.contrast_db = 0.0;
 
     for _ in 0..300 {
         engine.tick(0.5, -0.25, &settings);
@@ -280,25 +255,21 @@ fn strength_nodes_round_trip_in_host_state() {
 
     let params = FlatteryParams::default();
     params
-        .boost_nodes
+        .nodes
         .lock()
         .unwrap()
         .push(StrengthNode::new(3, 1234.0, 0.4));
     params
-        .cut_nodes
+        .nodes
         .lock()
         .unwrap()
-        .push(StrengthNode::new(7, 8000.0, 0.1));
+        .push(StrengthNode::new(7, 8000.0, -8.0));
     let fields = params.serialize_fields();
     let restored = FlatteryParams::default();
     restored.deserialize_fields(&fields);
     assert_eq!(
-        *params.boost_nodes.lock().unwrap(),
-        *restored.boost_nodes.lock().unwrap()
-    );
-    assert_eq!(
-        *params.cut_nodes.lock().unwrap(),
-        *restored.cut_nodes.lock().unwrap()
+        *params.nodes.lock().unwrap(),
+        *restored.nodes.lock().unwrap()
     );
 }
 
@@ -390,4 +361,87 @@ fn test_per_node_radius_interpolation() {
     for &r in &radii {
         assert!((2..=8).contains(&r));
     }
+}
+
+#[test]
+fn signed_curve_expands_and_flattens_peaks_and_valleys() {
+    use flattery::dsp::leveling::LevelingProcessor;
+    let mags = [0.1, 0.2, 0.1, 0.05, 0.1, 0.1];
+    let measure = |ratios: &[f64], cap| {
+        let mut p = LevelingProcessor::new();
+        p.process(
+            &mags,
+            &mags,
+            mags.len(),
+            &[1; 6],
+            ratios,
+            1.0,
+            0.0,
+            cap,
+            0.0,
+            1.0,
+            0.1,
+            0.1,
+            1.0,
+        );
+        (p.smoothed_gain_db_l[1], p.smoothed_gain_db_l[3])
+    };
+    let gap = 20.0 * 2.0_f64.log10();
+    for (ratio, expected) in [(2.0, gap), (1.0, 0.0), (0.5, -gap * 0.5)] {
+        let (peak, valley) = measure(&[ratio; 6], 24.0);
+        assert!((peak - expected).abs() < 1e-5 && (valley + expected).abs() < 1e-5);
+    }
+    assert_eq!(measure(&[2.0; 6], 2.0), (2.0, -2.0));
+    assert_eq!(measure(&[0.5; 6], 2.0), (-2.0, 2.0));
+    assert_eq!(measure(&[2., 2., 1., 0.5, 1., 1.], 2.0), (2.0, 2.0));
+    assert_eq!(measure(&[2.0; 6], 0.0), (0.0, 0.0));
+}
+
+#[test]
+fn flatten_treats_deviations_on_a_sloping_spectrum_symmetrically() {
+    use flattery::dsp::leveling::LevelingProcessor;
+    let mags = [0.05, 0.2, 0.2, 0.05, 0.05, 0.1, 0.2];
+    let mut p = LevelingProcessor::new();
+    p.process(
+        &mags, &mags, 7, &[1; 7], &[0.5; 7], 1.0, 100.0, 12.0, 0.0, 1.0, 2.0, 30.0, 0.002,
+    );
+    let gain = &p.smoothed_gain_db_l;
+    assert!(gain[1] < -1.0 && (gain[1] + gain[3]).abs() < 1e-5);
+    assert_eq!(gain[5], 0.0);
+}
+
+#[test]
+fn old_state_converts_both_curves_once() {
+    use flattery::{strength::StrengthNode, Flattery};
+    use nih_plug::prelude::{Plugin, PluginState};
+    use nih_plug::wrapper::state::ParamValue;
+    let old_nodes = r#"[{"id":1,"freq":1000,"weight":1.5,"q":3,"radius":4}]"#;
+    let mut state = PluginState {
+        version: "0.1.0".into(),
+        params: [
+            ("strength_cut".into(), ParamValue::F32(50.0)),
+            ("strength_boost".into(), ParamValue::F32(50.0)),
+            ("max_cut_db".into(), ParamValue::F32(5.0)),
+            ("max_boost_db".into(), ParamValue::F32(12.0)),
+        ]
+        .into(),
+        fields: [
+            ("boost-nodes".into(), old_nodes.into()),
+            ("cut-nodes".into(), old_nodes.into()),
+        ]
+        .into(),
+    };
+    Flattery::filter_state(&mut state);
+    assert!(matches!(state.params["contrast_db"], ParamValue::F32(x) if (x+6.0206).abs() < 0.001));
+    assert!(matches!(
+        state.params["max_change_db"],
+        ParamValue::F32(8.5)
+    ));
+    let nodes: Vec<StrengthNode> = serde_json::from_str(&state.fields["contrast-nodes"]).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_ne!(nodes[0].id, nodes[1].id);
+    assert!(nodes.iter().all(|n| n.radius == 4 && n.gain_db < 0.0));
+    let saved = serde_json::to_string(&state).unwrap();
+    Flattery::filter_state(&mut state);
+    assert_eq!(serde_json::to_string(&state).unwrap(), saved);
 }

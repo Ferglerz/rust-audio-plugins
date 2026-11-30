@@ -559,6 +559,13 @@ fn strip_bypass_ramps_and_withdraws_only_its_mic_while_meters_and_midi_continue(
     }
     assert!((process(&mut b, &mut context)[0] - LEVEL).abs() < 1e-6);
     assert!((b_slot.input_db.load(Ordering::Relaxed) + 20.0).abs() < 1e-3);
+    assert!(
+        b_slot.output_db.load(Ordering::Relaxed) < -20.0,
+        "OUT follows the audio RMS through the fade"
+    );
+    for _ in 0..30 {
+        process(&mut b, &mut context);
+    }
     assert!((b_slot.output_db.load(Ordering::Relaxed) + 20.0).abs() < 1e-3);
     assert!(b_slot.reduction_db.load(Ordering::Relaxed) < 1e-3);
 
@@ -574,7 +581,7 @@ fn strip_bypass_ramps_and_withdraws_only_its_mic_while_meters_and_midi_continue(
 
     let mut params =
         AutomixerParams::new(network.params.clone(), Some(b_slot), b.registration.token);
-    params.bypass = BoolParam::new("Bypass this microphone", true).make_bypass();
+    params.set_test_bypass(true);
     b.params = Arc::new(params);
     b.params.toggle_strip_bypass();
     b.params.toggle_strip_bypass();
@@ -775,6 +782,13 @@ fn spectral_plugin_routes_midi_reports_latency_and_resets_cleanly() {
     };
     let mut rendered = Vec::new();
     for block in 0..24 {
+        if block == 12 {
+            network
+                .params
+                .spectral_audition
+                .store(true, Ordering::Relaxed);
+            context.latency.set(u32::MAX);
+        }
         let mut left = [0.0; 128];
         let mut right = [0.0; 128];
         if block == 0 {
@@ -797,12 +811,19 @@ fn spectral_plugin_routes_midi_reports_latency_and_resets_cleanly() {
             },
             &mut context,
         );
+        if block == 0 {
+            assert_eq!(context.latency.get(), spectral::FFT_SIZE as u32);
+        }
         for (left, right) in left.into_iter().zip(right) {
             assert!((right + left * 0.5).abs() < 1e-6);
             rendered.push(left);
         }
     }
-    assert_eq!(context.latency.get(), spectral::FFT_SIZE as u32);
+    assert_eq!(
+        context.latency.get(),
+        u32::MAX,
+        "audition must not report new latency"
+    );
     assert_eq!(context.output.len(), 1);
     assert_eq!(network.params.mics[0].effective_weight(), 12.0);
     assert!((rendered[spectral::FFT_SIZE] - 1.0).abs() < 1e-5);
@@ -985,4 +1006,254 @@ fn per_track_spectral_controls_are_independent_of_gain_weight_and_midi() {
     assert!(ids.contains("sweight_1") && ids.contains("eqblend_64") && ids.contains("samount"));
     assert!(ids.contains("strength") && ids.contains("gbypass") && ids.contains("sbypass"));
     assert!(!ids.contains("mode") && !ids.contains("cap") && !ids.contains("ocap"));
+}
+
+fn activate_automixer(plugin: &mut Automixer, api: PluginApi) -> u32 {
+    struct Context {
+        api: PluginApi,
+        latency: std::cell::Cell<u32>,
+    }
+    impl InitContext<Automixer> for Context {
+        fn plugin_api(&self) -> PluginApi {
+            self.api
+        }
+        fn execute(&self, _: ()) {}
+        fn set_latency_samples(&self, samples: u32) {
+            self.latency.set(samples);
+        }
+        fn set_current_voice_capacity(&self, _: u32) {}
+    }
+
+    let mut context = Context {
+        api,
+        latency: std::cell::Cell::new(u32::MAX),
+    };
+    assert!(plugin.initialize(
+        &Automixer::AUDIO_IO_LAYOUTS[1],
+        &BufferConfig {
+            sample_rate: 48_000.0,
+            min_buffer_size: Some(128),
+            max_buffer_size: 128,
+            process_mode: ProcessMode::Realtime,
+        },
+        &mut context,
+    ));
+    context.latency.get()
+}
+
+fn group_state(active: &str, requested: Option<&str>, strength: f32) -> PluginState {
+    use nih_plug::wrapper::state::ParamValue;
+    let mut fields = std::collections::BTreeMap::new();
+    if !active.is_empty() {
+        fields.insert(
+            "active-link-group".into(),
+            serde_json::to_string(active).unwrap(),
+        );
+    }
+    if let Some(requested) = requested {
+        fields.insert(
+            "requested-link-group".into(),
+            serde_json::to_string(requested).unwrap(),
+        );
+    }
+    PluginState {
+        version: String::new(),
+        params: [
+            ("strength".into(), ParamValue::F32(strength)),
+            ("mic".into(), ParamValue::I32(1)),
+        ]
+        .into(),
+        fields,
+    }
+}
+
+fn cached_strength(instance: &Automixer) -> ParamPtr {
+    instance
+        .params
+        .param_map()
+        .into_iter()
+        .find(|(id, _, _)| id == "strength")
+        .unwrap()
+        .1
+}
+
+#[test]
+fn named_groups_isolate_identity_midi_state_and_cached_host_parameters() {
+    let mut lead = Automixer::default();
+    let mut peer = Automixer::default();
+    let mut stage = Automixer::default();
+    let mut other_format = Automixer::default();
+    let strength = cached_strength(&lead);
+    lead.params
+        .load_state(&group_state("Test front of house", None, 33.0), None);
+    assert_eq!(activate_automixer(&mut lead, PluginApi::Clap), 0);
+    stage
+        .params
+        .load_state(&group_state("Test monitor", None, 67.0), None);
+    assert_eq!(activate_automixer(&mut stage, PluginApi::Clap), 0);
+    peer.params.request_group("  TEST FRONT OF HOUSE  ");
+    assert_eq!(activate_automixer(&mut peer, PluginApi::Clap), 0);
+    other_format.params.request_group("Test front of house");
+    assert_eq!(activate_automixer(&mut other_format, PluginApi::Vst3), 0);
+
+    let front = lead.registration.network.clone();
+    let monitor = stage.registration.network.clone();
+    assert!(Arc::ptr_eq(&front, &peer.registration.network));
+    assert!(!Arc::ptr_eq(&front, &monitor));
+    assert!(!Arc::ptr_eq(&front, &other_format.registration.network));
+    assert_eq!(lead.params.mic_index(), stage.params.mic_index());
+    assert_eq!(front.conflict_mask(), 0);
+    assert_eq!(monitor.conflict_mask(), 0);
+    assert_eq!(front.params.strength.value(), 33.0);
+    assert_eq!(monitor.params.strength.value(), 67.0);
+    assert_eq!(strength, cached_strength(&lead));
+    assert_eq!(unsafe { strength.unmodulated_plain_value() }, 33.0);
+
+    front.params.midi(0, 20, 1.0);
+    assert_eq!(front.params.mics[0].effective_weight(), 12.0);
+    assert_eq!(monitor.params.mics[0].effective_weight(), 0.0);
+    assert_eq!(
+        other_format.registration.network.params.mics[0].effective_weight(),
+        0.0
+    );
+    let source = lead.registration.slot().unwrap();
+    source.publish(0.2, true, true);
+    source.updated_ms.store(front.now_ms(), Ordering::Relaxed);
+    assert_eq!(front.monitor(front.now_ms()).members, 1);
+    assert_eq!(monitor.monitor(monitor.now_ms()).members, 0);
+
+    lead.params.toggle_strip_bypass();
+    lead.params.request_group("Test monitor");
+    assert!(Arc::ptr_eq(&lead.registration.network, &front));
+    let pending = lead.params.state_save_params().unwrap().serialize_fields();
+    assert_eq!(pending["active-link-group"], r#""Test front of house""#);
+    assert_eq!(pending["requested-link-group"], r#""Test monitor""#);
+    assert_eq!(activate_automixer(&mut lead, PluginApi::Clap), 0);
+    assert!(Arc::ptr_eq(&lead.registration.network, &monitor));
+    assert!(lead.params.strip_bypassed());
+    assert_eq!(lead.params.mic_index(), Some(0));
+    assert_eq!(
+        monitor.conflict_mask(),
+        1,
+        "pinned mic IDs conflict inside one group"
+    );
+    assert_eq!(front.conflict_mask(), 0);
+    assert_eq!(front.monitor(front.now_ms()).members, 0);
+    assert_eq!(strength, cached_strength(&lead));
+    assert_eq!(unsafe { strength.unmodulated_plain_value() }, 67.0);
+
+    // State application uses the same typed setter on the cached host handle.
+    let mut edit = group_state("", None, 21.0);
+    edit.params.remove("mic");
+    edit.apply_to(lead.params.as_ref(), None);
+    assert_eq!(monitor.params.strength.value(), 21.0);
+    assert_eq!(front.params.strength.value(), 33.0);
+}
+
+#[test]
+fn group_recall_does_not_seed_a_pending_destination_with_source_settings() {
+    let mut first = Automixer::default();
+    first.params.load_state(&group_state("", None, 34.0), None);
+    assert_eq!(activate_automixer(&mut first, PluginApi::Standalone), 0);
+    assert_eq!(first.registration.network.params.strength.value(), 34.0);
+    assert_eq!(
+        first.params.membership.load().as_ref().unwrap().name.label,
+        "Default"
+    );
+    // Hosts can activate an effect before loading its saved state.
+    first.params.load_state(&group_state("", None, 42.0), None);
+    assert_eq!(activate_automixer(&mut first, PluginApi::Standalone), 0);
+    assert_eq!(first.registration.network.params.strength.value(), 42.0);
+    let source = first.registration.network.clone();
+    source
+        .params
+        .spectral_audition
+        .store(true, Ordering::Relaxed);
+    first.params.load_state(
+        &group_state("Default", Some("Test empty destination"), 66.0),
+        None,
+    );
+    assert_eq!(source.params.strength.value(), 42.0);
+    assert_eq!(activate_automixer(&mut first, PluginApi::Standalone), 0);
+    assert_eq!(first.registration.network.params.strength.value(), 100.0);
+    assert!(!first
+        .registration
+        .network
+        .params
+        .spectral_audition
+        .load(Ordering::Relaxed));
+    assert_eq!(source.params.strength.value(), 42.0);
+
+    let mut restored = Automixer::default();
+    restored
+        .params
+        .load_state(&group_state("test empty destination", None, 15.0), None);
+    assert_eq!(activate_automixer(&mut restored, PluginApi::Standalone), 0);
+    assert!(Arc::ptr_eq(
+        &restored.registration.network,
+        &first.registration.network
+    ));
+    assert_eq!(restored.registration.network.params.strength.value(), 100.0);
+}
+
+#[test]
+fn named_groups_isolate_broadband_gain_and_spectral_ducking_during_processing() {
+    use nih_plug::wrapper::state::ParamValue;
+
+    let mut source = Automixer::default();
+    let mut linked = Automixer::default();
+    let mut isolated = Automixer::default();
+    source.params.request_group("Test processing A");
+    linked.params.request_group("test processing a");
+    isolated.params.request_group("Test processing B");
+    for plugin in [&mut source, &mut linked, &mut isolated] {
+        assert_eq!(activate_automixer(plugin, PluginApi::Clap), 0);
+    }
+
+    let mut spectral_on = group_state("", None, 100.0);
+    spectral_on.params.remove("mic");
+    spectral_on
+        .params
+        .insert("sbypass".into(), ParamValue::Bool(false));
+    spectral_on
+        .params
+        .insert("sweight_1".into(), ParamValue::F32(12.0));
+    spectral_on.apply_to(source.params.as_ref(), None);
+    spectral_on.params.remove("sweight_1");
+    spectral_on.apply_to(isolated.params.as_ref(), None);
+
+    let mut context = Context {
+        latency: std::cell::Cell::new(0),
+        input: VecDeque::new(),
+        output: Vec::new(),
+    };
+    for block in 0..250 {
+        let tone: [f32; 128] = std::array::from_fn(|i| {
+            let phase =
+                std::f32::consts::TAU * 43.0 * (block * 128 + i) as f32 / spectral::FFT_SIZE as f32;
+            phase.sin() * 0.1
+        });
+        for plugin in [&mut source, &mut linked, &mut isolated] {
+            let mut audio = tone;
+            let mut buffer = Buffer::default();
+            // SAFETY: the slice covers the block until processing finishes.
+            unsafe { buffer.set_slices(audio.len(), |slices| slices.push(&mut audio)) };
+            plugin.process(
+                &mut buffer,
+                &mut AuxiliaryBuffers {
+                    inputs: &mut [],
+                    outputs: &mut [],
+                },
+                &mut context,
+            );
+        }
+    }
+
+    let linked_slot = linked.registration.slot().unwrap();
+    let isolated_slot = isolated.registration.slot().unwrap();
+    let linked_gr = linked_slot.reduction_db.load(Ordering::Relaxed);
+    assert!((linked_gr - 6.02).abs() < 0.05);
+    assert!(linked_slot.spectrum.read_cut().unwrap().1 > 1.0);
+    assert_eq!(isolated_slot.reduction_db.load(Ordering::Relaxed), 0.0);
+    assert_eq!(isolated_slot.spectrum.read_cut().unwrap().1, 0.0);
 }

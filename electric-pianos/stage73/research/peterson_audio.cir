@@ -1,0 +1,65 @@
+* Rhodes 80 W Suitcase / Super Satellite, factory figure 11-8.
+* Audio path through the follower before the lamp/ORP61 network.
+* Selected 2N3392 device parameters and tone-pot endpoints are nominal.
+.param bass=0.5 treble=0.5 volume=1
+.param group=7.9166666667
+Vpickup emf 0 DC 0 AC 1
+Rharp emf coil {180*group}
+Lharp coil harp {0.075*group}
+Vsupply supply 0 25
+Rfeed supply rail 3.3k
+Crail rail 0 100u
+Cin harp input .22u
+Rin1 rail input 390k
+Rin2 input 0 33k
+Cfeedback input c1 330p
+Rc1 rail c1 12k
+Q1 c1 input e1 QN
+Re1 e1 0 1.5k
+Q2 rail c1 e2 QN
+Re2 e2 0 4.7k
+Csend e2 send 5u
+
+RtFeed send tTop 6.8k
+Rt1 tTop tWiper {max(.01,100k*(1-treble))}
+Rt2 tWiper tFoot {max(.01,100k*treble)}
+RtReturn tFoot c4 6.8k
+Ct tWiper sum 4.7n
+RbFeed send bTop 6.8k
+Rb1 bTop bWiper {max(.01,100k*(1-bass))}
+Rb2 bWiper bFoot {max(.01,100k*bass)}
+RbReturn bFoot c4 6.8k
+Cb1 bTop bWiper .1u
+Cb2 bWiper bFoot .1u
+Rsum bWiper sum 22k
+Csum sum base3 47n
+
+Rbias3 base3 0 390k
+Rfeedback3 c4 base3 1meg
+Q3 c4 base3 base4 QN
+Q4 c4 base4 0 QN
+Rc4 rail c4 12k
+R5top c4 sense 6.8k
+R5base sense base5 68k
+C5base base5 0 470p
+C5feedback sense e5 4.7n
+Q5 rail base5 e5 QN
+Re5 e5 0 6.8k
+Rvolume1 e5 volume_wiper {max(.01,100k*(1-volume))}
+Rvolume2 volume_wiper volume_foot {max(.01,100k*volume)}
+Rloud e5 loud 10k
+Cloud loud volume_foot 1n
+RvolumeGround volume_foot ground_cap 100
+CvolumeGround ground_cap 0 1u
+
+Cout volume_wiper base6 .22u
+Rbias6a collector6 base6 100k
+Rbias6b base6 0 100k
+Rc6 supply collector6 1.5k
+Cc6 collector6 0 50u
+Q6 collector6 base6 follower QN
+Re6 follower 0 4.7k
+Coptical follower optical 5u
+Roptical optical 0 3.3k
+.model QN NPN(IS=8e-15 BF=200 VAF=100 CJE=10p CJC=4p TF=.6n)
+.end

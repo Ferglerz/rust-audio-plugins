@@ -36,6 +36,9 @@ fn render_frequency_probe_preview() {
         })
         .collect();
     let mut view = FlatteryView::new(params, shared);
+    view.create_node(view.layout.freq_to_x(350.0), view.layout.db_to_y(-8.0));
+    view.create_node(view.layout.freq_to_x(3200.0), view.layout.db_to_y(9.0));
+    view.drag = None;
     view.hover = Some((view.layout.freq_to_x(1100.0), GRAPH_Y + 120.0));
 
     for (light, theme) in [(false, "dark"), (true, "light")] {

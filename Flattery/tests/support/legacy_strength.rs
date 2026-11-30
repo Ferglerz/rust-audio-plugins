@@ -1,35 +1,23 @@
-// Frozen reference from commit 3009591: preserve ordering and interpolation semantics.
-use flattery::strength::StrengthNode;
-use pleasant_dsp::axis::bell_influence;
-
-/// Per-bin multiplier. Empty = flat 1.0 (global strength).
-///
-/// Each node is an independent bell, summed around the rest line so neighbors
-/// do not pull a spline through each other.
-pub fn weight_at(nodes: &[StrengthNode], freq: f64, _min_freq: f64, _max_freq: f64) -> f64 {
-    if nodes.is_empty() {
-        return 1.0;
-    }
-    let mut w = 1.0;
-    for node in nodes {
-        let inf = bell_influence(freq, node.freq, node.q);
-        w += (node.weight - 1.0) * inf;
-    }
-    w.max(0.0)
-}
-
+// Direct curve sampling and pre-cache radius interpolation for comparison.
+use flattery::strength::{response_db, StrengthNode};
+use pleasant_dsp::units::db_to_linear;
 pub fn fill_bin_weights(
     nodes: &[StrengthNode],
     bin_count: usize,
     bin_hz: f64,
-    min_freq: f64,
-    max_freq: f64,
+    _min_freq: f64,
+    _max_freq: f64,
     out: &mut [f64],
 ) {
     let n = bin_count.min(out.len());
     for (k, slot) in out.iter_mut().enumerate().take(n) {
         let freq = (k as f64 + 0.5) * bin_hz;
-        *slot = weight_at(nodes, freq, min_freq, max_freq);
+        let db: f64 = nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| response_db(&[n.coefficients()], freq))
+            .sum();
+        *slot = db_to_linear(db.clamp(-120.0, 120.0));
     }
 }
 

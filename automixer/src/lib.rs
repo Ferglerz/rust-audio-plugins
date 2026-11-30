@@ -11,6 +11,7 @@ mod ui;
 pub struct Automixer {
     params: Arc<params::AutomixerParams>,
     registration: network::Registration,
+    managed_group: bool,
     engine: dsp::Engine,
     vad: pleasant_voice::SpeechVad,
     spectral: spectral::Spectral,
@@ -21,7 +22,9 @@ pub struct Automixer {
 
 impl Default for Automixer {
     fn default() -> Self {
-        Self::new(&network::shared_network())
+        let mut instance = Self::new(&Arc::new(network::Network::default()));
+        instance.managed_group = true;
+        instance
     }
 }
 
@@ -33,18 +36,36 @@ impl Automixer {
             registration.slot().cloned(),
             registration.token,
         ));
-        if let Some(slot) = registration.slot() {
-            slot.bind_editor_params(registration.token, &params);
-        }
+        params.bind(&registration, params.requested_group());
         Self {
             current_mic: params.mic_index(),
             params,
             registration,
+            managed_group: false,
             engine: dsp::Engine::default(),
             vad: pleasant_voice::SpeechVad::new(48_000.0),
             sample_rate: 48_000.0,
             spectral: spectral::Spectral::new(48_000.0, 512),
             spectral_mode: false,
+        }
+    }
+
+    fn prepare_group(&mut self, api: PluginApi) {
+        if self.managed_group {
+            let (name, saved) = self.params.take_requested_group();
+            if let Some(registration) =
+                network::register_named(api, &name.key, saved, &self.registration)
+            {
+                self.registration = registration;
+            }
+            self.params.bind(&self.registration, name);
+        }
+        if let Some(index) = self.registration.index {
+            self.params.prepare_mic_assignment(
+                &self.registration.network,
+                index,
+                self.registration.token,
+            );
         }
     }
 }
@@ -77,20 +98,22 @@ impl Plugin for Automixer {
         self.params.clone()
     }
     fn host_track_handler(&self) -> Option<HostTrackHandler> {
-        let slot = self.registration.slot()?.clone();
-        let token = self.registration.token;
-        let index = self.registration.index?;
-        let network = self.registration.network.clone();
         let params = self.params.clone();
+        let managed = self.managed_group;
+        let token = self.registration.token;
         Some(Arc::new(move |update| {
+            let membership = params.membership.load();
             if matches!(update, HostTrackUpdate::Prepare) {
-                params.prepare_mic_assignment(&network, index, token);
+                if !managed {
+                    if let Some(member) = membership.as_ref() {
+                        if let Some(index) = member.index {
+                            params.prepare_mic_assignment(&member.network, index, token);
+                        }
+                    }
+                }
                 return;
             }
-            let mut labels = slot.labels.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.owner.load(Ordering::Acquire) != token {
-                return;
-            }
+            let mut labels = params.host_labels.lock().unwrap_or_else(|e| e.into_inner());
             match update {
                 HostTrackUpdate::Name(name) => {
                     labels.name = name
@@ -100,15 +123,20 @@ impl Plugin for Automixer {
                 HostTrackUpdate::HardwareInput(input) => labels.input = input,
                 HostTrackUpdate::Prepare => unreachable!(),
             }
+            let membership = params.membership.load();
+            if let Some(member) = membership.as_ref() {
+                if let Some(index) = member.index {
+                    let slot = &member.network.slots[index];
+                    if slot.owner.load(Ordering::Acquire) == member.token {
+                        *slot.labels.lock().unwrap_or_else(|e| e.into_inner()) = labels.clone();
+                    }
+                }
+            }
         }))
     }
 
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        ui::create(
-            self.params.clone(),
-            self.registration.network.clone(),
-            self.registration.index,
-        )
+        ui::create(self.params.clone())
     }
     fn initialize(
         &mut self,
@@ -116,6 +144,7 @@ impl Plugin for Automixer {
         config: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
+        self.prepare_group(context.plugin_api());
         self.sample_rate = config.sample_rate;
         self.engine = dsp::Engine::new(config.sample_rate, config.max_buffer_size);
         self.spectral = spectral::Spectral::with_channels(
@@ -125,12 +154,12 @@ impl Plugin for Automixer {
                 .main_output_channels
                 .map_or(2, |channels| channels.get() as usize),
         );
-        self.spectral_mode = !self.params.shared.spectral_bypass.value();
+        self.spectral_mode = !self.registration.network.params.spectral_bypass.value();
         self.vad.set_sample_rate(config.sample_rate as f64);
         let vad_enabled = self.params.mic_index().is_some_and(|mic| {
-            self.params.shared.assist.value() > 0.0
+            self.registration.network.params.assist.value() > 0.0
                 && !self.params.bypassed()
-                && self.params.shared.mics[mic].is_voice()
+                && self.registration.network.params.mics[mic].is_voice()
         });
         self.vad.start_worker_enabled(vad_enabled);
         context.set_latency_samples(if self.spectral_mode {
@@ -163,7 +192,7 @@ impl Plugin for Automixer {
         _: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let spectral_mode = !self.params.shared.spectral_bypass.value();
+        let spectral_mode = !self.registration.network.params.spectral_bypass.value();
         if spectral_mode != self.spectral_mode {
             self.spectral_mode = spectral_mode;
             self.reset();
@@ -173,19 +202,19 @@ impl Plugin for Automixer {
                 0
             });
         }
-        let settings = dsp::Settings::from_params(&self.params.shared);
-        let Some(mic) = self.params.mic_index() else {
-            return ProcessStatus::Normal;
-        };
-        let mut spectral_settings = spectral::Settings::from_params(&self.params.shared, mic);
-        if Some(mic) != self.current_mic {
+        let settings = dsp::Settings::from_params(&self.registration.network.params);
+        let assigned = self.params.mic_index();
+        let mic = assigned.unwrap_or(0);
+        let mut spectral_settings =
+            spectral::Settings::from_params(&self.registration.network.params, mic);
+        if assigned != self.current_mic {
             self.reset();
-            self.current_mic = Some(mic);
+            self.current_mic = assigned;
         }
-        let bypass = self.params.bypassed();
-        let voice = self.params.shared.mics[mic].is_voice();
+        let bypass = self.params.bypassed() || assigned.is_none();
+        let voice = self.registration.network.params.mics[mic].is_voice();
         self.engine
-            .set_drums(self.params.shared.mics[mic].is_drums());
+            .set_drums(self.registration.network.params.mics[mic].is_drums());
         if bypass {
             if let Some(slot) = self.registration.slot() {
                 slot.withdraw();
@@ -205,7 +234,7 @@ impl Plugin for Automixer {
                     channel, cc, value, ..
                 } = event
                 {
-                    self.params.shared.midi(channel, cc, value);
+                    self.registration.network.params.midi(channel, cc, value);
                 }
                 context.send_event(event);
                 next_event = context.next_event();
@@ -222,7 +251,8 @@ impl Plugin for Automixer {
                 }
             }
             self.vad.push_sample(mono.clamp(-16.0, 16.0));
-            if self.engine.analyze(power / channels) {
+            let power = power / channels;
+            if self.engine.analyze(power) {
                 if let Some(slot) = self.registration.slot() {
                     self.engine.control(
                         &self.registration.network,
@@ -235,9 +265,7 @@ impl Plugin for Automixer {
                     );
                 }
             }
-            let gain =
-                self.engine
-                    .gain(settings, voice, bypass || self.registration.index.is_none());
+            let gain = self.engine.gain(settings, voice, bypass);
             if spectral_mode {
                 let mut input = [0.0; 2];
                 for (ch, sample) in frame.iter_mut().enumerate() {
@@ -259,6 +287,7 @@ impl Plugin for Automixer {
                     *sample = output[ch];
                 }
             } else {
+                self.engine.analyze_output(power * f64::from(gain).powi(2));
                 for sample in frame.iter_mut() {
                     *sample *= gain;
                 }
@@ -270,7 +299,7 @@ impl Plugin for Automixer {
                 channel, cc, value, ..
             } = event
             {
-                self.params.shared.midi(channel, cc, value);
+                self.registration.network.params.midi(channel, cc, value);
             }
             context.send_event(event);
             next_event = context.next_event();

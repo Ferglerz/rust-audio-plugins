@@ -1,114 +1,56 @@
 use super::*;
 
 impl FlatteryView {
-    pub(super) fn sync_scale(&mut self) {
-        self.layout.set_view(
-            self.params.max_boost_db.value(),
-            self.params.max_cut_db.value(),
-            self.params.low_cut_hz.value() as f64,
-            self.params.high_cut_hz.value() as f64,
-            self.graph_zoomed,
-        );
+    pub(super) fn nodes(&self) -> std::sync::MutexGuard<'_, Vec<StrengthNode>> {
+        self.params.nodes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn strength_pct(&self, polarity: Polarity) -> f32 {
-        match polarity {
-            Polarity::Boost => self.params.strength_boost.value(),
-            Polarity::Cut => self.params.strength_cut.value(),
-        }
+    pub(super) fn selected_node(&self) -> Option<StrengthNode> {
+        self.nodes()
+            .iter()
+            .find(|n| Some(n.id) == self.selected)
+            .cloned()
     }
 
-    pub(super) fn bin_hz(&self) -> f64 {
-        let fft = self.params.fft_size.value().size();
-        let srate = self.shared.sample_rate.load(Ordering::Relaxed) as f64;
-        if fft == 0 || srate <= 0.0 {
-            0.0
-        } else {
-            srate / fft as f64
-        }
-    }
-
-    pub(super) fn snap_hz(&self, freq: f64) -> f64 {
-        snap_to_bin_center(freq, self.bin_hz())
-    }
-
-    pub(super) fn with_nodes_mut<R>(
-        &self,
-        polarity: Polarity,
-        f: impl FnOnce(&mut Vec<StrengthNode>) -> R,
-    ) -> R {
-        let lock = match polarity {
-            Polarity::Boost => &self.params.boost_nodes,
-            Polarity::Cut => &self.params.cut_nodes,
-        };
-        let (result, snapshot) = match lock.lock() {
-            Ok(mut guard) => {
-                let result = f(&mut guard);
-                (result, Arc::<[StrengthNode]>::from(guard.clone()))
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                let result = f(&mut guard);
-                (result, Arc::<[StrengthNode]>::from(guard.clone()))
-            }
-        };
-        self.shared
-            .publish_nodes(polarity == Polarity::Boost, snapshot);
+    fn with_nodes_mut<R>(&self, f: impl FnOnce(&mut Vec<StrengthNode>) -> R) -> R {
+        let mut nodes = self.nodes();
+        let result = f(&mut nodes);
+        self.shared.publish_nodes(Arc::from(nodes.as_slice()));
         result
     }
 
-    pub(super) fn create_node(&mut self, polarity: Polarity, x: f32) -> u64 {
-        let freq = self.snap_hz(self.layout.x_to_freq(x));
-        self.with_nodes_mut(polarity, |nodes| {
+    pub(super) fn change_selected(&self, f: impl FnOnce(&mut StrengthNode)) {
+        self.with_nodes_mut(|nodes| {
+            if let Some(node) = nodes.iter_mut().find(|n| Some(n.id) == self.selected) {
+                f(node);
+                node.sanitize();
+            }
+        });
+    }
+
+    pub(super) fn create_node(&mut self, x: f32, y: f32) {
+        let id = self.with_nodes_mut(|nodes| {
             let id = next_node_id(nodes);
-            let weight = weight_at(nodes, freq);
-            nodes.push(StrengthNode::new(id, freq, weight));
+            let mut node = StrengthNode::new(id, self.layout.x_to_freq(x), self.layout.y_to_db(y));
+            let position = (x - self.layout.gx) / self.layout.gw;
+            node.shape = if position < 0.22 {
+                BandShape::LowShelf
+            } else if position > 0.78 {
+                BandShape::HighShelf
+            } else {
+                BandShape::Bell
+            };
+            node.radius = self.params.neighbor_radius.value() as usize;
+            nodes.push(node);
             id
-        })
+        });
+        self.selected = Some(id);
+        self.drag = Some(DragState::StrengthNode { id, last_y: y });
     }
 
     pub(super) fn delete_selected(&mut self) {
-        if let Some((polarity, id)) = self.selected.take() {
-            self.with_nodes_mut(polarity, |nodes| {
-                nodes.retain(|n| n.id != id);
-            });
+        if let Some(id) = self.selected.take() {
+            self.with_nodes_mut(|nodes| nodes.retain(|n| n.id != id));
         }
-    }
-}
-
-/// Match Damian's relative Shift-drag sensitivity and downward-increases-Q direction.
-pub(super) fn drag_strength_node(
-    node: &mut StrengthNode,
-    freq: f64,
-    weight: f64,
-    dy: f32,
-    shift: bool,
-) {
-    if shift {
-        node.q *= 1.0 + f64::from(dy) * 0.025;
-    } else {
-        node.freq = freq;
-        node.weight = weight;
-    }
-    node.sanitize();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shift_drag_changes_only_q_and_normal_drag_preserves_q() {
-        let mut node = StrengthNode::new(1, 1000.0, 1.0);
-        drag_strength_node(&mut node, 2000.0, 2.0, 20.0, true);
-        assert_eq!((node.freq, node.weight, node.q), (1000.0, 1.0, 9.0));
-        drag_strength_node(&mut node, 2000.0, 2.0, -20.0, true);
-        assert_eq!(node.q, 4.5);
-        drag_strength_node(&mut node, 2000.0, 2.0, 0.0, false);
-        assert_eq!((node.freq, node.weight, node.q), (2000.0, 2.0, 4.5));
-        drag_strength_node(&mut node, 2000.0, 2.0, -1000.0, true);
-        assert_eq!(node.q, crate::strength::MIN_NODE_Q);
-        drag_strength_node(&mut node, 2000.0, 2.0, 1000.0, true);
-        assert_eq!(node.q, crate::strength::MAX_NODE_Q);
     }
 }

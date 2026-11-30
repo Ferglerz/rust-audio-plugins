@@ -297,6 +297,16 @@ pub unsafe trait Params: 'static + Send + Sync {
     /// fine to be able to support custom reusable Params implementations.
     fn param_map(&self) -> Vec<(String, ParamPtr, String)>;
 
+    /// Optionally pin one parameter bank for the duration of a host state save.
+    fn state_save_params(&self) -> Option<Arc<dyn Params>> {
+        None
+    }
+
+    /// Optionally handle a host state load with an isolated staging bank.
+    fn load_state(&self, _state: &crate::prelude::PluginState, _sample_rate: Option<f32>) -> bool {
+        false
+    }
+
     /// Serialize all fields marked with `#[persist = "stable_name"]` into a hash map containing
     /// JSON-representations of those fields so they can be written to the plugin's state and
     /// recalled later. This uses [`persist::serialize_field()`] under the hood.
@@ -317,6 +327,14 @@ pub unsafe trait Params: 'static + Send + Sync {
 unsafe impl<P: Params> Params for Arc<P> {
     fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
         self.as_ref().param_map()
+    }
+
+    fn state_save_params(&self) -> Option<Arc<dyn Params>> {
+        self.as_ref().state_save_params()
+    }
+
+    fn load_state(&self, state: &crate::prelude::PluginState, sample_rate: Option<f32>) -> bool {
+        self.as_ref().load_state(state, sample_rate)
     }
 
     fn serialize_fields(&self) -> BTreeMap<String, String> {
