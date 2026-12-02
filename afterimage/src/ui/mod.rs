@@ -40,7 +40,7 @@ const HELP: [&str; 6] = [
     "Decay sets the tail length. Low frequencies fade faster than highs.",
     "Clear turns down a pitch that rings too long, so chords replace the drone. It returns after falling quiet.",
     "Bloom grows pitches detected by other Afterimage tracks into this reverb.",
-    "Melody repeats 300 Hz to 2 kHz. Low notes change slower and use longer copies.",
+    "Melody repeats 300 Hz to 2 kHz. A lit streak in the plot holds the note and can copy it.",
     "Motion widens the stereo bounce and varies individual notes on later replies.",
     "Mix blends the immediate input with the reverb. Use 100% on a send.",
 ];

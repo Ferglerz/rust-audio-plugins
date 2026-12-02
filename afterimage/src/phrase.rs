@@ -71,14 +71,25 @@ pub const MELODY_RANGE: std::ops::RangeInclusive<f32> = 300.0..=2000.0;
 pub const LOW_MELODY_HZ: f32 = 900.;
 pub const COPY_SECONDS: f32 = 0.22;
 
-/// How long a pitch mark has to stay before a nearby one may replace it.
-/// Low marks linger; high marks can move.
+/// Clock used before a streak exists, and again once that column goes dark.
 pub fn melody_gap(hz: f32) -> f32 {
+    0.26 + (0.05 - 0.26) * register(hz)
+}
+
+/// Longest a still-lit streak may hold the next nearby pitch.
+pub fn hold_cap(hz: f32) -> f32 {
+    0.60 + (0.15 - 0.60) * register(hz)
+}
+
+fn register(hz: f32) -> f32 {
     let low = 300f32.log2();
     let high = 2000f32.log2();
-    let x = ((hz.max(1.).log2() - low) / (high - low)).clamp(0., 1.);
-    0.26 + (0.05 - 0.26) * x
+    ((hz.max(1.).log2() - low) / (high - low)).clamp(0., 1.)
 }
+
+const TALL_LOW_ROWS: u16 = 12;
+const TALL_HIGH_ROWS: u16 = 36;
+const NARROW_BANDS: u8 = 6;
 
 #[derive(Clone, Copy, Default)]
 pub struct Note {
@@ -87,6 +98,8 @@ pub struct Note {
     pub gate: u64,
     tracking: bool,
     pub harmonics: [f32; PARTIALS - 1],
+    /// Tallest narrow streak seen while this note was tracking.
+    image: u16,
 }
 impl Note {
     fn capture(&mut self, track: &Track, memory: &Memory) {
@@ -161,7 +174,13 @@ impl Bank {
     }
 
     fn snapshot(&mut self, event: usize, note: usize, hz: f32, memory: &Memory) {
-        if hz <= 0. || hz >= LOW_MELODY_HZ || self.filled[event][note] > 0 {
+        let rows = self.events[event].notes[note].image;
+        let tall = if hz < LOW_MELODY_HZ {
+            rows >= TALL_LOW_ROWS
+        } else {
+            rows >= TALL_HIGH_ROWS
+        };
+        if hz <= 0. || !tall || self.filled[event][note] > 0 {
             return;
         }
         let Some(track) = memory.tracks.iter().find(|track| nearby(track.hz, hz)) else {
@@ -259,11 +278,18 @@ impl Phrase {
         self.pass = 0;
         self.change = Variation::None;
     }
-    pub fn observe(&mut self, clock: u64, onsets: [f32; PEAKS], memory: &Memory) {
+    pub fn observe(
+        &mut self,
+        clock: u64,
+        onsets: [f32; PEAKS],
+        memory: &Memory,
+        image: &crate::image::Plot,
+    ) {
+        self.remember(image);
         let onsets = onsets.map(|hz| if MELODY_RANGE.contains(&hz) { hz } else { 0. });
         let mut accepted = [0.; PEAKS];
         for (i, hz) in onsets.into_iter().enumerate() {
-            if hz > 0. && self.allows(clock, hz) {
+            if hz > 0. && self.allows(clock, hz, image) {
                 accepted[i] = hz;
             }
         }
@@ -347,8 +373,35 @@ impl Phrase {
         self.playback.melody_copy(event, note)
     }
 
-    fn allows(&self, clock: u64, hz: f32) -> bool {
-        let gap = (self.rate * melody_gap(hz)) as u64;
+    fn remember(&mut self, image: &crate::image::Plot) {
+        let count = self.capture.count;
+        for ei in 0..count {
+            let notes = self.capture.events[ei].count;
+            for ni in 0..notes {
+                let note = &self.capture.events[ei].notes[ni];
+                if !note.tracking {
+                    continue;
+                }
+                let Some(mark) = image.own(note.hz) else {
+                    continue;
+                };
+                if mark.width <= NARROW_BANDS && mark.rows > note.image {
+                    self.capture.events[ei].notes[ni].image = mark.rows;
+                }
+            }
+        }
+    }
+
+    fn allows(&self, clock: u64, hz: f32, image: &crate::image::Plot) -> bool {
+        // A lit column holds the lane up to the register cap. A dark column
+        // falls back to the short clock, so the first frames and a broken
+        // streak can move again.
+        let seconds = if image.foreign_rows(hz).unwrap_or(0) >= 2 {
+            hold_cap(hz)
+        } else {
+            melody_gap(hz)
+        };
+        let gap = (self.rate * seconds) as u64;
         !self.capture.events[..self.capture.count]
             .iter()
             .any(|event| {
@@ -449,7 +502,12 @@ mod tests {
         for i in 0..=EVENTS {
             let mut onsets = [0.; PEAKS];
             onsets[0] = 440.;
-            phrase.observe((i * 4000) as u64, onsets, &memory);
+            phrase.observe(
+                (i * 4000) as u64,
+                onsets,
+                &memory,
+                &crate::image::Plot::new(),
+            );
         }
         assert_eq!(phrase.playback.count, EVENTS);
         assert_eq!(phrase.capture.count, 1);
@@ -499,15 +557,15 @@ mod tests {
         let mut high = Phrase::new(rate);
         let mut onset = [0.; PEAKS];
         onset[0] = 340.;
-        low.observe(0, onset, &memory);
+        low.observe(0, onset, &memory, &crate::image::Plot::new());
         onset[0] = 460.;
-        low.observe(later, onset, &memory);
+        low.observe(later, onset, &memory, &crate::image::Plot::new());
         assert_eq!(low.capture.count, 1);
         assert_eq!(low.capture.events[0].count, 1);
         onset[0] = 1500.;
-        high.observe(0, onset, &memory);
+        high.observe(0, onset, &memory, &crate::image::Plot::new());
         onset[0] = 1900.;
-        high.observe(later, onset, &memory);
+        high.observe(later, onset, &memory, &crate::image::Plot::new());
         assert_eq!(high.capture.count, 2);
     }
 }

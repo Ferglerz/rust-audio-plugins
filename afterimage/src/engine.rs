@@ -1,8 +1,9 @@
 use crate::{
     analysis::{Analyzer, WetBands, WetSpectrum},
+    image::Plot,
     link::{self, Heard},
     memory::{Memory, Track, TRACKS},
-    phrase::{Bounce, Note, Phrase, Random, Reply, LOW_MELODY_HZ, MELODY_RANGE, PARTIALS},
+    phrase::{Bounce, Note, Phrase, Random, Reply, MELODY_RANGE, PARTIALS},
     space::Space,
 };
 use crossbeam_queue::ArrayQueue;
@@ -259,6 +260,9 @@ struct BloomVoice {
 pub struct Engine {
     analyzer: Analyzer,
     wet_meter: WetSpectrum,
+    wash_meter: WetSpectrum,
+    plot: Plot,
+    plot_in: usize,
     metering: bool,
     treble_mix: f32,
     hop_seconds: f32,
@@ -272,6 +276,9 @@ pub struct Engine {
     bounce: Bounce,
     rng: Random,
     space: Space,
+    // Reverb of the dry input only. The audible wash also carries grains, and
+    // a reply would otherwise photograph itself and hold the lane.
+    image_space: Space,
     grains: [Grain; VOICES],
     pub rate: f32,
     clock: u64,
@@ -307,6 +314,9 @@ impl Engine {
             metering: true,
             analyzer,
             wet_meter: WetSpectrum::new(rate),
+            wash_meter: WetSpectrum::new(rate),
+            plot: Plot::new(),
+            plot_in: row_samples,
             wet_low: [0.; 2],
             treble_share: 0.5,
             wet_low_coeff: 1. - (-std::f32::consts::TAU * 480. / rate).exp(),
@@ -315,6 +325,7 @@ impl Engine {
             bounce: Default::default(),
             rng: Default::default(),
             space: Space::new(rate),
+            image_space: Space::new(rate),
             grains: std::array::from_fn(|_| Grain::new(rate)),
             rate,
             clock: 0,
@@ -331,6 +342,11 @@ impl Engine {
             bloom_mix: 1. - pleasant_dsp::envelope::coefficient(0.02, 1. / rate as f64) as f32,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn wash_rows(&self, hz: f32) -> u16 {
+        self.plot.own(hz).map(|mark| mark.rows).unwrap_or(0)
+    }
+
     pub fn link(&mut self) {
         if self.link.is_none() {
             self.link = link::Ear::claim();
@@ -354,8 +370,12 @@ impl Engine {
         self.analyzer.reset();
         self.memory.reset();
         self.space.reset();
+        self.image_space.reset();
         self.phrase.reset();
         self.wet_meter.reset();
+        self.wash_meter.reset();
+        self.plot.reset();
+        self.plot_in = self.row_samples;
         self.wet_low.fill(0.);
         self.treble_share = 0.5;
         self.bounce = Bounce::default();
@@ -393,7 +413,8 @@ impl Engine {
         if power > 0. {
             self.treble_share += self.treble_mix * (high_power / power - self.treble_share);
         }
-        self.phrase.observe(self.clock, onsets, &self.memory);
+        self.phrase
+            .observe(self.clock, onsets, &self.memory, &self.plot);
         let pitches = self.memory.settled_pitches(peaks[0].level);
         self.space.harmony.observe(pitches, dt);
         self.space.linger.observe(pitches);
@@ -423,6 +444,7 @@ impl Engine {
             &mut self.rng,
         );
         self.space.set_decay(s.decay);
+        self.image_space.set_decay(s.decay);
         if let Some(ear) = &mut self.link {
             ear.publish(heard_here(&self.memory));
             let foreign = if s.bloom > 0. {
@@ -490,11 +512,10 @@ impl Engine {
                 break;
             };
             let pan = self.bounce.x * s.motion;
-            let copy = note.hz < LOW_MELODY_HZ
-                && self
-                    .phrase
-                    .melody_copy(event, index)
-                    .is_some_and(|copy| copy.len() > 64);
+            let copy = self
+                .phrase
+                .melody_copy(event, index)
+                .is_some_and(|copy| copy.len() > 64);
             if copy {
                 self.play_copy(voice_at, event, index, note, multiple, pan, gain, s.decay);
             } else {
@@ -633,6 +654,14 @@ impl Engine {
         let mut excitation = std::array::from_fn(|i| 0.23 * input[i] + 0.85 * grain_bus[i]);
         self.bloom_into(&mut excitation);
         let wash = self.space.tick(excitation, s.clear);
+        let dry = [0.23 * input[0], 0.23 * input[1]];
+        let image_wash = self.image_space.tick(dry, 0.);
+        self.wash_meter.push(image_wash);
+        self.plot_in -= 1;
+        if self.plot_in == 0 {
+            self.plot.push(self.wash_meter.frame());
+            self.plot_in = self.row_samples;
+        }
         let wet = std::array::from_fn(|i| {
             let sample = wash[i] + 0.65 * grain_bus[i];
             self.wet_low[i] += self.wet_low_coeff * (sample - self.wet_low[i]);
@@ -850,10 +879,10 @@ mod performance_tests {
             ..Default::default()
         };
         let mut heard = Vec::new();
-        for i in 0..(rate * 3.4) as usize {
+        for i in 0..(rate * 3.6) as usize {
             let t = i as f32 / rate;
             let mut sample = 0.;
-            for (at, hz, level) in [(0.1, 550., 0.22), (0.43, 330., 0.08), (0.99, 440., 0.16)] {
+            for (at, hz, level) in [(0.10, 550., 0.22), (0.75, 330., 0.08), (1.40, 440., 0.16)] {
                 let age = t - at;
                 if (0.0..0.18).contains(&age) {
                     let envelope = (age / 0.012).min(1.) * ((0.18 - age) / 0.014).min(1.);
@@ -876,12 +905,12 @@ mod performance_tests {
             }
         }
         assert!(heard.len() >= 3, "{heard:?}");
-        assert!((1.65..1.77).contains(&heard[0].0), "{heard:?}");
+        assert!((1.95..2.25).contains(&heard[0].0), "{heard:?}");
         for ((_, hz, _), expected) in heard.iter().zip([550., 330., 440.]) {
             assert!((hz - expected).abs() < 5.);
         }
-        assert!((heard[1].0 - heard[0].0 - 0.33).abs() < 0.025);
-        assert!((heard[2].0 - heard[1].0 - 0.56).abs() < 0.025);
+        assert!((heard[1].0 - heard[0].0 - 0.65).abs() < 0.025);
+        assert!((heard[2].0 - heard[1].0 - 0.65).abs() < 0.025);
         assert!(
             (heard[1].2 / heard[0].2 - 0.08 / 0.22).abs() < 0.09,
             "{heard:?}"
@@ -1024,5 +1053,119 @@ mod performance_tests {
         assert!(grain.length > short * 2);
         assert!(1. / grain.inverse_attack > 8. * early);
         assert!(grain.audio[..grain.length].iter().any(|x| x.abs() > 0.02));
+    }
+
+    fn sine(engine: &mut Engine, hz: f32, seconds: f32, settings: Settings) {
+        let n = (engine.rate * seconds) as usize;
+        for i in 0..n {
+            let x = 0.28 * (TAU * hz * i as f32 / engine.rate).sin();
+            engine.tick([x; 2], settings);
+        }
+    }
+
+    fn silence(engine: &mut Engine, seconds: f32, settings: Settings) {
+        for _ in 0..(engine.rate * seconds) as usize {
+            engine.tick([0.; 2], settings);
+        }
+    }
+
+    fn phrase_notes(engine: &Engine) -> Vec<f32> {
+        (0..engine.phrase.len())
+            .map(|i| engine.phrase.event(i).notes()[0].hz)
+            .collect()
+    }
+
+    fn melody(decay: f32) -> Settings {
+        Settings {
+            melody: 1.,
+            motion: 0.,
+            mix: 1.,
+            decay,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_lit_low_streak_holds_the_lane_until_it_breaks_or_the_cap() {
+        let rate = 48000.;
+        let mut held = Engine::new(rate, Arc::new(History::new(ROWS)));
+        held.set_metering(false);
+        let long = melody(8.);
+        sine(&mut held, 340., 0.40, long);
+        assert!(held.wash_rows(340.) >= 2, "solid {}", held.wash_rows(340.));
+        sine(&mut held, 460., 0.25, long);
+        silence(&mut held, 0.7, long);
+        let notes = phrase_notes(&held);
+        assert!(
+            notes.iter().any(|hz| (hz - 340.).abs() < 8.),
+            "missing low note {notes:?}"
+        );
+        assert!(
+            notes.iter().all(|hz| (hz - 460.).abs() > 8.),
+            "460 replaced a lit streak {notes:?}"
+        );
+
+        let mut released = Engine::new(rate, Arc::new(History::new(ROWS)));
+        released.set_metering(false);
+        let long = melody(8.);
+        sine(&mut released, 340., 0.75, long);
+        assert!(
+            released.wash_rows(340.) >= 4,
+            "cap still lit {}",
+            released.wash_rows(340.)
+        );
+        sine(&mut released, 460., 0.25, long);
+        silence(&mut released, 0.7, long);
+        let notes = phrase_notes(&released);
+        assert!(
+            notes.iter().any(|hz| (hz - 460.).abs() < 12.),
+            "cap should release {notes:?}"
+        );
+
+        let mut broken = Engine::new(rate, Arc::new(History::new(ROWS)));
+        broken.set_metering(false);
+        let short = melody(0.22);
+        sine(&mut broken, 340., 0.20, short);
+        assert!(
+            broken.wash_rows(340.) >= 2,
+            "no streak {}",
+            broken.wash_rows(340.)
+        );
+        silence(&mut broken, 0.26, short);
+        assert!(
+            broken.wash_rows(340.) < 2,
+            "column still lit {}",
+            broken.wash_rows(340.)
+        );
+        sine(&mut broken, 460., 0.25, short);
+        silence(&mut broken, 0.7, short);
+        let notes = phrase_notes(&broken);
+        assert!(
+            notes.iter().any(|hz| (hz - 340.).abs() < 12.)
+                && notes.iter().any(|hz| (hz - 460.).abs() < 12.),
+            "broken column {notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_short_high_column_allows_a_nearby_jump() {
+        let mut engine = Engine::new(48000., Arc::new(History::new(ROWS)));
+        engine.set_metering(false);
+        let settings = melody(0.08);
+        sine(&mut engine, 1750., 0.10, settings);
+        silence(&mut engine, 0.14, settings);
+        assert!(
+            engine.wash_rows(1750.) < 2,
+            "high column {}",
+            engine.wash_rows(1750.)
+        );
+        sine(&mut engine, 1100., 0.22, settings);
+        silence(&mut engine, 0.7, settings);
+        let notes = phrase_notes(&engine);
+        assert!(
+            notes.iter().any(|hz| (hz - 1750.).abs() < 25.)
+                && notes.iter().any(|hz| (hz - 1100.).abs() < 25.),
+            "{notes:?}"
+        );
     }
 }

@@ -1,6 +1,7 @@
 mod analysis;
 mod engine;
 mod harmony;
+mod image;
 mod linger;
 mod link;
 mod memory;
