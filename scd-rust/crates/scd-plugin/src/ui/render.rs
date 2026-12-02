@@ -4,20 +4,18 @@ use super::*;
 impl ScdEditorView {
     pub(super) fn draw_content(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let bounds = cx.bounds();
-        if bounds.w <= 0.0 || bounds.h <= 0.0 {
+        let Some(viewport) = editor_viewport(bounds) else {
             return;
-        }
+        };
         // Backdrop images must be recaptured after a host resize.
         if self.last_draw_size.replace((bounds.w, bounds.h)) != (bounds.w, bounds.h) {
             self.blur_dirty.set(true);
         }
-        if self.font.get().is_none() {
-            self.font.set(
-                canvas
-                    .add_font_mem(nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR)
-                    .ok(),
-            );
-        }
+        let font = pleasant_ui::load_font_once(
+            canvas,
+            &self.font,
+            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
+        );
         ensure_img(&self.bg_img, canvas, BG_PNG);
         ensure_img(&self.logo_img, canvas, LOGO_PNG);
         ensure_img(&self.stone_img, canvas, STONE_PNG);
@@ -28,11 +26,12 @@ impl ScdEditorView {
             }
         }
 
-        let s = artwork_scale(bounds.w);
         canvas.save();
         canvas.reset_transform();
-        let font = self.font.get();
-        let mut draw = Draw::new(canvas, false, s, bounds.x, bounds.y, font);
+        let mut bg = Path::new();
+        bg.rect(bounds.x, bounds.y, bounds.w, bounds.h);
+        canvas.fill_path(&bg, &Paint::color(HEADER));
+        let mut draw = Draw::new(canvas, false, viewport.scale, viewport.x, viewport.y, font);
 
         let new_peaks = self.params.vu.read_and_clear();
         let mut vu = self.vu_display.get();
@@ -48,10 +47,10 @@ impl ScdEditorView {
         if let Some(id) = self.bg_img.get() {
             blit(&mut draw, id, 0.0, 0.0, WINDOW_W, CONTENT_H);
         } else {
-            draw.rect(0.0, 0.0, WINDOW_W, WINDOW_H, HEADER);
+            draw.square_rect(0.0, 0.0, WINDOW_W, WINDOW_H, HEADER);
         }
 
-        draw.rect(0.0, 0.0, WINDOW_W, HEADER_H, HEADER);
+        draw.square_rect(0.0, 0.0, WINDOW_W, HEADER_H, HEADER);
 
         self.draw_preset_header(&mut draw);
         self.draw_mapping_header(&mut draw);
@@ -88,7 +87,7 @@ impl ScdEditorView {
 
         self.draw_add_preset(&mut draw, &kit_vu);
 
-        draw.rect(0.0, CONTENT_H, WINDOW_W, pleasant_ui::draw::TOOLTIP_HEIGHT, HEADER);
+        draw.square_rect(0.0, CONTENT_H, WINDOW_W, pleasant_ui::draw::TOOLTIP_HEIGHT, HEADER);
         draw.bottom_tooltip(
             (24.0, CONTENT_H, WINDOW_W - 48.0, pleasant_ui::draw::TOOLTIP_HEIGHT),
             self.tooltip(),

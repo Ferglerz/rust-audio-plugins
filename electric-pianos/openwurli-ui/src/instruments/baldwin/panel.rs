@@ -132,18 +132,14 @@ impl PianoView {
             d.square_rect(x, 195., 11., 13., TEAL);
         }
         d.panel((18., 264., 692., 134.), PANEL, LINE);
-        let (x, y, w, _) = Part::Volume.rect();
         let volume = self.params.baldwin.volume.value();
-        d.text(x + 7., y + 11., "VOLUME", 11., TEAL);
-        d.text_right(
-            x + w - 7.,
-            y + 11.,
+        d.horizontal_slider(
+            Part::Volume.rect(),
+            "VOLUME",
             &format!("{:.0}%", 100. * volume),
-            11.,
-            TEXT,
+            volume,
+            TEAL,
         );
-        d.line(x + 7., y + 35., x + w - 7., y + 35., LINE, 4.);
-        d.panel((x + 4. + volume * (w - 14.), y + 27., 6., 16.), TEAL, LINE);
         d.button(Part::Soft.rect(), "Electronic soft pedal", soft, GOLD);
         d.button(Part::Sustain.rect(), "Damper pedal", sustain, GOLD);
     }

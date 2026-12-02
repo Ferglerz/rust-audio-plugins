@@ -37,7 +37,7 @@ impl Harmony {
     pub fn new(rate: f32) -> Self {
         Self {
             rate,
-            smoothing: 1. - (-1. / (0.11 * rate)).exp(),
+            smoothing: 1. - pleasant_dsp::envelope::coefficient(0.11, 1. / rate as f64) as f32,
             chord: [0.; PEAKS],
             candidate: [0.; PEAKS],
             settled: 0.,
@@ -112,10 +112,28 @@ impl Harmony {
             self.active = true;
             for (i, x) in feedback.iter_mut().enumerate() {
                 let band = c.b0 * *x + c.z1[i];
-                c.z1[i] = c.z2[i] - c.a1 * band;
-                c.z2[i] = -c.b0 * *x - c.a2 * band;
+                c.z1[i] = crate::flush_tiny(c.z2[i] - c.a1 * band);
+                c.z2[i] = crate::flush_tiny(-c.b0 * *x - c.a2 * band);
                 *x -= c.depth * band;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saturated_damping_bank_remains_stable_across_chord_changes() {
+        let mut harmony = Harmony::new(48000.);
+        for base in [200., 400., 800.] {
+            harmony.observe(std::array::from_fn(|i| base + 15. * i as f32), 0.06);
+        }
+        assert_eq!(harmony.cuts.iter().filter(|c| c.hz > 0.).count(), PEAKS);
+        let mut feedback = [0.5; 8];
+        for _ in 0..2048 {
+            harmony.damp(&mut feedback);
+        }
+        assert!(feedback.iter().all(|v| v.is_finite() && v.abs() <= 1.));
     }
 }

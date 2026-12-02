@@ -639,18 +639,14 @@ impl ProcessingChain {
         }
         let n = channels[0].len();
 
-        let sc_len = match (sc_l, sc_r) {
-            (Some(l), Some(r)) => l.len().min(r.len()).min(n),
-            _ => 0,
-        };
+        let sidechain = sc_l.zip(sc_r);
 
         if channels.len() > 1 {
             let (left, right) = channels.split_at_mut(1);
             let l_slice = &mut left[0][..n];
             let r_slice = &mut right[0][..n];
-            if sc_len > 0 {
-                let sc_l = sc_l.unwrap();
-                let sc_r = sc_r.unwrap();
+            if let Some((sc_l, sc_r)) = sidechain {
+                let sc_len = sc_l.len().min(sc_r.len()).min(n);
                 for i in 0..sc_len {
                     let (ol, or) = self.process_sample(
                         l_slice[i] as f64,
@@ -674,9 +670,8 @@ impl ProcessingChain {
             }
         } else {
             let mono = &mut channels[0][..n];
-            if sc_len > 0 {
-                let sc_l = sc_l.unwrap();
-                let sc_r = sc_r.unwrap();
+            if let Some((sc_l, sc_r)) = sidechain {
+                let sc_len = sc_l.len().min(sc_r.len()).min(n);
                 for i in 0..sc_len {
                     let sc = (sc_l[i] as f64 + sc_r[i] as f64) * 0.5;
                     let (out, _) =
@@ -987,7 +982,10 @@ mod tests {
             chain.process_block_mono(&mut out);
             out
         };
-        assert_eq!(y.len(), x.len());
+        let mut reference = ProcessingChain::new(8000.0);
+        for (actual, input) in y.into_iter().zip(x) {
+            assert_eq!(actual, reference.process_sample(input, input, None).0);
+        }
     }
 
     #[test]
@@ -997,14 +995,18 @@ mod tests {
             use_sidechain: true,
             ..ChainParams::default()
         });
-        let mut l = vec![0.5f32; 4];
-        let mut r = vec![0.5f32; 4];
-        let sc_l = vec![0.05f32; 2];
-        let sc_r = vec![0.05f32; 2];
-        let mut channels: Vec<&mut [f32]> = vec![&mut l, &mut r];
-        chain.process_block(&mut channels, Some(&sc_l), Some(&sc_r));
-        assert!(l.iter().all(|s| s.is_finite()));
-        assert!(r.iter().all(|s| s.is_finite()));
+        let mut reference = ProcessingChain::new(48000.0);
+        reference.set_chain_params(ChainParams { use_sidechain: true, ..ChainParams::default() });
+        let mut l = [0.5f32; 512];
+        let mut r = l;
+        let sidechain = [0.05f32; 255];
+        chain.process_block(&mut [&mut l, &mut r], Some(&sidechain), Some(&sidechain));
+        for (i, (left, right)) in l.into_iter().zip(r).enumerate() {
+            let side = sidechain.get(i).map(|s| (f64::from(*s), f64::from(*s)));
+            let expected = reference.process_sample(0.5, 0.5, side);
+            assert_eq!((left, right), (expected.0 as f32, expected.1 as f32));
+        }
+        assert_eq!(reference.meter_detector_db(), chain.meter_detector_db());
     }
 
     #[test]

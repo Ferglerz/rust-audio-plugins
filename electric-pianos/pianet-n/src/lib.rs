@@ -218,7 +218,11 @@ impl Reed {
 
     /// Signed millimetres added to this key's original sensor clearance.
     pub fn set_pickup_distance_mm(&mut self, offset: f32) {
-        self.gap = self.native_gap + f64::from(offset.clamp(-0.15, 1.)) * 0.001;
+        let gap = self.native_gap + f64::from(offset.clamp(-0.15, 1.)) * 0.001;
+        if !offset.is_finite() || gap == self.gap {
+            return;
+        }
+        self.gap = gap;
         self.pickup_gain = (self.native_gap / self.gap).powi(2);
         self.contact_fast = 0.;
         self.contact_slow = self.sensor_at(self.tip);
@@ -226,7 +230,9 @@ impl Reed {
     }
     /// Fraction of the pad's original recontact transient, from zero to one.
     pub fn set_pad_release(&mut self, amount: f32) {
-        self.release_mix = f64::from(amount.clamp(0., 1.));
+        if amount.is_finite() {
+            self.release_mix = f64::from(amount.clamp(0., 1.));
+        }
     }
     fn capacitance_at(&self, tip: f64) -> f64 {
         if self.model == Model::T {

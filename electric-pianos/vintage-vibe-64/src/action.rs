@@ -59,10 +59,10 @@ impl Action {
         let beam_mass = 0.25 * shaft_mass;
         let bare_hz =
             1.875104_f64.powi(2) * wire * (2.0e11_f64 / 7850.).sqrt() / (4. * TAU * length.powi(2));
-        let stock_hz = 440. * 2f64.powf((f64::from(nearest) - 69.) / 12.);
+        let stock_hz = pleasant_dsp::instrument::midi_hz(nearest);
         let mass_ratio = ((bare_hz / stock_hz).powi(2) - 1.).max(0.03);
         let mass = beam_mass * (1. + mass_ratio);
-        let hz = 440. * 2f64.powf((f64::from(note) - 69.) / 12.);
+        let hz = pleasant_dsp::instrument::midi_hz(note);
         let hit = 0.22 + reg * 0.19;
         let hit1 = beam_shape(1.875104, hit);
         // The common head couples the tine and heavier tonebar. Normalizing the

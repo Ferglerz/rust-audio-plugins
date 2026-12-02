@@ -462,6 +462,9 @@ impl<P: PickupBoard> TangentKeyboard<P> {
     }
 
     pub fn note_on(&mut self, note: u8, velocity: f32) {
+        if !velocity.is_finite() {
+            return;
+        }
         if !(self.first..=self.last).contains(&note) {
             return;
         }
@@ -490,6 +493,9 @@ impl<P: PickupBoard> TangentKeyboard<P> {
     }
 
     pub fn audition(&mut self, note: u8, velocity: f32) {
+        if !velocity.is_finite() {
+            return;
+        }
         if !(self.first..=self.last).contains(&note) {
             return;
         }

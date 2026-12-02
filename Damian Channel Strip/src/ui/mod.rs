@@ -149,7 +149,6 @@ pub fn create(params: Arc<StripParams>, shared: Arc<Shared>) -> Option<Box<dyn E
         params.editor_state.clone(),
         ViziaTheming::Custom,
         move |cx, _| {
-            nih_plug_vizia::assets::register_noto_sans_light(cx);
             StripView {
                 params: params.clone(),
                 shared: shared.clone(),
@@ -164,6 +163,7 @@ pub fn create(params: Arc<StripParams>, shared: Arc<Shared>) -> Option<Box<dyn E
                 hover: None,
                 shift_down: false,
                 font: Cell::new(None),
+                label_font: Cell::new(None),
                 signature: Cell::new(None),
                 graph_db: display_range(*params.graph_range.lock().unwrap()),
                 scale_menu: false,
@@ -225,6 +225,7 @@ struct StripView {
     hover: Option<(f32, f32)>,
     shift_down: bool,
     font: Cell<Option<FontId>>,
+    label_font: Cell<Option<FontId>>,
     signature: Cell<Option<FontId>>,
     graph_db: f64,
     scale_menu: bool,

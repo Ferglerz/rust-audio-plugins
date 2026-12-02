@@ -15,9 +15,7 @@ pub(crate) const ROOTS: [f64; 8] = [
     23.56194490,
 ];
 
-pub(crate) fn midi_hz(note: u8) -> f64 {
-    440. * 2f64.powf((f64::from(note) - 69.) / 12.)
-}
+pub(crate) use pleasant_dsp::instrument::midi_hz;
 
 pub(crate) fn shape(beta: f64, x: f64) -> f64 {
     let s = (beta.cosh() + beta.cos()) / (beta.sinh() + beta.sin());

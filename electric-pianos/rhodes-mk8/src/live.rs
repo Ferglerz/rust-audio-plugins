@@ -39,7 +39,7 @@ impl StruckAction for Action {
 pub struct Engine {
     keys: StrikeKeys<Action>,
     steps: usize,
-    filter: Decimator<3>,
+    filter: Decimator<2>,
     panel: Panel,
     tail: u32,
 }
@@ -53,7 +53,7 @@ impl Engine {
             }),
             steps,
             filter: Decimator::new(steps, rate, LATENCY),
-            panel: Panel::new(rate * steps as f64, Controls::default()),
+            panel: Panel::with_source_rate(rate, rate * steps as f64, Controls::default()),
             tail: 0,
         }
     }
@@ -104,11 +104,16 @@ impl Engine {
             return Output::default();
         }
         self.keys.begin_frame();
-        for _ in 0..self.steps {
-            let x = self.panel.tick(self.keys.step());
-            self.filter.push([x.send_v, x.left_v, x.right_v]);
+        let mut gain = 1.;
+        for substep in 0..self.steps {
+            let send = self.panel.send(self.keys.step());
+            if substep == 0 {
+                gain = self.panel.begin_frame(send);
+            }
+            self.filter.push([send, self.panel.drive(send * gain)]);
         }
-        let [send_v, left_v, right_v] = self.filter.read();
+        let [send_v, driven] = self.filter.read();
+        let [left_v, right_v] = self.panel.finish_frame(driven);
         let output = Output {
             send_v,
             left_v,

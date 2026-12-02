@@ -1,4 +1,5 @@
 use crate::BandCoefficients;
+use pleasant_dsp::filters::ResponsePoint;
 
 #[derive(Default)]
 struct CachedBand {
@@ -14,6 +15,7 @@ struct CachedBand {
 #[derive(Default)]
 pub struct ResponseCache {
     frequencies: Vec<f64>,
+    points: Vec<ResponsePoint>,
     sample_rate: Option<f64>,
     bands: Vec<CachedBand>,
     sum: Vec<f64>,
@@ -42,6 +44,12 @@ impl ResponseCache {
         if grid_changed {
             self.frequencies.clear();
             self.frequencies.extend_from_slice(frequencies);
+            self.points.clear();
+            self.points.extend(
+                frequencies
+                    .iter()
+                    .map(|&hz| ResponsePoint::new(hz, sample_rate)),
+            );
             self.sample_rate = Some(sample_rate);
         }
         self.bands
@@ -51,8 +59,8 @@ impl ResponseCache {
         for (cached, &next) in self.bands.iter_mut().zip(coefficients) {
             if grid_changed || cached.coefficients != Some(next) {
                 cached.response.resize(frequencies.len(), 0.0);
-                for (value, &frequency) in cached.response.iter_mut().zip(frequencies) {
-                    *value = next.response_db(frequency, sample_rate);
+                for (value, &point) in cached.response.iter_mut().zip(&self.points) {
+                    *value = next.response_at(point);
                 }
                 cached.coefficients = Some(next);
             }

@@ -4,6 +4,11 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 
+for crate in afterimage cp80 clavinet-d6 hohner-duo electra-piano storytone neo-bechstein vintage-vibe-64 rhodes-mk8 roadmaster baldwin-electropiano pianet-n; do
+    cargo check -p "$crate"
+    cargo test -p "$crate" --quiet
+done
+
 cargo check -p pleasant-dsp
 cargo check -p pleasant-curves
 cargo check -p pleasant-eq
@@ -44,5 +49,7 @@ cargo check -p pleasant-eq-headless
 
 cargo check --manifest-path scd-rust/Cargo.toml -p scd-plugin --offline
 cargo check --manifest-path scd-rust/Cargo.toml -p scd-core --offline
-cargo test --manifest-path scd-rust/Cargo.toml -p scd-plugin --lib --quiet
+cargo test --manifest-path scd-rust/Cargo.toml -p scd-plugin --quiet
 cargo test --manifest-path scd-rust/Cargo.toml -p scd-core --quiet
+cargo check --manifest-path scd-rust/Cargo.toml -p scd-packer --offline
+cargo test --manifest-path scd-rust/Cargo.toml -p scd-packer --quiet

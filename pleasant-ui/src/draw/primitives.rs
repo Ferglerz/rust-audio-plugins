@@ -104,7 +104,7 @@ impl Draw<'_> {
             self.oy + r.1 * self.s,
             r.2 * self.s,
             r.3 * self.s,
-            8.0_f32.min(r.2 * 0.5).min(r.3 * 0.5) * self.s,
+            crate::theme::RADII.panel.min(r.2 * 0.5).min(r.3 * 0.5) * self.s,
         );
         path
     }
@@ -149,7 +149,7 @@ impl Draw<'_> {
             self.oy + y * self.s,
             w * self.s,
             h * self.s,
-            5.0_f32.min(w * 0.5).min(h * 0.5) * self.s,
+            crate::theme::RADII.control.min(w * 0.5).min(h * 0.5) * self.s,
         );
         self.c.fill_path(&p, &Paint::color(self.color(color)));
     }

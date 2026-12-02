@@ -292,6 +292,7 @@ unsafe impl Sync for ScdPack {}
 impl ScdPack {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let file = File::open(path)?;
+        // SAFETY: Packs must remain immutable on disk for the lifetime of their mapping. Install replacements via rename.
         let mmap = unsafe { Mmap::map(&file)? };
 
         if mmap.len() < 16 || &mmap[0..8] != SCD_MAGIC {

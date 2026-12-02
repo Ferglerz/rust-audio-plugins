@@ -1,12 +1,19 @@
 use super::{controls::*, *};
 use nih_plug_vizia::{vizia::backend::BackendContext, widgets::RawParamEvent};
+use nih_plug::wrapper::state::ParamValue;
 use std::{cell::RefCell, rc::Rc};
 
 pub(super) fn view() -> TapeStopView {
+    let params = Arc::new(TapeStopParams::default());
     TapeStopView {
-        params: Arc::new(TapeStopParams::default()),
+        parameter_watch: pleasant_ui::param::ParameterWatch::new(params.clone()),
+        last_levels: Cell::default(),
+        last_sequence: Cell::default(),
+        animate_until: Cell::new(std::time::Instant::now()),
+        params,
         telemetry: TapeStopTelemetry::new(),
         font: Cell::new(None),
+        label_font: Cell::new(None),
         drag: None,
         edit: None,
         value_press: None,
@@ -19,6 +26,15 @@ pub(super) fn view() -> TapeStopView {
         gesture_params: [None; 2],
         pad_binding: None,
     }
+}
+
+fn set_host_value(view: &TapeStopView, id: &str, value: ParamValue) {
+    PluginState {
+        version: String::new(),
+        params: [(id.to_owned(), value)].into(),
+        fields: Default::default(),
+    }
+    .apply_to(view.params.as_ref(), None);
 }
 
 type Changes = Rc<RefCell<Vec<(ParamPtr, u8, f32)>>>;
@@ -117,7 +133,7 @@ fn mapping_changes_finish_existing_pad_without_writing_time_values() {
     );
     let time = view.params.drop_time.value();
     let curve_ptr = view.params.drop_curve.as_ptr();
-    Arc::get_mut(&mut view.params).unwrap().xy_x_axis = EnumParam::new("X axis", XAxis::Return);
+    set_host_value(&view, "xy_x_axis", ParamValue::I32(XAxis::Return as i32));
     changes.borrow_mut().clear();
     view.event(
         &mut EventContext::new_with_current(&mut cx, target),
@@ -146,9 +162,8 @@ fn return_is_always_editable_and_synced_pad_targets_divisions() {
         let rect = axis_value_rect(TapeStopView::slider_rect(id));
         assert_eq!(view.readout_at(rect.0 + 5.0, rect.1 + 5.0), Some(id));
     }
-    let params = Arc::get_mut(&mut view.params).unwrap();
-    params.time_sync = BoolParam::new("Sync", true);
-    params.xy_x_axis = EnumParam::new("X", XAxis::Return);
+    set_host_value(&view, "time_sync", ParamValue::Bool(true));
+    set_host_value(&view, "xy_x_axis", ParamValue::I32(XAxis::Return as i32));
     let (mut cx, target, changes) = context();
     let pointer = (XY_PAD.0 + 70.0, XY_PAD.1 + 100.0);
     event(
@@ -173,7 +188,7 @@ fn return_is_always_editable_and_synced_pad_targets_divisions() {
 #[test]
 fn relative_pad_and_external_parameter_changes_use_current_values() {
     let mut view = view();
-    Arc::get_mut(&mut view.params).unwrap().xy_mode = EnumParam::new("Mode", PadMode::Relative);
+    set_host_value(&view, "xy_mode", ParamValue::I32(PadMode::Relative as i32));
     let (mut cx, target, changes) = context();
     let current = view.pad_values();
     let pointer = (XY_PAD.0, XY_PAD.1);
@@ -195,8 +210,7 @@ fn relative_pad_and_external_parameter_changes_use_current_values() {
         pointer,
         WindowEvent::MouseUp(MouseButton::Left),
     );
-    let params = Arc::get_mut(&mut view.params).unwrap();
-    params.drop_curve = FloatParam::new("Curve", 3.0, FloatRange::Linear { min: 0.1, max: 4.0 });
+    set_host_value(&view, "drop_curve", ParamValue::F32(3.0));
     assert!((view.pad_values().0 - (3.0 - 0.1) / 3.9).abs() < 1e-6);
 }
 

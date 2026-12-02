@@ -1,7 +1,15 @@
 // Shared geometry for rendering and event hit-testing.
 // Hosts may constrain one dimension after restoring an older editor size.
+pub(super) fn editor_viewport(
+    bounds: nih_plug_vizia::vizia::prelude::BoundingBox,
+) -> Option<pleasant_ui::draw::EditorViewport> {
+    pleasant_ui::draw::EditorViewport::fit((bounds.x, bounds.y, bounds.w, bounds.h), (EDITOR_W, H))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn editor_scale(width: f32, height: f32) -> f32 {
-    (width / EDITOR_W).min(height / H).max(f32::EPSILON)
+    pleasant_ui::draw::EditorViewport::fit((0.0, 0.0, width, height), (EDITOR_W, H))
+        .map_or(f32::EPSILON, |v| v.scale)
 }
 use super::{arpeggiator, KEY_COLUMNS};
 pub(super) const MAIN_W: f32 = 1831.0;

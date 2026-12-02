@@ -254,6 +254,12 @@ impl PickupBoard for Panel {
         }
         let target = f64::from(self.controls.wah);
         self.wet += (target - self.wet).clamp(-self.switch_step, self.switch_step);
+        if self.wet == 0. {
+            self.integrators = [0.; 2];
+            self.env = 0.;
+            self.cutoff = 310.;
+            return dry * self.volume;
+        }
         let wet = self.wah(dry);
         (dry + self.wet * (wet - dry)) * self.volume
     }

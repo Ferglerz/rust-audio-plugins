@@ -7,18 +7,13 @@ const PORT_LOAD: f64 = 10e6;
 
 fn output<const S: usize>(node: usize, step_rate: f64, load: f64) -> Filter<S> {
     let mut filter = Filter::default();
-    tune(&mut filter, node, step_rate, 1.0, 3e6, load);
+    let (mut c, top) = network::<S>(step_rate, 1., load);
+    c.r(7, top, 3e6);
+    c.compile(node, &mut filter);
     filter
 }
 
-fn tune<const S: usize>(
-    filter: &mut Filter<S>,
-    node: usize,
-    step_rate: f64,
-    swell: f64,
-    cell_ohms: f64,
-    load: f64,
-) {
+fn network<const S: usize>(step_rate: f64, swell: f64, load: f64) -> (Circuit<S>, usize) {
     // Refer the primary circuit to the secondary, with Vsecondary / Vprimary = n.
     // Magnetizing inductance, winding loss, stray C and ratio await a transformer sweep.
     let n = 0.10_f64;
@@ -49,7 +44,6 @@ fn tune<const S: usize>(
     c.r(6, 0, 24e3);
     c.c(6, 7, 0.33e-6);
     // ORP60 with the lamp off. The 51k and amplitude trimmer bypass the cell.
-    c.r(7, top, cell_ohms);
     c.r(7, top, 51e3 + 50e3);
     let lower = (250e3 * swell.powf(2.4)).max(0.001);
     if top != 8 {
@@ -79,7 +73,14 @@ fn tune<const S: usize>(
     c.r(14, 15, if cembalet { 600e3 } else { 200e3 });
     c.r(15, 0, 200e3);
     c.r(15, 0, PORT_LOAD);
-    c.compile(node, filter);
+    (c, top)
+}
+
+fn tune<const S: usize>(filter: &mut Filter<S, 2, 3>, rate: f64, swell: f64, load: f64) {
+    let (mut c, top) = network(rate, swell, load);
+    c.input_port(1, 7, 1.);
+    c.input_port(1, top, -1.);
+    c.compile_ports([14, 7, top], filter);
 }
 
 pub struct Panel {
@@ -122,7 +123,7 @@ impl Panel {
 /// AC107/AC125 jack with ORP60 intensity branch and the swell-pot wiper.
 /// Capacitor and inductor companion histories survive each resistance update.
 pub(crate) struct NPanel<const S: usize = 10> {
-    jack: CrossfadingFilter<S>,
+    jack: CrossfadingFilter<S, 2, 3>,
     load: f64,
     rate: f64,
     interval: u32,
@@ -132,6 +133,7 @@ pub(crate) struct NPanel<const S: usize = 10> {
     vibrato: bool,
     phase: f64,
     light: f64,
+    cell: f64,
 }
 impl NPanel<10> {
     pub fn new(rate: f64) -> Self {
@@ -142,7 +144,7 @@ impl<const S: usize> NPanel<S> {
     pub fn with_load(rate: f64, load: f64) -> Self {
         let interval = ((rate / 960.).round() as u32).max(1);
         let mut jack = CrossfadingFilter::with_length(interval);
-        *jack.prepare() = output(14, rate, load);
+        tune(jack.prepare(), rate, 1., load);
         Self {
             jack,
             load,
@@ -154,6 +156,7 @@ impl<const S: usize> NPanel<S> {
             vibrato: false,
             phase: 0.,
             light: 0.,
+            cell: 3e6,
         }
     }
     pub fn set(&mut self, swell: f32, vibrato: bool) {
@@ -163,22 +166,15 @@ impl<const S: usize> NPanel<S> {
     pub fn reset(&mut self) {
         self.phase = 0.;
         self.light = 0.;
+        self.cell = 3e6;
         self.swell = self.target;
         self.countdown = 0;
         self.jack.reset();
-        tune(
-            self.jack.prepare(),
-            14,
-            self.rate,
-            self.swell,
-            3e6,
-            self.load,
-        );
+        tune(self.jack.prepare(), self.rate, self.swell, self.load);
     }
-    pub fn tick(&mut self, input: f64) -> f64 {
+    pub(crate) fn advance_controls(&mut self) {
         if self.countdown == 0 {
             let dt = f64::from(self.interval) / self.rate;
-            let old_light = self.light;
             let old_swell = self.swell;
             // Astable switches the 18 V lamp. Hohner gives approximately six
             // cycles/s; lamp heating and cooling plus ORP60 response are estimates.
@@ -193,21 +189,21 @@ impl<const S: usize> NPanel<S> {
             if self.light < 1e-6 {
                 self.light = 0.;
             }
-            if self.swell != old_swell || self.light != old_light {
-                let ohms = 1.0 / (1.0 / 3e6 + self.light.powf(1.5) / 2200.0);
-                tune(
-                    self.jack.prepare(),
-                    14,
-                    self.rate,
-                    self.swell,
-                    ohms,
-                    self.load,
-                );
+            self.cell = 1.0 / (1.0 / 3e6 + self.light.powf(1.5) / 2200.0);
+            if self.swell != old_swell {
+                tune(self.jack.prepare(), self.rate, self.swell, self.load);
             }
             self.countdown = self.interval;
         }
         self.countdown -= 1;
-        self.jack.tick(input)
+    }
+    pub fn tick(&mut self, input: f64) -> f64 {
+        self.advance_controls();
+        // Terminate the open port with the instantaneous lamp resistance.
+        let [_, a, b] = self.jack.observe([input, 0.]);
+        let z = self.jack.feedthrough();
+        let current = (b - a) / (self.cell + z[1][1] - z[2][1]);
+        self.jack.tick_ports([input, current])[0]
     }
 }
 
@@ -243,6 +239,23 @@ pub fn magnetic_jack(rate: f64, load: f64) -> Filter<3> {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn lamp_termination_matches_the_fixed_resistor_network() {
+        for rate in [44_100., 96_000., 384_000.] {
+            let mut reference = output::<10>(14, rate, PORT_LOAD);
+            let mut panel = NPanel::new(rate);
+            for n in 0..1024 {
+                let input = (n as f64 * 0.037).sin() * 1e-8;
+                let expected = reference.tick(input);
+                let actual = panel.tick(input);
+                assert!(
+                    (actual - expected).abs() < 1e-8,
+                    "{rate} Hz at {n}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn swell_and_lamp_act_on_the_loaded_output() {

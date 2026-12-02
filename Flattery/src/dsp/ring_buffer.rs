@@ -1,9 +1,10 @@
 use crate::dsp::constants::MAX_FFT_SIZE;
 
+const _: () = assert!(MAX_FFT_SIZE.is_power_of_two());
+
 pub struct DelayLine {
     buffer: Vec<f64>,
     write_pos: usize,
-    capacity: usize,
 }
 
 impl Default for DelayLine {
@@ -17,7 +18,6 @@ impl DelayLine {
         Self {
             buffer: vec![0.0; MAX_FFT_SIZE],
             write_pos: 0,
-            capacity: MAX_FFT_SIZE,
         }
     }
 
@@ -28,9 +28,9 @@ impl DelayLine {
 
     pub fn write_and_read(&mut self, sample: f64, delay: usize) -> f64 {
         self.buffer[self.write_pos] = sample;
-        let delay_clamped = delay.min(self.capacity - 1);
-        let read_pos = (self.write_pos + self.capacity - delay_clamped) % self.capacity;
-        self.write_pos = (self.write_pos + 1) % self.capacity;
+        let delay_clamped = delay.min(MAX_FFT_SIZE - 1);
+        let read_pos = (self.write_pos + MAX_FFT_SIZE - delay_clamped) & (MAX_FFT_SIZE - 1);
+        self.write_pos = (self.write_pos + 1) & (MAX_FFT_SIZE - 1);
         self.buffer[read_pos]
     }
 }
@@ -38,7 +38,6 @@ impl DelayLine {
 pub struct AnalysisRing {
     buffer: Vec<f64>,
     write_pos: usize,
-    capacity: usize,
 }
 
 impl Default for AnalysisRing {
@@ -52,7 +51,6 @@ impl AnalysisRing {
         Self {
             buffer: vec![0.0; MAX_FFT_SIZE],
             write_pos: 0,
-            capacity: MAX_FFT_SIZE,
         }
     }
 
@@ -63,14 +61,16 @@ impl AnalysisRing {
 
     pub fn push(&mut self, sample: f64) {
         self.buffer[self.write_pos] = sample;
-        self.write_pos = (self.write_pos + 1) % self.capacity;
+        self.write_pos = (self.write_pos + 1) & (MAX_FFT_SIZE - 1);
     }
 
     /// Read `fft_size` oldest samples in chronological order starting at `(write_pos + capacity - fft_size) % capacity`
     pub fn read_window(&self, fft_size: usize, out: &mut [f64]) {
-        let start = (self.write_pos + self.capacity - fft_size) % self.capacity;
-        for (i, item) in out.iter_mut().enumerate().take(fft_size) {
-            *item = self.buffer[(start + i) % self.capacity];
-        }
+        let n = fft_size.min(MAX_FFT_SIZE);
+        let start = (self.write_pos + MAX_FFT_SIZE - n) & (MAX_FFT_SIZE - 1);
+        let count = n.min(out.len());
+        let first = count.min(MAX_FFT_SIZE - start);
+        out[..first].copy_from_slice(&self.buffer[start..start + first]);
+        out[first..count].copy_from_slice(&self.buffer[..count - first]);
     }
 }

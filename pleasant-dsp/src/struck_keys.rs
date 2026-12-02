@@ -149,8 +149,14 @@ impl<A: StruckAction> StrikeKeys<A> {
         self.note_off(n);
         self.voices[usize::from(n)].fade = self.fade_frames;
     }
+    pub fn actions_mut(&mut self) -> impl Iterator<Item = &mut A> {
+        self.voices.iter_mut().map(|voice| &mut voice.action)
+    }
     pub fn held_notes(&self) -> u128 {
         self.held | self.audition.map_or(0, |n| 1 << n)
+    }
+    pub fn active_notes(&self) -> u128 {
+        self.active
     }
     pub fn active(&self) -> bool {
         self.active != 0
@@ -195,5 +201,46 @@ impl<A: StruckAction> StrikeKeys<A> {
             self.active &= !(1 << n);
             v.action.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Action(f64);
+    impl StruckAction for Action {
+        fn strike_key(&mut self, velocity: f32) {
+            self.0 = f64::from(velocity);
+        }
+        fn release(&mut self) {
+            self.0 = 0.;
+        }
+        fn sustain(&mut self, _: bool) {}
+        fn step_output(&mut self, _: f64) -> f64 {
+            self.0
+        }
+        fn clear(&mut self) {
+            self.0 = 0.;
+        }
+        fn quiet(&self) -> bool {
+            self.0 == 0.
+        }
+    }
+
+    #[test]
+    fn audition_and_keyboard_share_a_key_until_both_release_it() {
+        let mut keys = StrikeKeys::new(48_000., 24, 96, |_| Action::default());
+        keys.note_on(60, 0.75);
+        keys.audition(60, 0.5);
+        keys.note_off(60);
+        assert_eq!(keys.held_notes(), 1 << 60);
+        assert_eq!(keys.step(), 0.5);
+        keys.audition_off();
+        assert_eq!(keys.step(), 0.);
+        keys.reset();
+        assert!(!keys.active());
+        assert_eq!(keys.held_notes(), 0);
     }
 }

@@ -41,3 +41,24 @@ macro_rules! lanes {
 }
 lanes!(f64x4, f64, 4);
 lanes!(f32x8, f32, 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_reduction<V: Lanes>() {
+        let mut values = V::uniform(-2.);
+        values.set_lane(V::WIDTH - 1, 3.);
+        assert_eq!(values.sum_lanes(), 3. - 2. * (V::WIDTH - 1) as f64);
+        assert_eq!(
+            values.magnitude().sum_lanes(),
+            3. + 2. * (V::WIDTH - 1) as f64
+        );
+    }
+
+    #[test]
+    fn live_and_reference_vectors_preserve_signed_and_absolute_lane_sums() {
+        check_reduction::<f32x8>();
+        check_reduction::<f64x4>();
+    }
+}

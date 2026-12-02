@@ -1,7 +1,6 @@
 //! Valente's passive two-control panel and damper pull.
 use nih_plug::prelude::*;
 use pianet_n::valente::Controls;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Params)]
 pub struct ValenteTone {
     #[id = "volume"]
@@ -10,7 +9,7 @@ pub struct ValenteTone {
     pub brilliance: FloatParam,
     #[id = "hold"]
     pub sustain_pedal: BoolParam,
-    midi_hold: AtomicBool,
+    midi_hold: crate::params::MidiPedal,
 }
 impl Default for ValenteTone {
     fn default() -> Self {
@@ -23,7 +22,7 @@ impl Default for ValenteTone {
             volume: knob("Valente Volume"),
             brilliance: knob("Valente Brilliance"),
             sustain_pedal: BoolParam::new("Valente Damper Pedal", false),
-            midi_hold: AtomicBool::new(false),
+            midi_hold: Default::default(),
         }
     }
 }
@@ -35,13 +34,9 @@ impl ValenteTone {
         }
     }
     pub fn sustain(&self, midi: bool) -> bool {
-        self.midi_hold.store(midi, Ordering::Relaxed);
-        midi || self.sustain_pedal.value()
+        self.midi_hold.update(midi, &self.sustain_pedal)
     }
     pub fn display_state(&self) -> (Controls, bool) {
-        (
-            self.controls(),
-            self.midi_hold.load(Ordering::Relaxed) || self.sustain_pedal.value(),
-        )
+        (self.controls(), self.midi_hold.down(&self.sustain_pedal))
     }
 }

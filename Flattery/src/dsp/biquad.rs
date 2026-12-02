@@ -4,11 +4,8 @@ use pleasant_dsp::filters::{BiquadCoefficients, CoefficientRamp, DirectForm1};
 pub struct PeakingFilter {
     pub center_hz: f64,
     pub gain_linear: f64,
-    pub prev_gain_linear: f64,
+    pub prev_gain_db: f64,
     pub coeffs: BiquadCoefficients,
-    pub state_l: DirectForm1,
-    pub state_r: DirectForm1,
-    pub(crate) ramp: CoefficientRamp,
     coefficient_inputs: Option<[f64; 4]>,
     #[cfg(test)]
     coefficient_designs: usize,
@@ -19,11 +16,8 @@ impl PeakingFilter {
         Self {
             center_hz,
             gain_linear: 1.0,
-            prev_gain_linear: 1.0,
+            prev_gain_db: 0.0,
             coeffs: BiquadCoefficients::IDENTITY,
-            state_l: DirectForm1::default(),
-            state_r: DirectForm1::default(),
-            ramp: CoefficientRamp::new(BiquadCoefficients::IDENTITY),
             coefficient_inputs: None,
             #[cfg(test)]
             coefficient_designs: 0,
@@ -31,48 +25,74 @@ impl PeakingFilter {
     }
 
     pub fn reset(&mut self) {
-        self.state_l.reset();
-        self.state_r.reset();
         self.gain_linear = 1.0;
-        self.prev_gain_linear = 1.0;
+        self.prev_gain_db = 0.0;
         self.coeffs = BiquadCoefficients::IDENTITY;
-        self.ramp = CoefficientRamp::new(self.coeffs);
         self.coefficient_inputs = None;
     }
 
-    pub fn update_coeffs(&mut self, srate: f64, q: f64) {
-        self.update_coeffs_ramped(srate, q, 0);
-    }
-
-    pub(crate) fn update_coeffs_ramped(&mut self, srate: f64, q: f64, samples: usize) {
+    pub fn update_coeffs(&mut self, srate: f64, q: f64) -> bool {
         let inputs = [self.center_hz, self.gain_linear, q, srate];
         if self.coefficient_inputs == Some(inputs) {
-            return;
+            return false;
         }
         self.coefficient_inputs = Some(inputs);
         if (self.gain_linear - 1.0).abs() < 0.001 {
             self.coeffs = BiquadCoefficients::IDENTITY;
-            self.ramp.set_target(self.coeffs, samples);
-            return;
+            return true;
         }
         self.coeffs =
             BiquadCoefficients::design_peak_linear(self.center_hz, self.gain_linear, q, srate);
-        self.ramp.set_target(self.coeffs, samples);
         #[cfg(test)]
         {
             self.coefficient_designs += 1;
         }
+        true
+    }
+}
+
+// Only this state is traversed at audio rate.
+#[derive(Clone)]
+pub(crate) struct BandState {
+    filter: DirectForm1,
+    pub ramp: CoefficientRamp,
+    active: bool,
+}
+
+impl Default for BandState {
+    fn default() -> Self {
+        Self {
+            filter: DirectForm1::default(),
+            ramp: CoefficientRamp::new(BiquadCoefficients::IDENTITY),
+            active: false,
+        }
+    }
+}
+
+impl BandState {
+    pub fn set_target(&mut self, coefficients: BiquadCoefficients, samples: usize) {
+        self.ramp.set_target(coefficients, samples);
+        self.active = coefficients != BiquadCoefficients::IDENTITY;
+        if !self.is_active() {
+            self.filter.reset();
+        }
     }
 
-    #[inline(always)]
-    pub fn process_diff(&mut self, in_l: f64, in_r: f64) -> (f64, f64) {
-        if (self.gain_linear - 1.0).abs() < 0.001 && !self.ramp.is_smoothing() {
-            return (0.0, 0.0);
+    pub fn is_active(&self) -> bool {
+        self.active || self.ramp.is_smoothing()
+    }
+
+    #[inline]
+    pub fn process_diff(&mut self, input: f64) -> f64 {
+        if !self.is_active() {
+            return 0.0;
         }
-        let coeffs = self.ramp.next();
-        let out_l = self.state_l.process(in_l, coeffs);
-        let out_r = self.state_r.process(in_r, coeffs);
-        (out_l - in_l, out_r - in_r)
+        let coefficients = self.ramp.next();
+        if !self.is_active() {
+            self.filter.reset();
+            return 0.0;
+        }
+        self.filter.process(input, coefficients) - input
     }
 }
 
@@ -123,7 +143,7 @@ mod tests {
         filter.reset();
         assert_eq!(filter.coeffs, BiquadCoefficients::IDENTITY);
         assert_eq!(filter.gain_linear, 1.0);
-        assert_eq!(filter.prev_gain_linear, 1.0);
+        assert_eq!(filter.prev_gain_db, 0.0);
         filter.gain_linear = 0.5;
         filter.update_coeffs(sample_rate, q);
         assert_eq!(filter.coefficient_designs, 7);
@@ -132,13 +152,13 @@ mod tests {
     #[test]
     fn coefficient_cache_preserves_audio_across_unity_changes_and_reset() {
         let mut cached = PeakingFilter::new(1_000.0);
+        let mut state = BandState::default();
         let mut reference_l = DirectForm1::default();
-        let mut reference_r = DirectForm1::default();
         for block in 0..12 {
             if block == 9 {
                 cached.reset();
                 reference_l.reset();
-                reference_r.reset();
+                state = BandState::default();
             }
             // Include both sides of the existing strict unity threshold and
             // return to the same non-unity design after bypass and reset.
@@ -153,18 +173,16 @@ mod tests {
             for sample in 0..64 {
                 cached.update_coeffs(sample_rate, q);
                 let input_l = ((block * 64 + sample) as f64 * 0.13).sin();
-                let input_r = ((block * 64 + sample) as f64 * 0.19).cos() * 0.4;
+                state.set_target(cached.coeffs, 0);
                 let expected = if (gain - 1.0).abs() < 0.001 {
-                    (0.0, 0.0)
+                    reference_l.reset();
+                    0.0
                 } else {
                     let coefficients =
                         BiquadCoefficients::design_peak_linear(frequency, gain, q, sample_rate);
-                    (
-                        reference_l.process(input_l, coefficients) - input_l,
-                        reference_r.process(input_r, coefficients) - input_r,
-                    )
+                    reference_l.process(input_l, coefficients) - input_l
                 };
-                assert_eq!(cached.process_diff(input_l, input_r), expected);
+                assert_eq!(state.process_diff(input_l), expected);
             }
         }
     }

@@ -60,8 +60,10 @@ NIH-plug port. The original repository is not needed to build or run it.
   Quality parameter with DPDFNet's Live / High Quality choices.
 - Mode changes take effect during playback. The previous mode continues until the new
   mode has filled its buffers, then their aligned outputs crossfade over 10 ms.
-  Engine and quality are saved in presets and are not automatable. All five paths are
-  prepared during initialization, so switching requires no audio-thread model loads or allocations.
+  Engine and quality are saved in presets and are not automatable. During playback, initialization prepares the selected path.
+  A worker prepares each additional path the first time you select it, while the
+  previous path keeps playing. Offline initialization prepares all five paths so the
+  result stays independent of rendering speed.
 - **Appearance**: shared Pleasant Dark / Light / Auto modes.
 - **History**: 1.6 seconds of latency-aligned input and output RMS across all channels,
   with a −90 dBFS graph floor and readouts for the most recent 200 ms.
@@ -69,9 +71,8 @@ NIH-plug port. The original repository is not needed to build or run it.
 Matching mono through 16-channel layouts are supported. Host rates from **8–384 kHz**
 are converted to and from the engine's native rate (48 kHz for DPDFNet and WPE; 16 kHz
 for DTLN) using precomputed windowed-sinc filters (128 taps, or more for high-ratio
-downsampling). Plans and tensors are prepared during initialization; the callback never
-plans FFTs, creates tensor handles, allocates Rust storage, or locks the UI. ONNX's CPU arena is
-warmed during initialization. Native inference is synchronous, as in the original engine;
+downsampling). Each path builds its FFT plans and tensors and warms the ONNX CPU arena
+before processing audio. The callback reuses these resources. Native inference is synchronous, as in the original engine;
 these Rust allocation checks do not prove that ONNX itself never allocates internally.
 
 All engines receive audio normalized to a −20 dBFS reference RMS. The original scale is

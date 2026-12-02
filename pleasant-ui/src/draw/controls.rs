@@ -1,5 +1,8 @@
 use super::{Draw, READABLE_LABEL_SIZE};
-use crate::theme::{rgb, LINE, MUTED, PANEL, TEXT};
+use crate::layout::Rect;
+use crate::theme::{
+    with_alpha, DANGER, GOLD, KNOB_CAP, KNOB_RING, LINE, MUTED, PANEL, RADII, TEXT, TYPOGRAPHY,
+};
 use nih_plug_vizia::vizia::vg::Color;
 
 /// Shared geometry for knob drawing, captions, and editable readouts.
@@ -75,17 +78,18 @@ fn arc_points(
 ) -> ([(f32, f32); 25], usize) {
     let steps = steps.clamp(1, 24);
     let mut points = [(0.0, 0.0); 25];
-    for (i, point) in points.iter_mut().take(steps + 1).enumerate() {
-        let a = start + sweep * (i as f32 / steps as f32);
-        *point = (cx + rad * a.cos(), cy + rad * a.sin());
+    let (mut sin, mut cos) = start.sin_cos();
+    let (step_sin, step_cos) = (sweep / steps as f32).sin_cos();
+    for point in &mut points[..=steps] {
+        *point = (cx + rad * cos, cy + rad * sin);
+        (sin, cos) = (sin * step_cos + cos * step_sin, cos * step_cos - sin * step_sin);
     }
     (points, steps + 1)
 }
 
 impl Draw<'_> {
-    /// Shared small-radius button face and curved selection accent.
-    /// Animation amounts are in 0..=1. Reserve the lower 2 px for the offset
-    /// backing so the highlight stays visible inside clipped widget bounds.
+    /// Shared small-radius button face and bottom accent bar.
+    /// Animation amounts are in 0..=1.
     pub fn button_surface(
         &mut self,
         r: (f32, f32, f32, f32),
@@ -94,44 +98,22 @@ impl Draw<'_> {
         hover: f32,
         press: f32,
     ) {
-        if self.readable_style.is_some() {
-            self.rounded_rect(r.0, r.1, r.2, r.3, 5.0, PANEL);
-            let mut face = LINE;
-            face.a = 0.35;
-            self.rounded_rect(r.0, r.1, r.2, r.3, 5.0, face);
-            let mut tint = TEXT;
-            tint.a = (hover + press).clamp(0.0, 1.0) * if self.light { 0.10 } else { 0.05 };
-            if tint.a > 0.0 {
-                self.rounded_rect(r.0, r.1, r.2, r.3, 5.0, tint);
-            }
-            if selected > 0.5 {
-                self.rounded_rect(r.0 + 4.0, r.1 + r.3 - 2.0, r.2 - 8.0, 2.0, 1.0, color);
-            }
-            return;
-        }
         let selected = selected.clamp(0.0, 1.0);
-        let offset = 2.0_f32.min(r.3 * 0.5);
-        let height = r.3 - offset;
-        if selected > 0.0 {
+        self.rounded_rect(r.0, r.1, r.2, r.3, RADII.control, PANEL);
+        let mut face = LINE;
+        face.a = 0.35;
+        self.rounded_rect(r.0, r.1, r.2, r.3, RADII.control, face);
+        let mut tint = TEXT;
+        tint.a = (hover.clamp(0.0, 1.0) + press.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            * if self.light { 0.10 } else { 0.05 };
+        if tint.a > 0.0 {
+            self.rounded_rect(r.0, r.1, r.2, r.3, RADII.control, tint);
+        }
+        if selected > 0.05 {
             let mut accent = color;
             accent.a *= selected;
-            self.rect(r.0, r.1 + offset, r.2, height, accent);
+            self.rounded_rect(r.0 + 4.0, r.1 + r.3 - 2.0, r.2 - 8.0, 2.0, 1.0, accent);
         }
-        // The opaque face hides the backing except around its lower corners.
-        let mut face = LINE;
-        if self.light {
-            self.rect(r.0, r.1, r.2, height, PANEL);
-            // Soften the fill without weakening shared borders and dividers.
-            face.a = 0.35;
-        }
-        self.rect(r.0, r.1, r.2, height, face);
-        let mut tint = if selected > 0.0 && color != MUTED {
-            color
-        } else {
-            TEXT
-        };
-        tint.a *= hover.clamp(0.0, 1.0) * 0.08 + press.clamp(0.0, 1.0) * 0.07 + selected * 0.08;
-        self.rect(r.0, r.1, r.2, height, tint);
     }
 
     pub fn button(&mut self, r: (f32, f32, f32, f32), label: &str, on: bool, color: Color) {
@@ -171,11 +153,7 @@ impl Draw<'_> {
     }
 
     fn draw_appearance_button(&mut self, r: (f32, f32, f32, f32), label: &str) {
-        let text_size = if self.readable_style.is_some() {
-            READABLE_LABEL_SIZE
-        } else {
-            13.0
-        };
+        let text_size = READABLE_LABEL_SIZE;
         const ICON_WIDTH: f32 = 14.0;
         const GAP: f32 = 6.0;
         let text_width = self.text_width(label, text_size);
@@ -198,13 +176,7 @@ impl Draw<'_> {
         self.button_surface(
             r,
             if !on && color == MUTED { TEXT } else { color },
-            if on {
-                1.0
-            } else if hovered && self.readable_style.is_none() {
-                0.5
-            } else {
-                0.0
-            },
+            on as u8 as f32,
             hovered as u8 as f32,
             0.0,
         );
@@ -238,14 +210,11 @@ impl Draw<'_> {
         r: (f32, f32, f32, f32),
         label: &str,
         on: bool,
-        color: Color,
+        _color: Color,
         centered: bool,
     ) {
-        let (size, label_color) = if self.readable_style.is_some() {
-            (READABLE_LABEL_SIZE, if on { TEXT } else { MUTED })
-        } else {
-            (11.0, if on { color } else { MUTED })
-        };
+        let size = READABLE_LABEL_SIZE;
+        let label_color = if on { TEXT } else { MUTED };
         self.with_label_font(|d| {
             let y = r.1 + r.3 * 0.5 + 4.0;
             if centered {
@@ -269,13 +238,13 @@ impl Draw<'_> {
         click_amt: f32,
     ) {
         let base_color = if bypassed { MUTED } else { color };
-        let now_sec = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            % 100_000) as f32
-            * 0.001;
         let pulse = if hovered {
+            let now_sec = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                % 100_000) as f32
+                * 0.001;
             (now_sec * 4.5).sin() * 0.5 + 0.5
         } else {
             0.0
@@ -465,7 +434,7 @@ impl Draw<'_> {
             self.poly(&val_pts[..val_len], color, 2.5 * scale);
         }
 
-        self.circle(cx, cy, 13.0 * scale, rgb(28, 33, 40), true);
+        self.circle(cx, cy, 13.0 * scale, KNOB_CAP, true);
         self.circle(
             cx,
             cy,
@@ -474,9 +443,9 @@ impl Draw<'_> {
                 LINE
             } else {
                 Color {
-                    r: (rgb(48, 56, 68).r + color.r * 0.25).min(1.0),
-                    g: (rgb(48, 56, 68).g + color.g * 0.25).min(1.0),
-                    b: (rgb(48, 56, 68).b + color.b * 0.25).min(1.0),
+                    r: (KNOB_RING.r + color.r * 0.25).min(1.0),
+                    g: (KNOB_RING.g + color.g * 0.25).min(1.0),
+                    b: (KNOB_RING.b + color.b * 0.25).min(1.0),
                     a: 1.0,
                 }
             },
@@ -497,7 +466,7 @@ impl Draw<'_> {
             value_size,
             if bypassed {
                 MUTED
-            } else if self.light && self.readable_style.is_some() {
+            } else if self.light {
                 TEXT
             } else {
                 color
@@ -548,7 +517,7 @@ impl Draw<'_> {
         color: Color,
         bipolar: bool,
     ) {
-        self.rect(r.0, r.1, r.2, r.3, Color::rgba(27, 31, 37, 225));
+        self.rect(r.0, r.1, r.2, r.3, with_alpha(PANEL, 225.0 / 255.0));
         self.outline(
             r,
             Color {
@@ -599,24 +568,16 @@ impl Draw<'_> {
     pub fn value_edit<T>(&mut self, edit: &crate::value_edit::ValueEdit<T>, accent: Color) {
         let r = edit.rect;
         self.rect(r.0, r.1, r.2, r.3, PANEL);
-        self.outline(
-            r,
-            if edit.invalid {
-                rgb(238, 110, 95)
-            } else {
-                accent
-            },
-        );
-        let capacity = ((r.2 - 8.0) / 6.6) as usize;
-        let start = edit.cursor.saturating_sub(capacity);
-        let end = (start + capacity).min(edit.text.len());
+        self.outline(r, if edit.invalid { DANGER } else { accent });
+        let visible = edit.visible_range();
+        let (start, end) = (visible.start, visible.end);
         let selection = edit.selection();
         let left = selection.start.max(start).min(end);
         let right = selection.end.min(end).max(left);
         self.rect(
-            r.0 + 4.0 + (left - start) as f32 * 6.6,
+            r.0 + 4.0 + edit.text[start..left].chars().count() as f32 * 6.6,
             r.1 + 2.0,
-            (right - left) as f32 * 6.6,
+            edit.text[left..right].chars().count() as f32 * 6.6,
             r.3 - 4.0,
             Color { a: 0.25, ..accent },
         );
@@ -627,9 +588,126 @@ impl Draw<'_> {
             11.0,
             TEXT,
         );
-        let caret_x = r.0 + 4.0 + (edit.cursor - start) as f32 * 6.6;
+        let caret_x = r.0 + 4.0 + edit.text[start..edit.cursor].chars().count() as f32 * 6.6;
         self.line(caret_x, r.1 + 3.0, caret_x, r.1 + r.3 - 3.0, accent, 1.0);
     }
+
+    /// Full-bleed square editor header band with title and optional 1 px bottom divider.
+    pub fn editor_header(
+        &mut self,
+        width: f32,
+        height: f32,
+        title: &str,
+        title_x: f32,
+        divider: bool,
+    ) {
+        self.square_rect(0.0, 0.0, width, height, PANEL);
+        if divider {
+            self.line(0.0, height, width, height, LINE, 1.0);
+        }
+        self.text_middle(title_x, height * 0.5, title, TYPOGRAPHY.title, GOLD);
+    }
+
+    /// Standard module card surface (`RADII.panel`) with an accent header label.
+    pub fn module_card(&mut self, r: Rect, title: &str, accent: Color) {
+        self.panel(r, PANEL, LINE);
+        self.with_label_font(|d| {
+            d.text(
+                r.0 + 14.0,
+                r.1 + 22.0,
+                title,
+                TYPOGRAPHY.module_title,
+                accent,
+            );
+        });
+    }
+
+    /// Compact horizontal slider row with top label, right-aligned readout, track, and thumb.
+    pub fn horizontal_slider(
+        &mut self,
+        r: Rect,
+        label: &str,
+        value: &str,
+        norm: f32,
+        accent: Color,
+    ) {
+        let (x, y, w, h) = r;
+        let norm = norm.clamp(0.0, 1.0);
+        let pad = 6.0;
+        let track_y = y + (h * 0.68).clamp(24.0, (h - 9.0).max(24.0));
+        let thumb_h = (h * 0.34).clamp(14.0, 18.0);
+        self.with_label_font(|d| {
+            d.text(x + pad, y + 11.0, label, TYPOGRAPHY.axis, accent);
+        });
+        self.text_right(x + w - pad, y + 11.0, value, TYPOGRAPHY.axis, TEXT);
+        self.line(x + pad, track_y, x + w - pad, track_y, LINE, 4.0);
+        let cx = x + pad + (w - pad * 2.0) * norm;
+        self.panel(
+            (cx - 3.0, track_y - thumb_h * 0.5, 6.0, thumb_h),
+            accent,
+            LINE,
+        );
+    }
+
+    /// Shared dropdown popover container + item rows. Returns the currently hovered row index.
+    pub fn dropdown_menu(
+        &mut self,
+        r: Rect,
+        items: &[&str],
+        selected: Option<usize>,
+        accent: Color,
+    ) -> Option<usize> {
+        self.rounded_rect(r.0, r.1, r.2, r.3, RADII.control, PANEL);
+        self.outline_rounded(r.0, r.1, r.2, r.3, RADII.control, LINE, 1.0);
+        if items.is_empty() {
+            return None;
+        }
+        let pad = 4.0;
+        let row_h = ((r.3 - pad * 2.0) / items.len() as f32).max(1.0);
+        let mut hovered_row = None;
+        for (i, label) in items.iter().enumerate() {
+            let row = (r.0 + pad, r.1 + pad + i as f32 * row_h, r.2 - pad * 2.0, row_h);
+            let is_selected = selected == Some(i);
+            let is_hovered = self.is_hovered(row);
+            if is_hovered {
+                hovered_row = Some(i);
+            }
+            if is_hovered || is_selected {
+                self.rounded_rect(
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    RADII.control,
+                    if is_hovered { LINE } else { with_alpha(LINE, 0.55) },
+                );
+            }
+            self.with_label_font(|d| {
+                d.text_middle(
+                    row.0 + 8.0,
+                    row.1 + row.3 * 0.5,
+                    label,
+                    TYPOGRAPHY.label,
+                    if is_selected { accent } else { TEXT },
+                );
+            });
+        }
+        hovered_row
+    }
+}
+
+/// Matching hit test for [`Draw::dropdown_menu`].
+pub fn dropdown_menu_hit(r: Rect, count: usize, x: f32, y: f32) -> Option<usize> {
+    if count == 0 || !crate::point_in_rect(x, y, r) {
+        return None;
+    }
+    let pad = 4.0;
+    let inner_h = r.3 - pad * 2.0;
+    if inner_h <= 0.0 || y < r.1 + pad || y >= r.1 + r.3 - pad {
+        return None;
+    }
+    let idx = (((y - (r.1 + pad)) / inner_h) * count as f32) as usize;
+    Some(idx.min(count - 1))
 }
 
 #[cfg(test)]

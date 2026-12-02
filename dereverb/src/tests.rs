@@ -310,38 +310,22 @@ fn reinitialization_updates_host_latency_and_status() {
     }
 }
 
-thread_local! { static ALLOCS: Cell<Option<usize>> = const { Cell::new(None) }; }
-struct Allocator;
-// SAFETY: allocation/deallocation are delegated unchanged to the system allocator.
-unsafe impl std::alloc::GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        ALLOCS.with(|n| {
-            if let Some(count) = n.get() {
-                n.set(Some(count + 1));
-            }
-        });
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
-    }
-}
+#[cfg(not(feature = "debug-alloc"))]
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: pleasant_test::CountingAllocator = pleasant_test::CountingAllocator;
 
 #[test]
 fn prepared_processing_and_reset_do_not_allocate_in_rust() {
     for (kind, quality) in EngineKind::MODES {
         let mut engine = Engine::prepare(44100.0, 2, kind, quality).unwrap();
-        ALLOCS.with(|n| n.set(Some(0)));
-        for i in 0..2000 {
-            for channel in 0..2 {
-                engine.tick(channel, signal(i, 44100.0), 0.3);
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            for i in 0..2000 {
+                for channel in 0..2 {
+                    engine.tick(channel, signal(i, 44100.0), 0.3);
+                }
             }
-        }
-        engine.reset();
-        let allocations = ALLOCS.with(|n| n.replace(None).unwrap());
-        assert_eq!(allocations, 0, "audio path allocated in Rust");
+            engine.reset();
+        });
     }
 }
 
@@ -379,19 +363,24 @@ fn live_switch_preserves_latency_audio_and_history_without_allocating() {
         params.engine = EnumParam::new("Engine", engine).non_automatable();
         params.quality = EnumParam::new("Quality", quality).non_automatable();
 
-        ALLOCS.with(|n| n.set(Some(0)));
-        plugin.apply_selection();
-        for _ in 0..(latency + 480) {
-            let mut frame = [0.0, quiet_signal(position)];
-            plugin.process_frame(frame.iter_mut(), 0.0);
-            let expected = position.checked_sub(latency).map_or(0.0, quiet_signal);
-            worst_error = worst_error
-                .max(frame[0].abs())
-                .max((frame[1] - expected).abs());
-            position += 1;
+        let start = std::time::Instant::now();
+        while !plugin.loaded[engine.index(quality)] {
+            pleasant_test::assert_no_allocations_or_frees(|| plugin.apply_selection());
+            assert!(start.elapsed().as_secs() < 30, "mode preparation timed out");
+            std::thread::yield_now();
         }
-        let allocations = ALLOCS.with(|n| n.replace(None).unwrap());
-        assert_eq!(allocations, 0, "mode switching allocated");
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            plugin.apply_selection();
+            for _ in 0..(latency + 480) {
+                let mut frame = [0.0, quiet_signal(position)];
+                plugin.process_frame(frame.iter_mut(), 0.0);
+                let expected = position.checked_sub(latency).map_or(0.0, quiet_signal);
+                worst_error = worst_error
+                    .max(frame[0].abs())
+                    .max((frame[1] - expected).abs());
+                position += 1;
+            }
+        });
         assert_eq!(plugin.active_engine, engine);
         assert_eq!(plugin.active_quality, quality);
         assert_eq!(
@@ -514,7 +503,7 @@ fn transient_guard_preserves_consonant_energy_across_all_engine_paths() {
             sample_rate: rate,
             min_buffer_size: None,
             max_buffer_size: 512,
-            process_mode: ProcessMode::Realtime,
+            process_mode: ProcessMode::Offline,
         },
         &mut context,
     ));

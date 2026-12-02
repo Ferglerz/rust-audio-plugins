@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use nih_plug_vizia::vizia::vg::{Baseline, Color, FontId, Paint};
+use nih_plug_vizia::vizia::vg::{Align, Baseline, Color, FontId, Paint};
 
 use super::Draw;
 
@@ -84,24 +84,19 @@ impl Draw<'_> {
         if ellipsis_width > width {
             return Cow::Owned("…".to_string());
         }
-        // Byte offset just past each character; prefixes end at these offsets.
-        let ends: Vec<usize> = text
-            .char_indices()
-            .map(|(index, ch)| index + ch.len_utf8())
-            .collect();
-        let (mut lo, mut hi) = (0usize, ends.len());
+        let (mut lo, mut hi) = (0, text.len());
         while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if self.text_width(&text[..ends[mid - 1]], size) + ellipsis_width <= width {
+            let mut mid = (lo + hi).div_ceil(2);
+            while !text.is_char_boundary(mid) {
+                mid += 1;
+            }
+            if self.text_width(&text[..mid], size) + ellipsis_width <= width {
                 lo = mid;
             } else {
-                hi = mid - 1;
+                hi = text[..mid].char_indices().next_back().unwrap().0;
             }
         }
-        if lo == 0 {
-            return Cow::Owned("…".to_string());
-        }
-        let end = ends[lo - 1];
+        let end = lo;
         let mut fitted = String::with_capacity(end + "…".len());
         fitted.push_str(&text[..end]);
         fitted.push('…');
@@ -116,6 +111,7 @@ impl Draw<'_> {
         size: f32,
         color: Color,
         middle: bool,
+        align: Align,
     ) {
         if text.is_empty() {
             return;
@@ -124,12 +120,13 @@ impl Draw<'_> {
         let y = self.oy + y * self.s;
         let transformed = self.color(color);
         let scale = self.s;
-        let canvas = &mut *self.c;
 
         // Fast path for text with no private-use (SMuFL) fallback characters:
         // single run, no separate text shaping / measure_text needed.
         let has_fallback = self.fallback_font.is_some()
-            && text.chars().any(|ch| ('\u{e000}'..='\u{f8ff}').contains(&ch));
+            && text
+                .chars()
+                .any(|ch| ('\u{e000}'..='\u{f8ff}').contains(&ch));
 
         if !has_fallback {
             let mut paint = Paint::color(transformed);
@@ -140,11 +137,17 @@ impl Draw<'_> {
             if middle {
                 paint.set_text_baseline(Baseline::Middle);
             }
-            let _ = canvas.fill_text(x, y, text, &paint);
+            paint.set_text_align(align);
+            let _ = self.c.fill_text(x, y, text, &paint);
             return;
         }
 
-        let mut cur_x = x;
+        let mut cur_x = match align {
+            Align::Left => x,
+            Align::Center => x - self.text_width(text, size) * scale * 0.5,
+            Align::Right => x - self.text_width(text, size) * scale,
+        };
+        let canvas = &mut *self.c;
         Self::for_each_text_run(text, self.font, self.fallback_font, |run, font| {
             let mut paint = Paint::color(transformed);
             if let Some(font) = font {
@@ -165,21 +168,19 @@ impl Draw<'_> {
     }
 
     pub fn text(&mut self, x: f32, y: f32, text: &str, size: f32, color: Color) {
-        self.draw_text_runs(x, y, text, size, color, false);
+        self.draw_text_runs(x, y, text, size, color, false, Align::Left);
     }
 
     /// Like [`text`](Self::text), but `y` is the vertical center of the glyph (Middle baseline).
     pub fn text_middle(&mut self, x: f32, y: f32, text: &str, size: f32, color: Color) {
-        self.draw_text_runs(x, y, text, size, color, true);
+        self.draw_text_runs(x, y, text, size, color, true, Align::Left);
     }
 
     pub fn text_centered(&mut self, cx: f32, y: f32, text: &str, size: f32, color: Color) {
-        let width = self.text_width(text, size);
-        self.text(cx - width * 0.5, y, text, size, color);
+        self.draw_text_runs(cx, y, text, size, color, false, Align::Center);
     }
 
     pub fn text_right(&mut self, x: f32, y: f32, text: &str, size: f32, color: Color) {
-        let width = self.text_width(text, size);
-        self.text(x - width, y, text, size, color);
+        self.draw_text_runs(x, y, text, size, color, false, Align::Right);
     }
 }

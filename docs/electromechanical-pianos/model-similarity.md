@@ -76,7 +76,7 @@ The instrument selector routes into independent engines or revisions of a shared
 From the workspace root, with Pedalboard, Mido and NumPy installed in the same Python environment:
 
 ```sh
-cargo run -p openwurli-ui-xtask --release -- bundle openwurli-ui --release
+cargo run -p xtask --release -- bundle openwurli-ui --release
 python3 electric-pianos/openwurli-ui/research/model_similarity.py \
   'target/bundled/Electric Pianos.vst3' target/model-similarity
 ```

@@ -141,19 +141,22 @@ impl Pse {
         sample_rate: f64,
         settings: PseSettings,
     ) -> f64 {
-        if self.sample_rate != sample_rate
+        let rate_changed = self.sample_rate != sample_rate;
+        if rate_changed {
+            self.sample_rate = sample_rate;
+            self.rms_coefficient = (-1.0 / (sample_rate * 0.010)).exp();
+            self.hysteresis_coefficient = (-1.0 / (sample_rate * 0.005)).exp();
+            self.peak_coefficient = (-1.0 / (sample_rate * 0.0015)).exp();
+        }
+        if rate_changed
             || self.peak_mode != settings.peak
             || (self.time - settings.time).abs() > 1.0e-4
         {
             self.peak_mode = settings.peak;
             self.time = settings.time;
-            self.sample_rate = sample_rate;
-            self.rms_coefficient = (-1.0 / (sample_rate * 0.010)).exp();
-            self.hysteresis_coefficient = (-1.0 / (sample_rate * 0.005)).exp();
             let (attack, release) = pse_time_to_times(settings.time, settings.peak);
             self.gain_coefficient = (-1.0 / (sample_rate * attack)).exp();
             self.release_coefficient = (-1.0 / (sample_rate * release)).exp();
-            self.peak_coefficient = (-1.0 / (sample_rate * 0.0015)).exp();
         }
         self.rms_squared = self.rms_squared * self.rms_coefficient
             + filtered * filtered * (1.0 - self.rms_coefficient);

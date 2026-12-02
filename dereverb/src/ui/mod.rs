@@ -81,7 +81,7 @@ impl DereverbView {
 
     fn paint_content(&self, d: &mut Draw) {
         d.hover = self.idle_hover();
-        d.rect(0.0, 0.0, SIZE.0, 72.0, PANEL);
+        d.square_rect(0.0, 0.0, SIZE.0, 72.0, PANEL);
         d.text(36.0, 46.0, "DEREVERB", 24.0, GOLD);
         let engine = self.params.engine.value();
         let neural = engine == EngineKind::DpdfNet;

@@ -10,6 +10,7 @@ description = "Expressive two-note harmony and strumming MIDI effect"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-dsp = { path = "../pleasant-dsp" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-ui = { path = "../pleasant-ui" }
@@ -19,9 +20,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [features]
+debug-alloc = ["nih_plug/assert_process_allocs"]
 ui-preview = ["nih_plug/standalone"]
 
 [[bin]]
 name = "chordboard-preview"
 path = "src/bin/preview.rs"
 required-features = ["ui-preview"]
+
+[dev-dependencies]
+pleasant-test = { path = "../pleasant-test" }

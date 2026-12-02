@@ -242,6 +242,7 @@ impl StripView {
             if id >= SC_EQ_ID_BASE {
                 b.dynamic = false;
             }
+            self.shared.wake_worker();
         }
     }
     pub(super) fn is_lift_selected(&self) -> bool {
@@ -270,6 +271,7 @@ impl StripView {
         {
             f(b);
             b.sanitize();
+            self.shared.wake_worker();
         }
     }
     pub(super) fn create_band(&mut self, x: f32, y: f32, curve: bool, dynamic: bool) {
@@ -299,6 +301,7 @@ impl StripView {
             ..Band::default()
         });
         drop(bands);
+        self.shared.wake_worker();
         self.select(Some(id));
         self.drag = Some(Target::Node(id));
         self.last_drag = (x, y);
@@ -320,6 +323,7 @@ impl StripView {
             ..LiftBand::default()
         });
         drop(lift_bands);
+        self.shared.wake_worker();
         self.select(Some(id));
         self.drag = Some(Target::Node(id));
         self.last_drag = (x, y);
@@ -786,6 +790,7 @@ impl StripView {
                     .unwrap()
                     .retain(|b| b.id != id);
             }
+            self.shared.wake_worker();
             if self.shared.solo_id.load(Ordering::Relaxed) == id {
                 self.shared.solo_id.store(0, Ordering::Relaxed);
             }

@@ -10,8 +10,8 @@ description = "Prepared host-independent equalizer processing for Pleasant Audio
 default = ["dynamic", "natural-phase", "linear-phase"]
 dynamic = []
 natural-phase = []
-linear-phase = ["dep:rustfft"]
+linear-phase = ["dep:realfft"]
 
 [dependencies]
 pleasant-dsp = { path = "../pleasant-dsp" }
-rustfft = { version = "6", optional = true }
+realfft = { version = "3.5", optional = true }

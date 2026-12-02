@@ -23,26 +23,30 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     sync::Arc,
-    time::Duration,
 };
 
 pub const SIZE: (f32, f32) = (824., 584.);
 type Rect = (f32, f32, f32, f32);
 const THEME: Rect = (SIZE.0 - 20. - 72., 22., 72., 26.);
-const COLORS: [nih_plug_vizia::vizia::vg::Color; 4] = [
+const COLORS: [nih_plug_vizia::vizia::vg::Color; 6] = [
     rgb(156, 184, 242),
+    rgb(230, 164, 178),
+    rgb(168, 204, 140),
     rgb(246, 202, 164),
     rgb(185, 161, 232),
     rgb(131, 211, 196),
 ];
-const HELP: [&str; 4] = [
+const HELP: [&str; 6] = [
     "Decay sets the tail length. Low frequencies fade faster than highs.",
-    "Melody sustains peaks from 300 Hz to 2 kHz, with overtones drawn from your sound.",
+    "Clear turns down a pitch that rings too long, so chords replace the drone. It returns after falling quiet.",
+    "Bloom grows pitches detected by other Afterimage tracks into this reverb.",
+    "Melody repeats 300 Hz to 2 kHz. Low notes change slower and use longer copies.",
     "Motion widens the stereo bounce and varies individual notes on later replies.",
     "Mix blends the immediate input with the reverb. Use 100% on a send.",
 ];
 fn control(i: usize) -> Rect {
-    (29. + i as f32 * 192., 431., 190., 110.)
+    let span = (SIZE.0 - 40.) / HELP.len() as f32;
+    (20. + i as f32 * span, 431., span - 8., 110.)
 }
 
 pleasant_ui::appearance_store!("Afterimage");
@@ -103,7 +107,7 @@ impl AfterimageView {
             return;
         };
         draw.with_readable_style(label, |d| {
-            d.hover = self.hover.filter(|_| self.drag.is_none());
+            d.hover = pleasant_ui::pointer::idle_hover(self.hover, self.drag.is_some());
             d.square_rect(0., 0., SIZE.0, 70., PANEL);
             d.text(36., 44., "AFTERIMAGE", 24., GOLD);
             let [input, memory, grains] = graph::colors(d.light);
@@ -117,7 +121,7 @@ impl AfterimageView {
             .into_iter()
             .zip(palette)
             {
-                d.line(x, 35., x + 14., 35., colour, 2.);
+                d.with_raw_colors(|d| d.line(x, 35., x + 14., 35., colour, 2.));
                 d.with_label_font(|d| d.text(x + 20., 39., title, 12., MUTED));
             }
             d.appearance_button(THEME, theme_label);
@@ -142,7 +146,11 @@ impl AfterimageView {
                 );
             }
             d.line(24., 547., 800., 547., LINE, 1.);
-            d.with_label_font(|d| d.text(24., 572., self.tooltip(), 12., MUTED));
+            d.bottom_tooltip(
+                (24., 544., SIZE.0 - 48., pleasant_ui::draw::TOOLTIP_HEIGHT),
+                self.tooltip(),
+                MUTED,
+            );
         });
     }
     fn tooltip(&self) -> &'static str {
@@ -150,7 +158,7 @@ impl AfterimageView {
             return HELP[i];
         }
         if let Some((x, y)) = self.hover {
-            if let Some(i) = (0..4).find(|&i| point_in_rect(x, y, control(i))) {
+            if let Some(i) = (0..HELP.len()).find(|&i| point_in_rect(x, y, control(i))) {
                 return HELP[i];
             }
             if point_in_rect(x, y, THEME) {
@@ -189,7 +197,7 @@ impl View for AfterimageView {
                 return;
             };
             let (x, y) = view.to_local(cx.mouse().cursorx, cx.mouse().cursory);
-            let over = (0..4).find(|&i| point_in_rect(x, y, control(i)));
+            let over = (0..HELP.len()).find(|&i| point_in_rect(x, y, control(i)));
             let controls = self.params.controls();
             match *window {
                 WindowEvent::MouseMove(_, _) => {
@@ -209,20 +217,28 @@ impl View for AfterimageView {
                     prefs().toggle();
                 }
                 WindowEvent::MouseDown(MouseButton::Left) if over.is_some() => {
-                    let i = over.unwrap();
+                    let Some(i) = over else {
+                        return;
+                    };
                     cx.focus();
                     cx.capture();
                     param::begin(cx, controls[i].as_ptr());
                     self.drag = Some((i, y, controls[i].unmodulated_normalized_value()));
                 }
                 WindowEvent::MouseDoubleClick(MouseButton::Left) if over.is_some() => {
-                    let p = controls[over.unwrap()];
+                    let Some(i) = over else {
+                        return;
+                    };
+                    let p = controls[i];
                     let (ptr, v) = (p.as_ptr(), p.default_normalized_value());
                     self.end_drag(cx);
                     param::set_normalized_once(cx, ptr, v);
                 }
                 WindowEvent::MouseScroll(_, dy) if over.is_some() && self.drag.is_none() => {
-                    let p = controls[over.unwrap()];
+                    let Some(i) = over else {
+                        return;
+                    };
+                    let p = controls[i];
                     let scale = if cx.modifiers().shift() { 0.001 } else { 0.01 };
                     param::set_normalized_once(
                         cx,
@@ -249,7 +265,7 @@ pub fn create(params: Arc<AfterimageParams>, shared: Arc<History>) -> Option<Box
     create_vizia_editor(params.editor.clone(), ViziaTheming::Custom, move |cx, _| {
         AfterimageView::new(params.clone(), shared.clone())
             .build(cx, |cx| {
-                start_frame_timer(cx, Duration::from_millis(33), |cx| cx.needs_redraw());
+                start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL * 2, |cx| cx.needs_redraw());
             })
             .width(Stretch(1.))
             .height(Stretch(1.));

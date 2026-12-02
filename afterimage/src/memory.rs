@@ -51,7 +51,7 @@ impl Track {
             attack_len: 0,
             edge_samples: (rate * 0.005).round().max(1.) as usize,
             channel: 0,
-            clip: vec![0.; (rate * 0.135).ceil() as usize],
+            clip: vec![0.; (rate * crate::phrase::COPY_SECONDS).ceil() as usize],
             write: 0,
             len: 0,
             filter: Default::default(),
@@ -71,6 +71,7 @@ impl Track {
         let age = age * age * (3. - 2. * age);
         let short = (self.attack_len as f32 * 0.72).round() as usize;
         let length = (short as f32 + age * (self.len as f32 - short as f32)).round() as usize;
+        let length = length.min(out.len());
         let oldest = (self.write + self.clip.len() - self.len) % self.clip.len();
         let skip = (self.len.saturating_sub(length) as f32 * offset) as usize;
         let mut source = (oldest + skip) % self.clip.len();
@@ -79,6 +80,24 @@ impl Track {
             let fade =
                 (self.attack_len.saturating_sub(i) as f32 / self.edge_samples as f32).min(1.);
             *dest = onset * fade * (1. - age) + self.clip[source] * age;
+            source += 1;
+            if source == self.clip.len() {
+                source = 0;
+            }
+        }
+        length
+    }
+
+    pub fn copy_body(&self, out: &mut [f32]) -> usize {
+        let length = self.len.min(out.len());
+        if length == 0 {
+            return 0;
+        }
+        let oldest = (self.write + self.clip.len() - self.len) % self.clip.len();
+        let skip = self.len.saturating_sub(length);
+        let mut source = (oldest + skip) % self.clip.len();
+        for dest in &mut out[..length] {
+            *dest = self.clip[source];
             source += 1;
             if source == self.clip.len() {
                 source = 0;
@@ -104,10 +123,10 @@ impl Track {
             self.channel = peak.channel;
         }
         for (i, input) in analyzer.recent(count).enumerate() {
-            let blend = ((i + 1) as f32 / self.edge_samples.min(count) as f32).min(1.);
             let sample = if self.channel == peak.channel {
                 input[peak.channel]
             } else {
+                let blend = ((i + 1) as f32 / self.edge_samples.min(count) as f32).min(1.);
                 input[self.channel] + blend * (input[peak.channel] - input[self.channel])
             };
             self.clip[self.write] = self.filter.process(sample as f64, coefficients) as f32;
@@ -137,12 +156,13 @@ pub struct Memory {
 impl Memory {
     pub fn new(rate: f32, hop: usize) -> Self {
         let dt = hop as f32 / rate;
+        let coefficient = |seconds| pleasant_dsp::envelope::coefficient(seconds, dt as f64) as f32;
         Self {
             tracks: std::array::from_fn(|_| Track::new(rate)),
-            average_mix: 1. - (-dt / 0.045).exp(),
-            short_release: (-dt / 0.350).exp(),
-            long_release: (-dt / 8.).exp(),
-            attack: 1. - (-dt / 0.45).exp(),
+            average_mix: 1. - coefficient(0.045),
+            short_release: coefficient(0.350),
+            long_release: coefficient(8.),
+            attack: 1. - coefficient(0.45),
             dt,
             strongest: 0.,
         }
@@ -153,6 +173,21 @@ impl Memory {
             t.hz = 0.;
             t.weight = 0.;
             t.live = 0.;
+            t.average = 0.;
+            t.fast = 0.;
+            t.slow = 0.;
+            t.agreement = 0.;
+            t.age = 0.;
+            t.since_onset = 0.;
+            t.consecutive = 0;
+            t.confirmed = false;
+            t.trough = 0.;
+            t.crest = 0.;
+            t.attack_len = 0;
+            t.channel = 0;
+            t.write = 0;
+            t.len = 0;
+            t.filter.reset();
         }
     }
 
@@ -191,15 +226,16 @@ impl Memory {
                 .tracks
                 .iter()
                 .position(|t| t.live == 0. && t.hz > 0. && nearby(t.hz, p.hz));
-            let index = matched.unwrap_or_else(|| {
+            let Some(index) = matched.or_else(|| {
                 self.tracks
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| t.live == 0.)
                     .min_by(|(_, a), (_, b)| a.weight.total_cmp(&b.weight))
-                    .unwrap()
-                    .0
-            });
+                    .map(|(index, _)| index)
+            }) else {
+                continue;
+            };
             let t = &mut self.tracks[index];
             let fresh = matched.is_none() || t.age > 0.095;
             if matched.is_none() {
@@ -212,6 +248,7 @@ impl Memory {
             }
             t.consecutive = t.consecutive.saturating_add(1);
             if fresh {
+                t.since_onset = 0.;
                 t.average = p.level;
                 t.confirmed = false;
                 t.attack_len = 0;
@@ -261,11 +298,7 @@ impl Memory {
             t.slow += self.attack * (t.live - t.slow).max(0.);
             if peaks[0].level > 0. {
                 let target = t.live / self.strongest;
-                let factor = if t.live > 0. {
-                    0.35
-                } else {
-                    1. - (-self.dt / 0.045).exp()
-                };
+                let factor = if t.live > 0. { 0.35 } else { self.average_mix };
                 t.agreement += factor * (target - t.agreement);
             }
             t.weight = if t.confirmed {

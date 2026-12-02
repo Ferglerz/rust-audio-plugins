@@ -5,7 +5,7 @@ use crate::{
     Model, Observation, Reed,
 };
 use pleasant_dsp::circuit::Filter;
-use std::f64::consts::PI;
+use pleasant_dsp::instrument::Decimator;
 use std::ops::RangeInclusive;
 
 const OS: usize = 2;
@@ -52,6 +52,31 @@ struct Slot {
     choke: usize,
 }
 
+impl Slot {
+    fn set_pad_release(&mut self, amount: f32) {
+        if let Key::Pad(k) = &mut self.reed {
+            k.set_pad_release(amount);
+            self.observation.capacitance = k.current_capacitance();
+            self.observation.flux_wb_turns = k.current_flux();
+        }
+    }
+
+    fn set_pickup_distance_mm(&mut self, offset: f32) {
+        match &mut self.reed {
+            Key::Pad(k) => {
+                k.set_pickup_distance_mm(offset);
+                self.observation.capacitance = k.current_capacitance();
+                self.observation.flux_wb_turns = k.current_flux();
+            }
+            Key::Plectrum(k) => {
+                k.set_pickup_distance_mm(offset);
+                self.observation.capacitance = k.capacitance(self.observation.reed_tip);
+                self.rest_c = k.resting_capacitance();
+            }
+        }
+    }
+}
+
 enum Output {
     C(Box<crate::early::CPanel>),
     L(Box<crate::early::LPanel>),
@@ -62,6 +87,7 @@ enum Output {
 }
 
 pub struct Engine {
+    tail: usize,
     model: Model,
     keys: Vec<Slot>,
     sounding: Vec<usize>,
@@ -73,9 +99,7 @@ pub struct Engine {
     monitor_target: f64,
     monitor_gains: [f64; 2],
     monitor_step: f64,
-    history: [f64; TAPS],
-    taps: [f64; TAPS],
-    cursor: usize,
+    decimator: Decimator<1>,
     extended: bool,
     gap_mm: f32,
     pad_release: f32,
@@ -110,19 +134,6 @@ impl Engine {
                 }
             })
             .collect::<Vec<_>>();
-        let mut taps = std::array::from_fn(|i| {
-            let x = i as f64 - (TAPS / 2) as f64;
-            let a = 2.0 * PI * i as f64 / (TAPS - 1) as f64;
-            let fc = 0.45 / OS as f64;
-            let sinc = if x == 0.0 {
-                2.0 * fc
-            } else {
-                (2.0 * PI * fc * x).sin() / (PI * x)
-            };
-            sinc * (0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos())
-        });
-        let norm = taps.iter().sum::<f64>();
-        taps.iter_mut().for_each(|w| *w /= norm);
         Self {
             model,
             monitor: 0.,
@@ -139,14 +150,18 @@ impl Engine {
                     Output::CembaletN(Box::new(NPanel::with_load(solver_rate, load)))
                 }
             },
+            tail: 0,
             sample_rate,
             sounding: Vec::with_capacity(keys.len()),
             keys,
             pressed: 0,
             audition: None,
-            history: [0.; TAPS],
-            taps,
-            cursor: 0,
+            decimator: Decimator::with_cutoff(
+                OS,
+                sample_rate,
+                LATENCY as usize,
+                0.45 * sample_rate,
+            ),
             extended: false,
             gap_mm: 0.,
             pad_release: 1.,
@@ -171,6 +186,9 @@ impl Engine {
     }
     /// Set the knee/foot swell and the installed modulation switch.
     pub fn set_n_controls(&mut self, swell: f32, vibrato: bool) {
+        if !swell.is_finite() {
+            return;
+        }
         match &mut self.panel {
             Output::N(p) => p.set(swell, vibrato),
             Output::CembaletN(p) => p.set(swell, vibrato),
@@ -198,36 +216,21 @@ impl Engine {
         self.extended = extended;
     }
     pub fn set_pickup_distance_mm(&mut self, offset: f32) {
-        if self.gap_mm == offset {
+        if !offset.is_finite() || self.gap_mm == offset {
             return;
         }
         self.gap_mm = offset;
-        for slot in &mut self.keys {
-            match &mut slot.reed {
-                Key::Pad(k) => {
-                    k.set_pickup_distance_mm(offset);
-                    slot.observation.capacitance = k.current_capacitance();
-                    slot.observation.flux_wb_turns = k.current_flux();
-                }
-                Key::Plectrum(k) => {
-                    k.set_pickup_distance_mm(offset);
-                    slot.observation.capacitance = k.capacitance(slot.observation.reed_tip);
-                    slot.rest_c = k.resting_capacitance();
-                }
-            }
+        for &i in &self.sounding {
+            self.keys[i].set_pickup_distance_mm(offset);
         }
     }
     pub fn set_pad_release(&mut self, amount: f32) {
-        if self.pad_release == amount {
+        if !amount.is_finite() || self.pad_release == amount {
             return;
         }
         self.pad_release = amount;
-        for slot in &mut self.keys {
-            if let Key::Pad(k) = &mut slot.reed {
-                k.set_pad_release(amount);
-                slot.observation.capacitance = k.current_capacitance();
-                slot.observation.flux_wb_turns = k.current_flux();
-            }
+        for &i in &self.sounding {
+            self.keys[i].set_pad_release(amount);
         }
     }
     /// Enable the optional pad-arm catch. Factory keyboards return their pads
@@ -284,6 +287,9 @@ impl Engine {
         self.key_range().contains(&midi).then(|| usize::from(midi))
     }
     pub fn note_on(&mut self, midi: u8, velocity: f32) {
+        if !velocity.is_finite() {
+            return;
+        }
         if velocity <= 0.0 {
             self.note_off(midi);
             return;
@@ -296,6 +302,8 @@ impl Engine {
     }
     fn strike(&mut self, i: usize, velocity: f32) {
         let slot = &mut self.keys[i];
+        slot.set_pickup_distance_mm(self.gap_mm);
+        slot.set_pad_release(self.pad_release);
         slot.reed
             .press((velocity.clamp(0., 1.) * 127.).round().max(1.0) as u8);
         slot.tail = None;
@@ -330,6 +338,9 @@ impl Engine {
         slot.tail = Some((self.sample_rate * 0.5) as usize);
     }
     pub fn audition(&mut self, note: Option<u8>, velocity: f32) {
+        if note.is_some() && !velocity.is_finite() {
+            return;
+        }
         let next = note.filter(|n| self.key_range().contains(n) && velocity > 0.0);
         if self.audition == next {
             return;
@@ -367,6 +378,7 @@ impl Engine {
         slot.choke = 0;
     }
     pub fn reset(&mut self) {
+        self.tail = 0;
         while let Some(i) = self.sounding.pop() {
             self.park(i);
         }
@@ -382,11 +394,30 @@ impl Engine {
             Output::L(f) => f.reset(),
         };
         self.monitor = self.monitor_target;
-        self.history.fill(0.);
-        self.cursor = 0;
+        self.decimator.reset();
     }
     pub fn render(&mut self, buffer: &mut [f32]) {
         for sample in buffer {
+            if !self.sounding.is_empty() {
+                self.tail = self.sample_rate as usize;
+            } else if self.tail == 0 {
+                for _ in 0..OS {
+                    match &mut self.panel {
+                        Output::N(p) => p.advance_controls(),
+                        Output::CembaletN(p) => p.advance_controls(),
+                        Output::Rf(p) => p.advance_controls(),
+                        Output::C(p) => p.advance_controls(),
+                        Output::L(p) => p.advance_controls(),
+                        Output::T(_) => {}
+                    }
+                }
+                let step = self.monitor_step * OS as f64;
+                self.monitor += (self.monitor_target - self.monitor).clamp(-step, step);
+                *sample = 0.;
+                continue;
+            } else {
+                self.tail -= 1;
+            }
             for _ in 0..OS {
                 let mut source = 0.0;
                 for &i in &self.sounding {
@@ -421,7 +452,7 @@ impl Engine {
                     slot.observation = o;
                 }
                 let rate = self.sample_rate * OS as f64;
-                self.history[self.cursor] = match &mut self.panel {
+                let output = match &mut self.panel {
                     Output::N(f) => f.tick(source * rate),
                     Output::T(f) => f.tick(source * rate),
                     Output::CembaletN(f) => f.tick(source * rate),
@@ -447,14 +478,9 @@ impl Engine {
                         )
                     }
                 };
-                self.cursor = (self.cursor + 1) % TAPS;
+                self.decimator.push([output]);
             }
-            *sample = self.history[self.cursor..]
-                .iter()
-                .chain(&self.history[..self.cursor])
-                .zip(&self.taps)
-                .map(|(a, b)| a * b)
-                .sum::<f64>() as f32;
+            *sample = self.decimator.read::<1>()[0] as f32;
             let mut pos = 0;
             while pos < self.sounding.len() {
                 let i = self.sounding[pos];
@@ -594,7 +620,10 @@ mod tests {
                 assert_eq!(a.reed_tip, b.reed_tip);
                 noise_differs |= delta;
             }
-            assert!(collision && noise_differs, "pedal-up failed to reseat {model:?}");
+            assert!(
+                collision && noise_differs,
+                "pedal-up failed to reseat {model:?}"
+            );
         }
     }
 

@@ -76,6 +76,10 @@ impl GraphLayout {
         self.gy + t as f32 * self.gh
     }
 
+    pub(super) fn node_y(&self, node: &StrengthNode, overall: f64) -> f32 {
+        self.db_to_y((node.gain_db + overall).clamp(-CONTRAST_RANGE_DB, CONTRAST_RANGE_DB))
+    }
+
     pub fn y_to_db(&self, y: f32) -> f64 {
         let t = ((y - self.gy) / self.gh.max(1.0)) as f64;
         CONTRAST_RANGE_DB * (1.0 - 2.0 * t)
@@ -95,5 +99,5 @@ impl GraphLayout {
 mod bins;
 pub(crate) use bins::BinStripes;
 mod draw;
-pub(crate) use draw::band_color;
+pub(crate) use draw::{band_color, CurveCache};
 mod hit;

@@ -1,13 +1,12 @@
 use crate::strength::{PreparedStrengthCurve, StrengthNode};
 use atomic_float::AtomicF32;
 use crossbeam_queue::ArrayQueue;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub struct Shared {
     pub sample_rate: AtomicF32,
     pub fft_size: AtomicUsize,
-    pub is_bypassed: AtomicBool,
     pub spectrum_mags_db: RwLock<Vec<f32>>,
     pub filter_display: RwLock<Vec<(f32, f32)>>, // (center_hz, gain_db)
     nodes: RwLock<Arc<PreparedStrengthCurve>>,
@@ -25,7 +24,6 @@ impl Shared {
         Self {
             sample_rate: AtomicF32::new(44100.0),
             fft_size: AtomicUsize::new(512),
-            is_bypassed: AtomicBool::new(false),
             spectrum_mags_db: RwLock::new(Vec::with_capacity(4096)),
             filter_display: RwLock::new(Vec::with_capacity(1024)),
             nodes: RwLock::new(Arc::default()),
@@ -35,7 +33,11 @@ impl Shared {
 
     pub fn publish_nodes(&self, nodes: Arc<[StrengthNode]>) {
         // Sorting, allocation, and reclamation belong to the publishing thread.
-        let prepared = Arc::new(PreparedStrengthCurve::new(nodes));
+        let prepared = Arc::new(PreparedStrengthCurve::for_grid(
+            nodes,
+            self.fft_size.load(Ordering::Relaxed),
+            f64::from(self.sample_rate.load(Ordering::Relaxed)),
+        ));
         while self.retired_nodes.pop().is_some() {}
         let lock = &self.nodes;
         match lock.write() {

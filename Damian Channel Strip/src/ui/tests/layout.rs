@@ -319,6 +319,7 @@ pub(in crate::ui) fn test_view() -> StripView {
         hover: None,
         shift_down: false,
         font: Cell::new(None),
+        label_font: Cell::new(None),
         signature: Cell::new(None),
         graph_db: 24.0,
         scale_menu: false,

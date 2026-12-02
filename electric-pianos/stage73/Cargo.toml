@@ -16,4 +16,8 @@ pleasant-ui = { path = "../../pleasant-ui" }
 pleasant-dsp = { path = "../../pleasant-dsp" }
 
 [dev-dependencies]
+pleasant-test = { path = "../../pleasant-test" }
 hound = "3.5"
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

@@ -27,21 +27,21 @@ impl FlatteryView {
             nih_plug_vizia::assets::fonts::NOTO_SANS_BOLD,
         );
 
-        let mut d = Draw::new(
+        let Some(mut d) = Draw::new_fitted(
             canvas,
             light,
-            bounds.w / WINDOW_W,
-            bounds.x,
-            bounds.y,
+            (bounds.x, bounds.y, bounds.w, bounds.h),
+            (WINDOW_W, WINDOW_H),
             self.font.get(),
-        )
-        .with_hover(self.idle_hover());
+        ) else {
+            return;
+        };
+        d.hover = self.idle_hover();
         d.with_readable_style(label_font, |d| self.paint(d, appearance));
     }
 
     fn paint(&self, d: &mut Draw, appearance: &str) {
-        d.rounded_rect(0.0, 0.0, WINDOW_W, WINDOW_H, 0.0, BG);
-        d.rounded_rect(0.0, 0.0, WINDOW_W, HEADER_HEIGHT, 0.0, PANEL);
+        d.square_rect(0.0, 0.0, WINDOW_W, HEADER_HEIGHT, PANEL);
         d.text(36.0, 44.0, "FLATTERY", 24.0, GOLD);
 
         d.appearance_button(THEME_BUTTON, appearance);
@@ -57,8 +57,7 @@ impl FlatteryView {
         let srate = self.shared.sample_rate.load(Ordering::Relaxed) as f64;
         let fft_size = self.params.fft_size.value().size();
         let bin_hz = srate / fft_size as f64;
-        let bypassed =
-            self.params.bypass.value() || self.shared.is_bypassed.load(Ordering::Relaxed);
+        let bypassed = self.params.bypass.value();
         let layout = &self.layout;
         self.stripes
             .borrow_mut()
@@ -70,8 +69,12 @@ impl FlatteryView {
             self.params.min_operate_db.value() as f64,
             self.params.max_operate_db.value() as f64,
         );
-        let nodes = self.nodes().clone();
-        let hint = self.control_hint();
+        let overall = f64::from(self.params.contrast_db.value());
+        let mut curves = self.responses.borrow_mut();
+        curves.update(*layout, &self.nodes(), self.selected, overall);
+        let nodes = curves.nodes();
+        let hint = self.control_hint(nodes);
+        d.button(BYPASS_BUTTON, "Bypass", bypassed, GOLD);
         let mut display = self.display.borrow_mut();
         display.refresh(&self.shared, fft_size, srate);
         d.scissor(layout.gx, layout.gy, layout.gw, layout.gh);
@@ -81,14 +84,7 @@ impl FlatteryView {
             if bypassed { &[] } else { &display.filters },
             bin_hz,
         );
-        layout.draw_curve(
-            d,
-            &nodes,
-            self.selected,
-            self.params.contrast_db.value() as f64,
-            bypassed,
-            &mut self.responses.borrow_mut(),
-        );
+        layout.draw_curve(d, self.selected, overall, bypassed, &curves);
         d.reset_scissor();
         let reading = self
             .idle_hover()
@@ -105,6 +101,12 @@ impl FlatteryView {
             ProcessDomain::MS => "M/S",
         };
         d.button_tinted(Self::domain_button_rect(), domain_label, true, TEAL);
+        d.button(
+            Self::radius_button_rect(),
+            &format!("Radius {}", self.params.neighbor_radius.value()),
+            false,
+            GOLD,
+        );
 
         for &id in KNOBS {
             let rect = Self::slider_rect(id);
@@ -140,8 +142,8 @@ impl FlatteryView {
             );
             for &id in NODE_SLIDERS {
                 let r = Self::slider_rect(id);
-                let (label, val_str, color) = self.slider_info(id);
-                let n = self.get_slider_norm(id);
+                let (label, val_str, color) = Self::node_info(id, node);
+                let n = Self::node_norm(id, node);
                 let val_r = slider_value_rect(r);
                 let baseline = r.1 + 16.0;
                 d.with_label_font(|d| {

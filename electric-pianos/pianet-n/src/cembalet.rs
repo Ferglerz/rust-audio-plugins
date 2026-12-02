@@ -102,7 +102,11 @@ impl Key {
         Some(key)
     }
     pub fn set_pickup_distance_mm(&mut self, offset: f32) {
-        self.gap = self.native_gap + f64::from(offset.clamp(-0.15, 1.)) * 0.001;
+        let gap = self.native_gap + f64::from(offset.clamp(-0.15, 1.)) * 0.001;
+        if !offset.is_finite() || gap == self.gap {
+            return;
+        }
+        self.gap = gap;
     }
     pub(crate) fn capacitance(&self, tip: f64) -> f64 {
         let overlap = 0.5 + ((tip + 0.5 * self.gap) / self.gap).atan() / PI;
@@ -345,7 +349,7 @@ impl Panel {
         tune(self.audio.prepare(), self.rate, self.swell, self.load);
         self.count = 0;
     }
-    pub fn tick(&mut self, change: f64) -> f64 {
+    pub(crate) fn advance_controls(&mut self) {
         if self.count == 0 {
             if self.swell != self.target {
                 self.swell += (self.target - self.swell)
@@ -360,6 +364,9 @@ impl Panel {
         self.count -= 1;
         self.modulation += (f64::from(self.enable) - self.modulation) * self.smoothing;
         self.phase = (self.phase + 7. / self.rate).fract();
+    }
+    pub fn tick(&mut self, change: f64) -> f64 {
+        self.advance_controls();
         self.audio.tick(
             self.receiver.tick(change) * (1. + 0.30 * self.modulation * (TAU * self.phase).sin()),
         )

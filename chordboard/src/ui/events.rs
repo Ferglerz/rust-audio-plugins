@@ -276,16 +276,10 @@ impl ChordboardView {
             cx.release();
         }
         let bounds = cx.bounds();
-        let Some((x, y)) = pleasant_ui::local_xy(
-            bounds.x,
-            bounds.y,
-            editor_scale(bounds.w, bounds.h) * EDITOR_W,
-            EDITOR_W,
-            cx.mouse().cursorx,
-            cx.mouse().cursory,
-        ) else {
+        let Some(viewport) = editor_viewport(bounds) else {
             return false;
         };
+        let (x, y) = viewport.to_local(cx.mouse().cursorx, cx.mouse().cursory);
         let x = x - CONTENT_X;
         if self.tracker_drag.is_some() && self.tracker_event(cx, event, x, y) {
             return true;

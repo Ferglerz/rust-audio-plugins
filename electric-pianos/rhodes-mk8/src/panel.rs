@@ -93,14 +93,18 @@ pub struct Panel {
     recovery: f64,
     phase: f64,
     clock: u8,
-    diode: Vec<f64>,
+    diode: &'static [f64],
     fx: crate::fx::Board,
 }
 impl Panel {
     /// Supply is 15 V externally. The published manual specifies the functional
     /// blocks; actual rail conversion, component Q values and coil impedance need measurement.
     pub fn new(rate: f64, c: Controls) -> Self {
-        let mut src = Circuit::<2>::new(2, rate);
+        Self::with_source_rate(rate, rate, c)
+    }
+
+    pub(crate) fn with_source_rate(rate: f64, source_rate: f64, c: Controls) -> Self {
+        let mut src = Circuit::<2>::new(2, source_rate);
         src.input(1, 1. / 1500.);
         src.r(1, 0, 1500.);
         src.l(1, 2, 0.65);
@@ -110,22 +114,25 @@ impl Panel {
         src.compile(2, &mut source);
         // Positive half of the implicit anti-parallel diode circuit. R=4.7k,
         // Is=2nA, nVt=44mV are assumed. Large drives are handled by bisection.
-        let diode = (0..=4096)
-            .map(|i| {
-                let vin = 64. * i as f64 / 4096.;
-                let (mut lo, mut hi) = (0., vin.min(1.3));
-                for _ in 0..40 {
-                    let v = (lo + hi) * 0.5;
-                    let e = v + 4700. * 4e-9 * (v / 0.044).sinh() - vin;
-                    if e > 0. {
-                        hi = v
-                    } else {
-                        lo = v
+        static DIODE: std::sync::OnceLock<Box<[f64]>> = std::sync::OnceLock::new();
+        let diode = DIODE.get_or_init(|| {
+            (0..=4096)
+                .map(|i| {
+                    let vin = 64. * i as f64 / 4096.;
+                    let (mut lo, mut hi) = (0., vin.min(1.3));
+                    for _ in 0..40 {
+                        let v = (lo + hi) * 0.5;
+                        let e = v + 4700. * 4e-9 * (v / 0.044).sinh() - vin;
+                        if e > 0. {
+                            hi = v
+                        } else {
+                            lo = v
+                        }
                     }
-                }
-                0.5 * (lo + hi)
-            })
-            .collect();
+                    0.5 * (lo + hi)
+                })
+                .collect()
+        });
         let mut p = Self {
             c: Controls::default(),
             target: Controls::default(),
@@ -213,6 +220,12 @@ impl Panel {
     }
     /// The switched return feeds the panel independently from the high-impedance pickup tap.
     pub fn process_return(&mut self, input: f64) -> [f64; 2] {
+        let gain = self.begin_frame(input);
+        let driven = self.drive(input * gain);
+        self.finish_frame(driven)
+    }
+
+    pub(crate) fn begin_frame(&mut self, input: f64) -> f64 {
         if let Some(step) = self.ramp.step() {
             let mut c = self.c;
             c.volume += step * (self.target.volume - c.volume);
@@ -227,14 +240,19 @@ impl Panel {
             c.pan_depth += step * (self.target.pan_depth - c.pan_depth);
             self.apply(c);
         }
-        let c = self.c;
-        let input = self.fx.compress(input);
+        let gain = self.fx.compressor_gain(input);
+        let input = input * gain;
         let a = input.abs();
         self.envelope += (if a > self.envelope {
             self.attack
         } else {
             self.recovery
         }) * (a - self.envelope);
+        gain
+    }
+
+    pub(crate) fn drive(&self, input: f64) -> f64 {
+        let c = self.c;
         let mut x = input;
         if c.drive > 0. {
             let vin = input * (1. + 35. * c.drive * c.drive);
@@ -243,7 +261,11 @@ impl Panel {
             x = (self.diode[i] + (ix - i as f64) * (self.diode[i + 1] - self.diode[i]))
                 .copysign(vin);
         }
-        x *= self.fx.drive_out;
+        x * self.fx.drive_out
+    }
+
+    pub(crate) fn finish_frame(&mut self, mut x: f64) -> [f64; 2] {
+        let c = self.c;
         if c.envelope > 0. && c.mid_db != 0. && self.clock == 0 {
             self.update_mid();
         }

@@ -458,8 +458,7 @@ impl ChordboardView {
     }
 
     pub(super) fn surface(&self, d: &mut Draw, r: Rect) {
-        d.rect(r.0, r.1, r.2, r.3, PANEL);
-        d.outline(r, LINE);
+        d.panel(r, PANEL, LINE);
     }
 
     pub(super) fn button(&self, d: &mut Draw, r: Rect, label: &str, on: bool, color: Color) {

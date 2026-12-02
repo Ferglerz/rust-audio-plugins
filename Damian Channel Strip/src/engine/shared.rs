@@ -6,11 +6,11 @@ use crate::{
 };
 use atomic_float::AtomicF32;
 use crossbeam_queue::ArrayQueue;
+use std::sync::OnceLock;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
 };
-use std::time::Duration;
 
 use super::Bank;
 
@@ -84,6 +84,7 @@ pub struct Shared {
     pub retired: ArrayQueue<Box<Bank>>,
     pub(super) pending_aux: ArrayQueue<Box<AuxBuffers>>,
     pub(super) retired_aux: ArrayQueue<Box<AuxBuffers>>,
+    wake: OnceLock<std::thread::Thread>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -128,6 +129,7 @@ impl Shared {
             retired: ArrayQueue::new(2),
             pending_aux: ArrayQueue::new(1),
             retired_aux: ArrayQueue::new(2),
+            wake: OnceLock::new(),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         });
@@ -184,11 +186,20 @@ impl Shared {
                 } else {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                if !stop.load(Ordering::Relaxed) {
+                    std::thread::park();
+                }
             }
         });
+        let _ = shared.wake.set(handle.thread().clone());
         *shared.worker.lock().unwrap() = Some(handle);
         shared
+    }
+
+    pub fn wake_worker(&self) {
+        if let Some(thread) = self.wake.get() {
+            thread.unpark();
+        }
     }
 
     pub fn reset_gr_peaks(&self) {
@@ -218,6 +229,7 @@ impl Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.wake_worker();
         if let Some(handle) = self.worker.get_mut().unwrap().take() {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();

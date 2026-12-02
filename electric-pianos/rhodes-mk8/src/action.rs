@@ -41,7 +41,7 @@ impl Action {
     pub fn new(n: u8, rate: f64, host_rate: f64) -> Self {
         let edge = n.clamp(LOW, HIGH);
         let reg = f64::from(edge - LOW) / 72.;
-        let f0 = 440. * 2f64.powf((f64::from(n) - 69.) / 12.);
+        let f0 = pleasant_dsp::instrument::midi_hz(n);
         let specs = MODES[usize::from(edge - LOW)];
         let t60 = 12. * 0.25_f64.powf(reg);
         let make = |f: f64, t: f64, h: f64, tine: f64, ret: f64| {

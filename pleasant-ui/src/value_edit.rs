@@ -44,6 +44,32 @@ impl<T> ValueEdit<T> {
         }
     }
 
+    fn previous_boundary(&self, offset: usize) -> usize {
+        self.text[..offset]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        offset + self.text[offset..].chars().next().map_or(0, char::len_utf8)
+    }
+
+    pub(crate) fn visible_range(&self) -> Range<usize> {
+        let capacity = ((self.rect.2 - 8.0) / 6.6) as usize;
+        let start = self.text[..self.cursor]
+            .char_indices()
+            .rev()
+            .take(capacity)
+            .last()
+            .map_or(self.cursor, |(i, _)| i);
+        let end = self.text[start..]
+            .char_indices()
+            .nth(capacity)
+            .map_or(self.text.len(), |(i, _)| start + i);
+        start..end
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
@@ -69,9 +95,9 @@ impl<T> ValueEdit<T> {
     pub fn erase(&mut self, backwards: bool) {
         if self.cursor == self.anchor {
             if backwards {
-                self.anchor = self.cursor.saturating_sub(1);
+                self.anchor = self.previous_boundary(self.cursor);
             } else {
-                self.anchor = (self.cursor + 1).min(self.text.len());
+                self.anchor = self.next_boundary(self.cursor);
             }
         }
         self.insert("");
@@ -83,10 +109,12 @@ impl<T> ValueEdit<T> {
     }
 
     pub fn handle_mouse_down(&mut self, x: f32) {
-        let capacity = ((self.rect.2 - 8.0) / 6.6) as usize;
-        let start = self.cursor.saturating_sub(capacity);
-        self.cursor = (start + (((x - self.rect.0 - 4.0) / 6.6).round().max(0.0) as usize))
-            .min(self.text.len());
+        let visible = self.visible_range();
+        let column = ((x - self.rect.0 - 4.0) / 6.6).round().max(0.0) as usize;
+        self.cursor = self.text[visible.clone()]
+            .char_indices()
+            .nth(column)
+            .map_or(visible.end, |(i, _)| visible.start + i);
         self.anchor = self.cursor;
     }
 
@@ -120,8 +148,8 @@ impl<T> ValueEdit<T> {
                     Code::ArrowRight if !selecting && self.cursor != self.anchor => {
                         self.selection().end
                     }
-                    Code::ArrowLeft => self.cursor.saturating_sub(1),
-                    _ => (self.cursor + 1).min(self.text.len()),
+                    Code::ArrowLeft => self.previous_boundary(self.cursor),
+                    _ => self.next_boundary(self.cursor),
                 };
                 if !selecting {
                     self.anchor = self.cursor;
@@ -225,6 +253,19 @@ mod tests {
     use super::*;
     use nih_plug_vizia::vizia::backend::BackendContext;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn multibyte_units_can_be_scrolled_selected_and_erased() {
+        let mut edit = ValueEdit::new((), (0., 0., 22., 18.), "−2 µ°".into());
+        edit.cursor = edit.text.len();
+        edit.anchor = edit.cursor;
+        assert_eq!(&edit.text[edit.visible_range()], "µ°");
+        edit.erase(true);
+        assert_eq!(edit.text, "−2 µ");
+        edit.handle_mouse_down(4.);
+        edit.erase(false);
+        assert_eq!(edit.text, "−2µ");
+    }
 
     #[test]
     fn canvas_editing_announces_and_releases_native_keyboard_ownership() {

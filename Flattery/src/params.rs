@@ -88,12 +88,6 @@ pub struct FlatteryParams {
     #[id = "max_operate_db"]
     pub max_operate_db: FloatParam,
 
-    #[id = "tilt"]
-    pub tilt: FloatParam,
-
-    #[id = "tilt_freq_hz"]
-    pub tilt_freq_hz: FloatParam,
-
     #[id = "bypass"]
     pub bypass: BoolParam,
 }
@@ -105,8 +99,6 @@ impl FlatteryParams {
             max_change_db: self.max_change_db.value() as f64,
             fft_size: self.fft_size.value().size(),
             bypassed: self.bypass.value(),
-            tilt: self.tilt.value() as f64,
-            tilt_frequency_hz: self.tilt_freq_hz.value() as f64,
             output_gain_db: self.output_gain_db.value() as f64,
             mid_side: self.ms_mode.value() == ProcessDomain::MS,
             input_rms_ms: self.input_rms_ms.value() as f64,
@@ -254,29 +246,6 @@ impl Default for FlatteryParams {
             .with_unit(" dB")
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
 
-            tilt: FloatParam::new(
-                "Tilt",
-                0.0,
-                FloatRange::Linear {
-                    min: -100.0,
-                    max: 100.0,
-                },
-            )
-            .with_unit(" %")
-            .with_value_to_string(formatters::v2s_f32_rounded(0)),
-
-            tilt_freq_hz: FloatParam::new(
-                "Tilt Freq",
-                1800.0,
-                FloatRange::Skewed {
-                    min: 20.0,
-                    max: 20000.0,
-                    factor: FloatRange::skew_factor(-2.0),
-                },
-            )
-            .with_unit(" Hz")
-            .with_value_to_string(formatters::v2s_f32_rounded(0)),
-
             bypass: BoolParam::new("Bypass", false),
         }
     }
@@ -297,6 +266,8 @@ pub(crate) fn migrate_state(state: &mut PluginState) {
         radius: usize,
     }
 
+    state.params.remove("tilt");
+    state.params.remove("tilt_freq_hz");
     if !state.params.contains_key("strength_boost")
         && !state.fields.contains_key("cut-nodes")
         && !state.fields.contains_key("boost-nodes")

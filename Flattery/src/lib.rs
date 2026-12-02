@@ -82,8 +82,10 @@ impl Plugin for Flattery {
         c: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
-        self.publish_node_snapshots();
         self.engine = Engine::new(self.shared.clone(), c.sample_rate as f64);
+        self.engine
+            .set_fft_size(self.params.fft_size.value().size());
+        self.publish_node_snapshots();
         context.set_latency_samples(self.engine.latency());
         true
     }
@@ -98,12 +100,12 @@ impl Plugin for Flattery {
         _: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        context.set_latency_samples(self.engine.latency());
-
         self.engine
             .set_display_enabled(self.params.editor_state.is_open());
         // NIH-plug splits processing at sample-accurate automation changes.
         let mut settings = self.params.process_settings();
+        self.engine.set_fft_size(settings.fft_size);
+        context.set_latency_samples(self.engine.latency());
         for mut frame in buffer.iter_samples() {
             let mut x = [0.0; 2];
             for (i, s) in frame.iter_mut().enumerate() {

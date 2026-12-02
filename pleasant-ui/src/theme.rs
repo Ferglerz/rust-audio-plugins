@@ -22,22 +22,80 @@ pub const TEXT: Color = rgb(229, 233, 237);
 pub const MUTED: Color = rgb(143, 153, 164);
 pub const GOLD: Color = rgb(225, 187, 101);
 pub const TEAL: Color = rgb(106, 213, 189);
+pub const DANGER: Color = rgb(238, 110, 95);
+pub const KNOB_CAP: Color = rgb(28, 33, 40);
+pub const KNOB_RING: Color = rgb(48, 56, 68);
+/// Theme-invariant modal/control scrim; draw inside `Draw::with_raw_colors`.
+pub const SCRIM: Color = Color {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.5,
+};
 
-/// Higher-contrast foreground roles for editors that opt in. Compare the
-/// opaque role first so translucent accents keep the same base hue.
-pub(crate) fn readable_color(c: Color, light: bool) -> Color {
-    if !light {
-        return c;
-    }
-    let role = with_alpha(c, 1.0);
-    let color = if role == MUTED {
-        rgb(70, 81, 91)
-    } else {
-        transform_color(role, true)
-    };
-    with_alpha(color, c.a)
+#[derive(Clone, Copy, Debug)]
+pub struct Radii {
+    pub none: f32,
+    pub control: f32,
+    pub panel: f32,
 }
 
+pub const RADII: Radii = Radii {
+    none: 0.0,
+    control: 5.0,
+    panel: 8.0,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spacing {
+    pub margin: f32,
+    pub gap: f32,
+    pub inset: f32,
+}
+
+pub const SPACING: Spacing = Spacing {
+    margin: 16.0,
+    gap: 12.0,
+    inset: 10.0,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Typography {
+    pub title: f32,
+    pub module_title: f32,
+    pub value: f32,
+    pub label: f32,
+    pub axis: f32,
+}
+
+pub const TYPOGRAPHY: Typography = Typography {
+    title: 24.0,
+    module_title: 15.0,
+    value: 13.0,
+    label: 12.0,
+    axis: 11.0,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChromeMetrics {
+    pub header_h: f32,
+    pub header_compact_h: f32,
+    pub module_header_h: f32,
+    pub tooltip_h: f32,
+    pub theme_button_w: f32,
+    pub theme_button_h: f32,
+}
+
+pub const CHROME: ChromeMetrics = ChromeMetrics {
+    header_h: 56.0,
+    header_compact_h: 52.0,
+    module_header_h: 44.0,
+    tooltip_h: 40.0,
+    theme_button_w: 80.0,
+    theme_button_h: 28.0,
+};
+
+/// Higher-contrast foreground roles in light mode.
 pub const COLORS: [Color; 6] = [
     rgb(111, 210, 188),
     rgb(171, 151, 238),
@@ -76,11 +134,13 @@ pub fn transform_color(c: Color, light: bool) -> Color {
     } else if role == TEXT {
         rgb(30, 37, 44)
     } else if role == MUTED {
-        rgb(95, 105, 114)
+        rgb(70, 81, 91)
     } else if role == GOLD {
         rgb(214, 148, 22)
     } else if role == TEAL {
         rgb(12, 154, 128)
+    } else if role == DANGER {
+        rgb(198, 62, 48)
     } else if c.r.max(c.g).max(c.b) < 0.35 {
         Color {
             r: 0.90 - c.r * 0.35,
@@ -105,11 +165,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readable_style_keeps_original_light_accents() {
-        for (role, original) in [(GOLD, rgb(214, 148, 22)), (TEAL, rgb(12, 154, 128))] {
-            assert_eq!(readable_color(role, true), original);
+    fn transform_color_keeps_original_light_accents() {
+        for (role, original) in [
+            (GOLD, rgb(214, 148, 22)),
+            (TEAL, rgb(12, 154, 128)),
+            (DANGER, rgb(198, 62, 48)),
+        ] {
+            assert_eq!(transform_color(role, true), original);
             assert_eq!(
-                readable_color(with_alpha(role, 0.4), true),
+                transform_color(with_alpha(role, 0.4), true),
                 with_alpha(original, 0.4)
             );
         }
@@ -119,7 +183,7 @@ mod tests {
     fn transform_color_preserves_alpha_for_palette_roles() {
         for (role, expected) in [
             (TEXT, rgb(30, 37, 44)),
-            (MUTED, rgb(95, 105, 114)),
+            (MUTED, rgb(70, 81, 91)),
             (LINE, rgb(201, 201, 195)),
             (BG, rgb(245, 243, 238)),
             (PANEL, rgb(233, 230, 223)),

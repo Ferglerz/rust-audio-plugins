@@ -30,8 +30,10 @@ storytone = { path = "../storytone" }
 hohner-duo = { path = "../hohner-duo" }
 
 [features]
+debug-alloc = ["nih_plug/assert_process_allocs"]
 heavy-reference = ["openwurli-dsp/runtime-models"]
 
 [dev-dependencies]
+pleasant-test = { path = "../../pleasant-test" }
 # Retained original SIMD experiment and scalar-reference regression tests.
 wide = "=0.7.33"

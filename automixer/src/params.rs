@@ -560,6 +560,7 @@ impl AutomixerParams {
     }
 }
 
+// SAFETY: All returned parameter pointers refer to fields owned by this instance or its retained Arc handles.
 unsafe impl Params for AutomixerParams {
     fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
         let mut map = self.local.param_map();

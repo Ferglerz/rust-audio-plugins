@@ -10,7 +10,6 @@ All plugins and the shared UI are Git subtrees with their full histories:
 - `Composure_Rust/`: https://github.com/Ferglerz/Composure_Rust.git
 - `electric-pianos/openwurli-ui/`: https://github.com/Ferglerz/openwurli-ui.git
 - `chordboard/`: https://github.com/Ferglerz/Chordboard.git
-- `Fundament/`: https://github.com/Ferglerz/Fundament.git
 
 A normal clone includes their tracked files; no submodule initialization is
 needed. Commit edits normally in audio-plugins, including coordinated changes
@@ -29,7 +28,6 @@ git remote add scd-rust https://github.com/Ferglerz/scd-rust.git
 git remote add composure https://github.com/Ferglerz/Composure_Rust.git
 git remote add openwurli-ui https://github.com/Ferglerz/openwurli-ui.git
 git remote add chordboard https://github.com/Ferglerz/Chordboard.git
-git remote add fundament https://github.com/Ferglerz/Fundament.git
 ```
 
 ## Two-way sync
@@ -46,7 +44,6 @@ git subtree pull --prefix=scd-rust scd-rust main
 git subtree pull --prefix=Composure_Rust composure main
 git subtree pull --prefix=electric-pianos/openwurli-ui openwurli-ui main
 git subtree pull --prefix=chordboard chordboard main
-git subtree pull --prefix=Fundament fundament main
 ```
 
 Export committed changes to an individual repository:
@@ -60,7 +57,6 @@ git subtree push --prefix=scd-rust scd-rust main
 git subtree push --prefix=Composure_Rust composure main
 git subtree push --prefix=electric-pianos/openwurli-ui openwurli-ui main
 git subtree push --prefix=chordboard chordboard main
-git subtree push --prefix=Fundament fundament main
 ```
 
 Run only the commands for repositories you intend to sync. Replace the final
@@ -122,14 +118,8 @@ for standalone exports and verification of both Cargo workspaces and lockfiles.
 Release builds and installation scripts are supported from the complete
 `audio-plugins` checkout. Subtree exports preserve component history and source,
 but are not standalone build distributions: they omit root `scripts/`, the
-workspace configuration, and sibling shared libraries. In particular, the
-Automixer, Damian, and Dereverb xtasks include the root post-bundle helper, and
-all plugin installation wrappers call the root installer.
+workspace configuration, and sibling shared libraries. The shared root xtask packages the runtime libraries and licenses for
+Automixer, Damian and Dereverb. All plugin wrappers use the root installer.
 
 For a reproducible release, clone `audio-plugins`, enter the desired plugin
-directory, and run `scripts/install.sh`. Do not copy the installer or patched
-host dependencies into individual subtrees. Supporting independent releases
-would require distributing versioned shared libraries and build tooling together.
-
-The post-bundle helper takes its workspace path explicitly from each xtask; it
-does not infer workspace ownership from the location where its source is included.
+directory, and run `scripts/install.sh`.

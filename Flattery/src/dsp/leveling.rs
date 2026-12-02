@@ -1,12 +1,10 @@
 use crate::dsp::constants::MAX_DISPLAY_BINS;
-use pleasant_dsp::units::{db_to_linear, linear_to_db};
+use pleasant_dsp::units::linear_to_db;
 
 const MAX_NEIGHBOR_RADIUS: usize = 12;
 
 pub struct LevelingProcessor {
     median_buf: Vec<f64>,
-    magnitude_db_l: Vec<f64>,
-    magnitude_db_r: Vec<f64>,
     pub smoothed_gain_db_l: Vec<f64>,
     pub smoothed_gain_db_r: Vec<f64>,
 }
@@ -21,10 +19,6 @@ impl LevelingProcessor {
     pub fn new() -> Self {
         Self {
             median_buf: Vec::with_capacity(32),
-            // The public process method permits magnitude slices longer than the
-            // processed range. Preserve its upper-edge neighbors as well.
-            magnitude_db_l: vec![0.0; MAX_DISPLAY_BINS + MAX_NEIGHBOR_RADIUS],
-            magnitude_db_r: vec![0.0; MAX_DISPLAY_BINS + MAX_NEIGHBOR_RADIUS],
             smoothed_gain_db_l: vec![0.0; MAX_DISPLAY_BINS],
             smoothed_gain_db_r: vec![0.0; MAX_DISPLAY_BINS],
         }
@@ -40,29 +34,29 @@ impl LevelingProcessor {
         if len == 0 {
             return 0.0;
         }
-        median_buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        // Each radius supplies an even number of neighbors in dB.
-        0.5 * (median_buf[len / 2 - 1] + median_buf[len / 2])
+        // A midpoint in decibels is the geometric mean in amplitude.
+        let (lower, upper, _) = median_buf.select_nth_unstable_by(len / 2, f64::total_cmp);
+        let low = lower.iter().copied().fold(1e-9, f64::max);
+        (low * upper.max(1e-9)).sqrt()
     }
 
     fn collect_neighbor_median_target(
         median_buf: &mut Vec<f64>,
-        magnitude_db: &[f64],
+        magnitude: &[f64],
         bin: usize,
         radius: usize,
     ) -> f64 {
-        let n = magnitude_db.len();
+        let n = magnitude.len();
         let r = radius.clamp(1, MAX_NEIGHBOR_RADIUS);
         median_buf.clear();
 
         for d in -(r as isize)..=(r as isize) {
             if d != 0 {
                 let idx = (bin as isize + d).clamp(0, n as isize - 1) as usize;
-                median_buf.push(magnitude_db[idx]);
+                median_buf.push(magnitude[idx]);
             }
         }
-        let med_db = Self::median(median_buf);
-        db_to_linear(med_db)
+        Self::median(median_buf)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -82,17 +76,13 @@ impl LevelingProcessor {
         release_ms: f64,
         frame_dt: f64,
     ) {
-        let pos_bin_count = pos_bin_count.min(MAX_DISPLAY_BINS);
-        let needed_l = mag_l.len().min(pos_bin_count + MAX_NEIGHBOR_RADIUS);
-        let needed_r = mag_r.len().min(pos_bin_count + MAX_NEIGHBOR_RADIUS);
-        for (db, &mag) in self.magnitude_db_l[..needed_l].iter_mut().zip(mag_l) {
-            *db = linear_to_db(mag);
-        }
-        for (db, &mag) in self.magnitude_db_r[..needed_r].iter_mut().zip(mag_r) {
-            *db = linear_to_db(mag);
-        }
-        let magnitude_db_l = &self.magnitude_db_l[..needed_l];
-        let magnitude_db_r = &self.magnitude_db_r[..needed_r];
+        let pos_bin_count = pos_bin_count
+            .min(MAX_DISPLAY_BINS)
+            .min(mag_l.len())
+            .min(mag_r.len())
+            .min(radii.len())
+            .min(contrast_ratios.len());
+        let max_change_db = max_change_db.max(0.0);
         let link_factor = (stereo_link_pct * 0.01).clamp(0.0, 1.0);
         let att_coeff = (-frame_dt / (attack_ms * 0.001).max(1e-6)).exp();
         let rel_coeff = (-frame_dt / (release_ms * 0.001).max(1e-6)).exp();
@@ -106,25 +96,23 @@ impl LevelingProcessor {
             let active_r = mr >= min_operate_lin && mr <= max_operate_lin;
             let active_avg = m_avg >= min_operate_lin && m_avg <= max_operate_lin;
 
-            let target_l = Self::collect_neighbor_median_target(
-                &mut self.median_buf,
-                magnitude_db_l,
-                k,
-                radii[k],
-            );
-            let target_r = Self::collect_neighbor_median_target(
-                &mut self.median_buf,
-                magnitude_db_r,
-                k,
-                radii[k],
-            );
+            let linked = active_avg && link_factor > 0.0;
+            let mut target = |mag: &[f64], active: bool| {
+                if linked || (active && link_factor < 1.0) {
+                    Self::collect_neighbor_median_target(&mut self.median_buf, mag, k, radii[k])
+                } else {
+                    0.0
+                }
+            };
+            let target_l = target(mag_l, active_l);
+            let target_r = target(mag_r, active_r);
 
-            let mut delta_l = if active_l {
+            let mut delta_l = if active_l && link_factor < 1.0 {
                 linear_to_db(target_l / (ml + 1e-9))
             } else {
                 0.0
             };
-            let mut delta_r = if active_r {
+            let mut delta_r = if active_r && link_factor < 1.0 {
                 linear_to_db(target_r / (mr + 1e-9))
             } else {
                 0.0
@@ -132,7 +120,7 @@ impl LevelingProcessor {
 
             // Linked delta
             let target_link = 0.5 * (target_l + target_r);
-            let mut delta_link = if active_avg {
+            let mut delta_link = if linked {
                 linear_to_db(target_link / (m_avg + 1e-9))
             } else {
                 0.0

@@ -53,16 +53,17 @@ pub(super) struct Transition {
     last: [f32; 2],
     from: [f32; 2],
     remaining: u16,
+    length: u16,
 }
 impl Transition {
-    const LENGTH: u16 = 128;
-    pub fn start(&mut self) {
+    pub fn start(&mut self, rate: f32) {
+        self.length = (rate * (128. / 44100.)).round().max(1.) as u16;
         self.from = self.last;
-        self.remaining = Self::LENGTH;
+        self.remaining = self.length;
     }
     pub fn apply(&mut self, mut frame: [f32; 2]) -> [f32; 2] {
         if self.remaining > 0 {
-            let t = f32::from(self.remaining) / f32::from(Self::LENGTH);
+            let t = f32::from(self.remaining) / f32::from(self.length);
             for (sample, old) in frame.iter_mut().zip(self.from) {
                 *sample += t * (old - *sample);
             }

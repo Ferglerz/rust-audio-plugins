@@ -1,5 +1,5 @@
 //! F1–E7 Hohner console, 680209 auxiliary output and speaker terminals.
-use crate::circuit::{group, Controls, Output, Panel};
+use crate::circuit::{group, winding_sign, Controls, Output, Panel};
 use crate::fork::{Fork, ForkSpec, KEYS};
 
 pub const LOW: u8 = 29;
@@ -41,180 +41,105 @@ pub fn hammer_speed(velocity: f32) -> f64 {
     1.7 * f64::from(velocity.clamp(0., 1.))
 }
 
-struct Voice {
-    fork: Fork,
-    group: usize,
-    choke: u32,
+use pleasant_dsp::filters::{BiquadCoefficients, TransposedDirectForm2};
+use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
+
+impl StruckAction for Fork {
+    fn strike_key(&mut self, v: f32) {
+        self.strike(hammer_speed(v));
+    }
+    fn release(&mut self) {
+        self.release();
+    }
+    fn sustain(&mut self, down: bool) {
+        self.sustain(down);
+    }
+    fn clear(&mut self) {
+        self.clear();
+    }
+    fn quiet(&self) -> bool {
+        self.at_rest()
+    }
+    fn reposition(&mut self, gap: f64) {
+        self.set_pickup_gap_mm(gap * 1000.);
+    }
+    fn step_output(&mut self, _: f64) -> f64 {
+        self.substep().2
+    }
 }
 
 pub struct Engine {
-    voices: Vec<Voice>,
+    keys: StrikeKeys<Fork>,
+    groups: [usize; 128],
     panel: Panel,
-    active: u128,
-    held: u128,
-    extended: bool,
-    pickup_gap_mm: f64,
-    audition: Option<u8>,
-    sustain: bool,
-    tail: bool,
+    signs: [f64; 128],
+    substeps: usize,
+    filters: [[TransposedDirectForm2; 3]; 7],
+    coefficients: [BiquadCoefficients; 3],
+    active_groups: u8,
     phase: u8,
-    fade_frames: u32,
+    tail: bool,
 }
-
 impl Engine {
-    /// Allocate all MIDI actions at initialization, with the native range enabled.
     pub fn new(rate: f64) -> Self {
-        let voices = (0_u8..=127)
-            .map(|n| {
-                let nearest = n.clamp(LOW, HIGH);
-                let mut spec = scale(nearest).unwrap();
-                spec.note = n;
-                Voice {
-                    fork: Fork::new(spec, rate),
-                    group: group(nearest).unwrap(),
-                    choke: 0,
-                }
-            })
-            .collect();
+        let substeps = (176400. / rate).ceil().max(4.) as usize;
         Self {
-            voices,
+            substeps,
+            signs: std::array::from_fn(|i| winding_sign((i as u8).clamp(LOW, HIGH))),
+            coefficients: Fork::antialias_coefficients(rate, rate * substeps as f64),
+            filters: Default::default(),
+            active_groups: 0,
+            keys: StrikeKeys::new(rate, LOW, HIGH, |n| {
+                let mut spec = scale(n.clamp(LOW, HIGH)).unwrap();
+                spec.note = n;
+                Fork::new(spec, rate)
+            }),
+            groups: std::array::from_fn(|n| group((n as u8).clamp(LOW, HIGH)).unwrap()),
             panel: Panel::new(rate, Controls::default()),
-            active: 0,
-            held: 0,
-            extended: false,
-            pickup_gap_mm: 0.,
-            audition: None,
-            sustain: false,
-            tail: false,
             phase: 0,
-            fade_frames: (0.004 * rate).ceil() as u32,
+            tail: false,
         }
     }
-
-    fn accepts(&self, note: u8) -> bool {
-        note <= 127 && (self.extended || (LOW..=HIGH).contains(&note))
-    }
-
-    /// The factory compass is active by default. Retire only newly disabled keys.
-    pub fn set_extended(&mut self, enabled: bool) {
-        if self.extended && !enabled {
-            for n in (0..LOW).chain(HIGH + 1..=127) {
-                if (self.active | self.held_notes()) & (1u128 << n) != 0 {
-                    self.choke(n);
-                }
-            }
-        }
-        self.extended = enabled;
-    }
-
-    /// Physical pickup setback in millimeters. Zero preserves native regulation.
-    pub fn set_pickup_gap_mm(&mut self, offset: f64) {
-        if !offset.is_finite() {
-            return;
-        }
-        let offset = offset.clamp(-0.25, 2.);
-        if self.pickup_gap_mm != offset {
-            self.pickup_gap_mm = offset;
-            let mut keys = self.active;
-            while keys != 0 {
-                let voice = &mut self.voices[keys.trailing_zeros() as usize];
-                keys &= keys - 1;
-                voice.fork.set_pickup_gap_mm(offset);
-            }
-        }
-    }
-
     pub fn reset(&mut self) {
-        for v in &mut self.voices {
-            v.fork.clear();
-            v.choke = 0;
-        }
-        self.active = 0;
-        self.held = 0;
-        self.audition = None;
-        self.sustain = false;
-        self.tail = false;
+        self.keys.reset();
+        self.filters = Default::default();
+        self.active_groups = 0;
         self.phase = 0;
+        self.tail = false;
         self.panel.reset();
     }
-
     pub fn set_controls(&mut self, controls: Controls) {
         self.panel.set_controls(controls);
     }
+    pub fn set_extended(&mut self, enabled: bool) {
+        self.keys.set_extended(enabled);
+    }
+    pub fn set_pickup_gap_mm(&mut self, offset: f64) {
+        self.keys.set_pickup_gap_mm(offset);
+    }
     pub fn set_sustain(&mut self, down: bool) {
-        if self.sustain != down {
-            self.sustain = down;
-            for v in &mut self.voices {
-                v.fork.sustain(down);
-            }
-        }
+        self.keys.set_sustain(down);
     }
-
-    fn strike(&mut self, note: u8, velocity: f32) {
-        let v = &mut self.voices[usize::from(note)];
-        v.choke = 0;
-        v.fork.set_pickup_gap_mm(self.pickup_gap_mm);
-        v.fork.sustain(self.sustain);
-        v.fork.strike(hammer_speed(velocity));
-        self.active |= 1u128 << note;
+    pub fn note_on(&mut self, n: u8, v: f32) {
+        self.keys.note_on(n, v);
     }
-
-    pub fn note_on(&mut self, note: u8, velocity: f32) {
-        if !self.accepts(note) || !velocity.is_finite() {
-            return;
-        }
-        if velocity <= 0. {
-            self.note_off(note);
-            return;
-        }
-        self.held |= 1u128 << note;
-        self.strike(note, velocity);
+    pub fn note_off(&mut self, n: u8) {
+        self.keys.note_off(n);
     }
-
-    pub fn note_off(&mut self, note: u8) {
-        if note > 127 {
-            return;
-        }
-        self.held &= !(1u128 << note);
-        if self.audition != Some(note) {
-            self.voices[usize::from(note)].fork.release();
-        }
+    pub fn audition(&mut self, n: u8, v: f32) {
+        self.keys.audition(n, v);
     }
-
-    pub fn audition(&mut self, note: u8, velocity: f32) {
-        if !self.accepts(note) || !(velocity.is_finite() && velocity > 0.) {
-            return;
-        }
-        self.audition_off();
-        self.audition = Some(note);
-        self.strike(note, velocity);
-    }
-
     pub fn audition_off(&mut self) {
-        if let Some(n) = self.audition.take() {
-            if self.held & (1u128 << n) == 0 {
-                self.voices[usize::from(n)].fork.release();
-            }
-        }
+        self.keys.audition_off();
     }
-
-    pub fn choke(&mut self, note: u8) {
-        if note > 127 {
-            return;
-        }
-        if self.audition == Some(note) {
-            self.audition = None;
-        }
-        self.note_off(note);
-        self.voices[usize::from(note)].choke = self.fade_frames;
+    pub fn choke(&mut self, n: u8) {
+        self.keys.choke(n);
     }
-
     pub fn held_notes(&self) -> u128 {
-        self.held | self.audition.map_or(0, |n| 1u128 << n)
+        self.keys.held_notes()
     }
-
     pub fn sounding(&self) -> bool {
-        self.active != 0 || self.tail
+        self.keys.active() || self.tail
     }
 
     /// Advance one sample and observe both electrical terminals without
@@ -224,30 +149,34 @@ impl Engine {
             return Output::default();
         }
         let mut groups = [0.; 7];
-        let mut mask = self.active;
         self.phase = self.phase.wrapping_add(1);
-        while mask != 0 {
-            let n = mask.trailing_zeros();
-            mask &= mask - 1;
-            let voice = &mut self.voices[n as usize];
-            let emf = voice.fork.tick().pickup_v;
-            if voice.choke != 0 {
-                groups[voice.group] += emf * f64::from(voice.choke) / f64::from(self.fade_frames);
-                voice.choke -= 1;
-                if voice.choke != 0 {
-                    continue;
-                }
-            } else {
-                groups[voice.group] += emf;
-                if self.phase != 0 || !voice.fork.at_rest() {
-                    continue;
+        self.keys.begin_frame();
+        for _ in 0..self.substeps {
+            groups.fill(0.);
+            let mut present = 0u8;
+            self.keys.step_sources(|n, emf| {
+                let i = usize::from(n);
+                let g = self.groups[i];
+                present |= 1 << g;
+                groups[g] += emf * self.signs[i];
+            });
+            let mut retired = self.active_groups & !present;
+            while retired != 0 {
+                self.filters[retired.trailing_zeros() as usize] = Default::default();
+                retired &= retired - 1;
+            }
+            self.active_groups = present;
+            while present != 0 {
+                let g = present.trailing_zeros() as usize;
+                present &= present - 1;
+                for (filter, coefficient) in self.filters[g].iter_mut().zip(self.coefficients) {
+                    groups[g] = filter.process(groups[g], coefficient);
                 }
             }
-            voice.fork.clear();
-            self.active &= !(1u128 << n);
         }
+        self.keys.finish_frame();
         let out = self.panel.tick(groups);
-        self.tail = self.active != 0 || self.phase != 0 || !self.panel.at_rest();
+        self.tail = self.keys.active() || self.phase != 0 || !self.panel.at_rest();
         if !self.tail {
             self.panel.reset();
         }

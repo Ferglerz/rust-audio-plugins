@@ -16,13 +16,13 @@ mod shared;
 mod spectrum;
 mod tick;
 
-pub use bank::Bank;
-pub use shared::Shared;
-use shared::AuxBuffers;
 #[cfg(test)]
 use crate::dsp::DYNAMIC_BAND_METER_RESERVE;
+pub use bank::Bank;
 #[cfg(test)]
 use pleasant_dsp::spectrum::{peak_hold, SPECTRUM_FALL_DB_PER_FRAME};
+use shared::AuxBuffers;
+pub use shared::Shared;
 #[cfg(test)]
 use shared::AUX_BAND_RESERVE;
 #[cfg(test)]
@@ -30,25 +30,25 @@ use std::sync::Mutex;
 
 /// Fixed stereo delay used to keep dry and solo paths sample-aligned with
 /// the WALL lookahead path.
-struct StereoDelay {
-    buffer: Vec<[f64; 2]>,
+struct WallAlignmentDelay {
+    buffer: Vec<[[f64; 2]; 3]>,
     position: usize,
 }
 
-impl StereoDelay {
+impl WallAlignmentDelay {
     fn new(samples: usize) -> Self {
         Self {
-            buffer: vec![[0.0; 2]; samples.max(1)],
+            buffer: vec![[[0.0; 2]; 3]; samples.max(1)],
             position: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.buffer.fill([0.0; 2]);
+        self.buffer.fill([[0.0; 2]; 3]);
         self.position = 0;
     }
 
-    fn process(&mut self, input: [f64; 2]) -> [f64; 2] {
+    fn process(&mut self, input: [[f64; 2]; 3]) -> [[f64; 2]; 3] {
         let delayed = self.buffer[self.position];
         self.buffer[self.position] = input;
         self.position = (self.position + 1) % self.buffer.len();
@@ -99,9 +99,7 @@ pub struct Engine {
     wall_mix: f64,
     wall: Wall,
     wall_lookahead: bool,
-    wall_base_delay: StereoDelay,
-    dry_delay: StereoDelay,
-    solo_delay: StereoDelay,
+    wall_delay: WallAlignmentDelay,
     vad: SpeechVad,
     speech_env: f32,
     dyn_gr_scratch: Vec<(u64, f32)>,
@@ -112,6 +110,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(shared: Arc<Shared>, sr: f64) -> Self {
         shared.sample_rate.store(sr as f32, Ordering::Relaxed);
+        shared.wake_worker();
         let fft = FftPlanner::new().plan_fft_forward(2048);
         let scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
         let config = Config::decode(shared.requested_config.load(Ordering::Relaxed));
@@ -209,9 +208,7 @@ impl Engine {
             wall_mix: 1.0,
             wall: Wall::new(sr),
             wall_lookahead: false,
-            wall_base_delay: StereoDelay::new(wall_lookahead_samples(sr)),
-            dry_delay: StereoDelay::new(wall_lookahead_samples(sr)),
-            solo_delay: StereoDelay::new(wall_lookahead_samples(sr)),
+            wall_delay: WallAlignmentDelay::new(wall_lookahead_samples(sr)),
             vad,
             speech_env: 0.0,
             dyn_gr_scratch: aux.dyn_gr_scratch,
@@ -226,6 +223,7 @@ impl Engine {
         if self.display_enabled != enabled {
             self.display_enabled = enabled;
             self.spectrum_position = 0;
+            self.band_input.reset();
             if enabled {
                 for bin in &self.shared.spectrum {
                     bin.store(-90.0, Ordering::Relaxed);
@@ -251,10 +249,16 @@ impl Engine {
         self.in_peak = 0.0;
         self.out_peak = 0.0;
         self.wall_peak = 0.0;
+        self.eq1_mix = 1.;
+        self.eq2_mix = 1.;
+        self.sc_eq_mix = 1.;
+        self.comp_mix = 1.;
+        self.comp_pre_mix = 0.;
+        self.bypass_mix = 0.;
+        self.lift_mix = 1.;
+        self.wall_mix = 1.;
         self.wall.reset();
-        self.wall_base_delay.reset();
-        self.dry_delay.reset();
-        self.solo_delay.reset();
+        self.wall_delay.reset();
         self.solo_filters = [crate::dsp::Cascade::default(); 2];
         self.solo_mix = 0.0;
         self.solo_topology = None;

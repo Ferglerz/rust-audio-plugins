@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+#[cfg(test)]
 use std::time::Duration;
 
 use atomic_float::AtomicF32;
@@ -67,7 +68,10 @@ impl VadShared {
         }
         for slot in dest.iter_mut() {
             // This worker is the only consumer, so the available chunk stays queued.
-            *slot = self.ring.pop().expect("the VAD chunk is available");
+            let Some(sample) = self.ring.pop() else {
+                return false;
+            };
+            *slot = sample;
         }
         true
     }
@@ -78,6 +82,9 @@ pub struct SpeechVad {
     lpf: TransposedDirectForm2,
     lpf_coeffs: BiquadCoefficients,
     frac: f64,
+    step: f64,
+    input_per_output: f64,
+    until_wake: usize,
     prev: f32,
     speech_env: f32,
     shared: Option<Arc<VadShared>>,
@@ -92,6 +99,9 @@ impl SpeechVad {
             lpf: TransposedDirectForm2::default(),
             lpf_coeffs: design_vad_lowpass(sr),
             frac: 0.0,
+            step: VAD_SAMPLE_RATE / sr,
+            input_per_output: sr / VAD_SAMPLE_RATE,
+            until_wake: CHUNK_SAMPLES,
             prev: 0.0,
             speech_env: 0.0,
             shared: None,
@@ -103,6 +113,8 @@ impl SpeechVad {
         let sr = sample_rate.max(8000.0);
         if (self.sample_rate - sr).abs() > 0.1 {
             self.sample_rate = sr;
+            self.step = VAD_SAMPLE_RATE / sr;
+            self.input_per_output = sr / VAD_SAMPLE_RATE;
             self.lpf_coeffs = design_vad_lowpass(sr);
             self.lpf.reset();
             self.frac = 0.0;
@@ -167,6 +179,9 @@ impl SpeechVad {
             shared.reset.store(true, Ordering::Release);
             shared.raw_prob.store(0.0, Ordering::Relaxed);
             shared.ready.store(false, Ordering::Release);
+            if let Some(worker) = &self.worker {
+                worker.thread().unpark();
+            }
         }
     }
 
@@ -178,14 +193,20 @@ impl SpeechVad {
         if !shared.enabled.load(Ordering::Relaxed) || !shared.running.load(Ordering::Relaxed) {
             return;
         }
-        let step = VAD_SAMPLE_RATE / self.sample_rate;
         let y = self.lpf.process(x as f64, self.lpf_coeffs) as f32;
-        self.frac += step;
+        self.frac += self.step;
         while self.frac >= 1.0 {
             self.frac -= 1.0;
-            let t = (1.0 - self.frac) as f32;
+            let t = (1.0 - self.frac * self.input_per_output) as f32;
             let out = self.prev + (y - self.prev) * t.clamp(0.0, 1.0);
             shared.push(out);
+            self.until_wake -= 1;
+            if self.until_wake == 0 {
+                self.until_wake = CHUNK_SAMPLES;
+                if let Some(worker) = &self.worker {
+                    worker.thread().unpark();
+                }
+            }
         }
         self.prev = y;
     }
@@ -221,6 +242,7 @@ impl Drop for SpeechVad {
             shared.running.store(false, Ordering::Release);
         }
         if let Some(handle) = self.worker.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -246,7 +268,7 @@ fn vad_worker_loop(shared: Arc<VadShared>) {
 
     while shared.running.load(Ordering::Relaxed) {
         if !shared.enabled.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(20));
+            thread::park();
             continue;
         }
         let session = match &mut session {
@@ -272,7 +294,7 @@ fn vad_worker_loop(shared: Arc<VadShared>) {
         }
 
         if !shared.pop_chunk(&mut chunk) {
-            thread::sleep(Duration::from_millis(2));
+            thread::park();
             continue;
         }
 
@@ -299,6 +321,7 @@ fn build_session() -> ort::Result<ort::session::Session> {
     use ort::session::builder::GraphOptimizationLevel;
     use ort::session::Session;
 
+    pleasant_ort::initialize().map_err(ort::Error::new)?;
     Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(1)?
@@ -311,11 +334,11 @@ fn run_chunk(
     input: &[f32],
     state: &mut [f32],
 ) -> ort::Result<f32> {
-    use ort::value::Tensor;
+    use ort::value::TensorRef;
 
-    let audio = Tensor::from_array(([1usize, input.len()], input.to_vec()))?;
-    let state_t = Tensor::from_array(([2usize, 1, 128], state.to_vec()))?;
-    let sr = Tensor::from_array(([1usize], vec![16_000i64]))?;
+    let audio = TensorRef::from_array_view(([1usize, input.len()], input))?;
+    let state_t = TensorRef::from_array_view(([2usize, 1, 128], &*state))?;
+    let sr = TensorRef::from_array_view(([1usize], &[16_000i64][..]))?;
 
     let outputs = session.run(ort::inputs![
         "input" => audio,
@@ -336,7 +359,9 @@ fn run_chunk(
         .ok_or_else(|| ort::Error::new("missing Silero VAD 'stateN' tensor"))?
         .try_extract_tensor::<f32>()?;
     if next_state.len() != state.len() {
-        return Err(ort::Error::new("unexpected Silero VAD 'stateN' tensor length"));
+        return Err(ort::Error::new(
+            "unexpected Silero VAD 'stateN' tensor length",
+        ));
     }
     state.copy_from_slice(next_state);
 
@@ -346,6 +371,21 @@ fn run_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noninteger_resampling_places_outputs_between_the_correct_input_samples() {
+        let mut vad = SpeechVad::new(40_000.);
+        vad.lpf_coeffs = BiquadCoefficients::IDENTITY;
+        let shared = Arc::new(VadShared::new());
+        vad.shared = Some(shared.clone());
+        for i in 1..=10 {
+            vad.push_sample(i as f32);
+        }
+        for expected in [2.5, 5.0, 7.5, 10.0] {
+            assert!((shared.ring.pop().unwrap() - expected).abs() < 1e-5);
+        }
+        assert!(shared.ring.is_empty());
+    }
 
     #[test]
     fn queue_overflow_preserves_unread_samples() {

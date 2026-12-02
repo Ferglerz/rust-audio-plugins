@@ -26,7 +26,7 @@ pub fn plate(note: u8) -> Option<usize> {
 /// a single string at the sensor and does not list a string scale or unisons.
 pub fn scale(note: u8) -> Option<CourseSpec> {
     let _ = plate(note)?;
-    let f = 440. * 2f64.powf((f64::from(note) - 69.) / 12.);
+    let f = pleasant_dsp::instrument::midi_hz(note);
     let n = f64::from(note);
     let t = (n - 21.) / 87.;
     // Below the wound/plain transition, mass loading keeps bass lengths inside the case.
@@ -73,11 +73,10 @@ pub fn scale(note: u8) -> Option<CourseSpec> {
 
 struct Voice {
     course: LiveCourse,
-    plate: usize,
-    voicing: f64,
+    rate: f64,
+    soft: bool,
     flux: f64,
     last_x: f64,
-    choke: u32,
 }
 impl Voice {
     fn tick(&mut self, rate: f64, field_width: f64) -> f64 {
@@ -95,7 +94,33 @@ impl Voice {
         self.course.clear();
         self.flux = 0.;
         self.last_x = 0.;
-        self.choke = 0;
+    }
+}
+
+use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
+impl StruckAction for Voice {
+    fn strike_key(&mut self, v: f32) {
+        let speed =
+            (0.16 + 3.4 * f64::from(v.clamp(0., 1.)).powf(1.5)) * if self.soft { 0.62 } else { 1. };
+        self.course.strike_speed(speed);
+    }
+    fn sustain(&mut self, down: bool) {
+        self.course.sustain(down);
+    }
+    fn release(&mut self) {
+        self.course.release();
+    }
+    fn clear(&mut self) {
+        self.clear();
+    }
+    fn quiet(&self) -> bool {
+        self.course.quiet(1e-13)
+    }
+    fn reposition(&mut self, gap: f64) {
+        self.flux = 0.000002 * (self.last_x / (0.003 + gap)).atan();
+    }
+    fn step_output(&mut self, gap: f64) -> f64 {
+        self.tick(self.rate, 0.003 + gap)
     }
 }
 
@@ -107,107 +132,53 @@ pub struct Taps {
 }
 
 pub struct Engine {
-    voices: Vec<Voice>,
-    amp: Amplifier,
-    rate: f64,
-    held: u128,
-    extended: bool,
-    field_width: f64,
-    active: u128,
-    audition: Option<u8>,
-    sustain: bool,
+    keys: StrikeKeys<Voice>,
+    plates: [usize; 128],
+    voicing: [f64; 128],
     soft: bool,
+    amp: Amplifier,
     tail: bool,
     quiet_samples: u32,
     tail_hold: u32,
     phase: u8,
-    fade: u32,
 }
 impl Engine {
     pub fn new(rate: f64) -> Self {
         assert!(rate.is_finite() && rate >= 8000.);
         let steps = (176400. / rate).ceil().max(1.) as usize;
-        let voices = (0_u8..=127)
-            .map(|n| {
-                let nearest = n.clamp(LOW, HIGH);
-                let mut spec = scale(nearest).unwrap();
-                if n != nearest {
-                    spec.frequency_hz = 440. * 2f64.powf((f64::from(n) - 69.) / 12.);
-                }
-                Voice {
-                    course: LiveCourse::at_rates(spec, rate * steps as f64, steps),
-                    plate: plate(nearest).unwrap(),
-                    voicing: 1.,
-                    flux: 0.,
-                    last_x: 0.,
-                    choke: 0,
-                }
-            })
-            .collect();
+        let keys = StrikeKeys::new(rate, LOW, HIGH, |n| {
+            let nearest = n.clamp(LOW, HIGH);
+            let mut spec = scale(nearest).unwrap();
+            if n != nearest {
+                spec.frequency_hz = pleasant_dsp::instrument::midi_hz(n);
+            }
+            Voice {
+                course: LiveCourse::at_rates(spec, rate * steps as f64, steps),
+                rate,
+                soft: false,
+                flux: 0.,
+                last_x: 0.,
+            }
+        });
         Self {
-            voices,
+            keys,
+            plates: std::array::from_fn(|i| plate((i as u8).clamp(LOW, HIGH)).unwrap()),
+            voicing: [1.; 128],
             amp: Amplifier::new(rate, Controls::default()),
-            rate,
-            held: 0,
-            extended: false,
-            field_width: 0.003,
-            active: 0,
-            audition: None,
-            sustain: false,
             soft: false,
             tail: false,
             quiet_samples: 0,
             tail_hold: (rate * 0.08).ceil() as u32,
             phase: 0,
-            fade: (rate * 0.004).ceil() as u32,
         }
     }
-    fn accepts(&self, note: u8) -> bool {
-        note <= 127 && (self.extended || (LOW..=HIGH).contains(&note))
-    }
-
-    /// The factory compass is active by default. Retire only newly disabled keys.
-    pub fn set_extended(&mut self, enabled: bool) {
-        if self.extended && !enabled {
-            for n in (0..LOW).chain(HIGH + 1..=127) {
-                if (self.active | self.held_notes()) & (1u128 << n) != 0 {
-                    self.choke(n);
-                }
-            }
-        }
-        self.extended = enabled;
-    }
-
-    /// Physical pickup setback in millimeters. Zero preserves native regulation.
-    pub fn set_pickup_gap_mm(&mut self, offset: f64) {
-        if !offset.is_finite() {
-            return;
-        }
-        let width = 0.003 + 0.001 * offset.clamp(-0.25, 2.);
-        if self.field_width != width {
-            self.field_width = width;
-            let mut keys = self.active;
-            while keys != 0 {
-                let v = &mut self.voices[keys.trailing_zeros() as usize];
-                keys &= keys - 1;
-                v.flux = 0.000002 * (v.last_x / width).atan();
-            }
-        }
-    }
-
     pub fn reset(&mut self) {
-        for v in &mut self.voices {
-            v.clear();
-            v.course.sustain(false);
-        }
-        self.held = 0;
-        self.active = 0;
-        self.audition = None;
-        self.sustain = false;
-        self.soft = false;
+        self.set_soft(false);
+        self.set_sustain(false);
+        self.keys.reset();
         self.tail = false;
-        self.quiet_samples = 0;
         self.phase = 0;
+        self.quiet_samples = 0;
         self.amp.reset();
     }
     pub fn set_controls(&mut self, controls: Controls) {
@@ -216,75 +187,44 @@ impl Engine {
     /// Signed relative coil/longitudinal-string voicing, unity by default.
     pub fn set_voicing(&mut self, n: u8, factor: f64) {
         if (LOW..=HIGH).contains(&n) && factor.is_finite() {
-            self.voices[usize::from(n)].voicing = factor.clamp(-2., 2.);
-        }
-    }
-    pub fn set_sustain(&mut self, down: bool) {
-        if down != self.sustain {
-            self.sustain = down;
-            for v in &mut self.voices {
-                v.course.sustain(down);
-            }
+            self.voicing[usize::from(n)] = factor.clamp(-2., 2.);
         }
     }
     pub fn set_soft(&mut self, down: bool) {
-        self.soft = down;
+        if self.soft != down {
+            self.soft = down;
+            self.keys.actions_mut().for_each(|voice| voice.soft = down);
+        }
     }
-    fn strike(&mut self, n: u8, v: f32) {
-        self.active |= 1u128 << n;
-        let voice = &mut self.voices[usize::from(n)];
-        let speed = (0.16 + 3.4 * f64::from(v.clamp(0., 1.)).powf(1.5))
-            * if self.soft { 0.62 } else { 1.0 };
-        voice.choke = 0;
-        voice.course.strike_speed(speed);
+    pub fn set_extended(&mut self, enabled: bool) {
+        self.keys.set_extended(enabled);
+    }
+    pub fn set_pickup_gap_mm(&mut self, offset: f64) {
+        self.keys.set_pickup_gap_mm(offset);
+    }
+    pub fn set_sustain(&mut self, down: bool) {
+        self.keys.set_sustain(down);
     }
     pub fn note_on(&mut self, n: u8, v: f32) {
-        if !self.accepts(n) || !v.is_finite() {
-            return;
-        }
-        if v <= 0. {
-            self.note_off(n);
-            return;
-        }
-        self.held |= 1u128 << n;
-        self.strike(n, v);
+        self.keys.note_on(n, v);
     }
     pub fn note_off(&mut self, n: u8) {
-        if n <= 127 {
-            self.held &= !(1u128 << n);
-            if self.audition != Some(n) {
-                self.voices[usize::from(n)].course.release();
-            }
-        }
+        self.keys.note_off(n);
     }
     pub fn audition(&mut self, n: u8, v: f32) {
-        if self.accepts(n) && v.is_finite() && v > 0. {
-            self.audition_off();
-            self.audition = Some(n);
-            self.strike(n, v);
-        }
+        self.keys.audition(n, v);
     }
     pub fn audition_off(&mut self) {
-        if let Some(n) = self.audition.take() {
-            if self.held & (1u128 << n) == 0 {
-                self.voices[usize::from(n)].course.release();
-            }
-        }
-    }
-    pub fn held_notes(&self) -> u128 {
-        self.held | self.audition.map_or(0, |n| 1u128 << n)
+        self.keys.audition_off();
     }
     pub fn choke(&mut self, n: u8) {
-        if n <= 127 {
-            if self.audition == Some(n) {
-                self.audition = None;
-            }
-            self.note_off(n);
-            self.voices[usize::from(n)].choke = self.fade;
-        }
+        self.keys.choke(n);
+    }
+    pub fn held_notes(&self) -> u128 {
+        self.keys.held_notes()
     }
     pub fn sounding(&self) -> bool {
-        self.active != 0 || self.tail
+        self.keys.active() || self.tail
     }
     pub fn next_outputs(&mut self) -> Taps {
         if !self.sounding() {
@@ -292,38 +232,23 @@ impl Engine {
         }
         self.phase = self.phase.wrapping_add(1);
         let mut plate_emf_v = [0.; 8];
-        let mut mask = self.active;
-        while mask != 0 {
-            let n = mask.trailing_zeros();
-            mask &= mask - 1;
-            let v = &mut self.voices[n as usize];
-            let emf = v.tick(self.rate, self.field_width) * v.voicing;
-            if v.choke != 0 {
-                plate_emf_v[v.plate] += emf * f64::from(v.choke) / f64::from(self.fade);
-                v.choke -= 1;
-                if v.choke != 0 {
-                    continue;
-                }
-            } else {
-                plate_emf_v[v.plate] += emf;
-                if self.phase != 0 || !v.course.quiet(1e-13) {
-                    continue;
-                }
-            }
-            v.clear();
-            self.active &= !(1u128 << n);
-        }
+        self.keys.begin_frame();
+        self.keys.step_sources(|n, emf| {
+            let i = usize::from(n);
+            plate_emf_v[self.plates[i]] += emf * self.voicing[i];
+        });
+        self.keys.finish_frame();
         let pickups_v = [plate_emf_v[..4].iter().sum(), plate_emf_v[4..].iter().sum()];
         let amplifier = self.amp.tick(pickups_v);
         // A bias-bypass capacitor can retain an inaudible charge for seconds.
         // Preserve the complete electrical tail through 80 ms under -150 dBV.
-        self.quiet_samples = if self.active == 0 && amplifier.auxiliary_v.abs() < 3e-8 {
+        self.quiet_samples = if !self.keys.active() && amplifier.auxiliary_v.abs() < 3e-8 {
             self.quiet_samples + 1
         } else {
             0
         };
         self.tail = self.quiet_samples < self.tail_hold
-            && (self.active != 0 || self.phase != 0 || !self.amp.at_rest());
+            && (self.keys.active() || self.phase != 0 || !self.amp.at_rest());
         if !self.tail {
             self.amp.reset();
         }

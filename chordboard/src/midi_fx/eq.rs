@@ -86,7 +86,7 @@ impl MidiEqSettings {
                 .iter()
                 .map(|band| band.response_db(hz, MIDI_EQ_RATE))
                 .sum();
-            10.0_f64.powf(db / 20.0) as f32
+            pleasant_dsp::units::db_to_linear(db) as f32
         })
     }
 }

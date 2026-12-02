@@ -956,6 +956,7 @@ impl ChordboardView {
             } else {
                 0.0
             };
+        // SAFETY: The editor retains the parameter owner while routing this control.
         routed.norm = unsafe { c.ptr.preview_normalized(plain) };
         routed.value = target.label(norm);
         Some(routed)

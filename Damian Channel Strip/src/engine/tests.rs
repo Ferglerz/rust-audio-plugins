@@ -7,6 +7,7 @@ fn isolated_shared() -> Arc<Shared> {
         Arc::new(Mutex::new(vec![])),
     );
     shared.stop.store(true, Ordering::Relaxed);
+    shared.wake_worker();
     if let Some(worker) = shared.worker.lock().unwrap().take() {
         worker.join().unwrap();
     }
@@ -1176,4 +1177,29 @@ fn sidechain_eq_filters_detector_and_listen_path() {
         max_sc_listen_comp_off < 0.05,
         "expected filtered sidechain on listen with compressor off, got {max_sc_listen_comp_off}"
     );
+}
+
+#[test]
+fn worker_rebuilds_latest_edit_after_a_full_pending_queue_is_consumed() {
+    let bands = Arc::new(Mutex::new(vec![Band::default()]));
+    let shared = Shared::new(
+        bands.clone(),
+        Arc::new(Mutex::new(vec![])),
+        Arc::new(Mutex::new(vec![])),
+        Arc::new(Mutex::new(vec![])),
+    );
+    let mut engine = Engine::new(shared.clone(), 44100.);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while shared.pending.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "initial bank was never prepared");
+        std::thread::yield_now();
+    }
+    bands.lock().unwrap()[0].gain = 9.;
+    shared.wake_worker();
+    engine.sync();
+    while shared.pending.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "edited bank was never prepared");
+        std::thread::yield_now();
+    }
+    assert_eq!(shared.pending.pop().unwrap().bands[0].band.gain, 9.);
 }

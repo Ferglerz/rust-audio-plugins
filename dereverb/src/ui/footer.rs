@@ -39,6 +39,7 @@ impl DereverbView {
                 )
                 .into(),
                 telemetry::RECOVERING => "Recovering · Aligned passthrough".into(),
+                telemetry::PREPARING => "Preparing engine · Aligned passthrough".into(),
                 telemetry::FAILED => "Bypassed · Engine unavailable".into(),
                 _ => "Waiting for audio".into(),
             }
@@ -140,7 +141,7 @@ impl DereverbView {
         d.bottom_tooltip(
             (36.0, 588.0, SIZE.0 - 72.0, pleasant_ui::draw::TOOLTIP_HEIGHT),
             &tooltip,
-            TEXT,
+            MUTED,
         );
     }
 }

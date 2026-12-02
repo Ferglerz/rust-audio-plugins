@@ -17,6 +17,30 @@ pub struct BiquadCoefficients {
     pub a: [f64; 2],
 }
 
+/// Unit-circle coordinates shared by all stages evaluated at one frequency.
+#[derive(Clone, Copy)]
+pub struct ResponsePoint {
+    sin1: f64,
+    cos1: f64,
+    sin2: f64,
+    cos2: f64,
+}
+
+impl ResponsePoint {
+    pub fn new(frequency_hz: f64, sample_rate: f64) -> Self {
+        let angular = 2.0 * PI * frequency_hz / sample_rate.max(1.0);
+        let (sin1, cos1) = angular.sin_cos();
+        let cos2 = 2.0 * cos1 * cos1 - 1.0;
+        let sin2 = 2.0 * sin1 * cos1;
+        Self {
+            sin1,
+            cos1,
+            sin2,
+            cos2,
+        }
+    }
+}
+
 /// Linearly interpolates normalized biquad coefficients between filter designs.
 #[derive(Clone, Copy, Debug)]
 pub struct CoefficientRamp {
@@ -192,10 +216,16 @@ impl BiquadCoefficients {
     }
 
     pub fn response_db(self, frequency_hz: f64, sample_rate: f64) -> f64 {
-        let angular = 2.0 * PI * frequency_hz / sample_rate.max(1.0);
-        let (sin1, cos1) = angular.sin_cos();
-        let cos2 = 2.0 * cos1 * cos1 - 1.0;
-        let sin2 = 2.0 * sin1 * cos1;
+        self.response_at(ResponsePoint::new(frequency_hz, sample_rate))
+    }
+
+    pub fn response_at(self, point: ResponsePoint) -> f64 {
+        let ResponsePoint {
+            sin1,
+            cos1,
+            sin2,
+            cos2,
+        } = point;
         let real = self.b[0] + self.b[1] * cos1 + self.b[2] * cos2;
         let imaginary = -self.b[1] * sin1 - self.b[2] * sin2;
         let denominator_real = 1.0 + self.a[0] * cos1 + self.a[1] * cos2;
@@ -251,15 +281,42 @@ pub struct DirectForm1 {
 impl DirectForm1 {
     #[inline(always)]
     pub fn process(&mut self, input: f64, coefficients: BiquadCoefficients) -> f64 {
+        self.process_with_recovery(input, coefficients, 0.0)
+    }
+
+    /// The recovery value seeds the newest input and output on a nonfinite result.
+    #[inline(always)]
+    pub fn process_with_recovery(
+        &mut self,
+        input: f64,
+        coefficients: BiquadCoefficients,
+        recovery: f64,
+    ) -> f64 {
         let output =
             coefficients.b[0] * input + coefficients.b[1] * self.x1 + coefficients.b[2] * self.x2
                 - coefficients.a[0] * self.y1
                 - coefficients.a[1] * self.y2;
+        if !output.is_finite() {
+            self.reset();
+            let recovery = if recovery.is_finite() { recovery } else { 0.0 };
+            self.x1 = recovery;
+            self.y1 = recovery;
+            return recovery;
+        }
+        let output = if output.is_subnormal() { 0.0 } else { output };
         self.x2 = self.x1;
         self.x1 = input;
         self.y2 = self.y1;
         self.y1 = output;
         output
+    }
+
+    pub fn flush_below(&mut self, threshold: f64) {
+        for sample in [&mut self.x1, &mut self.x2, &mut self.y1, &mut self.y2] {
+            if sample.abs() < threshold {
+                *sample = 0.0;
+            }
+        }
     }
 
     pub fn reset(&mut self) {

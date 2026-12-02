@@ -110,11 +110,10 @@ impl Resampler {
         let a = &self.plan.coefficients[offset..offset + taps];
         let b = &self.plan.coefficients[offset + taps..offset + 2 * taps];
         let mask = self.ring.len() - 1;
-        for (k, (&a, &b)) in a.iter().zip(b).enumerate() {
+        let available = (base + 1).max(0) as usize;
+        for (k, (&a, &b)) in a.iter().zip(b).take(available).enumerate() {
             let source = base - k as i64;
-            if source >= 0 {
-                value += self.ring[source as usize & mask] * (a + (b - a) * blend);
-            }
+            value += self.ring[source as usize & mask] * (a + (b - a) * blend);
         }
         Some(value)
     }
@@ -144,13 +143,17 @@ impl OutputQueue {
         *self = Self::new(self.padding);
     }
     pub fn push(&mut self, sample: f32) {
-        debug_assert!(self.count < self.samples.len());
+        if self.count == self.samples.len() {
+            return;
+        }
         self.samples[self.write] = sample;
         self.write = (self.write + 1) % self.samples.len();
         self.count += 1;
     }
     pub fn pop(&mut self) -> f32 {
-        debug_assert!(self.count > 0, "sample-rate converter output underrun");
+        if self.count == 0 {
+            return 0.;
+        }
         let sample = self.samples[self.read];
         self.read = (self.read + 1) % self.samples.len();
         self.count -= 1;

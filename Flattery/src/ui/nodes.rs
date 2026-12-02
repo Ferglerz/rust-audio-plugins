@@ -1,6 +1,15 @@
 use super::*;
 
 impl FlatteryView {
+    pub(super) fn hit_node(&self, x: f32, y: f32) -> Option<u64> {
+        self.layout.hit_node(
+            &self.nodes(),
+            f64::from(self.params.contrast_db.value()),
+            x,
+            y,
+        )
+    }
+
     pub(super) fn nodes(&self) -> std::sync::MutexGuard<'_, Vec<StrengthNode>> {
         self.params.nodes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -31,7 +40,11 @@ impl FlatteryView {
     pub(super) fn create_node(&mut self, x: f32, y: f32) {
         let id = self.with_nodes_mut(|nodes| {
             let id = next_node_id(nodes);
-            let mut node = StrengthNode::new(id, self.layout.x_to_freq(x), self.layout.y_to_db(y));
+            let mut node = StrengthNode::new(
+                id,
+                self.layout.x_to_freq(x),
+                self.layout.y_to_db(y) - f64::from(self.params.contrast_db.value()),
+            );
             let position = (x - self.layout.gx) / self.layout.gw;
             node.shape = if position < 0.22 {
                 BandShape::LowShelf

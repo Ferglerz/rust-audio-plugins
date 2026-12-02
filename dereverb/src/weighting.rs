@@ -29,7 +29,7 @@ impl LevelMode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Weighting {
     pub mode: LevelMode,
     pub nodes: [f32; NODES],

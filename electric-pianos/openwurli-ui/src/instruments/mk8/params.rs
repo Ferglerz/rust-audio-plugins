@@ -1,7 +1,7 @@
 //! MK8 S preamp, equalizer, Vari-Pan and damper pedal controls.
 use nih_plug::prelude::*;
 use rhodes_mk8::panel::{Controls, Wave};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 #[derive(Params)]
 pub struct Mk8Tone {
@@ -33,7 +33,7 @@ pub struct Mk8Tone {
     pub sustain_pedal: BoolParam,
     #[nested(id_prefix = "fx", group = "Factory FX board")]
     pub fx: Mk8FxTone,
-    midi_hold: AtomicBool,
+    midi_hold: crate::params::MidiPedal,
 }
 impl Default for Mk8Tone {
     fn default() -> Self {
@@ -85,7 +85,7 @@ impl Default for Mk8Tone {
                 })),
             sustain_pedal: BoolParam::new("MK8 Damper Pedal", false),
             fx: Default::default(),
-            midi_hold: AtomicBool::new(false),
+            midi_hold: Default::default(),
         }
     }
 }
@@ -108,13 +108,12 @@ impl Mk8Tone {
         }
     }
     pub fn sustain(&self, midi: bool) -> bool {
-        self.midi_hold.store(midi, Ordering::Relaxed);
-        midi || self.sustain_pedal.value()
+        self.midi_hold.update(midi, &self.sustain_pedal)
     }
     pub fn display_state(&self) -> (Controls, bool, rhodes_mk8::fx::Controls, u8) {
         (
             self.controls(),
-            self.sustain_pedal.value() || self.midi_hold.load(Ordering::Relaxed),
+            self.midi_hold.down(&self.sustain_pedal),
             self.fx.controls(),
             self.fx.page(),
         )

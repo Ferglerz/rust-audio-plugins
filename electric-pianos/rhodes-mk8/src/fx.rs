@@ -276,7 +276,7 @@ impl Board {
             line.clear();
         }
     }
-    pub(crate) fn compress(&mut self, x: f64) -> f64 {
+    pub(crate) fn compressor_gain(&mut self, x: f64) -> f64 {
         if let Some(step) = self.ramp.step() {
             let mut c = self.c;
             c.amount += step * (self.target.amount - c.amount);
@@ -298,7 +298,7 @@ impl Board {
             self.apply(c);
         }
         if !self.c.fitted || !self.c.compressor {
-            return x;
+            return 1.;
         }
         let level = x.abs();
         let speed = if level > self.envelope {
@@ -308,7 +308,7 @@ impl Board {
         };
         self.envelope += speed * (level - self.envelope);
         let over = (self.envelope / self.threshold).max(1.);
-        x * self.makeup * over.powf(-self.exponent)
+        self.makeup * over.powf(-self.exponent)
     }
     pub(crate) fn tail_active(&self) -> bool {
         self.c.fitted
@@ -440,13 +440,13 @@ mod tests {
         let mut b = Board::new(rate);
         b.set(c);
         for _ in 0..24000 {
-            b.compress(0.1);
+            b.compressor_gain(0.1);
         }
-        let quiet = b.compress(0.1);
+        let quiet = 0.1 * b.compressor_gain(0.1);
         for _ in 0..24000 {
-            b.compress(1.);
+            b.compressor_gain(1.);
         }
-        let loud = b.compress(1.);
+        let loud = b.compressor_gain(1.);
         assert!((20. * (loud / quiet).log10() - 5.).abs() < 0.001);
         for f in [650. * (PI / 8.).tan(), 650. * (3. * PI / 8.).tan(), 650.] {
             let mut p = Panel::new(rate, Preamp::default());

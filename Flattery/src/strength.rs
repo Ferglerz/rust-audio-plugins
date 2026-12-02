@@ -131,6 +131,9 @@ pub struct PreparedStrengthCurve {
     nodes: Arc<[StrengthNode]>,
     radius_order: Box<[usize]>,
     coefficients: Box<[BandCoefficients]>,
+    prepared_bin_hz: f64,
+    weights: Box<[f64]>,
+    radii: Box<[usize]>,
 }
 
 impl PreparedStrengthCurve {
@@ -144,7 +147,25 @@ impl PreparedStrengthCurve {
                 .collect(),
             nodes,
             radius_order,
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn for_grid(nodes: Arc<[StrengthNode]>, fft_size: usize, sample_rate: f64) -> Self {
+        let mut curve = Self::new(nodes);
+        if curve.radius_order.is_empty() {
+            return curve;
+        }
+        let count = fft_size / 2;
+        let bin_hz = sample_rate / fft_size as f64;
+        let mut weights = vec![1.0; count].into_boxed_slice();
+        let mut radii = vec![1; count].into_boxed_slice();
+        curve.fill_bin_weights(count, bin_hz, &mut weights);
+        curve.fill_bin_radii(count, bin_hz, 1, &mut radii);
+        curve.weights = weights;
+        curve.radii = radii;
+        curve.prepared_bin_hz = bin_hz;
+        curve
     }
 
     pub fn nodes(&self) -> &[StrengthNode] {
@@ -152,6 +173,15 @@ impl PreparedStrengthCurve {
     }
 
     pub fn fill_bin_weights(&self, bin_count: usize, bin_hz: f64, out: &mut [f64]) {
+        let n = bin_count.min(out.len());
+        if self.coefficients.is_empty() {
+            out[..n].fill(1.0);
+            return;
+        }
+        if bin_hz == self.prepared_bin_hz && n <= self.weights.len() {
+            out[..n].copy_from_slice(&self.weights[..n]);
+            return;
+        }
         for (k, slot) in out.iter_mut().take(bin_count).enumerate() {
             *slot = db_to_linear(
                 response_db(&self.coefficients, (k as f64 + 0.5) * bin_hz).clamp(-120.0, 120.0),
@@ -170,6 +200,15 @@ impl PreparedStrengthCurve {
         default_radius: usize,
         out: &mut [usize],
     ) {
+        let n = bin_count.min(out.len());
+        if self.radius_order.is_empty() {
+            out[..n].fill(default_radius.clamp(1, 12));
+            return;
+        }
+        if bin_hz == self.prepared_bin_hz && n <= self.radii.len() {
+            out[..n].copy_from_slice(&self.radii[..n]);
+            return;
+        }
         fill_ordered_bin_radii(
             &self.nodes,
             &self.radius_order,
@@ -222,19 +261,23 @@ fn radius_at_ordered(
         let n0 = &nodes[pair[0]];
         let n1 = &nodes[pair[1]];
         if freq >= n0.freq && freq <= n1.freq {
-            let f0_ln = n0.freq.ln();
-            let f1_ln = n1.freq.ln();
-            let t = if (f1_ln - f0_ln).abs() < 1e-6 {
-                0.0
-            } else {
-                ((freq.ln() - f0_ln) / (f1_ln - f0_ln)).clamp(0.0, 1.0)
-            };
-            let smooth_t = t * t * (3.0 - 2.0 * t);
-            return n0.radius as f64 + (n1.radius as f64 - n0.radius as f64) * smooth_t;
+            return interpolate_radius(n0, n1, freq);
         }
     }
 
     last.radius as f64
+}
+
+fn interpolate_radius(n0: &StrengthNode, n1: &StrengthNode, freq: f64) -> f64 {
+    let f0_ln = n0.freq.ln();
+    let f1_ln = n1.freq.ln();
+    let t = if (f1_ln - f0_ln).abs() < 1e-6 {
+        0.0
+    } else {
+        ((freq.ln() - f0_ln) / (f1_ln - f0_ln)).clamp(0.0, 1.0)
+    };
+    let smooth_t = t * t * (3.0 - 2.0 * t);
+    n0.radius as f64 + (n1.radius as f64 - n0.radius as f64) * smooth_t
 }
 
 pub fn fill_bin_radii(
@@ -263,9 +306,24 @@ fn fill_ordered_bin_radii(
     out: &mut [usize],
 ) {
     let n = bin_count.min(out.len());
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
+    let Some((&first, rest)) = order.split_first() else {
+        out[..n].fill(default_radius.clamp(1, 12));
+        return;
+    };
+    let last = &nodes[*order.last().unwrap_or(&first)];
+    let mut right = 0;
+    for (k, slot) in out.iter_mut().take(n).enumerate() {
         let freq = (k as f64 + 0.5) * bin_hz;
-        let r = radius_at_ordered(nodes, order, freq, default_radius).round();
-        *slot = (r as usize).clamp(1, 12);
+        while right < rest.len() && freq > nodes[rest[right]].freq {
+            right += 1;
+        }
+        let radius = if freq <= nodes[first].freq {
+            nodes[first].radius as f64
+        } else if freq >= last.freq || right == rest.len() {
+            last.radius as f64
+        } else {
+            interpolate_radius(&nodes[order[right]], &nodes[rest[right]], freq)
+        };
+        *slot = (radius.round() as usize).clamp(1, 12);
     }
 }

@@ -101,7 +101,7 @@ Select the processing mode in the bottom bar. Mode and resolution are saved as h
 - **`src/band.rs`**: Band data structures, shape inference logic, and parameter sanitization.
 - **`src/params.rs`**: NIH-plug parameter definitions, host DAW automation, and full preset/session state serialization.
 - **`src/ui/mod.rs`**: Vizia GUI view implementing mouse interactions, drag handling, curve drawing, spectrum rendering, and gold cursive signature.
-- **`xtask/`**: NIH-plug bundle task to generate signed `.vst3` macOS bundles.
+- **`../xtask/`**: Shared NIH-plug bundle task to generate signed `.vst3` macOS bundles.
 
 ---
 

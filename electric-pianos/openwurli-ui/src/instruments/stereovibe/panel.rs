@@ -157,15 +157,7 @@ impl PianoView {
                 format!("{:.0}%", 100. * c.depth),
             ),
         ] {
-            let (x, y, w, _) = p.rect();
-            d.text(x + 6., y + 10., label, 10., TEAL);
-            d.text_right(x + w - 6., y + 10., &value, 10., TEXT);
-            d.line(x + 6., y + 32., x + w - 6., y + 32., LINE, 4.);
-            d.panel(
-                (x + 3. + (w - 12.) * v as f32, y + 25., 6., 14.),
-                TEAL,
-                LINE,
-            );
+            d.horizontal_slider(p.rect(), label, &value, v as f32, TEAL);
         }
         d.button(Part::Tremolo.rect(), "Tremolo", c.tremolo, GOLD);
         d.button(Part::Half.rect(), "Half speed", c.half_speed, GOLD);

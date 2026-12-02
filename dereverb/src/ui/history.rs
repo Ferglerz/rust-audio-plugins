@@ -155,7 +155,7 @@ fn history_index((x, y): (f32, f32)) -> Option<usize> {
 
 fn dbfs(rms: f32) -> f32 {
     if rms.is_finite() && rms > 0.0 {
-        20.0 * rms.log10()
+        pleasant_dsp::units::gain_to_db(rms)
     } else {
         f32::NEG_INFINITY
     }

@@ -3,6 +3,7 @@ use std::sync::{atomic::Ordering, Arc};
 
 mod dsp;
 mod dtln;
+mod loader;
 mod model;
 mod params;
 mod resample;
@@ -18,6 +19,9 @@ pub struct Dereverb {
     params: Arc<params::DereverbParams>,
     shared: Arc<telemetry::Telemetry>,
     engines: [Option<dsp::Engine>; MODES],
+    loader: Option<loader::Loader>,
+    requested: [bool; MODES],
+    loaded: [bool; MODES],
     active_quality: params::Quality,
     active_engine: params::EngineKind,
     latency: u32,
@@ -45,6 +49,9 @@ impl Default for Dereverb {
             params: Arc::new(params::DereverbParams::default()),
             shared: Arc::default(),
             engines: Default::default(),
+            loader: None,
+            requested: [false; MODES],
+            loaded: [false; MODES],
             active_quality: params::Quality::Live,
             active_engine: params::EngineKind::DpdfNet,
             latency: 0,
@@ -67,7 +74,9 @@ impl Dereverb {
             .engine
             .store(self.active_engine as u32, Ordering::Relaxed);
         self.shared.status.store(
-            if self.engines[index].is_some() {
+            if !self.loaded[index] {
+                telemetry::PREPARING
+            } else if self.engines[index].is_some() {
                 telemetry::ACTIVE
             } else {
                 telemetry::FAILED
@@ -79,6 +88,22 @@ impl Dereverb {
     fn apply_selection(&mut self) {
         let quality = self.params.quality.value();
         let engine = self.params.engine.value();
+        let index = engine.index(quality);
+        if !self.loaded[index] {
+            let Some(loader) = &self.loader else {
+                return;
+            };
+            if !self.requested[index] {
+                loader.request(index);
+                self.requested[index] = true;
+            }
+            let Some(result) = loader.take(index) else {
+                return;
+            };
+            self.engines[index] = result;
+            self.loaded[index] = true;
+            self.publish_engine_state();
+        }
         if self.transition.is_some()
             || engine.index(quality) == self.active_engine.index(self.active_quality)
         {
@@ -218,9 +243,30 @@ impl Plugin for Dereverb {
             .sample_rate
             .store(config.sample_rate, Ordering::Relaxed);
         let channels = layout.main_input_channels.map_or(0, |n| n.get() as usize);
+        if !config.sample_rate.is_finite()
+            || !(8000.0..=384000.0).contains(&config.sample_rate)
+            || !(1..=16).contains(&channels)
+        {
+            return false;
+        }
+        self.loader = None;
+        self.engines = Default::default();
+        self.loaded = [false; MODES];
+        self.requested = [false; MODES];
+        let selected = self
+            .params
+            .engine
+            .value()
+            .index(self.params.quality.value());
+        self.latency = dsp::Engine::maximum_latency(config.sample_rate as f64);
         let mut errors = self.shared.errors.lock().unwrap_or_else(|e| e.into_inner());
         for (kind, quality) in params::EngineKind::MODES {
             let index = kind.index(quality);
+            errors[index].clear();
+            if index != selected && !matches!(config.process_mode, ProcessMode::Offline) {
+                continue;
+            }
+            self.loaded[index] = true;
             match dsp::Engine::prepare(config.sample_rate as f64, channels, kind, quality) {
                 Ok(engine) => {
                     self.engines[index] = Some(engine);
@@ -236,13 +282,14 @@ impl Plugin for Dereverb {
         drop(errors);
         // Hosts compensate one latency for the entire activation. Pad the
         // faster engines so changing modes cannot require a host restart.
-        self.latency = self
-            .engines
-            .iter()
-            .flatten()
-            .map(dsp::Engine::latency)
-            .max()
-            .unwrap_or(0);
+        if !matches!(config.process_mode, ProcessMode::Offline) {
+            self.loader = Some(loader::Loader::new(
+                config.sample_rate as f64,
+                channels,
+                self.latency,
+                self.shared.clone(),
+            ));
+        }
         for engine in self.engines.iter_mut().flatten() {
             engine.pad_to_latency(self.latency);
         }
@@ -274,10 +321,12 @@ impl Plugin for Dereverb {
             }
         }
         self.publish_engine_state();
-        for param in self.params.weights().into_iter().chain([
-            &self.params.strength,
-            &self.params.transient_guard,
-        ]) {
+        for param in self
+            .params
+            .weights()
+            .into_iter()
+            .chain([&self.params.strength, &self.params.transient_guard])
+        {
             param.smoothed.reset(param.value());
         }
         self.shared.clear();

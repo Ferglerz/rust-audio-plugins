@@ -1,7 +1,7 @@
 use crate::{BandSettings, EqShape};
 #[cfg(feature = "dynamic")]
 use pleasant_dsp::{filters::BiquadKind, units::linear_to_db_with_floor};
-use pleasant_dsp::filters::{BiquadCoefficients, CoefficientRamp, TransposedDirectForm2};
+use pleasant_dsp::filters::{BiquadCoefficients, CoefficientRamp, ResponsePoint, TransposedDirectForm2};
 use std::f64::consts::PI;
 
 const DESIGN_INTERVAL: usize = 32;
@@ -66,9 +66,13 @@ impl BandCoefficients {
     }
 
     pub fn response_db(self, frequency_hz: f64, sample_rate: f64) -> f64 {
+        self.response_at(ResponsePoint::new(frequency_hz, sample_rate))
+    }
+
+    pub(crate) fn response_at(self, point: ResponsePoint) -> f64 {
         self.stages[..self.length]
             .iter()
-            .map(|coefficients| coefficients.response_db(frequency_hz, sample_rate))
+            .map(|coefficients| coefficients.response_at(point))
             .sum()
     }
 
@@ -129,6 +133,7 @@ pub struct BandProcessor {
     release_coefficient: f64,
     coefficient_phase: usize,
     coefficients_dirty: bool,
+    design_smoothing: f64,
     coefficient_sample_rate: f64,
 }
 
@@ -162,6 +167,7 @@ impl BandProcessor {
             release_coefficient: (-1.0 / (sample_rate * settings.release_ms * 0.001)).exp(),
             coefficient_phase: 0,
             coefficients_dirty: false,
+            design_smoothing: (-(DESIGN_INTERVAL as f64) / (sample_rate * 0.015)).exp(),
             coefficient_sample_rate: sample_rate,
             settings,
         }
@@ -227,6 +233,18 @@ impl BandProcessor {
             return input;
         }
 
+        let rate_changed = self.coefficient_sample_rate != sample_rate;
+        if rate_changed {
+            self.design_smoothing = (-(DESIGN_INTERVAL as f64) / (sample_rate * 0.015)).exp();
+            #[cfg(feature = "dynamic")]
+            {
+                self.detector_coefficients = BiquadCoefficients::design(
+                    BiquadKind::BandPass, self.settings.frequency_hz, 0.0, self.settings.q, sample_rate,
+                );
+                self.attack_coefficient = (-1.0 / (sample_rate * self.settings.attack_ms * 0.001)).exp();
+                self.release_coefficient = (-1.0 / (sample_rate * self.settings.release_ms * 0.001)).exp();
+            }
+        }
         #[cfg(feature = "dynamic")]
         if self.settings.dynamic && self.settings.shape.has_gain() {
             let mut peak = 0.0_f64;
@@ -243,6 +261,7 @@ impl BandProcessor {
                 self.release_coefficient
             };
             self.envelope = coefficient * self.envelope + (1.0 - coefficient) * peak;
+            if self.coefficient_phase == 0 || rate_changed {
             let maximum = self.settings.range_db.abs();
             let unlimited = (linear_to_db_with_floor(self.envelope, 1.0e-12)
                 - self.settings.threshold_db)
@@ -256,12 +275,12 @@ impl BandProcessor {
                 self.reduction_db = -amount;
                 self.uncapped_reduction_db = -unlimited;
             }
+            }
         } else {
             self.reduction_db = 0.0;
             self.uncapped_reduction_db = 0.0;
         }
 
-        let rate_changed = self.coefficient_sample_rate != sample_rate;
         if self.coefficient_phase == 0 || rate_changed {
             #[cfg(feature = "dynamic")]
             let time_varying = self.settings.dynamic && self.settings.shape.has_gain();
@@ -277,7 +296,7 @@ impl BandProcessor {
                 || rate_changed
                 || !settled
             {
-                let smoothing = (-(DESIGN_INTERVAL as f64) / (sample_rate * 0.015)).exp();
+                let smoothing = self.design_smoothing;
                 self.current_gain_db =
                     smoothing * self.current_gain_db + (1.0 - smoothing) * target_gain_db;
                 self.current_frequency_hz = smoothing * self.current_frequency_hz
@@ -370,8 +389,7 @@ impl StaticEqProcessor {
             .iter()
             .filter(|band| band.settings.enabled)
             .map(|band| {
-                BandCoefficients::prepare(&band.settings, self.sample_rate)
-                    .response_db(frequency_hz, self.sample_rate)
+                band.coefficients.response_db(frequency_hz, self.sample_rate)
             })
             .sum()
     }
@@ -485,6 +503,18 @@ mod tests {
             last = current;
         }
         assert!(!next.ramping);
+    }
+
+    #[cfg(feature = "dynamic")]
+    #[test]
+    fn rate_change_rebuilds_detector_and_envelope_coefficients_before_first_sample() {
+        let settings = BandSettings { dynamic: true, ..Default::default() };
+        let mut changed = BandProcessor::new(settings.clone(), 22_050.0);
+        let fresh = BandProcessor::new(settings, 192_000.0);
+        changed.process([1.0; 2], 192_000.0);
+        assert_eq!(changed.detector_coefficients, fresh.detector_coefficients);
+        assert_eq!(changed.attack_coefficient, fresh.attack_coefficient);
+        assert_eq!(changed.release_coefficient, fresh.release_coefficient);
     }
 
     #[test]

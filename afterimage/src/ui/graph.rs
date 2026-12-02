@@ -60,7 +60,7 @@ impl Layer {
     fn stroke(&self, d: &mut Draw, color: Color, width: f32, alpha: f32) {
         for (i, path) in self.paths.iter().enumerate() {
             let a = alpha * (i + 1) as f32 / SHADES as f32;
-            let mut paint = Paint::color(d.color(with_alpha(color, a)));
+            let mut paint = Paint::color(d.raw_color(with_alpha(color, a)));
             paint.set_line_width(width * d.s);
             d.c.stroke_path(path, &paint);
         }
@@ -76,12 +76,18 @@ pub(super) fn wash_color(light: bool) -> Color {
 
 /// A single bilinearly filtered texture keeps the field soft at every editor scale.
 pub(super) struct Wash {
+    traces: [Layer; 4],
+    transform: Option<(f32, f32, f32)>,
+    fade: [f32; ROWS],
     pixels: Vec<RGBA8>,
     texture: Option<ImageId>,
 }
 impl Default for Wash {
     fn default() -> Self {
         Self {
+            traces: Default::default(),
+            transform: None,
+            fade: std::array::from_fn(|age| 1. - 0.92 * (age as f32 / ROWS as f32).powf(1.4)),
             pixels: vec![RGBA8::default(); BANDS * ROWS],
             texture: None,
         }
@@ -119,7 +125,7 @@ impl Wash {
             );
             let mut field = Path::new();
             field.rect(x, y, w, h);
-            let tint = d.color(with_alpha(wash_color(d.light), 0.37));
+            let tint = d.raw_color(with_alpha(wash_color(d.light), 0.37));
             d.c.fill_path(&field, &Paint::image_tint(id, x, y, w, h, 0., tint));
         }
     }
@@ -133,7 +139,7 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
         d.oy + FIELD.1 * d.s,
         FIELD.2 * d.s,
         FIELD.3 * d.s,
-        9. * d.s,
+        pleasant_ui::theme::RADII.panel * d.s,
     );
     let gradient = Paint::linear_gradient(
         d.ox,
@@ -166,44 +172,54 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
         d.text_right(46., y + 3., label, 11., MUTED);
         d.line(LEFT, y, RIGHT, y, with_alpha(MUTED, 0.12), 0.7);
     }
-    let (mut memory, mut input, mut grain) = (Layer::default(), Layer::default(), Layer::default());
-    let mut attacks = Layer::default();
-    for (age, row) in rows.iter().rev().enumerate() {
-        let y = BOTTOM - age as f32 * DY;
-        let fade = 1. - 0.92 * (age as f32 / ROWS as f32).powf(1.4);
-        let older = rows.len().checked_sub(age + 2).map(|i| &rows[i]);
-        let segment = |t: Trace, prev: Option<Trace>| {
-            let x = x_pos(t.hz);
-            let x0 = prev
-                .filter(|p| nearby(p.hz, t.hz))
-                .map_or(x, |p| x_pos(p.hz));
-            (x0, y - DY, x, y)
-        };
-        for (i, t) in row
-            .tracks
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, t)| t.hz > 0.)
-        {
-            let xy = segment(t, older.map(|p| p.tracks[i]));
-            memory.segment(d, xy, t.memory, fade);
-            input.segment(d, xy, t.level, fade);
-        }
-        for e in row.grains.iter().filter(|e| e.level > 0.) {
-            let x = x_pos(e.hz);
-            grain.segment(d, (x, y - DY, x, y), e.level, fade);
-            if e.attack {
-                let half_width = (1.5 + 8. * e.level.sqrt()).min(7.);
-                attacks.segment(
-                    d,
-                    ((x - half_width).max(LEFT), y, x + half_width, y),
-                    e.level,
-                    fade,
-                );
+    let transform = (d.ox, d.oy, d.s);
+    if changed || wash.transform != Some(transform) {
+        wash.transform = Some(transform);
+        wash.traces = Default::default();
+        let [memory, input, grain, attacks] = &mut wash.traces;
+        for (age, row) in rows.iter().rev().enumerate() {
+            let y = BOTTOM - age as f32 * DY;
+            let fade = wash.fade[age];
+            let older = rows.len().checked_sub(age + 2).map(|i| &rows[i]);
+            let segment = |t: Trace, prev: Option<Trace>| {
+                let x = x_pos(t.hz);
+                let x0 = prev
+                    .filter(|p| nearby(p.hz, t.hz))
+                    .map_or(x, |p| x_pos(p.hz));
+                (x0, y - DY, x, y)
+            };
+            for (i, t) in row
+                .tracks
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, t)| t.hz > 0.)
+            {
+                let xy = segment(t, older.map(|p| p.tracks[i]));
+                memory.segment(d, xy, t.memory, fade);
+                input.segment(d, xy, t.level, fade);
+            }
+            for e in row.grains.iter().filter(|e| e.level > 0.) {
+                let x = x_pos(e.hz);
+                grain.segment(d, (x, y - DY, x, y), e.level, fade);
+                if e.attack {
+                    let half_width = (1.5 + 8. * e.level.sqrt()).min(7.);
+                    attacks.segment(
+                        d,
+                        (
+                            (x - half_width).max(LEFT),
+                            y,
+                            (x + half_width).min(RIGHT),
+                            y,
+                        ),
+                        e.level,
+                        fade,
+                    );
+                }
             }
         }
     }
+    let [memory, input, grain, attacks] = &wash.traces;
     let [live, remembered, playing] = colors(d.light);
     memory.stroke(d, remembered, 20., 0.045);
     memory.stroke(d, remembered, 10., 0.12);

@@ -278,6 +278,9 @@ impl Engine {
         k.strike((velocity.clamp(0., 1.) * 127.).round().max(1.) as u8);
     }
     pub fn note_on(&mut self, n: u8, velocity: f32) {
+        if !velocity.is_finite() {
+            return;
+        }
         if !(self.first..=self.last).contains(&n) {
             return;
         }
@@ -302,6 +305,9 @@ impl Engine {
         }
     }
     pub fn audition(&mut self, note: Option<u8>, velocity: f32) {
+        if note.is_some() && !velocity.is_finite() {
+            return;
+        }
         let next = note.filter(|n| (self.first..=self.last).contains(n) && velocity > 0.);
         if next == self.audition {
             return;

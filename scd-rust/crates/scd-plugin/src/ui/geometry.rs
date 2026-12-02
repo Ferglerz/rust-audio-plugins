@@ -69,8 +69,11 @@ const ADD_MODAL_H: f32 = 248.0;
 const VEL_MODAL_W: f32 = 760.0;
 const VEL_MODAL_H: f32 = 352.0;
 
-pub(super) fn artwork_scale(width: f32) -> f32 {
-    width / WINDOW_W
+pub(super) fn editor_viewport(bounds: BoundingBox) -> Option<pleasant_ui::draw::EditorViewport> {
+    pleasant_ui::draw::EditorViewport::fit(
+        (bounds.x, bounds.y, bounds.w, bounds.h),
+        (WINDOW_W, WINDOW_H),
+    )
 }
 
 impl ScdEditorView {

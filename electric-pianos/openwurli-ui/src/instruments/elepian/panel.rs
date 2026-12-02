@@ -164,31 +164,14 @@ impl PianoView {
         for (p, label, v) in [
             (Part::Volume, "VOLUME", c.volume),
             (Part::Tone, "TONE", c.tone),
-            (
-                Part::Alignment,
-                "ALIGNMENT",
-                (c.alignment_mm + 1.) * 0.5,
-            ),
+            (Part::Alignment, "ALIGNMENT", (c.alignment_mm + 1.) * 0.5),
         ] {
-            let (x, y, w, _) = p.rect();
-            d.text(x + 6., y + 10., label, 11., TEAL);
-            d.text_right(
-                x + w - 6.,
-                y + 10.,
-                &if p == Part::Alignment {
-                    format!("{:+.2} mm", c.alignment_mm)
-                } else {
-                    format!("{:.0}%", v * 100.)
-                },
-                11.,
-                TEXT,
-            );
-            d.line(x + 6., y + 36., x + w - 6., y + 36., LINE, 4.);
-            d.panel(
-                (x + 3. + (w - 12.) * v as f32, y + 27., 6., 18.),
-                TEAL,
-                LINE,
-            );
+            let value = if p == Part::Alignment {
+                format!("{:+.2} mm", c.alignment_mm)
+            } else {
+                format!("{:.0}%", v * 100.)
+            };
+            d.horizontal_slider(p.rect(), label, &value, v as f32, TEAL);
         }
         d.button(Part::Sustain.rect(), "Damper pedal", pedal, GOLD);
     }

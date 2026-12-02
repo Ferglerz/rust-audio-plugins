@@ -165,13 +165,6 @@ impl ChordboardView {
         fx_screen_rect(r, self.effect_stack_offset(MidiFxId::Delay))
     }
 
-    pub(super) fn delay_footer_hovered(&self) -> bool {
-        self.fx_ui.open
-            && self.fx_delay_expanded()
-            && self.hover_pointer().is_some_and(|(x, y)| {
-                hit(VIEWPORT, x, y) && hit(DELAY_SURFACE, x, self.fx_delay_local_y(y))
-            })
-    }
     pub(super) fn set_fx_page(&mut self, cx: &mut EventContext, open: bool, programming: bool) {
         if self.fx_ui.open == open && self.programming == programming {
             return;
@@ -295,14 +288,12 @@ impl ChordboardView {
                 .map(|(x, y)| (x, y - offset));
             let collapsed = self.fx_ui.collapsed.contains(effect);
             if *effect == MidiFxId::Delay {
-                d.with_readable_style(self.delay_label_font.get(), |d| {
-                    if collapsed {
-                        self.draw_delay_heading(d, enabled);
-                    } else {
-                        self.draw_delay_strings(d, &state.midi_fx.delay);
-                        self.draw_fx_sources(d, *effect, &state.midi_fx, r.3, offset);
-                    }
-                });
+                if collapsed {
+                    self.draw_delay_heading(d, enabled);
+                } else {
+                    self.draw_delay_strings(d, &state.midi_fx.delay);
+                    self.draw_fx_sources(d, *effect, &state.midi_fx, r.3, offset);
+                }
             } else if collapsed {
                 let name = match effect {
                     MidiFxId::Delay => "MIDI DELAY", MidiFxId::Harmonizer => "HARMONIZER",

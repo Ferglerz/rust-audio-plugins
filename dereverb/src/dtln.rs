@@ -236,6 +236,7 @@ impl Channel {
 /// Apply the curve to the full-band, latency-aligned host signal. Blending here
 /// keeps 0% Strength transparent, even when the wet path is resampled to 16 kHz.
 pub struct Mix {
+    last_weighting: Option<crate::weighting::Weighting>,
     detector: LevelTracker,
     level: crate::weighting::FrameLevel,
     weight: f32,
@@ -248,6 +249,7 @@ impl Mix {
     pub fn new(sample_rate: f64) -> Self {
         let window = (sample_rate * HOP as f64 / RATE).round() as usize;
         Self {
+            last_weighting: None,
             detector: LevelTracker::new(window as f64 / sample_rate),
             level: Default::default(),
             weight: 1.0,
@@ -259,6 +261,7 @@ impl Mix {
 
     pub fn reset(&mut self) {
         self.detector.reset();
+        self.last_weighting = None;
         self.level = Default::default();
         self.weight = 1.0;
         self.power = 0.0;
@@ -283,7 +286,10 @@ impl Mix {
             self.power = 0.0;
             self.count = 0;
         }
-        self.weight = weighting.amount(self.level);
+        if self.count == 0 || self.last_weighting != Some(weighting) {
+            self.weight = weighting.amount(self.level);
+            self.last_weighting = Some(weighting);
+        }
         let amount = strength * self.weight;
         dry * (1.0 - amount) + wet * amount
     }

@@ -47,6 +47,8 @@ struct Mode {
     choke_loss: f64,
     decay: f64,
     hammer: f64,
+    hammer_over_mass: f64,
+    bridge_over_mass: f64,
     sensor: f64,
     bridge: f64,
     acceleration: f64,
@@ -82,8 +84,8 @@ impl Course {
             let t = f64::from(native - notes[i]) / f64::from(notes[i + 1] - notes[i]);
             anchors[i] * (1. - t) + anchors[i + 1] * t
         };
-        let freq = 440. * 2_f64.powf((f64::from(note) - 69.) / 12.);
-        let f_native = 440. * 2_f64.powf((f64::from(native) - 69.) / 12.);
+        let freq = pleasant_dsp::instrument::midi_hz(note);
+        let f_native = pleasant_dsp::instrument::midi_hz(native);
         let length = scale([1.05, 0.90, 0.56, 0.14, 0.055]);
         let stock_tension = scale([450., 470., 535., 530., 505.]);
         let tension = stock_tension * (freq / f_native).powi(2);
@@ -121,10 +123,13 @@ impl Course {
                     let w = PI * order * width / (2. * length);
                     (PI * order * at).sin() * w.sin() / w
                 };
+                let hammer = area(strike_at, hammer_width);
+                let mass = string_mass / 2.;
+                let bridge = if n % 2 == 0 { -1. } else { 1. } * string_mass / (PI * order);
                 modes.push(Mode {
                     x: 0.,
                     v: 0.,
-                    mass: string_mass / 2.,
+                    mass,
                     omega2: if live {
                         (2. * internal * (PI * f / internal).sin()).powi(2)
                     } else {
@@ -132,9 +137,11 @@ impl Course {
                     },
                     choke_loss: (2. * TAU * f).min(1400.),
                     decay: loss * (1. + 0.040 * order.powf(1.46)),
-                    hammer: area(strike_at, hammer_width),
+                    hammer,
+                    hammer_over_mass: hammer / mass,
+                    bridge_over_mass: bridge / mass,
                     sensor: area(listen_at, 0.0127),
-                    bridge: if n % 2 == 0 { -1. } else { 1. } * string_mass / (PI * order),
+                    bridge,
                     acceleration: 0.,
                 });
             }
@@ -340,7 +347,7 @@ impl Probe {
                         } else {
                             100.
                         };
-                    m.acceleration = force * m.hammer / m.mass - m.omega2 * m.x - loss * m.v;
+                    m.acceleration = force * m.hammer_over_mass - m.omega2 * m.x - loss * m.v;
                     support_force -= m.bridge * m.acceleration;
                 }
             }
@@ -388,7 +395,7 @@ impl Probe {
                 let modes = &mut group[..limit];
                 let mut displacement = key.listen_at * support;
                 for m in modes {
-                    m.v += self.dt * (m.acceleration - m.bridge / m.mass * acc);
+                    m.v += self.dt * (m.acceleration - m.bridge_over_mass * acc);
                     m.x += self.dt * m.v;
                     displacement += m.sensor * m.x;
                 }
@@ -396,8 +403,20 @@ impl Probe {
                 // offset changes sensitivity without moving the string equilibrium.
                 let field = 0.0035;
                 let ratio = displacement / field;
-                linkage += if ratio.abs() < 0.0001 {
-                    ratio * (1. + 0.5 * ratio)
+                linkage += if ratio.abs() < 0.125 {
+                    // Seventh-order Taylor expansion has <2e-12 absolute error here.
+                    ratio
+                        * (1.
+                            + ratio
+                                * (0.5
+                                    + ratio
+                                        * (1. / 6.
+                                            + ratio
+                                                * (1. / 24.
+                                                    + ratio
+                                                        * (1. / 120.
+                                                            + ratio
+                                                                * (1. / 720. + ratio / 5040.))))))
                 } else {
                     ratio.exp_m1()
                 };

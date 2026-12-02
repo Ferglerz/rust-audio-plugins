@@ -16,4 +16,8 @@ nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-ui = { path = "../../pleasant-ui" }
 
 [dev-dependencies]
+pleasant-test = { path = "../../pleasant-test" }
 hound = "3.5"
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

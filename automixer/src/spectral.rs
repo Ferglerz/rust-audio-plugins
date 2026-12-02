@@ -7,7 +7,10 @@ use crate::{
 use atomic_float::AtomicF32;
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    atomic::{
+        fence, AtomicBool, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
+    },
     Arc,
 };
 
@@ -115,36 +118,39 @@ impl SpectrumBus {
         transient: f32,
         peak: f32,
     ) {
-        self.sequence.fetch_add(1, SeqCst);
+        self.sequence.fetch_add(1, Relaxed);
+        // Pair with the validation fence when a reader observes an in-flight write.
+        fence(Release);
         for i in 0..BANDS {
-            self.power[i].store(power[i], SeqCst);
-            self.cut[i].store(cut[i], SeqCst);
-            self.owners[i].store(sources[i].owner, SeqCst);
-            self.attributed[i].store(sources[i].db, SeqCst);
+            self.power[i].store(power[i], Relaxed);
+            self.cut[i].store(cut[i], Relaxed);
+            self.owners[i].store(sources[i].owner, Relaxed);
+            self.attributed[i].store(sources[i].db, Relaxed);
         }
-        self.transient.store(transient, SeqCst);
-        self.peak.store(peak, SeqCst);
-        self.sequence.fetch_add(1, SeqCst);
-        self.valid.store(true, SeqCst);
+        self.transient.store(transient, Relaxed);
+        self.peak.store(peak, Relaxed);
+        self.sequence.fetch_add(1, Release);
+        self.valid.store(true, Release);
     }
     // A single bounded attempt: skip a concurrently written frame rather than spin.
     fn read_frame<T>(&self, read: impl FnOnce(u64) -> T) -> Option<T> {
-        if !self.valid.load(SeqCst) {
+        if !self.valid.load(Acquire) {
             return None;
         }
-        let sequence = self.sequence.load(SeqCst);
+        let sequence = self.sequence.load(Acquire);
         if sequence & 1 != 0 {
             return None;
         }
         let value = read(sequence);
-        (sequence == self.sequence.load(SeqCst) && self.valid.load(SeqCst)).then_some(value)
+        fence(Acquire);
+        (sequence == self.sequence.load(Acquire) && self.valid.load(Acquire)).then_some(value)
     }
 
     fn read_power(&self) -> Option<(u64, [f32; BANDS])> {
         self.read_frame(|sequence| {
             (
                 sequence,
-                std::array::from_fn(|i| self.power[i].load(SeqCst)),
+                std::array::from_fn(|i| self.power[i].load(Relaxed)),
             )
         })
     }
@@ -152,8 +158,8 @@ impl SpectrumBus {
     #[cfg(test)]
     pub fn read(&self) -> Option<(u64, [f32; BANDS], [f32; BANDS])> {
         self.read_frame(|sequence| {
-            let power = std::array::from_fn(|i| self.power[i].load(SeqCst));
-            let cut = std::array::from_fn(|i| self.cut[i].load(SeqCst));
+            let power = std::array::from_fn(|i| self.power[i].load(Relaxed));
+            let cut = std::array::from_fn(|i| self.cut[i].load(Relaxed));
             (sequence, power, cut)
         })
     }
@@ -161,24 +167,24 @@ impl SpectrumBus {
     pub(crate) fn read_cut(&self) -> Option<([f32; BANDS], f32)> {
         self.read_frame(|_| {
             (
-                std::array::from_fn(|i| self.cut[i].load(SeqCst)),
-                self.peak.load(SeqCst),
+                std::array::from_fn(|i| self.cut[i].load(Relaxed)),
+                self.peak.load(Relaxed),
             )
         })
     }
 
     pub(crate) fn read_pulls(&self) -> Option<PullSnapshot> {
         self.read_frame(|_| PullSnapshot {
-            cut: std::array::from_fn(|i| self.cut[i].load(SeqCst)),
+            cut: std::array::from_fn(|i| self.cut[i].load(Relaxed)),
             sources: std::array::from_fn(|i| Contribution {
-                owner: self.owners[i].load(SeqCst),
-                db: self.attributed[i].load(SeqCst),
+                owner: self.owners[i].load(Relaxed),
+                db: self.attributed[i].load(Relaxed),
             }),
         })
     }
 
     pub(crate) fn read_transient(&self) -> Option<f32> {
-        self.read_frame(|_| self.transient.load(SeqCst))
+        self.read_frame(|_| self.transient.load(Relaxed))
     }
 }
 
@@ -258,13 +264,12 @@ impl Settings {
 }
 
 // Strict priority; equal or lower weights can never initiate reduction.
-fn influence(own: f32, peer: f32, own_peak: f32, peer_peak: f32, gap: f32) -> f32 {
-    if gap <= 0.0 || own < 1e-10 || peer < 1e-10 {
+fn influence(own: f32, peer: f32, own_peak: f32, peer_peak: f32, priority: f32) -> f32 {
+    if own < 1e-10 || peer < 1e-10 {
         return 0.0;
     }
     let overlap = (own / (own_peak * 0.001).max(1e-10)).min(1.0)
         * (peer / (peer_peak * 0.001).max(1e-10)).min(1.0);
-    let priority = 1.0 - 10.0_f32.powf(-gap / 20.0);
     overlap * priority * peer / (own + peer).max(1e-20)
 }
 
@@ -285,10 +290,11 @@ pub struct Spectral {
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
     scratch: Vec<Complex32>,
-    bins: [Vec<Complex32>; 2],
+    bins: Vec<Complex32>,
     input: [Vec<f32>; 2],
     output: [Vec<f32>; 2],
     gain_delay: Vec<f32>,
+    audition_step: f32,
     minimum_gain: f32,
     audition_mix: f32,
     channels: usize,
@@ -330,10 +336,11 @@ impl Spectral {
             forward,
             inverse,
             scratch: vec![Complex32::default(); scratch_len],
-            bins: std::array::from_fn(|_| vec![Complex32::default(); FFT_SIZE]),
+            bins: vec![Complex32::default(); FFT_SIZE],
             input: std::array::from_fn(|_| vec![0.0; FFT_SIZE]),
             output: std::array::from_fn(|_| vec![0.0; FFT_SIZE]),
             gain_delay: vec![1.0; FFT_SIZE],
+            audition_step: 1.0 / (rate * 0.020).max(1.0),
             minimum_gain: 1.0,
             audition_mix: 0.0,
             channels,
@@ -408,7 +415,7 @@ impl Spectral {
             input
         };
         let target = u8::from(settings.audition) as f32;
-        let step = 1.0 / (self.rate * 0.020).max(1.0);
+        let step = self.audition_step;
         self.audition_mix += (target - self.audition_mix).clamp(-step, step);
         let mut output = [0.0; 2];
         for ch in 0..self.channels {
@@ -456,16 +463,16 @@ impl Spectral {
         settings: Settings,
         input_db: f32,
     ) {
-        for ch in 0..self.channels {
-            for i in 0..FFT_SIZE {
-                self.bins[ch][i] = Complex32::new(
-                    self.input[ch][(self.cursor + i) % FFT_SIZE] * self.window[i],
-                    0.0,
-                );
-            }
-            self.forward
-                .process_with_scratch(&mut self.bins[ch], &mut self.scratch);
+        // One complex transform carries both real inputs. Dual mono follows the
+        // same arithmetic as a mono host layout so its audio and meters match.
+        let stereo = self.channels == 2 && self.input[0] != self.input[1];
+        for i in 0..FFT_SIZE {
+            let idx = (self.cursor + i) % FFT_SIZE;
+            let right = if stereo { self.input[1][idx] } else { 0. };
+            self.bins[i] = Complex32::new(self.input[0][idx], right) * self.window[i];
         }
+        self.forward
+            .process_with_scratch(&mut self.bins, &mut self.scratch);
         self.power.fill(0.0);
         let scale = 2.0 / (FFT_SIZE * FFT_SIZE) as f32;
         for bin in 1..FFT_SIZE / 2 {
@@ -473,9 +480,13 @@ impl Spectral {
             let lo = pos as usize;
             let hi = (lo + 1).min(BANDS - 1);
             let mix = pos - lo as f32;
-            let power = (self.bins[0][bin].norm_sqr()
-                + self.bins[self.channels - 1][bin].norm_sqr())
-                * scale;
+            let positive = self.bins[bin].norm_sqr();
+            let power = if stereo {
+                // |L+iR|² averaged over the conjugate pair is |L|² + |R|².
+                0.5 * (positive + self.bins[FFT_SIZE - bin].norm_sqr()) * scale
+            } else {
+                (positive + positive) * scale
+            };
             self.power[lo] += power * (1.0 - mix);
             self.power[hi] += power * mix;
         }
@@ -532,6 +543,7 @@ impl Spectral {
             if gap <= 0.0 || settings.amount == 0.0 || settings.cap == 0.0 {
                 continue;
             }
+            let priority = 1.0 - 10.0_f32.powf(-gap / 20.0);
             let peer_drums = network.params.mics[peer_mic].is_drums();
             let peak = power.iter().copied().fold(0.0, f32::max);
             for band in 0..BANDS {
@@ -543,7 +555,7 @@ impl Spectral {
                 };
                 destination.consider(
                     owner,
-                    influence(self.power[band], power[band], own_peak, peak, gap)
+                    influence(self.power[band], power[band], own_peak, peak, priority)
                         * settings.cap
                         * settings.amount,
                 );
@@ -560,20 +572,28 @@ impl Spectral {
             }
         });
         let dt = HOP as f32 / self.rate * 1000.0;
+        let smooth = |ms: f32| 1.0 - (-dt / ms.max(1.)).exp();
+        let attack = smooth(settings.attack);
+        let release = smooth(settings.release);
+        let disabled = smooth(20.);
+        let drum_attack = smooth(settings.attack.min(5.));
+        let drum_release = smooth(settings.release.min(40.));
+        let eq_attack = smooth(5.);
+        let eq_release = smooth(40.);
+        let slow_release = smooth(settings.release.max(100.));
         let drum_eq_band = band_position(3000.0);
         for band in 0..BANDS {
             let low = band.saturating_sub(1);
             let high = (band + 1).min(BANDS - 1);
             let neighbor = (target[low].db + target[high].db) * 0.5;
             let desired = target[band].db + (neighbor - target[band].db) * settings.smooth;
-            let ms = if !enabled {
-                20.0
+            let coefficient = if !enabled {
+                disabled
             } else if desired > self.regular_cut[band] {
-                settings.attack
+                attack
             } else {
-                settings.release
+                release
             };
-            let coefficient = 1.0 - (-dt / ms.max(1.0)).exp();
             self.regular_cut[band] += (desired - self.regular_cut[band]) * coefficient;
             self.regular_source[band].follow(
                 smoothed_source([target[band], target[low], target[high]], settings.smooth),
@@ -582,12 +602,11 @@ impl Spectral {
             let drum_neighbor = (drum_target[low].db + drum_target[high].db) * 0.5;
             let drum_desired =
                 drum_target[band].db + (drum_neighbor - drum_target[band].db) * settings.smooth;
-            let drum_ms = if drum_desired > self.drum_cut[band] {
-                settings.attack.min(5.0)
+            let drum_coefficient = if drum_desired > self.drum_cut[band] {
+                drum_attack
             } else {
-                settings.release.min(40.0)
+                drum_release
             };
-            let drum_coefficient = 1.0 - (-dt / drum_ms.max(1.0)).exp();
             self.drum_cut[band] += (drum_desired - self.drum_cut[band]) * drum_coefficient;
             self.drum_source[band].follow(
                 smoothed_source(
@@ -602,18 +621,18 @@ impl Spectral {
             let neighbor_eq =
                 (eq_target[band.saturating_sub(1)] + eq_target[(band + 1).min(BANDS - 1)]) * 0.5;
             let desired_eq = eq_target[band] + (neighbor_eq - eq_target[band]) * settings.smooth;
-            let eq_ms = if !enabled {
-                20.0
+            let eq_coefficient = if !enabled {
+                disabled
             } else if own_drums && band as f32 >= drum_eq_band {
                 if desired_eq.abs() > self.eq[band].abs() {
-                    5.0
+                    eq_attack
                 } else {
-                    40.0
+                    eq_release
                 }
             } else {
-                settings.release.max(100.0)
+                slow_release
             };
-            self.eq[band] += (desired_eq - self.eq[band]) * (1.0 - (-dt / eq_ms).exp());
+            self.eq[band] += (desired_eq - self.eq[band]) * eq_coefficient;
         }
         let audible_cut = |cut: f32| {
             if self.audition_mix == 0.0 {
@@ -642,16 +661,12 @@ impl Spectral {
             };
             let cut = interpolate(&self.cut);
             self.peak_cut = self.peak_cut.max(cut);
-            let mixer_gain = 10.0_f32.powf(-cut / 20.0);
-            let post_eq_gain = 10.0_f32.powf(interpolate(&self.eq) / 20.0);
-            // Mixer reduction is measured before EQ Blend. Apply EQ downstream
-            // in the same FFT frame, without feeding it into linked detectors.
-            for ch in 0..self.channels {
-                self.bins[ch][bin] *= mixer_gain;
-                self.bins[ch][bin] *= post_eq_gain;
+            let gain_db = interpolate(&self.eq) - cut;
+            if gain_db != 0.0 {
+                let gain = 10.0_f32.powf(gain_db / 20.0);
+                self.bins[bin] *= gain;
                 if bin > 0 && bin < FFT_SIZE / 2 {
-                    self.bins[ch][FFT_SIZE - bin] *= mixer_gain;
-                    self.bins[ch][FFT_SIZE - bin] *= post_eq_gain;
+                    self.bins[FFT_SIZE - bin] *= gain;
                 }
             }
         }
@@ -697,12 +712,19 @@ impl Spectral {
         } else {
             self.transient = Transient::default();
         }
-        for ch in 0..self.channels {
-            self.inverse
-                .process_with_scratch(&mut self.bins[ch], &mut self.scratch);
-            for i in 0..FFT_SIZE {
-                self.output[ch][(self.cursor + i) % FFT_SIZE] +=
-                    self.bins[ch][i].re * self.window[i] * (0.5 / FFT_SIZE as f32);
+        self.inverse
+            .process_with_scratch(&mut self.bins, &mut self.scratch);
+        for i in 0..FFT_SIZE {
+            let index = (self.cursor + i) % FFT_SIZE;
+            let gain = self.window[i] * (0.5 / FFT_SIZE as f32);
+            self.output[0][index] += self.bins[i].re * gain;
+            if self.channels == 2 {
+                let right = if stereo {
+                    self.bins[i].im
+                } else {
+                    self.bins[i].re
+                };
+                self.output[1][index] += right * gain;
             }
         }
     }

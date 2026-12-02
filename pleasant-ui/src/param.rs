@@ -1,6 +1,38 @@
 //! Host parameter events shared by custom canvas controls.
 
-use nih_plug::prelude::ParamPtr;
+use nih_plug::prelude::{ParamPtr, Params};
+use std::{cell::Cell, sync::Arc};
+
+/// Poll host automation for canvas views without allocating a fresh parameter map.
+pub struct ParameterWatch {
+    values: Vec<(ParamPtr, Cell<u32>)>,
+    _owner: Arc<dyn Params>,
+}
+
+impl ParameterWatch {
+    pub fn new(owner: Arc<dyn Params>) -> Self {
+        let values = owner
+            .param_map()
+            .into_iter()
+            .map(|(_, ptr, _)| (ptr, Cell::new(u32::MAX)))
+            .collect();
+        Self {
+            values,
+            _owner: owner,
+        }
+    }
+
+    pub fn changed(&self) -> bool {
+        let mut changed = false;
+        for (ptr, previous) in &self.values {
+            // SAFETY: The retained owner keeps the complete parameter map alive.
+            let next = unsafe { ptr.modulated_normalized_value() }.to_bits();
+            changed |= previous.replace(next) != next;
+        }
+        changed
+    }
+}
+
 use nih_plug_vizia::{
     vizia::prelude::{EmitContext, EventContext},
     widgets::RawParamEvent,

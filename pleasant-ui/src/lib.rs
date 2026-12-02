@@ -5,6 +5,7 @@ pub mod envelope;
 pub mod graph;
 pub mod handles;
 pub mod instrument_action;
+pub mod layout;
 pub mod page_slide;
 pub mod param;
 pub mod piano;

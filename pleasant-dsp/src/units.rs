@@ -4,6 +4,17 @@ pub fn db_to_linear(db: f64) -> f64 {
     10.0_f64.powf(db / 20.0)
 }
 
+/// Single-precision amplitude conversion for native f32 signal paths.
+#[inline]
+pub fn db_to_gain(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+#[inline]
+pub fn gain_to_db(gain: f32) -> f32 {
+    20.0 * gain.log10()
+}
+
 /// Convert a linear amplitude ratio to decibels using pleasant-ui's legacy floor.
 #[inline]
 pub fn linear_to_db(lin: f64) -> f64 {

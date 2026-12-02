@@ -1,6 +1,6 @@
 //! Detector equalizer, using the same response model and node artwork as Damian.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{atomic::Ordering, Arc},
 };
 
@@ -28,6 +28,9 @@ use axis::*;
 use model::*;
 
 pub struct DetectorEqView {
+    parameter_watch: pleasant_ui::param::ParameterWatch,
+    last_levels: Cell<[u32; 8]>,
+    trails_until: Cell<std::time::Instant>,
     params: Arc<ComposureParams>,
     display: Arc<UiDisplay>,
     selected: Option<Node>,
@@ -47,6 +50,9 @@ impl DetectorEqView {
         display: Arc<UiDisplay>,
     ) -> Handle<'_, Self> {
         Self {
+            parameter_watch: pleasant_ui::param::ParameterWatch::new(params.clone()),
+            last_levels: Cell::default(),
+            trails_until: Cell::new(std::time::Instant::now()),
             params,
             display,
             selected: None,
@@ -63,10 +69,32 @@ impl DetectorEqView {
             // timer during construction. Auto's system reads are cached for a second.
             pleasant_ui::start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, |cx| {
                 cx.emit(super::appearance::RefreshAppearance);
-                cx.needs_redraw();
+                if cx.get_view::<DetectorEqView>().is_some_and(DetectorEqView::needs_frame) {
+                    cx.needs_redraw();
+                }
             });
         })
         .focusable(true)
+    }
+
+    fn needs_frame(&self) -> bool {
+        let now = std::time::Instant::now();
+        let display = &self.display;
+        let levels = [
+            display.detector_db.load(Ordering::Relaxed).to_bits(),
+            display.gr_db.load(Ordering::Relaxed).to_bits(),
+            display.input_meter_db.load(Ordering::Relaxed).to_bits(),
+            display.sample_rate.load(Ordering::Relaxed).to_bits(),
+            display.input_dependence_activity.load(Ordering::Relaxed).to_bits(),
+            display.input_rate_activity.load(Ordering::Relaxed).to_bits(),
+            display.gr_dependence_activity.load(Ordering::Relaxed).to_bits(),
+            self.params.graph_store.generation(),
+        ];
+        let changed = self.parameter_watch.changed();
+        if self.last_levels.replace(levels) != levels || changed || self.drag.is_some() || self.hover.is_some() {
+            self.trails_until.set(now + std::time::Duration::from_secs_f32(super::display::TRAIL_MAX_AGE_SECS));
+        }
+        now <= self.trails_until.get()
     }
 
     fn close_menu(&mut self, cx: &mut EventContext) {

@@ -114,7 +114,7 @@ impl Tine {
         let index = usize::from(edge - LOW);
         let [length, decay, _, _, _, _, _, _, contact_per_mm] = KEYS[index];
         let (height, gap) = Era::LateI.geometry(index);
-        let hz = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
+        let hz = pleasant_dsp::instrument::midi_hz(note);
         // Normal modes of the coupled tine/tonebar fundamental, secondary
         // polarization, and the first three measured inharmonic tine modes.
         let mut modes = [Mode::default(); 6];
@@ -283,12 +283,18 @@ impl Tine {
         }
         let (mut x, mut speed) = (0.0, 0.0);
         let impulse = self.hammer.impulse();
-        for (i, m) in self.modes[..self.count].iter_mut().enumerate() {
-            m.step(impulse, self.damper_gain);
-            if i != 2 {
-                x += m.x;
-                speed += m.quadrature * m.omega;
+        let (first, others) = self.modes[..self.count].split_at_mut(self.count.min(2));
+        let vertical = match others.split_first_mut() {
+            Some((lateral, remaining)) => {
+                lateral.step(impulse, self.damper_gain);
+                remaining
             }
+            None => &mut [],
+        };
+        for m in first.iter_mut().chain(vertical) {
+            m.step(impulse, self.damper_gain);
+            x += m.x;
+            speed += m.quadrature * m.omega;
         }
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks.is_multiple_of(1024)

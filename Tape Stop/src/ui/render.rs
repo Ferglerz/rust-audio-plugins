@@ -8,6 +8,11 @@ impl TapeStopView {
             return;
         }
         load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
+        let label_font = load_font_once(
+            canvas,
+            &self.label_font,
+            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
+        );
 
         let Some(mut d) = Draw::new_fitted(
             canvas,
@@ -18,6 +23,7 @@ impl TapeStopView {
         ) else {
             return;
         };
+        d.label_font = label_font;
 
         self.paint(&mut d, Instant::now());
     }
@@ -28,7 +34,7 @@ impl TapeStopView {
         let transport = reels.advance(now, self.telemetry.transport(), enabled);
         self.reels.set(reels);
 
-        d.rounded_rect(0.0, 0.0, UI_W, HEADER_HEIGHT, 0.0, PANEL);
+        d.square_rect(0.0, 0.0, UI_W, HEADER_HEIGHT, PANEL);
         d.text(36.0, 44.0, "TAPE STOP", 24.0, GOLD);
         reels.draw(d, transport, enabled, now);
         d.appearance_button(THEME_BUTTON, prefs().label());
@@ -53,9 +59,9 @@ impl TapeStopView {
             );
         }
 
-        let mut stop_fill = rgb(0, 0, 0);
-        stop_fill.a = 0.5;
-        d.circle(scx, scy, sw * 0.5, stop_fill, true);
+        d.with_raw_colors(|d| {
+            d.circle(scx, scy, sw * 0.5, pleasant_ui::theme::SCRIM, true);
+        });
         d.circle(scx, scy, sw * 0.5, stop_color, false);
         d.text_centered(
             scx,

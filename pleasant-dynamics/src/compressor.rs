@@ -212,6 +212,7 @@ impl VocalComp {
             0.0
         };
         self.makeup += coefficients.makeup * (makeup_target - self.makeup);
+        let mut linked_level = 0.0;
         let mut gains = [0.0; 3];
         for index in 0..3 {
             let envelope_coefficient = if peaks[index] > self.envelope[index] {
@@ -222,6 +223,7 @@ impl VocalComp {
             self.envelope[index] = envelope_coefficient * self.envelope[index]
                 + (1.0 - envelope_coefficient) * peaks[index];
             let level = linear_to_db_with_floor(self.envelope[index], 1.0e-12);
+            linked_level = level;
             let unlimited = Self::target_reduction(level, settings);
             let target = unlimited.min(settings.depth);
             let coefficient = if target > self.reduction[index] {
@@ -253,7 +255,7 @@ impl VocalComp {
         (
             output,
             reduction,
-            linear_to_db_with_floor(self.envelope[2], 1.0e-12),
+            linked_level,
         )
     }
 

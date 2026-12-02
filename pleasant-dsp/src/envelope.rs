@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn coefficient_stays_finite_for_zero_time() {
-        assert!(coefficient(0.0, 1.0 / 48_000.0).is_finite());
+        assert!((0.0..=1e-6).contains(&coefficient(0.0, 1.0 / 48_000.0)));
     }
 
     #[test]

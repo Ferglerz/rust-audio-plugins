@@ -28,28 +28,28 @@ impl ChordboardView {
                 &self.bold_font,
                 nih_plug_vizia::assets::fonts::NOTO_SANS_BOLD,
             );
-        }
-        if self.fx_ui.open {
             pleasant_ui::load_font_once(
                 canvas,
                 &self.delay_label_font,
                 nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
             );
         }
-        let mut d = Draw::new(
+        let Some(mut d) = Draw::new_fitted(
             canvas,
             light,
-            editor_scale(bounds.w, bounds.h),
-            bounds.x + CONTENT_X * editor_scale(bounds.w, bounds.h),
-            bounds.y,
+            (bounds.x, bounds.y, bounds.w, bounds.h),
+            (EDITOR_W, H),
             self.ui_font.get(),
-        )
-        .with_hover(self.hover_pointer());
+        ) else {
+            return;
+        };
+        d.ox += CONTENT_X * d.s;
+        d.label_font = self.delay_label_font.get();
+        d.hover = self.hover_pointer();
         d.fallback_font = self.music_font.get();
         d.icon_font = self.icon_font.get();
         let _draw_cache = self.draw_cache();
-        d.rounded_rect(-CONTENT_X, 0.0, EDITOR_W, H, 0.0, BG);
-        d.rounded_rect(-CONTENT_X, 0.0, EDITOR_W, 76.0, 0.0, PANEL);
+        d.square_rect(-CONTENT_X, 0.0, EDITOR_W, 76.0, PANEL);
         d.line(-CONTENT_X, 75.0, W, 75.0, LINE, 1.0);
         d.font = self.font.get();
         d.text(32.0 - CONTENT_X, 44.0, "CHORDBOARD", 24.0, GOLD);
@@ -117,21 +117,16 @@ impl ChordboardView {
         } else {
             ""
         };
-        if !feedback && hint.is_some() && self.delay_footer_hovered() {
-            d.with_readable_style(self.delay_label_font.get(), |d| {
-                d.bottom_tooltip(
-                    (32.0, MODULE_BOTTOM, W - 64.0, pleasant_ui::draw::TOOLTIP_HEIGHT),
-                    footer,
-                    TEXT,
-                );
-            });
-        } else {
-            d.bottom_tooltip(
-                (32.0, MODULE_BOTTOM, W - 64.0, pleasant_ui::draw::TOOLTIP_HEIGHT),
-                footer,
-                if feedback { GOLD } else { MUTED },
-            );
-        }
+        d.bottom_tooltip(
+            (
+                32.0,
+                MODULE_BOTTOM,
+                W - 64.0,
+                pleasant_ui::draw::TOOLTIP_HEIGHT,
+            ),
+            footer,
+            if feedback { GOLD } else { MUTED },
+        );
         if let Some(menu) = self.menu {
             if matches!(menu, Menu::Key | Menu::Scale) {
                 self.draw_root_menu(&mut d, menu);

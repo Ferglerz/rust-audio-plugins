@@ -176,9 +176,9 @@ fn dry_mix_is_bit_exact_and_reset_repeats_the_wet_render() {
             x.map(f32::to_bits)
         );
     }
-    e.reset();
+    let mut fresh = setup(RATE);
     for i in 0..(RATE as usize * 2) {
-        wet.push(e.tick(phrase_input(i as f32 / RATE), settings));
+        wet.push(fresh.tick(phrase_input(i as f32 / RATE), settings));
     }
     e.reset();
     for (i, reference) in wet.into_iter().enumerate() {
@@ -271,4 +271,49 @@ fn wet_spectrum_and_display_traffic_are_independent_of_mix_and_audio() {
         std::iter::from_fn(|| dry_history.pop().map(|f| f.wet)).collect::<Vec<_>>()
     );
     assert!(rows[10].0.iter().filter(|&&l| l > 20).count() > 20);
+}
+
+#[test]
+fn closed_editor_keeps_audio_identical_and_reopens_with_fresh_mono_history() {
+    for rate in [22050., 192000., 384000.] {
+        let history = Arc::new(History::new(ROWS));
+        let mut hidden = Engine::new(rate, history.clone());
+        let mut visible = setup(rate);
+        hidden.mono_output = true;
+        visible.mono_output = true;
+        hidden.set_metering(false);
+        let row = (rate / 30.).round() as usize;
+        let settings = Settings {
+            mix: 1.,
+            ..Settings::default()
+        };
+        for i in 0..row * 3 {
+            let input = if i == 0 {
+                [f32::NAN, f32::INFINITY]
+            } else {
+                [tone(440., i as f32 / rate); 2]
+            };
+            let expected = visible.tick(input, settings);
+            assert!(expected.iter().all(|v| v.is_finite()));
+            assert_eq!(hidden.tick(input, settings), expected);
+        }
+        assert!(history.is_empty());
+        hidden.set_metering(true);
+        for _ in 0..row {
+            hidden.tick([0.; 2], settings);
+        }
+        assert_eq!(history.len(), 1);
+    }
+}
+
+#[test]
+fn persisted_editor_scale_survives_an_instance_round_trip() {
+    let source = AfterimageParams {
+        editor: nih_plug_vizia::ViziaState::new_with_default_scale_factor(|| (800, 600), 1.75),
+        ..Default::default()
+    };
+    let restored = AfterimageParams::default();
+    restored.deserialize_fields(&source.serialize_fields());
+    assert_eq!(restored.editor.user_scale_factor(), 1.75);
+    assert_eq!(restored.serialize_fields(), source.serialize_fields());
 }

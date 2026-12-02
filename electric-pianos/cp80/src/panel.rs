@@ -14,6 +14,26 @@ pub struct Controls {
     pub speed: f64,
     pub depth: f64,
 }
+impl Controls {
+    pub(crate) fn bounded(self, previous: Self) -> Self {
+        let knob = |value: f64, prior: f64| {
+            if value.is_finite() {
+                value.clamp(0., 1.)
+            } else {
+                prior
+            }
+        };
+        Self {
+            volume: knob(self.volume, previous.volume),
+            bass: knob(self.bass, previous.bass),
+            middle: knob(self.middle, previous.middle),
+            treble: knob(self.treble, previous.treble),
+            speed: knob(self.speed, previous.speed),
+            depth: knob(self.depth, previous.depth),
+            ..self
+        }
+    }
+}
 impl Default for Controls {
     fn default() -> Self {
         Self {
@@ -57,13 +77,9 @@ enum FrontEnd {
 
 pub struct Panel {
     front: FrontEnd,
-    jack: Filter<5>,
-    old_jack: Filter<5>,
+    jack: CrossfadingFilter<5>,
     jack_volume: f64,
     pub(super) external_volume: bool,
-    fade_remaining: u32,
-    fade_length: u32,
-    started: bool,
     rate: f64,
     controls: Controls,
     input_z: f64,
@@ -93,13 +109,9 @@ impl Panel {
         let series = parallel(total, 100e-9);
         let mut p = Self {
             front,
-            jack: Default::default(),
-            old_jack: Default::default(),
+            jack: CrossfadingFilter::with_length((rate * 0.005).round().max(1.) as u32),
             jack_volume: 1.,
             external_volume: false,
-            fade_remaining: 0,
-            fade_length: (rate * 0.005).round().max(1.) as u32,
-            started: false,
             rate,
             controls: Controls::default(),
             input_z: 0.,
@@ -112,29 +124,25 @@ impl Panel {
     }
     pub fn set(&mut self, c: Controls) {
         let old = self.controls;
+        let c = c.bounded(old);
         self.controls = c;
         if (old.bass, old.middle, old.treble, old.brilliance)
             != (c.bass, c.middle, c.treble, c.brilliance)
         {
             self.build_tone();
         }
-        if self.fade_remaining == 0 {
+        if !self.jack.is_transitioning() {
             self.update_volume();
         }
     }
     fn update_volume(&mut self) {
         if self.jack_volume != self.controls.volume {
-            if self.started {
-                self.old_jack.clone_from(&self.jack);
-                self.fade_remaining = self.fade_length;
-            }
             self.jack_volume = self.controls.volume;
             self.build_jack();
         }
     }
     pub fn reset(&mut self) {
-        self.started = false;
-        self.fade_remaining = 0;
+        self.jack.reset();
         self.update_volume();
         self.input_z = 0.;
         match &mut self.front {
@@ -147,7 +155,6 @@ impl Panel {
                 amplifier.reset();
             }
         }
-        self.jack.reset();
     }
     fn build_tone(&mut self) {
         let c = self.controls;
@@ -311,8 +318,9 @@ impl Panel {
         n.r(10, 0, 100e3);
         n.r(10, 11, 330.);
         n.r(11, 0, 100e3);
-        n.compile(11, &mut self.jack);
-        self.jack.scale_output(0, midband_trim);
+        let jack = self.jack.prepare();
+        n.compile(11, jack);
+        jack.scale_output(0, midband_trim);
     }
     /// Inputs use the open-circuit pickup voltage associated with each force.
     pub fn tick(&mut self, lower: f64, upper: f64) -> f64 {
@@ -328,20 +336,11 @@ impl Panel {
             // The CP-70B's three-branch bank has already solved the FET1 gate voltage.
             FrontEnd::Cp70B { tone, amplifier } => amplifier.tick(tone.tick(lower)),
         };
-        self.started = true;
         let jack = self.jack.tick(signal);
-        if self.fade_remaining == 0 {
-            return jack;
-        }
-        let previous = self.old_jack.tick(signal);
-        let mix = f64::from(self.fade_remaining) / f64::from(self.fade_length);
-        self.fade_remaining -= 1;
-        if self.fade_remaining == 0 {
-            // Coalesce faster automation until both capacitor histories have
-            // completed this transition, then move to the most recent wiper.
+        if self.jack_volume != self.controls.volume && !self.jack.is_transitioning() {
             self.update_volume();
         }
-        jack + mix * (previous - jack)
+        jack
     }
 }
 
@@ -406,6 +405,6 @@ mod tests {
             }
         }
         assert_eq!(moving.jack_volume, 0.);
-        assert_eq!(moving.fade_remaining, 0);
+        assert!(!moving.jack.is_transitioning());
     }
 }

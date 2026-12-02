@@ -1,6 +1,6 @@
 //! Small-signal 80 W Suitcase preamp and optical pan, factory figure 11-8.
 use crate::circuit::HARP_GROUP_FACTOR;
-use crate::circuit_network::{Filter, Network};
+use crate::harp_network::{Filter, Network};
 
 // Nominal 5 uF astable, 22k base feeds and 50k speed rheostat.
 // Endpoint periods from research/peterson_lfo.cir.
@@ -16,7 +16,7 @@ pub struct PetersonPreamp {
 impl PetersonPreamp {
     pub fn new(rate: f64) -> Self {
         let mut preamp = Self {
-            filter: Filter::empty(),
+            filter: Filter::default(),
             rate,
             setting: (-1., -1., -1.),
         };
@@ -28,7 +28,7 @@ impl PetersonPreamp {
         let setting = pots(volume, bass, treble);
         if setting != self.setting {
             self.setting = setting;
-            let circuit: Network<27, 27> = preamp_network(self.rate, setting);
+            let circuit: Network<28, 27> = preamp_network(self.rate, setting);
             circuit.compile(26, &mut self.filter);
             self.filter.fold_three_steps();
         }
@@ -135,7 +135,7 @@ pub struct PetersonJ1 {
 impl PetersonJ1 {
     pub fn new(rate: f64) -> Self {
         let mut circuit = Self {
-            filter: Filter::empty(),
+            filter: Filter::default(),
             rate,
             setting: (-1., -1., -1.),
         };
@@ -149,7 +149,7 @@ impl PetersonJ1 {
             return;
         }
         self.setting = setting;
-        let mut n: Network<38, 37> = preamp_network(self.rate, setting);
+        let mut n: Network<39, 37> = preamp_network(self.rate, setting);
         let (optical, mix, rail, bias) = (26, 27, 28, 29);
         n.resistor(optical, mix, 10e3);
         n.resistor(0, rail, 4.7e3);
@@ -172,7 +172,7 @@ impl PetersonJ1 {
             n.resistor(pin, 0, 10e3); // power-module input trimmer
         }
         let ports = [(optical, 30), (optical, 34), (mix, 0)];
-        let mut fine = Filter::empty();
+        let mut fine = Filter::default();
         n.compile_ports(
             &ports,
             [ports[0], ports[1], ports[2], (33, 0), (37, 0)],
@@ -185,10 +185,10 @@ impl PetersonJ1 {
     /// The three port impedances come from the same circuit as the jack
     /// outputs, so their currents also load the upstream 5 µF / 3.3 kΩ node.
     pub fn tick(&mut self, harp: f64, resistances: [f64; 3]) -> [f64; 2] {
-        let z = &self.filter.readouts;
-        let [a, b, c] = std::array::from_fn(|k| z[0].direct[k + 1]);
-        let [d, e, f] = std::array::from_fn(|k| z[1].direct[k + 1]);
-        let [g, h, k] = std::array::from_fn(|k| z[2].direct[k + 1]);
+        let z = self.filter.feedthrough();
+        let [a, b, c] = std::array::from_fn(|k| z[0][k + 1]);
+        let [d, e, f] = std::array::from_fn(|k| z[1][k + 1]);
+        let [g, h, k] = std::array::from_fn(|k| z[2][k + 1]);
         let [r1, r2, pot] = resistances;
         let a = a + r1;
         let d = d / a;
@@ -249,7 +249,7 @@ impl Peterson {
     }
 
     pub(crate) fn clear_audio(&mut self) {
-        self.preamp.filter.clear();
+        self.preamp.filter.reset();
     }
 
     pub(crate) fn clear(&mut self) {

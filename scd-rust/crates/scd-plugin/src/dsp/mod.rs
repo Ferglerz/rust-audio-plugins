@@ -11,7 +11,7 @@ pub use voice_pool::VoicePool;
 
 #[inline]
 pub fn exp_coeff(time_ms: f32, sample_rate: f32) -> f32 {
-    (-1.0 / (time_ms.max(0.001) * 0.001 * sample_rate)).exp()
+    pleasant_dsp::envelope::coefficient(f64::from(time_ms.max(0.001)) * 0.001, 1.0 / f64::from(sample_rate)) as f32
 }
 
 #[inline]
@@ -24,10 +24,7 @@ pub fn semitone_ratio_f64(semi: f64) -> f64 {
     2.0_f64.powf(semi / 12.0)
 }
 
-#[inline]
-pub fn db_to_gain(db: f32) -> f32 {
-    10.0_f32.powf(db / 20.0)
-}
+pub use pleasant_dsp::units::db_to_gain;
 
 #[cfg(test)]
 mod tests {

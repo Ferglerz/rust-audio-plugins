@@ -1,6 +1,6 @@
 //! Small-signal period circuits. Node numbers follow research/{early,jordan}.cir.
 use crate::circuit::{DEFAULT_CABLE_PF, HARP_GROUP_FACTOR, MAX_CABLE_PF, MIN_CABLE_PF};
-use crate::circuit_network::{Filter, Network};
+use crate::harp_network::{Filter, Network};
 use crate::jordan_lfo::CYCLES;
 pub const MIN_TREM_HZ: f64 = CYCLES[0].0;
 pub const MAX_TREM_HZ: f64 = CYCLES[2].0;
@@ -15,7 +15,7 @@ pub struct EarlyPanel {
 impl EarlyPanel {
     pub fn new(rate: f64) -> Self {
         let mut p = Self {
-            circuit: Filter::empty(),
+            circuit: Filter::default(),
             rate,
             setting: (-1., -1., DEFAULT_CABLE_PF),
         };
@@ -23,7 +23,7 @@ impl EarlyPanel {
         p
     }
     pub fn clear(&mut self) {
-        self.circuit.clear();
+        self.circuit.reset();
     }
     pub fn set(&mut self, volume: f64, tone: f64) {
         self.set_loaded(volume, tone, DEFAULT_CABLE_PF);
@@ -34,7 +34,7 @@ impl EarlyPanel {
             return;
         }
         self.setting = (volume, tone, cable_pf);
-        let mut net = Network::<4, 3>::new(self.rate, 1, HARP_GROUP_FACTOR, 0.);
+        let mut net = Network::<5, 3>::new(self.rate, 1, HARP_GROUP_FACTOR, 0.);
         let volume_bottom = 10_000. * volume.powi(3);
         let tone_top = 10_000. * (1.0 - (1.0 - tone).powi(3));
         net.resistor(1, 2, tone_top);
@@ -69,7 +69,7 @@ pub struct Jordan {
 impl Jordan {
     pub fn new(rate: f64) -> Self {
         let mut p = Self {
-            circuit: Filter::empty(),
+            circuit: Filter::default(),
             rate,
             setting: (-1., -1., -1.),
             phase: 0.,
@@ -83,7 +83,7 @@ impl Jordan {
         p
     }
     pub fn clear(&mut self) {
-        self.circuit.clear();
+        self.circuit.reset();
         self.phase = 0.;
     }
     pub fn tremolo(&mut self, hz: f64, depth: f64) {
@@ -101,7 +101,7 @@ impl Jordan {
         self.setting = (volume, bass, treble);
         // 33k before the shunt FET and 10k after it. Q7 is open in the dry
         // small-signal model. Its periodic attenuation is applied at the input.
-        let mut n = Network::<19, 11>::new(self.rate, 1, ORIGINAL_GROUP_FACTOR, 43_000.);
+        let mut n = Network::<20, 11>::new(self.rate, 1, ORIGINAL_GROUP_FACTOR, 43_000.);
         n.capacitor(1, 2, 0.15e-6);
         for (base, collector, gm, rin) in [(2, 3, 0.011390, 3.547e6), (9, 10, 0.011318, 3.570e6)] {
             n.resistor(base, 0, 220e3);
@@ -148,18 +148,20 @@ impl Jordan {
             x
         } else {
             let phase = self.phase * 64.;
-            let i = phase as usize;
-            let value = |table: &[f64; 64]| {
-                table[i] + (phase - i as f64) * (table[(i + 1) % 64] - table[i])
-            };
+            let i = phase as usize & 63;
+            let value =
+                |table: &[f64; 64]| table[i] + (phase.fract()) * (table[(i + 1) % 64] - table[i]);
             let a = value(&CYCLES[self.cycle].1);
             let lfo = a + self.blend * (value(&CYCLES[self.cycle + 1].1) - a);
             x * (1. - self.depth * lfo)
         };
+        self.advance_phase();
+        self.circuit.tick(modulated)
+    }
+    pub(crate) fn advance_phase(&mut self) {
         self.phase += self.step;
         if self.phase >= 1. {
             self.phase -= 1.;
         }
-        self.circuit.tick(modulated)
     }
 }

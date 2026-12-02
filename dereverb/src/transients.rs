@@ -26,6 +26,7 @@ pub struct Guard {
     target: f32,
     aligned: DelayLine,
     applied: f32,
+    idle: bool,
     attack: f32,
     release: f32,
 }
@@ -54,6 +55,7 @@ impl Guard {
             // its attack, so the guard is open by the time the consonant plays.
             aligned: DelayLine::new(latency.saturating_sub(2 * hop)),
             applied: 0.0,
+            idle: true,
             attack: (1.0 - (-1.0 / (0.00065 * rate)).exp()) as f32,
             release: (1.0 - (-1.0 / (0.006 * rate)).exp()) as f32,
         }
@@ -76,6 +78,7 @@ impl Guard {
         self.target = 0.0;
         self.aligned.reset();
         self.applied = 0.0;
+        self.idle = true;
     }
 
     pub fn amount(&self) -> f32 {
@@ -83,6 +86,13 @@ impl Guard {
     }
 
     pub fn tick(&mut self, input: f32, amount: f32) -> f32 {
+        if amount == 0.0 && self.applied == 0.0 {
+            if !self.idle {
+                self.reset();
+            }
+            return 0.0;
+        }
+        self.idle = false;
         let input = input as f64;
         let mut high = input;
         let gain = (1.0 + self.pole) * 0.5;

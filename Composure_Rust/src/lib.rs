@@ -177,6 +177,7 @@ impl Plugin for Composure {
                     .ui_display
                     .sample_rate
                     .load(std::sync::atomic::Ordering::Relaxed);
+            let activity_decay = (-duration / 0.25).exp();
             for (meter, value) in [
                 (
                     &self.ui_display.input_rate_activity,
@@ -192,7 +193,7 @@ impl Plugin for Composure {
                 ),
             ] {
                 let previous = meter.load(std::sync::atomic::Ordering::Relaxed);
-                let faded = previous * (-duration / 0.25).exp();
+                let faded = previous * activity_decay;
                 let value = value as f32;
                 let activity = if value * previous < 0.0 || value.abs() >= faded.abs() {
                     value

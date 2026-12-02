@@ -3,6 +3,18 @@ use nih_plug::prelude::*;
 use nih_plug_vizia::ViziaState;
 use std::sync::Arc;
 
+/// MIDI and panel pedals can each hold the same damper rail down.
+#[derive(Default)]
+pub(crate) struct MidiPedal(std::sync::atomic::AtomicBool);
+impl MidiPedal {
+    pub fn update(&self, midi: bool, panel: &BoolParam) -> bool {
+        self.0.store(midi, std::sync::atomic::Ordering::Relaxed);
+        midi || panel.value()
+    }
+    pub fn down(&self, panel: &BoolParam) -> bool {
+        panel.value() || self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 pub(crate) const PICKUP_DRIVE_MAX: f32 = 1.04;
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]

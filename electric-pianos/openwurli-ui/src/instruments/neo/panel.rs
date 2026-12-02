@@ -161,20 +161,12 @@ impl PianoView {
                 GOLD,
             );
         }
-        let (x, y, w, _) = Part::Swell.rect();
-        d.text(x + 7., y + 11., "SWELL PEDAL", 11., TEAL);
-        d.text_right(
-            x + w - 7.,
-            y + 11.,
+        d.horizontal_slider(
+            Part::Swell.rect(),
+            "SWELL PEDAL",
             &format!("{:.0}%", 100. * swell),
-            12.,
-            TEXT,
-        );
-        d.line(x + 7., y + 32., x + w - 7., y + 32., LINE, 4.);
-        d.panel(
-            (x + 7. + (w - 14.) * swell - 4., y + 24., 8., 16.),
+            swell,
             TEAL,
-            LINE,
         );
         d.button(Part::Felt.rect(), "Felt rail", felt, GOLD);
         d.button(Part::Sustain.rect(), "Damper pedal", sustain, GOLD);

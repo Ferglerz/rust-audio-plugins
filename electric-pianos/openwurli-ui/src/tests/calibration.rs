@@ -30,7 +30,7 @@ fn sweep(kind: PianoType, grand: GrandModel) {
     let keys = kind.native_range(grand);
     let mut max = 0.0_f32;
     for rate in [44100., 48000., 96000.] {
-        let mut p = OpenWurliUi::default();
+        let mut p = TestPiano::new();
         let params = Arc::get_mut(&mut p.params).unwrap();
         params.piano = EnumParam::new("Piano", kind);
         params.grand_model = EnumParam::new("Grand Model", grand);
@@ -80,11 +80,13 @@ fn sweep(kind: PianoType, grand: GrandModel) {
                 match kind {
                     PianoType::Wurli => p.engine.clear_keys(),
                     PianoType::Stage => {
-                        p.stage.set_controls(p.params.stage_controls());
+                        let controls = p.params.stage_controls();
+                        p.stage.set_controls(controls);
                         p.stage.reset();
                     }
                     PianoType::Grand => {
-                        p.grand.set(p.params.grand_controls());
+                        let controls = p.params.grand_controls();
+                        p.grand.set(controls);
                         p.grand.reset();
                     }
                 }
@@ -318,7 +320,7 @@ fn headroom(models: &'static [Instrument], local: bool) {
         for &instrument in models {
             let mut peak = 0.0_f32;
             for rate in [44100., 48000., 96000.] {
-                let mut p = OpenWurliUi::default();
+                let mut p = TestPiano::new();
                 let params = Arc::get_mut(&mut p.params).unwrap();
                 params.select_model(instrument);
                 params.early_local_output = BoolParam::new("Early Pianet Local Output", local);

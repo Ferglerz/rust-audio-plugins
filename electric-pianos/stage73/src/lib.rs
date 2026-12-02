@@ -1,10 +1,10 @@
 mod calibration;
 pub mod circuit;
-mod circuit_network;
 pub mod engine;
 pub mod era;
 mod field;
 mod harp;
+mod harp_network;
 mod jordan_lfo;
 pub mod params;
 pub mod period_panel;
@@ -174,10 +174,9 @@ impl Plugin for Stage73 {
         ctx: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         self.engine.set_controls(self.params.controls());
-        let (left, others) = buffer
-            .as_slice()
-            .split_first_mut()
-            .expect("instrument requires output");
+        let Some((left, others)) = buffer.as_slice().split_first_mut() else {
+            return ProcessStatus::Normal;
+        };
         self.render_block(left, others.first_mut().map(|ch| &mut **ch), || {
             ctx.next_event()
         });

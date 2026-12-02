@@ -164,6 +164,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "assert_no_alloc"
+version = "1.1.2"
+source = "git+https://github.com/robbert-vdh/rust-assert-no-alloc.git?branch=feature%2Fnested-permit-forbid#a6fb4f62b9624715291e320ea5f0f70e73b035cf"
+dependencies = [
+ "backtrace",
+ "log",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1963,6 +1972,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "anymap3",
+ "assert_no_alloc",
  "atomic_float 0.1.0",
  "atomic_refcell",
  "backtrace",
@@ -2407,9 +2417,17 @@ name = "pleasant-dsp"
 version = "0.1.0"
 
 [[package]]
+name = "pleasant-test"
+version = "0.1.0"
+dependencies = [
+ "nih_plug",
+]
+
+[[package]]
 name = "pleasant-ui"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-queue",
  "dark-light",
  "nih_plug",
  "nih_plug_vizia",
@@ -2899,6 +2917,8 @@ dependencies = [
  "nih_plug",
  "nih_plug_vizia",
  "pleasant-curves",
+ "pleasant-dsp",
+ "pleasant-test",
  "pleasant-ui",
  "rkyv",
  "scd-core",

@@ -2,11 +2,34 @@
 use crate::action::{Action, HIGH, LOW};
 use crate::pickup::{head, Pickups, HEADS};
 
+use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
+
 struct Voice {
     action: Action,
-    group: usize,
-    displacement: f64,
-    choke: u32,
+    held: bool,
+}
+impl StruckAction for Voice {
+    fn strike_key(&mut self, velocity: f32) {
+        self.held = true;
+        self.action.strike(velocity);
+    }
+    fn release(&mut self) {
+        self.held = false;
+        self.action.release();
+    }
+    fn sustain(&mut self, down: bool) {
+        self.action.sustain(down);
+    }
+    fn step_output(&mut self, _: f64) -> f64 {
+        self.action.sample()
+    }
+    fn quiet(&self) -> bool {
+        !self.held && self.action.quiet()
+    }
+    fn clear(&mut self) {
+        self.action.reset();
+        self.held = false;
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -16,142 +39,81 @@ pub struct Terminals {
 }
 
 pub struct Keyboard {
-    voices: Vec<Voice>,
+    keys: StrikeKeys<Voice>,
     pickups: Pickups,
-    active: u128,
-    held: u128,
-    audition: Option<u8>,
-    extended: bool,
-    sustain: bool,
+    displacement: [f64; 128],
+    strings: [usize; 128],
     felt: bool,
-    phase: u8,
-    fade: u32,
 }
-
 impl Keyboard {
     pub fn new(rate: f64) -> Self {
         assert!(rate.is_finite() && rate >= 8000.);
-        Self {
-            voices: (0..=127)
-                .map(|n| Voice {
-                    action: Action::extended(n, rate).unwrap(),
-                    group: head(n),
-                    displacement: 0.,
-                    choke: 0,
-                })
-                .collect(),
-            pickups: Pickups::new(rate),
-            active: 0,
-            held: 0,
-            audition: None,
-            extended: false,
-            sustain: false,
-            felt: false,
-            phase: 0,
-            fade: (rate * 0.004).ceil() as u32,
-        }
-    }
-
-    fn accepts(&self, n: u8) -> bool {
-        n < 128 && (self.extended || (LOW..=HIGH).contains(&n))
-    }
-
-    pub fn set_extended(&mut self, enabled: bool) {
-        if self.extended && !enabled {
-            for n in (0..LOW).chain(HIGH + 1..=127) {
-                self.choke(n);
+        let mut strings = [0; 128];
+        let keys = StrikeKeys::new(rate, LOW, HIGH, |n| {
+            let action = Action::extended(n, rate).unwrap();
+            strings[usize::from(n)] = action.strings;
+            Voice {
+                action,
+                held: false,
             }
+        });
+        Self {
+            keys,
+            pickups: Pickups::new(rate),
+            displacement: [0.; 128],
+            strings,
+            felt: false,
         }
-        self.extended = enabled;
+    }
+    pub fn set_extended(&mut self, enabled: bool) {
+        self.keys.set_extended(enabled);
     }
 
     pub fn set_pickup_gap_mm(&mut self, offset: f64) {
         if self.pickups.set_distance_mm(offset) {
             let mut motion = [0.; HEADS];
-            for v in &self.voices {
-                motion[v.group] += self.pickups.motion(v.displacement, v.action.strings);
+            let mut active = self.keys.active_notes();
+            while active != 0 {
+                let i = active.trailing_zeros() as usize;
+                active &= active - 1;
+                motion[head(i as u8)] += self.pickups.motion(self.displacement[i], self.strings[i]);
             }
             self.pickups.rebase(motion);
         }
     }
 
-    fn strike(&mut self, n: u8, v: f32) {
-        let key = &mut self.voices[usize::from(n)];
-        key.action.strike(v);
-        key.choke = 0;
-        self.active |= 1u128 << n;
-    }
     pub fn note_on(&mut self, n: u8, velocity: f32) {
-        if velocity <= 0. {
-            self.note_off(n);
-            return;
-        }
-        if self.accepts(n) && velocity.is_finite() {
-            self.held |= 1u128 << n;
-            self.strike(n, velocity);
-        }
+        self.keys.note_on(n, velocity);
     }
     pub fn note_off(&mut self, n: u8) {
-        if n < 128 {
-            self.held &= !(1u128 << n);
-            if self.audition != Some(n) {
-                self.voices[usize::from(n)].action.release();
-            }
-        }
+        self.keys.note_off(n);
     }
     pub fn audition(&mut self, n: u8, velocity: f32) {
-        self.audition_off();
-        if self.accepts(n) && velocity.is_finite() && velocity > 0. {
-            self.audition = Some(n);
-            self.strike(n, velocity);
-        }
+        self.keys.audition_off();
+        self.keys.audition(n, velocity);
     }
     pub fn audition_off(&mut self) {
-        if let Some(n) = self.audition.take() {
-            if self.held & (1u128 << n) == 0 {
-                self.voices[usize::from(n)].action.release();
-            }
-        }
+        self.keys.audition_off();
     }
     pub fn choke(&mut self, n: u8) {
-        if n > 127 {
-            return;
-        }
-        let bit = 1u128 << n;
-        self.held &= !bit;
-        if self.audition == Some(n) {
-            self.audition = None;
-        }
-        if self.active & bit != 0 {
-            let key = &mut self.voices[usize::from(n)];
-            key.action.release();
-            if key.choke == 0 {
-                key.choke = self.fade;
-            }
-        }
+        self.keys.choke(n);
     }
-
     pub fn held_notes(&self) -> u128 {
-        self.held | self.audition.map_or(0, |n| 1u128 << n)
+        self.keys.held_notes()
     }
     pub fn sounding(&self) -> bool {
-        self.active != 0
+        self.keys.active()
     }
     pub(super) fn clear_pickup_tail(&mut self) {
         self.pickups.reset();
     }
     pub fn set_sustain(&mut self, down: bool) {
-        if self.sustain != down {
-            self.sustain = down;
-            for v in &mut self.voices {
-                v.action.sustain(down);
-            }
-        }
+        self.keys.set_sustain(down);
     }
     pub fn set_felt(&mut self, down: bool) {
         if self.felt != down {
             self.felt = down;
-            for v in &mut self.voices {
+            for v in self.keys.actions_mut() {
                 v.action.felt(down);
             }
         }
@@ -159,43 +121,19 @@ impl Keyboard {
     pub fn reset(&mut self) {
         self.set_sustain(false);
         self.set_felt(false);
-        for v in &mut self.voices {
-            v.action.reset();
-            v.choke = 0;
-            v.displacement = 0.;
-        }
-        self.active = 0;
-        self.held = 0;
-        self.audition = None;
-        self.phase = 0;
+        self.keys.reset();
+        self.displacement.fill(0.);
         self.pickups.reset();
     }
     pub fn sample(&mut self) -> Terminals {
         let mut motion = [0.; HEADS];
-        let mut bits = self.active;
-        let held = self.held_notes();
-        while bits != 0 {
-            let n = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let bit = 1u128 << n;
-            let v = &mut self.voices[n];
-            let mut x = v.action.sample();
-            if v.choke > 0 {
-                v.choke -= 1;
-                x *= f64::from(v.choke) / f64::from(self.fade);
-                if v.choke == 0 {
-                    v.action.reset();
-                    self.active &= !bit;
-                }
-            } else if self.phase == 0 && held & bit == 0 && v.action.quiet() {
-                self.active &= !bit;
-                v.action.reset();
-                x = 0.;
-            }
-            v.displacement = x;
-            motion[v.group] += self.pickups.motion(x, v.action.strings);
-        }
-        self.phase = self.phase.wrapping_add(1);
+        self.keys.begin_frame();
+        self.keys.step_sources(|n, x| {
+            let i = usize::from(n);
+            self.displacement[i] = x;
+            motion[head(n)] += self.pickups.motion(x, self.strings[i]);
+        });
+        self.keys.finish_frame();
         let (head_emf_v, input_v) = self.pickups.tick(motion);
         Terminals {
             head_emf_v,

@@ -375,14 +375,9 @@ impl Wall {
         &mut self,
         input: [f64; 2],
         settings: WallSettings,
-        sample_rate: f64,
+        _sample_rate: f64,
     ) -> [f64; 2] {
-        let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
-            sample_rate
-        } else {
-            48_000.0
-        };
-        self.ensure_delay(sample_rate);
+        // prepare() owns sample-rate changes and delay-line allocation.
         let input = [sanitize(input[0]), sanitize(input[1])];
 
         let mode_target = if settings.lookahead { 1.0 } else { 0.0 };
@@ -453,16 +448,30 @@ impl Wall {
 
         let gained_live = [future[0] * self.gain, future[1] * self.gain];
         let gained_delayed = [delayed[0] * self.gain, delayed[1] * self.gain];
-        let live = [
-            safety_sample_adaa(gained_live[0], self.previous_live_input[0], ceiling),
-            safety_sample_adaa(gained_live[1], self.previous_live_input[1], ceiling),
-        ];
-        let delayed_out = [
-            safety_sample_adaa(gained_delayed[0], self.previous_delayed_input[0], ceiling),
-            safety_sample_adaa(gained_delayed[1], self.previous_delayed_input[1], ceiling),
-        ];
+        let live = if self.mode_mix == 1.0 {
+            gained_live
+        } else {
+            [
+                safety_sample_adaa(gained_live[0], self.previous_live_input[0], ceiling),
+                safety_sample_adaa(gained_live[1], self.previous_live_input[1], ceiling),
+            ]
+        };
+        let delayed_out = if self.mode_mix == 0.0 {
+            gained_delayed
+        } else {
+            [
+                safety_sample_adaa(gained_delayed[0], self.previous_delayed_input[0], ceiling),
+                safety_sample_adaa(gained_delayed[1], self.previous_delayed_input[1], ceiling),
+            ]
+        };
         self.previous_live_input = gained_live;
         self.previous_delayed_input = gained_delayed;
+        if self.mode_mix == 1.0 {
+            return delayed_out.map(sanitize);
+        }
+        if self.mode_mix == 0.0 {
+            return live.map(sanitize);
+        }
         [
             sanitize(live[0] + self.mode_mix * (delayed_out[0] - live[0])),
             sanitize(live[1] + self.mode_mix * (delayed_out[1] - live[1])),
@@ -775,8 +784,20 @@ mod tests {
             let ceiling = active.ceiling();
             let future = if active.on {
                 [
-                    colour_sample_adaa(a, prev[0], active.even_amount(), active.odd_amount(), ceiling),
-                    colour_sample_adaa(b, prev[1], active.even_amount(), active.odd_amount(), ceiling),
+                    colour_sample_adaa(
+                        a,
+                        prev[0],
+                        active.even_amount(),
+                        active.odd_amount(),
+                        ceiling,
+                    ),
+                    colour_sample_adaa(
+                        b,
+                        prev[1],
+                        active.even_amount(),
+                        active.odd_amount(),
+                        ceiling,
+                    ),
                 ]
             } else {
                 [a, b]

@@ -4,11 +4,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use nih_plug_vizia::vizia::prelude::*;
-use nih_plug_vizia::vizia::vg::{Color as VgColor, Paint, Path};
+use pleasant_ui::{with_alpha, GOLD, LINE, PANEL, TEXT};
 
 use super::display::UiDisplay;
 
 const TOGGLE_SIZE: f32 = 30.0;
+const PANEL_W: f32 = 200.0;
+const PANEL_H: f32 = 108.0;
 
 pub fn build<D>(cx: &mut Context, display: D)
 where
@@ -27,8 +29,8 @@ where
         .position_type(PositionType::SelfDirected)
         .left(Pixels(8.0))
         .top(Pixels(390.0))
-        .width(Pixels(200.0))
-        .height(Pixels(108.0));
+        .width(Pixels(PANEL_W))
+        .height(Pixels(PANEL_H));
 }
 
 struct DebugToggle<D> {
@@ -53,16 +55,12 @@ where
     }
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
-        let d = self.display.get(cx);
-        if !d.is_debug_enabled() {
+        let display = self.display.get(cx);
+        if !display.is_debug_enabled() {
             return;
         }
-        let b = cx.bounds();
-        let mut path = Path::new();
-        path.rect(b.x, b.y, b.w, b.h);
-        let mut paint = Paint::color(VgColor::rgbaf(0.6, 0.6, 0.2, cx.opacity() * 0.4));
-        paint.set_line_width(1.0);
-        canvas.stroke_path(&path, &paint);
+        let mut d = super::appearance::painter(cx, canvas, TOGGLE_SIZE);
+        d.outline((0.0, 0.0, TOGGLE_SIZE, TOGGLE_SIZE), with_alpha(GOLD, 0.4));
     }
 
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
@@ -86,19 +84,7 @@ impl DebugPanel<()> {
     where
         D: Lens<Target = Arc<UiDisplay>> + Clone + 'static,
     {
-        let text_lens = display.map(|d: &Arc<UiDisplay>| {
-            if !d.is_debug_enabled() {
-                return String::new();
-            }
-            let _v = d.debug_revision();
-            let det = d.detector_db.load(Ordering::Relaxed);
-            let gr = d.gr_db.load(Ordering::Relaxed);
-            d.debug_overlay_text(det, gr)
-        });
-
-        DebugPanel { display }.build(cx, |cx| {
-            Label::new(cx, text_lens).class("debug-panel-text");
-        })
+        DebugPanel { display }.build(cx, |_| {})
     }
 }
 
@@ -111,22 +97,22 @@ where
     }
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
-        let d = self.display.get(cx);
-        if !d.is_debug_enabled() {
+        let display = self.display.get(cx);
+        if !display.is_debug_enabled() {
             return;
         }
-        let b = cx.bounds();
-        let opacity = cx.opacity();
-        let mut bg = Path::new();
-        bg.rect(b.x, b.y, b.w, b.h);
-        canvas.fill_path(
-            &bg,
-            &Paint::color(VgColor::rgbaf(0.1, 0.1, 0.1, opacity * 0.85)),
+        let _v = display.debug_revision();
+        let det = display.detector_db.load(Ordering::Relaxed);
+        let gr = display.gr_db.load(Ordering::Relaxed);
+        let text = display.debug_overlay_text(det, gr);
+        let mut d = super::appearance::painter(cx, canvas, PANEL_W);
+        d.panel(
+            (0.0, 0.0, PANEL_W, PANEL_H),
+            with_alpha(PANEL, 0.9),
+            LINE,
         );
-        let mut border = Path::new();
-        border.rect(b.x, b.y, b.w, b.h);
-        let mut border_paint = Paint::color(VgColor::rgbaf(0.6, 0.6, 0.6, opacity));
-        border_paint.set_line_width(1.0);
-        canvas.stroke_path(&border, &border_paint);
+        for (i, line) in text.lines().enumerate() {
+            d.text(8.0, 16.0 + i as f32 * 13.5, line, 11.0, TEXT);
+        }
     }
 }

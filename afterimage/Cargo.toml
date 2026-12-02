@@ -18,4 +18,8 @@ rustfft = "6"
 crossbeam-queue = "0.3"
 
 [dev-dependencies]
+pleasant-test = { path = "../pleasant-test" }
 hound = "3.5"
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

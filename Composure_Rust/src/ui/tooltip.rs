@@ -40,7 +40,7 @@ impl View for TooltipView {
         let x = (cx.mouse().cursorx - b.x) / scale;
         let y = (cx.mouse().cursory - b.y) / scale + PLEASANT_EDITOR_HEIGHT as f32 - TOOLTIP_HEIGHT;
         let mut d = super::appearance::painter(cx, canvas, PLEASANT_EDITOR_WIDTH as f32);
-        d.rect(0.0, 0.0, PLEASANT_EDITOR_WIDTH as f32, TOOLTIP_HEIGHT, BG);
+        d.square_rect(0.0, 0.0, PLEASANT_EDITOR_WIDTH as f32, TOOLTIP_HEIGHT, BG);
         d.bottom_tooltip(
             (
                 32.0,
@@ -91,7 +91,7 @@ fn hover_help(x: f32, screen_y: f32) -> &'static str {
         return "Adjust the envelope graph to shape attack and release timing.";
     }
     if point_in_rect(x, y, (TRANS_X, ENV_Y, TRANS_W, SIDE_H)) {
-        return "Edit the transfer curve to shape dynamics · Use SC EQ to edit detector filtering";
+        return "Edit the transfer curve to shape dynamics · Ctrl/Cmd for fine adjust · Use SC EQ to edit detector filtering";
     }
     if point_in_rect(x, y, (HARM_X, ENV_Y, HARM_W, HARM_H)) {
         return "Harmonics: use the power icon to enable or bypass coloration; Mix blends it with the clean signal.";

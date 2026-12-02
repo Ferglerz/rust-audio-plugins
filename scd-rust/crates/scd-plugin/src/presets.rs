@@ -166,6 +166,7 @@ impl UserPreset {
         let mut values = HashMap::new();
         for (id, ptr, _) in params.param_map() {
             if scope.matches_id(&id) {
+                // SAFETY: The borrowed params owner outlives this iteration over its parameter map.
                 values.insert(id, unsafe { ptr.unmodulated_normalized_value() });
             }
         }

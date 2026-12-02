@@ -132,6 +132,8 @@ impl Plugin for ScdPlugin {
         let mut next_event = context.next_event();
         let num_samples = buffer.samples();
         let main_slices = buffer.as_slice();
+        let mut outputs = aux.outputs.iter_mut().map(Buffer::as_slice);
+        let mut mic_outputs: [_; MicChannel::COUNT] = std::array::from_fn(|_| outputs.next());
 
         for sample_id in 0..num_samples {
             while let Some(event) = next_event {
@@ -153,12 +155,8 @@ impl Plugin for ScdPlugin {
                 .kick_sine
                 .process_sample(self.params.sub_kick.vol.smoothed.next());
 
-            for (mic_idx, aux_buf) in aux.outputs.iter_mut().enumerate() {
-                if mic_idx >= MicChannel::COUNT {
-                    break;
-                }
-                let pair = mic_accum[mic_idx];
-                let slices = aux_buf.as_slice();
+            for (slices, pair) in mic_outputs.iter_mut().zip(mic_accum) {
+                let Some(slices) = slices else { break };
                 if !slices.is_empty() {
                     slices[0][sample_id] = pair[0];
                 }
@@ -428,6 +426,46 @@ mod snare_tests {
     use super::*;
     use scd_core::{PackIndex, SampleSlice, StrikeEntry, SCD_MAGIC};
     use std::io::Write;
+
+    #[test]
+    fn velocity_map_selects_a_harder_sample_at_the_original_playback_gain() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let strikes = [(1, 63, 0), (64, 127, 8)].map(|(lo, hi, offset)| {
+            let mut slices = [None; MicChannel::COUNT];
+            slices[0] = Some(SampleSlice {
+                offset_bytes: offset, length_frames: 4, sample_rate: 44100, channels: 1,
+            });
+            StrikeEntry::new(36, lo, hi, 1, 0, KitPieceId::Kick, slices)
+        });
+        let index = rkyv::to_bytes::<_, 256>(&PackIndex { strikes: strikes.to_vec() }).unwrap();
+        file.write_all(SCD_MAGIC).unwrap();
+        file.write_all(&(index.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&index).unwrap();
+        for pcm in [8192i16; 4].into_iter().chain([16384; 4]) {
+            file.write_all(&pcm.to_le_bytes()).unwrap();
+        }
+        file.flush().unwrap();
+        let mut plugin = ScdPlugin::default();
+        plugin.voice_pool.set_pack(ScdPack::open(file.path()).unwrap());
+        let play = |plugin: &mut ScdPlugin| {
+            plugin.voice_pool.reset();
+            plugin.handle_midi(NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 0, note: 36, velocity: 40.0 / 127.0 });
+            let mut peaks = [0.0; KitPieceId::COUNT];
+            plugin.voice_pool.process_sample(&mut [[0.0; 2]; MicChannel::COUNT],
+                &[[1.0; MicChannel::COUNT]; KitPieceId::COUNT], &mut peaks);
+            peaks[KitPieceId::Kick as usize]
+        };
+        let soft = play(&mut plugin);
+        let mut curve = crate::vel_map::VelCurve::identity();
+        curve.move_node(0, 0.0, 1.0);
+        curve.move_node(1, 1.0, 1.0);
+        let art = scd_core::kit::stonehouse().arts(KitPieceId::Kick)
+            .iter().position(|art| art.note1 == 36 || art.note2 == Some(36)).unwrap();
+        plugin.params.vel_maps.set_curve(KitPieceId::Kick, art, curve);
+        let hard = play(&mut plugin);
+        assert!(soft > 0.0);
+        assert!((hard / soft - 2.0).abs() < 1e-5);
+    }
 
     #[test]
     fn snare_modes_select_and_layer_separate_voices() {

@@ -4,7 +4,7 @@ mod icons;
 mod primitives;
 mod text;
 
-pub use controls::KnobLayout;
+pub use controls::{dropdown_menu_hit, KnobLayout};
 pub use primitives::TRACE_REST_PX;
 pub const READABLE_LABEL_SIZE: f32 = 12.0;
 /// Reserved below the last module: 16 px above 12 px text, with 12 px below its baseline.
@@ -94,13 +94,10 @@ pub struct Draw<'a> {
     pub dimmed: bool,
     /// Fade disabled content into its background in either theme.
     pub disabled: bool,
+    /// Proportional label font used inside [`with_label_font`](Self::with_label_font).
+    pub label_font: Option<FontId>,
     pub hover: Option<(f32, f32)>,
-    readable_style: Option<ReadableStyle>,
-}
-
-#[derive(Clone, Copy)]
-struct ReadableStyle {
-    label_font: Option<FontId>,
+    raw_colors: bool,
 }
 
 impl<'a> Draw<'a> {
@@ -143,30 +140,44 @@ impl<'a> Draw<'a> {
             alpha_mul: 1.0,
             dimmed: false,
             disabled: false,
+            label_font: None,
             hover: None,
-            readable_style: None,
+            raw_colors: false,
         }
     }
 
-    /// Scope proportional labels and higher-contrast colors to an editor or panel.
+    /// Paint theme-invariant or already theme-adapted colors without applying
+    /// `transform_color` a second time. Still honors `dimmed`, `disabled`, and `alpha_mul`.
+    pub fn with_raw_colors<R>(&mut self, draw: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = self.raw_colors;
+        self.raw_colors = true;
+        let result = draw(self);
+        self.raw_colors = previous;
+        result
+    }
+
+    /// Apply only `dimmed`, `disabled`, and `alpha_mul` to `c`, skipping light-mode transform.
+    pub fn raw_color(&self, c: Color) -> Color {
+        self.finalize_color(c)
+    }
+
+    /// Scope a proportional label font to an editor or panel (numeric values stay in mono).
     pub fn with_readable_style<R>(
         &mut self,
         label_font: Option<FontId>,
         draw: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let previous = self.readable_style.replace(ReadableStyle { label_font });
+        let previous = self.label_font;
+        self.label_font = label_font;
         let result = draw(self);
-        self.readable_style = previous;
+        self.label_font = previous;
         result
     }
 
-    /// Draw or measure a label with the same face, leaving numeric runs in mono.
+    /// Draw or measure a label with the proportional label font, leaving numeric runs in mono.
     pub fn with_label_font<R>(&mut self, draw: impl FnOnce(&mut Self) -> R) -> R {
         let previous = self.font;
-        self.font = self
-            .readable_style
-            .and_then(|style| style.label_font)
-            .or(previous);
+        self.font = self.label_font.or(previous);
         let result = draw(self);
         self.font = previous;
         result
@@ -193,11 +204,15 @@ impl<'a> Draw<'a> {
     }
 
     pub fn color(&self, c: Color) -> Color {
-        let mut col = if self.readable_style.is_some() {
-            theme::readable_color(c, self.light)
+        let col = if self.raw_colors {
+            c
         } else {
             theme::transform_color(c, self.light)
         };
+        self.finalize_color(col)
+    }
+
+    fn finalize_color(&self, mut col: Color) -> Color {
         if self.dimmed {
             let panel = theme::transform_color(theme::PANEL, self.light);
             let gray = luma(panel) * 0.35 + luma(col) * 0.65;

@@ -646,6 +646,7 @@ impl ChordboardView {
                 if let Some(c) = self.control(id) {
                     let (min, max) = keyboard_menu_range(id).expect("keyboard dropdown");
                     let value = (min + index as i32).min(max) as f32;
+                    // SAFETY: The editor owns the params backing this control pointer.
                     Self::emit(cx, c.ptr, unsafe { c.ptr.preview_normalized(value) });
                 }
             }

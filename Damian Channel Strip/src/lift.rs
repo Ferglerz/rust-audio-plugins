@@ -1,6 +1,6 @@
 use crate::band::Shape;
 use crate::processing::Delay;
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use realfft::{num_complex::Complex, ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -106,8 +106,8 @@ pub fn filter_influence(shape: Shape, freq: f64, q: f64, order: u8, f: f64, _sr:
 
 /// Stereo parallel FFT spectral compressor with pre-allocated 2048-point WOLA STFT.
 pub struct LiftProcessor {
-    fft: Arc<dyn Fft<f32>>,
-    ifft: Arc<dyn Fft<f32>>,
+    fft: Arc<dyn RealToComplex<f32>>,
+    ifft: Arc<dyn ComplexToReal<f32>>,
     scratch_fwd: Vec<Complex<f32>>,
     scratch_inv: Vec<Complex<f32>>,
     win_analysis: [f32; LIFT_FFT_SIZE],
@@ -117,8 +117,13 @@ pub struct LiftProcessor {
     hop_count: usize,
     out_buf: [[f32; LIFT_FFT_SIZE]; 2],
     out_pos: usize,
-    spec: [Vec<Complex<f32>>; 2],
+    time: Vec<f32>,
+    spec: Vec<Complex<f32>>,
     env: [[[f32; LIFT_FFT_SIZE / 2 + 1]; 2]; 8],
+    bucket_rate: f64,
+    buckets: Vec<Option<(usize, usize)>>,
+    weight_keys: [Option<(Shape, f64, f64, u8, f64)>; 8],
+    weights: [Vec<f64>; 8],
     eq_delay: Delay,
     dry_delay: Delay,
     /// Per-band live gain reduction in dB (up to 8 lift bands), updated each hop with smooth ballistics.
@@ -138,11 +143,11 @@ impl Default for LiftProcessor {
 
 impl LiftProcessor {
     pub fn new() -> Self {
-        let mut planner = FftPlanner::new();
+        let mut planner = RealFftPlanner::new();
         let fft = planner.plan_fft_forward(LIFT_FFT_SIZE);
         let ifft = planner.plan_fft_inverse(LIFT_FFT_SIZE);
-        let scratch_fwd = vec![Complex::default(); fft.get_inplace_scratch_len()];
-        let scratch_inv = vec![Complex::default(); ifft.get_inplace_scratch_len()];
+        let scratch_fwd = fft.make_scratch_vec();
+        let scratch_inv = ifft.make_scratch_vec();
 
         let win_analysis = std::array::from_fn(|i| {
             let angle = PI * (i as f64 + 0.5) / LIFT_FFT_SIZE as f64;
@@ -165,11 +170,13 @@ impl LiftProcessor {
             hop_count: 0,
             out_buf: [[0.0; LIFT_FFT_SIZE]; 2],
             out_pos: 0,
-            spec: [
-                vec![Complex::default(); LIFT_FFT_SIZE],
-                vec![Complex::default(); LIFT_FFT_SIZE],
-            ],
+            spec: vec![Complex::default(); LIFT_FFT_SIZE / 2 + 1],
+            time: vec![0.; LIFT_FFT_SIZE],
             env: [[[0.0; LIFT_FFT_SIZE / 2 + 1]; 2]; 8],
+            bucket_rate: 0.,
+            buckets: vec![None; LIFT_FFT_SIZE / 2 + 1],
+            weight_keys: [None; 8],
+            weights: std::array::from_fn(|_| vec![0.; LIFT_FFT_SIZE / 2 + 1]),
             eq_delay: Delay::new(LIFT_LATENCY),
             dry_delay: Delay::new(LIFT_LATENCY),
             band_gr: [0.0; 8],
@@ -188,6 +195,7 @@ impl LiftProcessor {
         self.env = [[[0.0; LIFT_FFT_SIZE / 2 + 1]; 2]; 8];
         self.eq_delay.reset();
         self.dry_delay.reset();
+        self.band_gr.fill(0.);
         self.bin_gr = [0.0; 256];
         self.bin_gr_uncapped = [0.0; 256];
         self.hop_updated = true;
@@ -252,12 +260,35 @@ impl LiftProcessor {
         let num_bins = LIFT_FFT_SIZE / 2 + 1;
         let dt = LIFT_HOP_SIZE as f64 / sr;
 
+        if self.bucket_rate != sr {
+            let width = sr / LIFT_FFT_SIZE as f64;
+            let bucket =
+                |hz: f64| ((((hz / 20.).log10() / 3.).clamp(0., 1.) * 256.) as usize).min(255);
+            for (bin, bounds) in self.buckets.iter_mut().enumerate() {
+                let hz = bin as f64 * width;
+                *bounds = (20.0..=20000.0).contains(&hz).then(|| {
+                    (
+                        bucket((hz - width * 0.5).max(20.)),
+                        bucket((hz + width * 0.5).min(20000.)),
+                    )
+                });
+            }
+            self.bucket_rate = sr;
+        }
         let mut active_bands: [Option<&LiftBand>; 8] = [None; 8];
         let mut active_count = 0usize;
         let mut att_ks = [0.0_f32; 8];
         let mut rel_ks = [0.0_f32; 8];
         let mut parallel_gains = [0.0_f64; 8];
         for b in bands.iter().filter(|b| b.enabled).take(8) {
+            let key = (b.shape, b.freq, b.q, b.order, sr);
+            if self.weight_keys[active_count] != Some(key) {
+                for (bin, weight) in self.weights[active_count].iter_mut().enumerate() {
+                    let hz = bin as f64 * sr / LIFT_FFT_SIZE as f64;
+                    *weight = filter_influence(b.shape, b.freq, b.q, b.order, hz, sr);
+                }
+                self.weight_keys[active_count] = Some(key);
+            }
             active_bands[active_count] = Some(b);
             att_ks[active_count] = (-dt / (b.attack * 0.001)).exp() as f32;
             rel_ks[active_count] = (-dt / (b.release * 0.001)).exp() as f32;
@@ -278,23 +309,27 @@ impl LiftProcessor {
             for i in 0..LIFT_FFT_SIZE {
                 let idx = (self.in_pos + i) % LIFT_FFT_SIZE;
                 let sample = self.in_buf[ch][idx] * self.win_analysis[i];
-                self.spec[ch][i] = Complex::new(sample, 0.0);
+                self.time[i] = sample;
             }
 
-            self.fft
-                .process_with_scratch(&mut self.spec[ch], &mut self.scratch_fwd);
+            if self
+                .fft
+                .process_with_scratch(&mut self.time, &mut self.spec, &mut self.scratch_fwd)
+                .is_err()
+            {
+                continue;
+            }
 
             for k in 0..num_bins {
-                let f_bin = k as f64 * sr / LIFT_FFT_SIZE as f64;
-                let mag = self.spec[ch][k].norm();
+                let mag = self.spec[k].norm();
 
                 let mut combined_gain = 0.0_f32;
                 let mut bin_max_gr = 0.0_f32;
                 let mut bin_max_uncapped = 0.0_f32;
 
-                for (b_idx, slot) in active_bands[..active_count].iter().enumerate() {
-                    let b = slot.unwrap();
-                    let w = filter_influence(b.shape, b.freq, b.q, b.order, f_bin, sr);
+                for (b_idx, slot) in active_bands[..active_count].iter().flatten().enumerate() {
+                    let b = *slot;
+                    let w = self.weights[b_idx][k];
                     if w <= 1e-4 {
                         continue;
                     }
@@ -317,7 +352,11 @@ impl LiftProcessor {
                     };
                     let gr_db = unlimited.min(b.range);
 
-                    let comp_gain = 10.0_f64.powf(-gr_db / 20.0);
+                    let comp_gain = if gr_db == 0. {
+                        1.
+                    } else {
+                        10.0_f64.powf(-gr_db / 20.0)
+                    };
                     combined_gain += (w * comp_gain * parallel_gains[b_idx]) as f32;
 
                     band_gr_accum[b_idx] += gr_db * w;
@@ -327,16 +366,9 @@ impl LiftProcessor {
                     bin_max_uncapped = bin_max_uncapped.max((unlimited * w) as f32);
                 }
 
-                self.spec[ch][k] *= combined_gain;
+                self.spec[k] *= combined_gain;
 
-                if (20.0..=20000.0).contains(&f_bin) && bin_max_uncapped > 0.0 {
-                    let bin_w = sr / LIFT_FFT_SIZE as f64;
-                    let f_lo = (f_bin - bin_w * 0.5).max(20.0);
-                    let f_hi = (f_bin + bin_w * 0.5).min(20000.0);
-                    let t_lo = ((f_lo / 20.0).log10() / 3.0).clamp(0.0, 1.0);
-                    let t_hi = ((f_hi / 20.0).log10() / 3.0).clamp(0.0, 1.0);
-                    let idx_lo = ((t_lo * 256.0) as usize).min(255);
-                    let idx_hi = ((t_hi * 256.0) as usize).min(255);
+                if let Some((idx_lo, idx_hi)) = self.buckets[k].filter(|_| bin_max_uncapped > 0.) {
                     if bin_max_gr > 0.0 {
                         for target in bin_gr_target[idx_lo..=idx_hi].iter_mut() {
                             *target = (*target).max(bin_max_gr);
@@ -348,18 +380,17 @@ impl LiftProcessor {
                 }
             }
 
-            for k in 1..LIFT_FFT_SIZE / 2 {
-                self.spec[ch][LIFT_FFT_SIZE - k] = self.spec[ch][k].conj();
+            if self
+                .ifft
+                .process_with_scratch(&mut self.spec, &mut self.time, &mut self.scratch_inv)
+                .is_err()
+            {
+                continue;
             }
-            self.spec[ch][LIFT_FFT_SIZE / 2] =
-                Complex::new(self.spec[ch][LIFT_FFT_SIZE / 2].re, 0.0);
-
-            self.ifft
-                .process_with_scratch(&mut self.spec[ch], &mut self.scratch_inv);
 
             for i in 0..LIFT_FFT_SIZE {
                 let out_idx = (self.out_pos + i) % LIFT_FFT_SIZE;
-                self.out_buf[ch][out_idx] += self.spec[ch][i].re * self.win_synthesis[i];
+                self.out_buf[ch][out_idx] += self.time[i] * self.win_synthesis[i];
             }
         }
 

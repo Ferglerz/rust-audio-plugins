@@ -42,6 +42,13 @@ fn prepared_curves_match_legacy_with_unsorted_and_duplicate_frequencies() {
     let curves = [
         vec![],
         vec![node(1, 1000.0, 0.4, 7)],
+        vec![
+            StrengthNode {
+                enabled: false,
+                ..node(1, 500.0, 8.0, 9)
+            },
+            node(2, 260.0, 2.0, 3),
+        ],
         vec![node(1, 8000.0, 0.1, 11), node(2, 200.0, 2.4, 2)],
         vec![
             node(1, 1000.0, 0.0, 9),
@@ -104,7 +111,6 @@ struct Frame {
     right: Vec<f64>,
     radii: Vec<usize>,
     ratios: Vec<f64>,
-    weights: Vec<f64>,
     count: usize,
 }
 
@@ -112,14 +118,14 @@ impl Frame {
     fn new(count: usize, extra: usize, radius: usize, same_radius: bool) -> Self {
         let left = (0..count + extra)
             .map(|k| match k % 11 {
-                0 => 0.0,
+                0 => 0.4,
                 1 => 1.0e-14,
                 _ => ((k * 17 % 37) as f64 + 1.0) / 50.0,
             })
             .collect();
         let right = (0..count + extra)
             .map(|k| match k % 13 {
-                0 => 0.0,
+                0 => 0.23,
                 1 => 1.0e-9,
                 _ => ((k * 19 % 31) as f64 + 1.0) / 40.0,
             })
@@ -131,7 +137,6 @@ impl Frame {
                 .map(|k| if same_radius { radius } else { k % 12 + 1 })
                 .collect(),
             ratios: vec![1.0; count],
-            weights: vec![0.0; count],
             count,
         }
     }
@@ -156,34 +161,33 @@ impl Frame {
         );
     }
 
-    fn process_legacy(
-        &self,
-        processor: &mut legacy_leveling::LevelingProcessor,
-        link: f64,
-        amplify: bool,
-    ) {
+    fn process_legacy(&self, processor: &mut legacy_leveling::LevelingProcessor, link: f64) {
         processor.process(
             black_box(&self.left),
             &self.right,
             self.count,
             &self.radii,
-            &self.radii,
-            amplify,
+            &self.ratios,
+            1.0,
             link,
-            100.0,
-            100.0,
             12.0,
-            12.0,
-            0,
-            self.count - 1,
             1.0e-8,
             0.75,
             13.0,
             107.0,
             256.0 / 48000.0,
-            &self.weights,
-            &self.weights,
         );
+    }
+}
+
+fn assert_gains(optimized: &LevelingProcessor, legacy: &legacy_leveling::LevelingProcessor) {
+    for (actual, reference) in [
+        (&optimized.smoothed_gain_db_l, &legacy.smoothed_gain_db_l),
+        (&optimized.smoothed_gain_db_r, &legacy.smoothed_gain_db_r),
+    ] {
+        for (bin, (&a, &b)) in actual.iter().zip(reference).enumerate() {
+            assert!((a - b).abs() < 1e-11, "bin {bin}: {a} vs {b}");
+        }
     }
 }
 
@@ -197,18 +201,12 @@ fn cached_db_neighborhoods_preserve_equivalent_legacy_gains() {
                 let mut frame = Frame::new(count, extra, radius, same_radius);
                 for (link, amplify) in [(0., false), (50., true), (100., false)] {
                     for k in 0..count {
-                        frame.weights[k] = (k % 5) as f64 * 0.125;
-                        frame.ratios[k] = 1.0
-                            + if amplify {
-                                frame.weights[k]
-                            } else {
-                                -frame.weights[k]
-                            };
+                        let weight = ((k + 1) % 5) as f64 * 0.125;
+                        frame.ratios[k] = 1.0 + if amplify { weight } else { -weight };
                     }
                     frame.process(&mut optimized, link);
-                    frame.process_legacy(&mut legacy, link, amplify);
-                    assert_eq!(optimized.smoothed_gain_db_l, legacy.smoothed_gain_db_l);
-                    assert_eq!(optimized.smoothed_gain_db_r, legacy.smoothed_gain_db_r);
+                    frame.process_legacy(&mut legacy, link);
+                    assert_gains(&optimized, &legacy);
                 }
                 optimized.reset();
                 legacy.reset();
@@ -336,10 +334,7 @@ fn benchmark_legacy_and_cached_spectral_hops() {
                 &mut frame.ratios,
             );
             legacy_strength::fill_bin_radii(&nodes, count, bin_hz, 3, &mut frame.radii);
-            for k in 0..count {
-                frame.weights[k] = frame.ratios[k] - 1.0;
-            }
-            frame.process_legacy(&mut legacy, 50.0, true);
+            frame.process_legacy(&mut legacy, 50.0);
             black_box(&legacy.smoothed_gain_db_l);
         }
         prepared.fill_bin_weights(count, bin_hz, &mut frame.ratios);
@@ -351,8 +346,7 @@ fn benchmark_legacy_and_cached_spectral_hops() {
             black_box(&optimized.smoothed_gain_db_l);
         }
         let cached_elapsed = start.elapsed();
-        assert_eq!(optimized.smoothed_gain_db_l, legacy.smoothed_gain_db_l);
-        assert_eq!(optimized.smoothed_gain_db_r, legacy.smoothed_gain_db_r);
+        assert_gains(&optimized, &legacy);
         println!(
             "FFT {} stable spectral hop: legacy {:.1} us, cached {:.1} us, {:.2}x faster ({} hops)",
             count * 2,

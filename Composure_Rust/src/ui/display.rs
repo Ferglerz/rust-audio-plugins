@@ -383,6 +383,10 @@ impl UiDisplay {
 
     pub fn drain_queue(&self) {
         let mut v = self.block_visuals.write().unwrap_or_else(|e| e.into_inner());
+        self.drain_into(&mut v);
+    }
+
+    fn drain_into(&self, v: &mut BlockVisualInner) {
         while let Some((detector_db, gr_db)) = self.block_visuals_queue.pop() {
             // One histogram sample per two blocks, retaining both blocks' peaks.
             if let Some((input, gr)) = v.histogram_pending.take() {
@@ -400,8 +404,8 @@ impl UiDisplay {
     }
 
     pub fn age_dot_trails_one_frame(&self) {
-        self.drain_queue();
         let mut v = self.block_visuals.write().unwrap_or_else(|e| e.into_inner());
+        self.drain_into(&mut v);
         let now = Instant::now();
         let dt = now.duration_since(v.last_update).as_secs_f32();
         if dt < 0.004 {

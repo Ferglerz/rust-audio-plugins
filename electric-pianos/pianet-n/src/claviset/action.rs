@@ -133,7 +133,11 @@ impl Key {
         k
     }
     pub fn set_pickup_distance_mm(&mut self, offset: f32) {
-        self.gap = self.native_gap + f64::from(offset.clamp(-0.15, 1.)) * 0.001;
+        let gap = self.native_gap + f64::from(offset.clamp(-0.15, 1.)) * 0.001;
+        if !offset.is_finite() || gap == self.gap {
+            return;
+        }
+        self.gap = gap;
         self.flux_scale = 0.000055 * self.native_gap / self.gap;
         self.previous_flux = self.flux(self.observation.reed_tip_m);
     }

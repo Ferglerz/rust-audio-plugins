@@ -1,7 +1,5 @@
 //! Domain-neutral graph coordinates and semantic edit actions.
 
-use pleasant_dsp::axis::{flattery_freq_to_pos, flattery_pos_to_freq};
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Viewport {
     pub x: f32,
@@ -72,22 +70,6 @@ impl AxisMapping for LogFrequencyAxis {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct FlatteryFrequencyAxis {
-    pub minimum_hz: f64,
-    pub maximum_hz: f64,
-}
-
-impl AxisMapping for FlatteryFrequencyAxis {
-    fn value_to_position(&self, value: f64) -> f64 {
-        flattery_freq_to_pos(value, self.minimum_hz, self.maximum_hz)
-    }
-
-    fn position_to_value(&self, position: f64) -> f64 {
-        flattery_pos_to_freq(position, self.minimum_hz, self.maximum_hz)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,15 +88,9 @@ mod tests {
             minimum_hz: 20.0,
             maximum_hz: 20_000.0,
         };
-        let flattery = FlatteryFrequencyAxis {
-            minimum_hz: 20.0,
-            maximum_hz: 20_000.0,
-        };
         for frequency in [20.0, 100.0, 1_000.0, 20_000.0] {
             let log_back = logarithmic.position_to_value(logarithmic.value_to_position(frequency));
             assert!((log_back - frequency).abs() / frequency < 1.0e-10);
-            let flattery_back = flattery.position_to_value(flattery.value_to_position(frequency));
-            assert!((flattery_back - frequency).abs() / frequency < 1.0e-8);
         }
     }
 }

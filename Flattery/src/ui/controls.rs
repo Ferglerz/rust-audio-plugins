@@ -33,13 +33,21 @@ impl FlatteryView {
         (SIDE_X + 111.0, GRAPH_Y + 410.0, KNOB_SIZE, SIDE_BTN_H)
     }
 
+    pub(super) fn radius_button_rect() -> Rect {
+        (SIDE_X + 111.0, GRAPH_Y + 450.0, KNOB_SIZE, SIDE_BTN_H)
+    }
+
     pub(super) fn inside(x: f32, y: f32, rect: Rect) -> bool {
         pleasant_ui::point_in_rect(x, y, rect)
     }
 
-    pub(super) fn control_hint(&self) -> Option<&'static str> {
+    pub(super) fn control_hint(&self, nodes: &[StrengthNode]) -> Option<&'static str> {
         let (x, y) = self.hover?;
         for (rect, hint) in [
+            (
+                BYPASS_BUTTON,
+                "Bypass spectral processing and keep input analysis visible.",
+            ),
             (
                 THEME_BUTTON,
                 "Cycle through Dark, Light and Auto appearance.",
@@ -48,6 +56,7 @@ impl FlatteryView {
                 Self::fft_button_rect(),
                 "Choose FFT resolution. Larger sizes add latency.",
             ),
+            (Self::radius_button_rect(), "Click to cycle the default neighbor radius. Scroll to adjust it one bin at a time."),
             (
                 Self::domain_button_rect(),
                 "Switch between left/right and mid/side processing.",
@@ -109,8 +118,12 @@ impl FlatteryView {
                 return Some(hint);
             }
         }
-        if self.layout.hit_node(&self.nodes(), x, y).is_some() {
-            return Some("Drag for frequency and contrast · Shift-drag or scroll for Q · Double-click to bypass · Right-click to remove");
+        if self
+            .layout
+            .hit_node(nodes, f64::from(self.params.contrast_db.value()), x, y)
+            .is_some()
+        {
+            return Some("Drag for frequency and contrast · Shift-drag or scroll for Q · Alt-scroll for radius · Double-click to bypass · Right-click to remove");
         }
         if self
             .layout
@@ -121,8 +134,10 @@ impl FlatteryView {
         {
             return Some("Drag to change the input level range for processing.");
         }
-        if self.layout.in_graph(x, y) && self.nodes().is_empty() {
-            return Some("Click or drag to add a band · Boost to accentuate bin differences · Cut to flatten them");
+        if self.layout.in_graph(x, y) && nodes.is_empty() {
+            return Some(
+                "Click or drag to add a band · Alt-scroll adjusts the default neighbor radius",
+            );
         }
         None
     }
@@ -131,7 +146,22 @@ impl FlatteryView {
         pleasant_ui::idle_hover(self.hover, self.drag.is_some())
     }
     pub(super) fn emit_param_norm(&self, cx: &mut EventContext, ptr: ParamPtr, norm: f32) {
-        pleasant_ui::param::set_normalized_once(cx, ptr, norm);
+        if self.drag_param() == Some(ptr) {
+            pleasant_ui::param::set_normalized(cx, ptr, norm);
+        } else {
+            pleasant_ui::param::set_normalized_once(cx, ptr, norm);
+        }
+    }
+
+    pub(super) fn drag_param(&self) -> Option<ParamPtr> {
+        match self.drag? {
+            DragState::Knob { id, .. } | DragState::Value { id, .. } => {
+                self.knob_param(id).map(Param::as_ptr)
+            }
+            DragState::OpMin { .. } => Some(self.params.min_operate_db.as_ptr()),
+            DragState::OpMax { .. } => Some(self.params.max_operate_db.as_ptr()),
+            _ => None,
+        }
     }
 
     pub(super) fn knob_param(&self, id: SliderId) -> Option<&FloatParam> {
@@ -151,13 +181,19 @@ impl FlatteryView {
         if let Some(p) = self.knob_param(id) {
             return p.unmodulated_normalized_value();
         }
-        self.selected_node().map_or(0.0, |node| match id {
+        self.selected_node()
+            .as_ref()
+            .map_or(0.0, |node| Self::node_norm(id, node))
+    }
+
+    pub(super) fn node_norm(id: SliderId, node: &StrengthNode) -> f32 {
+        match id {
             SliderId::NodeFreq => FREQ_AXIS.value_to_position(node.freq) as f32,
             SliderId::NodeGain => ((node.gain_db / CONTRAST_RANGE_DB + 1.0) * 0.5) as f32,
             SliderId::NodeQ => q_to_norm(node.q) as f32,
             SliderId::NodeRadius => (node.radius - 1) as f32 / 11.0,
             _ => unreachable!(),
-        })
+        }
     }
 
     pub(super) fn slider_info(&self, id: SliderId) -> (&'static str, String, Color) {
@@ -177,6 +213,10 @@ impl FlatteryView {
         let Some(node) = self.selected_node() else {
             return ("", String::new(), MUTED);
         };
+        Self::node_info(id, &node)
+    }
+
+    pub(super) fn node_info(id: SliderId, node: &StrengthNode) -> (&'static str, String, Color) {
         let (label, value) = match id {
             SliderId::NodeFreq => ("Freq", format!("{:.0} Hz", node.freq)),
             SliderId::NodeGain => ("Contrast", format!("{:+.1} dB", node.gain_db)),

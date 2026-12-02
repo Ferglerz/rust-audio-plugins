@@ -16,8 +16,8 @@ name = "Electric Pianos"
 [chordboard]
 name = "Chordboard"
 
-[fundament]
-name = "Fundament"
+[composure]
+name = "Composure"
 
 [dereverb]
 name = "Dereverb"

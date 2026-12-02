@@ -1,7 +1,7 @@
 //! Nameboard volume and three pedals of the museum's C 1004.
 use nih_plug::prelude::*;
 use pianet_n::vivi::Controls;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 #[derive(Params)]
 pub struct ViviTone {
     #[id = "volume"]
@@ -13,8 +13,8 @@ pub struct ViviTone {
     #[id = "bass"]
     pub bass_pedal: BoolParam,
     midi_expression: AtomicU32,
-    midi_sustain: AtomicBool,
-    midi_bass: AtomicBool,
+    midi_sustain: crate::params::MidiPedal,
+    midi_bass: crate::params::MidiPedal,
 }
 impl Default for ViviTone {
     fn default() -> Self {
@@ -29,8 +29,8 @@ impl Default for ViviTone {
             sustain_pedal: BoolParam::new("Vivi-Tone Full Sustain", false),
             bass_pedal: BoolParam::new("Vivi-Tone Bass Sustain", false),
             midi_expression: AtomicU32::new(f32::NAN.to_bits()),
-            midi_sustain: AtomicBool::new(false),
-            midi_bass: AtomicBool::new(false),
+            midi_sustain: Default::default(),
+            midi_bass: Default::default(),
         }
     }
 }
@@ -47,19 +47,17 @@ impl ViviTone {
         self.values(midi)
     }
     pub fn sustain(&self, down: bool) -> bool {
-        self.midi_sustain.store(down, Ordering::Relaxed);
-        self.sustain_pedal.value() || down
+        self.midi_sustain.update(down, &self.sustain_pedal)
     }
     pub fn bass_sustain(&self, down: bool) -> bool {
-        self.midi_bass.store(down, Ordering::Relaxed);
-        self.bass_pedal.value() || down
+        self.midi_bass.update(down, &self.bass_pedal)
     }
     pub fn display_state(&self) -> (Controls, bool, bool) {
         let x = f32::from_bits(self.midi_expression.load(Ordering::Relaxed));
         (
             self.values(x.is_finite().then_some(x)),
-            self.sustain_pedal.value() || self.midi_sustain.load(Ordering::Relaxed),
-            self.bass_pedal.value() || self.midi_bass.load(Ordering::Relaxed),
+            self.midi_sustain.down(&self.sustain_pedal),
+            self.midi_bass.down(&self.bass_pedal),
         )
     }
 }

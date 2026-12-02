@@ -27,7 +27,7 @@ impl PreparedTapeSettings {
     fn new(
         drop_time_sec: f32,
         stereo_div_pct: f32,
-        auto_restart_thresh_db: f32,
+        auto_restart_thresh_lin: f32,
         sample_rate: f32,
     ) -> Self {
         let stop_samples_base = (drop_time_sec as f64 * sample_rate as f64) / SEMI_DROP;
@@ -38,7 +38,7 @@ impl PreparedTapeSettings {
             stop_samples_l,
             stop_samples_r,
             max_stop_samples: stop_samples_l.max(stop_samples_r),
-            auto_restart_thresh_lin: 10.0f32.powf(auto_restart_thresh_db / 20.0),
+            auto_restart_thresh_lin,
             xfade_ms: 0.0,
             return_sec: 0.0,
             drop_curve: 1.0,
@@ -110,6 +110,7 @@ pub enum TapeState {
 
 pub struct TapeStopEngine {
     ring_buffer: StereoRingBuffer,
+    restart_threshold: std::cell::Cell<(f32, f32)>,
     sample_rate: f32,
 
     // Playhead tracking (floating-point position in ring buffer)
@@ -180,12 +181,21 @@ pub struct TapeStopEngine {
 
 impl TapeStopEngine {
     pub fn new() -> Self {
+        Self::with_ring(StereoRingBuffer::new())
+    }
+
+    pub(crate) fn unprepared() -> Self {
+        Self::with_ring(StereoRingBuffer::with_capacity(4))
+    }
+
+    fn with_ring(ring_buffer: StereoRingBuffer) -> Self {
         let sample_rate = 44100.0f32;
         let attack_coeff = 1.0 - (-1.0 / (0.001 * sample_rate)).exp();
         let release_coeff = 1.0 - (-1.0 / (0.050 * sample_rate)).exp();
 
         Self {
-            ring_buffer: StereoRingBuffer::new(),
+            ring_buffer,
+            restart_threshold: std::cell::Cell::new((0.0, 1.0)),
             sample_rate,
             play_pos_l: 0.0,
             play_pos_r: 0.0,
@@ -239,6 +249,14 @@ impl TapeStopEngine {
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate.max(1000.0);
+        // The longest free-time brake is 16 seconds per semitone with 100%
+        // stereo divergence. lag_samples reserves half the ring for wrap detection.
+        let frames = (self.sample_rate as f64 * 16.0 * 1.5 / SEMI_DROP * 2.0 + 1024.0)
+            .min(BUFFER_SIZE as f64) as usize;
+        let size = frames.next_power_of_two();
+        if size != self.ring_buffer.capacity() {
+            self.ring_buffer = StereoRingBuffer::with_capacity(size);
+        }
         self.attack_coeff = 1.0 - (-1.0 / (0.001 * self.sample_rate)).exp();
         self.release_coeff = 1.0 - (-1.0 / (0.050 * self.sample_rate)).exp();
         self.cc_coeff = pleasant_dsp::envelope::coefficient(0.0045, 1.0 / self.sample_rate as f64);
@@ -251,12 +269,12 @@ impl TapeStopEngine {
         stereo_div_pct: f32,
         auto_restart_thresh_db: f32,
     ) -> PreparedTapeSettings {
-        PreparedTapeSettings::new(
-            drop_time_sec,
-            stereo_div_pct,
-            auto_restart_thresh_db,
-            self.sample_rate,
-        )
+        let (previous, mut gain) = self.restart_threshold.get();
+        if auto_restart_thresh_db != previous {
+            gain = pleasant_dsp::units::db_to_gain(auto_restart_thresh_db);
+            self.restart_threshold.set((auto_restart_thresh_db, gain));
+        }
+        PreparedTapeSettings::new(drop_time_sec, stereo_div_pct, gain, self.sample_rate)
     }
 
     pub fn reset(&mut self) {
@@ -501,13 +519,14 @@ impl TapeStopEngine {
             self.speed_r = self.position_speeds[1].next() as f64;
             // A takeover late in an overspeed return can run out of recorded audio.
             if self.speed_l > 1.0 || self.speed_r > 1.0 {
-                let head = (self.ring_buffer.live_head() + BUFFER_SIZE - 1) % BUFFER_SIZE;
+                let head = (self.ring_buffer.live_head() + self.ring_buffer.capacity() - 1)
+                    % self.ring_buffer.capacity();
                 self.speed_l = self
                     .speed_l
-                    .min(1.0 + lag_samples(head, self.play_pos_l, BUFFER_SIZE));
+                    .min(1.0 + lag_samples(head, self.play_pos_l, self.ring_buffer.capacity()));
                 self.speed_r = self
                     .speed_r
-                    .min(1.0 + lag_samples(head, self.play_pos_r, BUFFER_SIZE));
+                    .min(1.0 + lag_samples(head, self.play_pos_r, self.ring_buffer.capacity()));
             }
             self.play_pos_l += self.speed_l;
             self.play_pos_r += self.speed_r;
@@ -567,7 +586,11 @@ impl TapeStopEngine {
             let prog_r = (self.brake_pos_samples / self.stop_samples_r).min(1.0);
 
             let curved_l = s_curve(prog_l as f32, prepared.drop_curve) as f64;
-            let curved_r = s_curve(prog_r as f32, prepared.drop_curve) as f64;
+            let curved_r = if prog_r == prog_l {
+                curved_l
+            } else {
+                s_curve(prog_r as f32, prepared.drop_curve) as f64
+            };
 
             let mut speed_l = (1.0 - curved_l).max(0.0);
             let mut speed_r = (1.0 - curved_r).max(0.0);
@@ -666,9 +689,10 @@ impl TapeStopEngine {
 
         // The first return sample has already been pushed. Measure lag at the
         // preceding live frame so n return advances meet the live frame at n.
-        let head = (self.ring_buffer.live_head() + BUFFER_SIZE - 1) % BUFFER_SIZE;
-        let lag_l = lag_samples(head, self.play_pos_l, BUFFER_SIZE);
-        let lag_r = lag_samples(head, self.play_pos_r, BUFFER_SIZE);
+        let head = (self.ring_buffer.live_head() + self.ring_buffer.capacity() - 1)
+            % self.ring_buffer.capacity();
+        let lag_l = lag_samples(head, self.play_pos_l, self.ring_buffer.capacity());
+        let lag_r = lag_samples(head, self.play_pos_r, self.ring_buffer.capacity());
         let requested = (return_sec as f64 * self.sample_rate as f64).max(1.0);
         let n = minimum_return_len(self.speed_l, lag_l, requested).max(minimum_return_len(
             self.speed_r,
@@ -689,9 +713,10 @@ impl TapeStopEngine {
 
     fn retime_return(&mut self, return_sec: f32) {
         // This frame is already recorded; the new segment starts at the preceding live frame.
-        let head = (self.ring_buffer.live_head() + BUFFER_SIZE - 1) % BUFFER_SIZE;
-        let lag_l = lag_samples(head, self.play_pos_l, BUFFER_SIZE);
-        let lag_r = lag_samples(head, self.play_pos_r, BUFFER_SIZE);
+        let head = (self.ring_buffer.live_head() + self.ring_buffer.capacity() - 1)
+            % self.ring_buffer.capacity();
+        let lag_l = lag_samples(head, self.play_pos_l, self.ring_buffer.capacity());
+        let lag_r = lag_samples(head, self.play_pos_r, self.ring_buffer.capacity());
         let remaining =
             (return_sec as f64 * self.sample_rate as f64 - self.return_elapsed).max(1.0);
         self.return_len = remaining
@@ -713,14 +738,28 @@ impl TapeStopEngine {
             let back = (n - 1 - i) as isize;
             self.match_live_l[i] = self.ring_buffer.left_at(head - 1 - back);
             self.match_live_r[i] = self.ring_buffer.right_at(head - 1 - back);
-            let steps = (n - 1 - i) as f64;
-            self.match_stopped_l[i] = self
-                .ring_buffer
-                .read_left(self.play_pos_l - self.speed_l * steps);
-            self.match_stopped_r[i] = self
-                .ring_buffer
-                .read_right(self.play_pos_r - self.speed_r * steps);
         }
+        fn read_window(out: &mut [f32], position: f64, speed: f64, read: impl Fn(f64) -> f32) {
+            if speed == 0.0 {
+                out.fill(read(position));
+            } else {
+                for (steps, sample) in out.iter_mut().rev().enumerate() {
+                    *sample = read(position - speed * steps as f64);
+                }
+            }
+        }
+        read_window(
+            &mut self.match_stopped_l[..n],
+            self.play_pos_l,
+            self.speed_l,
+            |pos| self.ring_buffer.read_left(pos),
+        );
+        read_window(
+            &mut self.match_stopped_r[..n],
+            self.play_pos_r,
+            self.speed_r,
+            |pos| self.ring_buffer.read_right(pos),
+        );
         channel_match(&self.match_stopped_l[..n], &self.match_live_l[..n]).min(channel_match(
             &self.match_stopped_r[..n],
             &self.match_live_r[..n],
@@ -761,12 +800,20 @@ impl TapeStopEngine {
 
     #[inline(always)]
     pub fn play_lag_left(&self) -> f64 {
-        lag_samples(self.ring_buffer.live_head(), self.play_pos_l, BUFFER_SIZE)
+        lag_samples(
+            self.ring_buffer.live_head(),
+            self.play_pos_l,
+            self.ring_buffer.capacity(),
+        )
     }
 
     #[inline(always)]
     pub fn play_lag_right(&self) -> f64 {
-        lag_samples(self.ring_buffer.live_head(), self.play_pos_r, BUFFER_SIZE)
+        lag_samples(
+            self.ring_buffer.live_head(),
+            self.play_pos_r,
+            self.ring_buffer.capacity(),
+        )
     }
 
     #[inline(always)]

@@ -182,6 +182,7 @@ impl Plugin for ElectricGrand {
         }
         self.engine = Engine::new(config.sample_rate as f64);
         self.engine.set(self.params.controls());
+        self.reset();
         ctx.set_latency_samples(LATENCY);
         true
     }
@@ -200,7 +201,9 @@ impl Plugin for ElectricGrand {
             .keyboard
             .drain_auditions(LOW..=HIGH, |note, v| self.engine.audition(note, v));
         let frames = buffer.samples();
-        let (left, right) = buffer.as_slice().split_at_mut(1);
+        let [left, right, ..] = buffer.as_slice() else {
+            return ProcessStatus::Normal;
+        };
         let keyboard = &self.params.keyboard;
         pleasant_dsp::instrument::render_event_spans(
             &mut self.engine,
@@ -216,7 +219,7 @@ impl Plugin for ElectricGrand {
                 dispatch(engine, *event);
             },
             |engine, span| {
-                for (l, r) in left[0][span.clone()].iter_mut().zip(&mut right[0][span]) {
+                for (l, r) in left[span.clone()].iter_mut().zip(&mut right[span]) {
                     [*l, *r] = engine.sample();
                 }
             },

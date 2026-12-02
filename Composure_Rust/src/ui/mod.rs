@@ -1,8 +1,10 @@
-//! Vizia UI — single production page (1182×504). No multi-page nav.
+//! Vizia UI — single production page (1449×764). No multi-page nav.
 
 mod appearance;
 #[path = "controls/controls.rs"]
 mod controls;
+#[path = "controls/paint.rs"]
+mod controls_paint;
 mod debug_view;
 mod detector_eq_view;
 mod display;
@@ -27,6 +29,7 @@ mod image_switch;
 mod layout;
 #[path = "controls/param_widget_ext.rs"]
 mod param_widget_ext;
+mod render;
 #[path = "controls/step_points.rs"]
 mod step_points;
 mod theme;
@@ -37,7 +40,6 @@ mod threshold_lines;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use nih_plug::debug::nih_error;
 use nih_plug::prelude::*;
 use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::widgets::ResizeHandle;
@@ -55,16 +57,15 @@ pub struct EditorData {
     pub params: Arc<ComposureParams>,
     pub display: Arc<UiDisplay>,
     pub appearance: u8,
-    pub appearance_choice: pleasant_ui::preferences::Appearance,
     pub font: Arc<std::sync::OnceLock<nih_plug_vizia::vizia::vg::FontId>>,
+    pub label_font: Arc<std::sync::OnceLock<nih_plug_vizia::vizia::vg::FontId>>,
 }
 
 impl Model for EditorData {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
-        event.map(|mode: &appearance::SetAppearance, _| {
-            self.appearance_choice = appearance::decode(mode.0);
-            self.appearance_choice.write("Composure");
-            self.appearance = appearance::encode(self.appearance_choice.resolved());
+        event.map(|_: &appearance::ToggleAppearance, _| {
+            appearance::store().toggle();
+            self.appearance = u8::from(appearance::store().light());
             self.params
                 .editor_width
                 .store(appearance::editor_width(), Ordering::Relaxed);
@@ -72,12 +73,10 @@ impl Model for EditorData {
             cx.needs_redraw();
         });
         event.map(|_: &appearance::RefreshAppearance, _| {
-            if self.appearance_choice == pleasant_ui::preferences::Appearance::Auto {
-                let resolved = appearance::encode(self.appearance_choice.resolved());
-                if self.appearance != resolved {
-                    self.appearance = resolved;
-                    cx.needs_redraw();
-                }
+            let resolved = u8::from(appearance::store().light());
+            if self.appearance != resolved {
+                self.appearance = resolved;
+                cx.needs_redraw();
             }
         });
     }
@@ -126,20 +125,12 @@ pub fn create(params: Arc<ComposureParams>, display: Arc<UiDisplay>) -> Option<B
 }
 
 fn build_editor_contents(cx: &mut Context, params: Arc<ComposureParams>, display: Arc<UiDisplay>) {
-    nih_plug_vizia::assets::register_noto_sans_light(cx);
-    nih_plug_vizia::assets::register_noto_sans_thin(cx);
-    cx.add_font_mem(pleasant_ui::FONT_JETBRAINS_MONO);
-
-    if let Err(err) = cx.add_stylesheet(include_style!("src/ui/theme.css")) {
-        nih_error!("Failed to load stylesheet: {err:?}");
-    }
-
     EditorData {
         params: params.clone(),
         display: display.clone(),
-        appearance: appearance::encode(appearance::read_choice().resolved()),
-        appearance_choice: appearance::read_choice(),
+        appearance: u8::from(appearance::store().light()),
         font: Arc::new(std::sync::OnceLock::new()),
+        label_font: Arc::new(std::sync::OnceLock::new()),
     }
     .build(cx);
     graph_pages::build_model(cx);
@@ -182,13 +173,15 @@ fn build_editor_contents(cx: &mut Context, params: Arc<ComposureParams>, display
         tooltip::build(cx);
     })
     .id("root")
-    .class("composure")
-    .class("pleasant")
-    .toggle_class("light", EditorData::appearance.map(|m| *m == 1))
+    .overflow(Overflow::Hidden)
+    .child_space(Pixels(0.0))
     .width(Stretch(1.0))
     .height(Stretch(1.0));
 
     ResizeHandle::new(cx)
+        .color(Color::transparent())
+        .background_color(Color::transparent())
+        .border_width(Pixels(0.0))
         .position_type(PositionType::SelfDirected)
         .right(Pixels(0.0))
         .bottom(Pixels(0.0))
@@ -204,7 +197,7 @@ mod tests {
     fn editor_construction_finishes_without_hanging() {
         let (finished, result) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let mut cx = Context::new(WindowSize::new(1182, 504), 1.0);
+            let mut cx = Context::new(WindowSize::new(EDITOR_WIDTH, EDITOR_HEIGHT), 1.0);
             build_editor_contents(
                 &mut cx,
                 Arc::new(ComposureParams::default()),

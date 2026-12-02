@@ -1,6 +1,8 @@
 mod analysis;
 mod engine;
 mod harmony;
+mod linger;
+mod link;
 mod memory;
 mod params;
 mod phrase;
@@ -17,6 +19,14 @@ struct Afterimage {
     history: Arc<History>,
     engine: Option<Engine>,
 }
+fn flush_tiny(x: f32) -> f32 {
+    if x.abs() < 1e-20 {
+        0.
+    } else {
+        x
+    }
+}
+
 impl Default for Afterimage {
     fn default() -> Self {
         Self {
@@ -57,6 +67,7 @@ impl Plugin for Afterimage {
         _: &mut impl InitContext<Self>,
     ) -> bool {
         let mut engine = Engine::new(config.sample_rate, self.history.clone());
+        engine.link();
         engine.mono_output = layout.main_output_channels == NonZeroU32::new(1);
         self.engine = Some(engine);
         true
@@ -75,6 +86,7 @@ impl Plugin for Afterimage {
         let Some(engine) = &mut self.engine else {
             return ProcessStatus::Normal;
         };
+        engine.set_metering(self.params.editor.is_open());
         let mut decay = self.params.decay.value();
         for mut frame in buffer.iter_samples() {
             decay = self.params.decay.smoothed.next();
@@ -82,6 +94,8 @@ impl Plugin for Afterimage {
                 decay,
                 melody: self.params.melody.smoothed.next() * 0.01,
                 motion: self.params.motion.smoothed.next() * 0.01,
+                clear: self.params.clear.smoothed.next() * 0.01,
+                bloom: self.params.bloom.smoothed.next() * 0.01,
                 mix: self.params.mix.smoothed.next() * 0.01,
             };
             let mut channels = frame.iter_mut();
@@ -125,3 +139,8 @@ nih_export_vst3!(Afterimage);
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, not(feature = "debug-alloc")))]
+mod realtime_contract {
+    pleasant_test::audio_contract!(super::Afterimage);
+}

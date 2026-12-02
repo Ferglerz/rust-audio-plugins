@@ -31,7 +31,7 @@ impl Default for TapeStop {
     fn default() -> Self {
         Self {
             params: Arc::new(TapeStopParams::default()),
-            engine: TapeStopEngine::new(),
+            engine: TapeStopEngine::unprepared(),
             midi: midi::MidiTape::new(),
             telemetry: TapeStopTelemetry::new(),
             last_midi_assign: MidiAssign::Cc,
@@ -238,6 +238,8 @@ impl Plugin for TapeStop {
 
         let num_samples = buffer.samples();
         let num_channels = buffer.channels();
+        if num_channels == 0 { return ProcessStatus::Normal; }
+        let channels = buffer.as_slice();
 
         // 3. Process sample-by-sample with sample-accurate MIDI event handling
         if midi_assign != self.last_midi_assign {
@@ -274,9 +276,9 @@ impl Plugin for TapeStop {
             }
 
             // Read live input sample frame
-            let in_l = buffer.as_slice()[0][sample_idx];
+            let in_l = channels[0][sample_idx];
             let in_r = if num_channels > 1 {
-                buffer.as_slice()[1][sample_idx]
+                channels[1][sample_idx]
             } else {
                 in_l
             };
@@ -305,9 +307,9 @@ impl Plugin for TapeStop {
             max_out_peak = max_out_peak.max(out_l.abs()).max(out_r.abs());
 
             // Write back to buffer
-            buffer.as_slice()[0][sample_idx] = out_l;
+            channels[0][sample_idx] = out_l;
             if num_channels > 1 {
-                buffer.as_slice()[1][sample_idx] = out_r;
+                channels[1][sample_idx] = out_r;
             }
         }
 

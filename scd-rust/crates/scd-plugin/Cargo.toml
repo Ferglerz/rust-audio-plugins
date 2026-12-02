@@ -7,6 +7,7 @@ edition = "2021"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-dsp = { path = "../../../pleasant-dsp" }
 scd-core = { path = "../scd-core" }
 nih_plug = { path = "../../../Damian Channel Strip/vendor/nih-plug" }
 nih_plug_vizia = { path = "../../../Damian Channel Strip/vendor/nih-plug/nih_plug_vizia" }
@@ -17,5 +18,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+pleasant-test = { path = "../../../pleasant-test" }
 rkyv = "0.7"
 tempfile = "3"
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

@@ -4,12 +4,11 @@ use crate::{
     era::Era,
     period_panel::{EarlyPanel, Jordan},
 };
-use std::f64::consts::PI;
+use pleasant_dsp::instrument::Decimator;
 pub const LOW: u8 = 28;
 pub const HIGH: u8 = 100;
 pub const LATENCY: u32 = 12;
 const OS: usize = 4;
-const TAPS: usize = 2 * LATENCY as usize * OS + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Controls {
@@ -58,47 +57,11 @@ impl Default for Controls {
     }
 }
 
-struct Decimator {
-    coeff: [f64; TAPS],
-    ring: [f64; TAPS],
-    cursor: usize,
-}
-impl Decimator {
-    fn new() -> Self {
-        let mut coeff = std::array::from_fn(|i| {
-            let t = i as f64 - (TAPS / 2) as f64;
-            let phase = 2.0 * PI * i as f64 / (TAPS - 1) as f64;
-            let window = 0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
-            let cutoff = 0.455 / OS as f64;
-            window
-                * if t == 0.0 {
-                    2.0 * cutoff
-                } else {
-                    (2.0 * PI * cutoff * t).sin() / (PI * t)
-                }
-        });
-        let gain: f64 = coeff.iter().sum();
-        for c in &mut coeff {
-            *c /= gain;
-        }
-        Self {
-            coeff,
-            ring: [0.0; TAPS],
-            cursor: 0,
-        }
+fn decimate(filter: &mut Decimator<1>, samples: [f64; OS]) -> f32 {
+    for sample in samples {
+        filter.push([sample]);
     }
-    fn process(&mut self, block: [f64; OS]) -> f32 {
-        for x in block {
-            self.ring[self.cursor] = x;
-            self.cursor = (self.cursor + 1) % TAPS;
-        }
-        let (old, new) = self.ring.split_at(self.cursor);
-        new.iter()
-            .chain(old)
-            .zip(&self.coeff)
-            .map(|(x, c)| x * c)
-            .sum::<f64>() as f32
-    }
+    filter.read::<1>()[0] as f32
 }
 
 pub struct Stage73Engine {
@@ -115,7 +78,7 @@ pub struct Stage73Engine {
     early: EarlyPanel,
     jordan: Jordan,
     peterson: crate::peterson::Peterson,
-    suitcase_out: [Decimator; 2],
+    suitcase_out: [Decimator<1>; 2],
     // Parallel circuit outputs are crossfaded without reallocating or
     // restarting tines. Rapid automation starts from the current mixture.
     mix: [f64; 4],
@@ -123,8 +86,9 @@ pub struct Stage73Engine {
     mix_start: [f64; 4],
     mix_ramp: u32,
     control_clock: u8,
+    tail: usize,
     harp_tap: bool,
-    decimator: Decimator,
+    decimator: Decimator<1>,
     now: Controls,
     target: Controls,
     ramp: u32,
@@ -153,21 +117,24 @@ impl Stage73Engine {
             early: EarlyPanel::new(subrate),
             jordan: Jordan::new(subrate),
             peterson: crate::peterson::Peterson::new(rate, OS),
-            suitcase_out: std::array::from_fn(|_| Decimator::new()),
+            suitcase_out: std::array::from_fn(|_| {
+                Decimator::with_cutoff(OS, rate, LATENCY as usize, 0.455 * rate)
+            }),
             mix: [1., 0., 0., 0.],
             mix_target: [1., 0., 0., 0.],
             mix_start: [1., 0., 0., 0.],
             mix_ramp: 0,
             control_clock: 0,
+            tail: 0,
             harp_tap: false,
-            decimator: Decimator::new(),
+            decimator: Decimator::with_cutoff(OS, rate, LATENCY as usize, 0.455 * rate),
             now: Controls::default(),
             target: Controls::default(),
             ramp: 0,
         }
     }
     pub fn is_ringing(&self) -> bool {
-        self.active != 0 || self.harp.modes.ringing()
+        self.active != 0 || self.harp.modes.ringing() || self.tail > 0
     }
 
     pub fn reset(&mut self) {
@@ -175,18 +142,17 @@ impl Stage73Engine {
             v.silence();
         }
         self.active = 0;
+        self.tail = 0;
         self.harp.modes.clear();
         self.pedal = false;
         self.audition = None;
         self.panel = Panel::new(self.rate * OS as f64);
-        self.decimator.ring.fill(0.0);
-        self.decimator.cursor = 0;
+        self.decimator.reset();
         self.early.clear();
         self.jordan.clear();
         self.peterson.clear();
         for decimator in &mut self.suitcase_out {
-            decimator.ring.fill(0.);
-            decimator.cursor = 0;
+            decimator.reset();
         }
         self.mix = self.mix_target;
         self.mix_ramp = 0;
@@ -265,7 +231,7 @@ impl Stage73Engine {
                 if next[3] > 0. && self.mix[3] == 0. {
                     self.peterson.clear_audio();
                     for decimator in &mut self.suitcase_out {
-                        decimator.ring.fill(0.);
+                        decimator.reset();
                     }
                 }
                 self.mix_start = self.mix;
@@ -280,6 +246,9 @@ impl Stage73Engine {
         }
     }
     pub fn note_on(&mut self, note: u8, velocity: f32) {
+        if !velocity.is_finite() {
+            return;
+        }
         if !(self.low..=self.high).contains(&note) {
             return;
         }
@@ -293,6 +262,9 @@ impl Stage73Engine {
 
     /// A mouse and a MIDI key can hold the same tine independently.
     pub fn audition(&mut self, note: Option<u8>, velocity: f32) {
+        if note.is_some() && !velocity.is_finite() {
+            return;
+        }
         if let Some(old) = self.audition.take() {
             let v = &mut self.voices[(old - self.low) as usize];
             v.damp(!self.pedal && !v.held);
@@ -416,7 +388,7 @@ impl Stage73Engine {
             self.panel
                 .set_loaded(self.now.volume, self.now.bass, self.now.cable_pf);
         }
-        if self.control_clock == 0 || self.ramp == 0 {
+        if self.control_clock % 32 == 0 || self.ramp == 0 {
             if early > 0. {
                 self.early
                     .set_loaded(self.now.volume, self.now.bass, self.now.cable_pf);
@@ -428,7 +400,7 @@ impl Stage73Engine {
                     self.now.treble,
                 );
             }
-            if suitcase > 0. && !self.harp_tap {
+            if suitcase > 0. && !self.harp_tap && (self.control_clock == 0 || self.ramp == 0) {
                 self.peterson.preamp.set(
                     self.now.peterson_volume,
                     self.now.peterson_bass,
@@ -436,9 +408,26 @@ impl Stage73Engine {
                 );
             }
         }
-        self.control_clock = (self.control_clock + 1) % 32;
+        self.control_clock = (self.control_clock + 1) % 128;
         if jordan > 0. {
             self.jordan.tremolo(self.now.rate_hz, self.now.depth);
+        }
+        let optical = self.peterson.resistances(
+            self.now.peterson_hz,
+            self.now.intensity,
+            self.target.intensity > 0.,
+        );
+        if self.active != 0 || self.harp.modes.ringing() {
+            self.tail = self.rate as usize;
+        } else if self.tail == 0 {
+            if jordan > 0. && !self.harp_tap {
+                for _ in 0..OS {
+                    self.jordan.advance_phase();
+                }
+            }
+            return [0.; 2];
+        } else {
+            self.tail -= 1;
         }
         let mut original = [0.; OS];
         let mut sum = [0.0; OS];
@@ -468,7 +457,7 @@ impl Stage73Engine {
         }
         // Flux normalization and nominal jack-to-host alignment. One gain
         // for every key, dynamic and panel setting.
-        if self.control_clock == 0 {
+        if self.control_clock % 32 == 0 {
             self.harp
                 .voice(self.target.era, self.now.height_mm, self.now.gap_mm);
         }
@@ -495,14 +484,9 @@ impl Stage73Engine {
             }
             x
         });
-        let dry = self.decimator.process(jack);
+        let dry = decimate(&mut self.decimator, jack);
         // S1 switches the lamp drive as soon as the host selects off.
         // Only the R1A pot follows the continuous control ramp.
-        let optical = self.peterson.resistances(
-            self.now.peterson_hz,
-            self.now.intensity,
-            self.target.intensity > 0.,
-        );
         if self.harp_tap {
             return [dry; 2];
         }
@@ -510,7 +494,7 @@ impl Stage73Engine {
         if suitcase > 0. {
             let pins = sum.map(|emf| self.peterson.audio(emf * gain, optical));
             std::array::from_fn(|ch| {
-                let wet = self.suitcase_out[ch].process(pins.map(|v| v[ch]));
+                let wet = decimate(&mut self.suitcase_out[ch], pins.map(|v| v[ch]));
                 (dry + (suitcase * f64::from(wet)) as f32) * level
             })
         } else {

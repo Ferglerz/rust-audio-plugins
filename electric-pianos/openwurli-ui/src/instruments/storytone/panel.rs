@@ -174,22 +174,12 @@ impl PianoView {
         d.text(454., 170., "6J7   →   6C5   →   4 × 2A3", 12., TEXT);
         d.text(454., 197., "15 Ω VOICE COIL", 11., MUTED);
         d.panel((18., 264., 692., 134.), PANEL, LINE);
-        for ((_, (x, y, w, _)), (label, value)) in CONTROLS.iter().take(3).zip([
+        for ((_, rect), (label, value)) in CONTROLS.iter().take(3).zip([
             ("OPTIMUM", p.optimum.value()),
             ("MANUAL", p.manual.value()),
             ("SWELL", swell),
         ]) {
-            d.text(*x + 6., *y + 11., label, 11., TEAL);
-            d.text_right(
-                *x + *w - 6.,
-                *y + 11.,
-                &format!("{:.0}%", value * 100.),
-                12.,
-                TEXT,
-            );
-            let pos = *x + 6. + (*w - 12.) * value;
-            d.line(*x + 6., *y + 29., *x + *w - 6., *y + 29., LINE, 4.);
-            d.panel((pos - 4., *y + 21., 8., 16.), TEAL, LINE);
+            d.horizontal_slider(*rect, label, &format!("{:.0}%", value * 100.), value, TEAL);
         }
         d.button(CONTROLS[3].1, "Soft pedal", soft, GOLD);
         d.button(CONTROLS[4].1, "Damper pedal", sustain, GOLD);

@@ -121,14 +121,12 @@ impl PianoView {
             (Part::Volume, "VOLUME", c.volume),
             (Part::Brilliance, "BRILLIANCE", c.brilliance),
         ] {
-            let (x, y, w, _) = p.rect();
-            d.text(x + 6., y + 10., label, 11., TEAL);
-            d.text_right(x + w - 6., y + 10., &format!("{:.0}%", v * 100.), 11., TEXT);
-            d.line(x + 6., y + 36., x + w - 6., y + 36., LINE, 4.);
-            d.panel(
-                (x + 3. + (w - 12.) * v as f32, y + 27., 6., 18.),
+            d.horizontal_slider(
+                p.rect(),
+                label,
+                &format!("{:.0}%", v * 100.),
+                v as f32,
                 TEAL,
-                LINE,
             );
         }
         d.button(Part::Sustain.rect(), "Damper pedal", pedal, GOLD);

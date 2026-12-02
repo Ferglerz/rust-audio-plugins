@@ -6,7 +6,6 @@ use crate::{
         leveling::LevelingProcessor,
         ring_buffer::{AnalysisRing, DelayLine},
         telemetry::Shared,
-        tilt::calculate_tilt_multiplier_scaled,
     },
     strength::PreparedStrengthCurve,
 };
@@ -22,8 +21,6 @@ const FFT_SIZES: [usize; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
 pub struct EngineSettings {
     pub fft_size: usize,
     pub bypassed: bool,
-    pub tilt: f64,
-    pub tilt_frequency_hz: f64,
     pub contrast_db: f64,
     pub max_change_db: f64,
     pub output_gain_db: f64,
@@ -195,6 +192,7 @@ impl Engine {
         };
         std::mem::swap(&mut self.analyzer, &mut self.prepared_analyzers[index]);
         self.analyzer.reset();
+        self.leveler.reset();
         self.last_analysis_settings = None;
         self.fft_size = new_size;
         self.spectrum_reset_pending = true;
@@ -210,11 +208,14 @@ impl Engine {
     }
 
     pub fn set_sample_rate(&mut self, srate: f64) {
-        if self.sample_rate != srate {
-            self.spectrum_reset_pending = true;
-            self.display_fresh_samples_remaining = self.fft_size;
+        if self.sample_rate == srate || !srate.is_finite() || srate <= 0.0 {
+            return;
         }
+        self.analyzer.reset();
+        self.leveler.reset();
         self.last_analysis_settings = None;
+        self.spectrum_reset_pending = true;
+        self.display_fresh_samples_remaining = self.fft_size;
         self.sample_rate = srate;
         self.filter_bank.init_frequencies(self.fft_size, srate);
         self.filter_bank_r.init_frequencies(self.fft_size, srate);
@@ -237,10 +238,9 @@ impl Engine {
         }
 
         let bypassed = settings.bypassed;
-        self.shared.is_bypassed.store(bypassed, Ordering::Relaxed);
 
-        let tilt = settings.tilt;
-        let tilt_freq_hz = settings.tilt_frequency_hz;
+        let in_l = if in_l.is_finite() { in_l } else { 0.0 };
+        let in_r = if in_r.is_finite() { in_r } else { 0.0 };
         let output_gain_db = settings.output_gain_db;
 
         // Push to analysis rings
@@ -318,45 +318,22 @@ impl Engine {
             // Map leveler gains to filter bank
             let filter_count = self.filter_bank.filters.len();
 
-            let tilt_amount = tilt * 0.01;
-            for i in 0..filter_count {
-                let center_hz = self.filter_bank.filters[i].center_hz;
-                let bin_idx = ((center_hz / bin_hz.max(1e-6)).floor() as usize).min(half - 1);
-
-                let tilt_mult_scaled = calculate_tilt_multiplier_scaled(
-                    center_hz,
-                    tilt_freq_hz,
-                    tilt_amount,
-                    self.sample_rate,
-                );
-                // The leveler already blends each channel toward the linked target.
-                for (target, raw_gain_db) in [
-                    (
-                        &mut self.target_gains[i],
-                        self.leveler.smoothed_gain_db_l[bin_idx],
-                    ),
-                    (
-                        &mut self.target_gains_r[i],
-                        self.leveler.smoothed_gain_db_r[bin_idx],
-                    ),
-                ] {
-                    let db = (raw_gain_db * tilt_mult_scaled)
-                        .clamp(-settings.max_change_db, settings.max_change_db);
-                    *target = db_to_linear(db);
-                }
+            for (i, filter) in self.filter_bank.filters.iter().enumerate() {
+                let bin_idx =
+                    ((filter.center_hz / bin_hz.max(1e-6)).floor() as usize).min(half - 1);
+                self.target_gains[i] = self.leveler.smoothed_gain_db_l[bin_idx];
+                self.target_gains_r[i] = self.leveler.smoothed_gain_db_r[bin_idx];
             }
-
-            let max_ratio = db_to_linear(settings.max_change_db);
             self.filter_bank.set_filter_gains_ramped(
                 &self.target_gains[..filter_count],
                 self.sample_rate,
-                max_ratio,
+                settings.max_change_db,
                 ramp_samples,
             );
             self.filter_bank_r.set_filter_gains_ramped(
                 &self.target_gains_r[..filter_count],
                 self.sample_rate,
-                max_ratio,
+                settings.max_change_db,
                 ramp_samples,
             );
 
@@ -388,7 +365,7 @@ impl Engine {
                         .iter()
                         .zip(&self.filter_bank_r.filters)
                     {
-                        let db = 0.5 * (linear_to_db(l.gain_linear) + linear_to_db(r.gain_linear));
+                        let db = 0.5 * (l.prev_gain_db + r.prev_gain_db);
                         lock.push((l.center_hz as f32, db as f32));
                     }
                 }
@@ -442,6 +419,21 @@ mod tests {
                 radius_at(nodes, freq, default_radius).round() as usize
             );
         }
+    }
+
+    #[test]
+    fn grid_changes_clear_the_previous_bin_levels() {
+        let mut engine = Engine::new(Arc::new(Shared::new()), 48_000.0);
+        engine.leveler.smoothed_gain_db_l[15] = 6.0;
+        engine.leveler.smoothed_gain_db_r[15] = -3.0;
+        engine.set_fft_size(1024);
+        assert_eq!(engine.leveler.smoothed_gain_db_l[15], 0.0);
+        assert_eq!(engine.leveler.smoothed_gain_db_r[15], 0.0);
+        engine.leveler.smoothed_gain_db_l[15] = 6.0;
+        engine.analyzer.mag_l[15] = 0.7;
+        engine.set_sample_rate(96_000.0);
+        assert_eq!(engine.leveler.smoothed_gain_db_l[15], 0.0);
+        assert_eq!(engine.analyzer.mag_l[15], 0.0);
     }
 
     #[test]

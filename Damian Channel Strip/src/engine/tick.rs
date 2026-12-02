@@ -48,6 +48,7 @@ impl Engine {
                 }
                 let result = self.shared.retired_aux.push(aux);
                 debug_assert!(result.is_ok());
+                self.shared.wake_worker();
             }
         }
         if let Ok(guard) = self.shared.lift_bands.try_lock() {
@@ -82,10 +83,12 @@ impl Engine {
             if let Some(old) = self.previous.take() {
                 let result = self.shared.retired.push(old);
                 debug_assert!(result.is_ok());
+                self.shared.wake_worker();
             }
         }
         if self.previous.is_none() && !self.shared.retired.is_full() {
             if let Some(mut next) = self.shared.pending.pop() {
+                self.shared.wake_worker();
                 if next.sr == self.sr
                     && next.config.encode() == self.shared.requested_config.load(Ordering::Relaxed)
                 {
@@ -125,6 +128,7 @@ impl Engine {
                 } else {
                     let result = self.shared.retired.push(next);
                     debug_assert!(result.is_ok());
+                    self.shared.wake_worker();
                 }
             }
         }
@@ -144,14 +148,7 @@ impl Engine {
         ]
     }
 
-    fn publish_dynamics(
-        &self,
-        gr: f64,
-        sc_level: f64,
-        comp_on: bool,
-        bypass: bool,
-        wall_on: bool,
-    ) {
+    fn publish_dynamics(&self, gr: f64, sc_level: f64, comp_on: bool, bypass: bool, wall_on: bool) {
         self.shared.sc_level.store(
             if comp_on && !bypass {
                 (sc_level as f32).max(-90.0)
@@ -232,7 +229,9 @@ impl Engine {
             (staged, 0.0, -90.0)
         };
 
-        self.band_input.tick(bank_in);
+        if self.display_enabled {
+            self.band_input.tick(bank_in);
+        }
         let (mut x, mut dry) = self.bank.tick(bank_in, self.eq1_mix, self.eq2_mix);
         if self.transition > 0 {
             if let Some(previous) = &mut self.previous {
@@ -257,7 +256,7 @@ impl Engine {
         }
         let lift_active = self.lift_bands.iter().any(|b| b.enabled);
         let (lift_out, eq_delayed, dry_delayed) = self.lift.tick(dry, x, &self.lift_bands, self.sr);
-        if self.lift.take_hop_updated() {
+        if self.lift.take_hop_updated() && self.display_enabled {
             for i in 0..8 {
                 self.shared.lift_band_gr[i].store(self.lift.band_gr[i], Ordering::Relaxed);
             }
@@ -288,6 +287,11 @@ impl Engine {
                 .chain(self.sc_eq_bands.iter())
                 .find(|b| b.band.id == solo_id)
                 .map(|b| {
+                    if let Some((cached, coeffs)) = &self.solo_coeffs {
+                        if cached == &b.band {
+                            return *coeffs;
+                        }
+                    }
                     let mut audition = b.band.clone();
                     if !audition.shape.is_cut() {
                         audition.shape = crate::band::Shape::BandPass;
@@ -298,14 +302,9 @@ impl Engine {
                         self.solo_filters = [crate::dsp::Cascade::default(); 2];
                         self.solo_topology = Some(topology);
                     }
-                    match &self.solo_coeffs {
-                        Some((cached, coeffs)) if *cached == audition => *coeffs,
-                        _ => {
-                            let coeffs = crate::dsp::BandCoeffs::make(&audition, self.sr);
-                            self.solo_coeffs = Some((audition, coeffs));
-                            coeffs
-                        }
-                    }
+                    let coeffs = crate::dsp::BandCoeffs::make(&audition, self.sr);
+                    self.solo_coeffs = Some((b.band.clone(), coeffs));
+                    coeffs
                 })
                 .map(|c| {
                     [
@@ -335,7 +334,10 @@ impl Engine {
 
         self.wall_peak = self.wall_peak.max(x[0].abs()).max(x[1].abs());
         let clipped = self.wall.process(x, settings.wall, self.sr);
-        let base_delayed = self.wall_base_delay.process(x);
+        // Keep all three paths warm so enabling lookahead is sample-aligned.
+        let [base_delayed, dry_delayed, solo_delayed] =
+            self.wall_delay
+                .process([x, dry, solo_sample.unwrap_or([0.; 2])]);
         let base = if settings.wall.lookahead {
             base_delayed
         } else {
@@ -347,8 +349,6 @@ impl Engine {
 
         // Dry and solo enter the final mixes after the WALL stage, so both
         // take the same lookahead delay as the limited path.
-        let dry_delayed = self.dry_delay.process(dry);
-        let solo_delayed = self.solo_delay.process(solo_sample.unwrap_or([0.0; 2]));
         let (dry, solo_sample) = if settings.wall.lookahead {
             (dry_delayed, solo_sample.map(|_| solo_delayed))
         } else {
@@ -383,16 +383,18 @@ impl Engine {
         const _: () = assert!(2048 % 256 == 0);
         self.position += 1;
         if self.position.is_multiple_of(256) {
-            self.band_input.sync(
-                self.bank
-                    .bands
-                    .iter()
-                    .chain(self.bank.eq2_bands.iter())
-                    .map(|b| &b.band),
-            );
-            self.band_input.write_levels_db(&mut self.dyn_input_scratch);
-            if let Ok(mut slot) = self.shared.dyn_band_input.try_lock() {
-                std::mem::swap(&mut *slot, &mut self.dyn_input_scratch);
+            if self.display_enabled {
+                self.band_input.sync(
+                    self.bank
+                        .bands
+                        .iter()
+                        .chain(self.bank.eq2_bands.iter())
+                        .map(|b| &b.band),
+                );
+                self.band_input.write_levels_db(&mut self.dyn_input_scratch);
+                if let Ok(mut slot) = self.shared.dyn_band_input.try_lock() {
+                    std::mem::swap(&mut *slot, &mut self.dyn_input_scratch);
+                }
             }
             self.publish_dynamics(gr, sc_level, comp_on, bypass, settings.wall.on);
             self.shared

@@ -68,6 +68,104 @@ impl<const S: usize, const I: usize, const O: usize> Filter<S, I, O> {
     }
 }
 
+// Independent sums let the compiler vectorize the larger live J1 state.
+fn parallel_dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
+    let (a4, tail_a) = a.as_chunks::<4>();
+    let (b4, tail_b) = b.as_chunks::<4>();
+    let mut sums = [0.; 4];
+    for (a, b) in a4.iter().zip(b4) {
+        for k in 0..4 {
+            sums[k] += a[k] * b[k];
+        }
+    }
+    sums.iter().sum::<f64>() + tail_a.iter().zip(tail_b).map(|(a, b)| a * b).sum::<f64>()
+}
+
+fn row_times_matrix<const N: usize, const M: usize>(
+    row: &[f64; N],
+    matrix: &[[f64; M]; N],
+) -> [f64; M] {
+    let mut result = [0.; M];
+    for (&weight, source) in row.iter().zip(matrix) {
+        for (sum, value) in result.iter_mut().zip(source) {
+            *sum += weight * value;
+        }
+    }
+    result
+}
+
+impl<const S: usize, const I: usize, const O: usize> Filter<S, I, O> {
+    pub fn voltage(&self, port: usize, inputs: &[f64; I]) -> f64 {
+        parallel_dot(&self.direct[port], inputs) + parallel_dot(&self.read[port], &self.state)
+    }
+
+    pub fn advance(&mut self, inputs: &[f64; I]) {
+        self.state = std::array::from_fn(|i| {
+            parallel_dot(&self.drive[i], inputs) + parallel_dot(&self.update[i], &self.state)
+        });
+    }
+
+    /// Hold all inputs for three fine steps and read the middle step.
+    pub fn fold_three_steps(&mut self) {
+        let a = &self.update;
+        let a2 = a.map(|row| row_times_matrix(&row, a));
+        let a3 = a2.map(|row| row_times_matrix(&row, a));
+        for (read, direct) in self.read.iter_mut().zip(&mut self.direct) {
+            let c = *read;
+            for (weight, drive) in c.iter().zip(&self.drive) {
+                for (out, b) in direct.iter_mut().zip(drive) {
+                    *out += weight * b;
+                }
+            }
+            *read = row_times_matrix(&c, a);
+        }
+        let b = self.drive;
+        for i in 0..S {
+            for (k, drive) in self.drive[i].iter_mut().enumerate() {
+                *drive += (0..S).map(|j| (a[i][j] + a2[i][j]) * b[j][k]).sum::<f64>();
+            }
+        }
+        self.update = a3;
+    }
+}
+
+impl<const S: usize> Filter<S, 4, 5> {
+    /// Compose three fine steps while exposing each step's three termination
+    /// currents independently. With x' = A x + B u, the last history is
+    /// A³x + A²B u0 + AB u1 + B u2. The EMF is held over the three steps.
+    /// Read all three resistor drops at each step and both J1 pins at the middle.
+    /// Updating the coefficients leaves the live capacitor histories in place.
+    pub fn fold_j1_steps(&self, folded: &mut Filter<S, 10, 11>) {
+        let a = &self.update;
+        let a2 = a.map(|row| row_times_matrix(&row, a));
+        folded.update = a2.map(|row| row_times_matrix(&row, a));
+        let ab = a.map(|row| row_times_matrix(&row, &self.drive));
+        let a2b = a2.map(|row| row_times_matrix(&row, &self.drive));
+        for (i, drive) in folded.drive.iter_mut().enumerate() {
+            drive[0] = a2b[i][0] + ab[i][0] + self.drive[i][0];
+            drive[1..4].copy_from_slice(&a2b[i][1..]);
+            drive[4..7].copy_from_slice(&ab[i][1..]);
+            drive[7..10].copy_from_slice(&self.drive[i][1..]);
+        }
+
+        for i in 0..11 {
+            let direct = &mut folded.direct[i];
+            let (step, port) = if i < 9 { (i / 3, i % 3) } else { (1, i - 6) };
+            let mut weights = self.read[port];
+            *direct = [0.; 10];
+            direct[0] = self.direct[port][0];
+            direct[1 + 3 * step..4 + 3 * step].copy_from_slice(&self.direct[port][1..]);
+            for earlier in (0..step).rev() {
+                let previous = row_times_matrix(&weights, &self.drive);
+                direct[0] += previous[0];
+                direct[1 + 3 * earlier..4 + 3 * earlier].copy_from_slice(&previous[1..]);
+                weights = row_times_matrix(&weights, a);
+            }
+            folded.read[i] = weights;
+        }
+    }
+}
+
 impl<const S: usize> Filter<S> {
     #[inline]
     pub fn tick(&mut self, x: f64) -> f64 {
@@ -135,6 +233,10 @@ impl<const S: usize, const I: usize, const O: usize> CrossfadingFilter<S, I, O> 
     pub fn history_below(&self, volts: f64) -> bool {
         self.active.history_below(volts)
             && (self.remaining == 0 || self.previous.history_below(volts))
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.remaining != 0
     }
 
     fn previous_weight(&self) -> f64 {
@@ -286,20 +388,34 @@ impl<const S: usize, const N: usize, const R: usize> SizedCircuit<S, N, R> {
     }
 
     pub fn compile_ports<const I: usize, const O: usize>(
-        mut self,
+        self,
         out: [usize; O],
+        filter: &mut Filter<S, I, O>,
+    ) {
+        self.compile_differential(out.map(|node| (node, 0)), filter);
+    }
+
+    /// Read each pair as the first terminal voltage minus the second.
+    pub fn compile_differential<const I: usize, const O: usize>(
+        mut self,
+        out: [(usize, usize); O],
         filter: &mut Filter<S, I, O>,
     ) {
         assert!(I > 0 && S + I <= R);
         assert_eq!(self.count, S);
         self.rhs[0].fill(0.);
         for i in 1..=self.nodes {
-            let pivot = (i..=self.nodes)
-                .max_by(|a, b| self.g[*a][i].abs().total_cmp(&self.g[*b][i].abs()))
-                .unwrap();
+            let Some(pivot) =
+                (i..=self.nodes).max_by(|a, b| self.g[*a][i].abs().total_cmp(&self.g[*b][i].abs()))
+            else {
+                return;
+            };
             self.g.swap(i, pivot);
             self.rhs.swap(i, pivot);
             let inv = 1. / self.g[i][i];
+            if !inv.is_finite() {
+                return;
+            }
             for x in &mut self.g[i][i..=self.nodes] {
                 *x *= inv;
             }
@@ -333,9 +449,9 @@ impl<const S: usize, const N: usize, const R: usize> SizedCircuit<S, N, R> {
             filter.drive[i] =
                 std::array::from_fn(|p| sign * (2. * (self.rhs[a][S + p] - self.rhs[b][S + p])));
         }
-        for (i, node) in out.into_iter().enumerate() {
-            filter.read[i].copy_from_slice(&self.rhs[node][..S]);
-            filter.direct[i].copy_from_slice(&self.rhs[node][S..S + I]);
+        for (i, (a, b)) in out.into_iter().enumerate() {
+            filter.read[i] = std::array::from_fn(|j| self.rhs[a][j] - self.rhs[b][j]);
+            filter.direct[i] = std::array::from_fn(|j| self.rhs[a][S + j] - self.rhs[b][S + j]);
         }
     }
 }
@@ -408,8 +524,17 @@ impl PushPullTriodes {
                 }
             }
             let det = jac[0][0] * jac[1][1] - jac[1][0] * jac[0][1];
-            correction[0] -= (error[0] * jac[1][1] - error[1] * jac[0][1]) / det;
-            correction[1] -= (jac[0][0] * error[1] - jac[1][0] * error[0]) / det;
+            if !det.is_finite() || det.abs() <= f64::EPSILON {
+                break;
+            }
+            let next = [
+                correction[0] - (error[0] * jac[1][1] - error[1] * jac[0][1]) / det,
+                correction[1] - (jac[0][0] * error[1] - jac[1][0] * error[0]) / det,
+            ];
+            if !next.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            correction = next;
             if error[0].abs().max(error[1].abs()) < 1e-11 {
                 break;
             }

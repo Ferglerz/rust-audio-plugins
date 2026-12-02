@@ -15,14 +15,11 @@ fn plugin_default_instantiation() {
 #[test]
 fn params_serialize_roundtrip() {
     let params = ComposureParams::default();
-    let serialized = params.serialize_fields();
-    assert!(!serialized.is_empty());
-
+    params.graph_store.select_range(GraphRangeMode::Range36);
     let restored = ComposureParams::default();
-    restored.deserialize_fields(&serialized);
-
-    assert!((restored.attack.value() - params.attack.value()).abs() < 1.0);
-    assert!((restored.strength.value() - params.strength.value()).abs() < 1.0);
+    assert_ne!(restored.graph_store.load().graph.range_db, 36.0);
+    restored.deserialize_fields(&params.serialize_fields());
+    assert!(restored.graph_store.load().graph.content_eq(&params.graph_store.load().graph));
 }
 
 #[test]
@@ -57,12 +54,20 @@ fn chain_sidechain_detection_differs_from_main() {
 #[test]
 fn graph_range_sync_updates_lut() {
     let params = ComposureParams::default();
-    let thr_before = params.graph_store.load().lut.threshold();
+    params.graph_store.mutate_and_publish(|graph| {
+        graph.add_point(-15.0, -23.0).unwrap();
+    });
+    let before = params.graph_store.load();
     params.graph_store.select_range(GraphRangeMode::Range36);
     let after = params.graph_store.load();
     assert!((after.graph.range_db - 36.0).abs() < 0.01);
-    assert!(after.lut.threshold().is_finite());
-    let _ = thr_before;
+    let mut expected = after.graph;
+    let max_delta = (-36..0).map(|db| {
+        let db = f64::from(db);
+        assert!((after.lut.lookup(db) - expected.sample_curve_at_db(db)).abs() < 0.05);
+        (after.lut.lookup(db) - before.lut.lookup(db)).abs()
+    }).fold(0.0_f64, f64::max);
+    assert!(max_delta > 0.1);
 }
 
 #[test]

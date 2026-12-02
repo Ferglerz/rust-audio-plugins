@@ -94,3 +94,26 @@ fn sanitize(value: &mut f64, minimum: f64, maximum: f64, default: f64) {
         default
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_restores_defaults_for_nonfinite_controls_and_bounds_order_and_range() {
+        let mut settings = BandSettings {
+            frequency_hz: f64::NAN,
+            q: f64::INFINITY,
+            gain_db: f64::NEG_INFINITY,
+            order: 255,
+            range_db: -300.0,
+            ..Default::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.frequency_hz, BandSettings::default().frequency_hz);
+        assert_eq!(settings.q, BandSettings::default().q);
+        assert_eq!(settings.gain_db, 0.0);
+        assert_eq!(settings.order, 8);
+        assert_eq!(settings.range_db, -MAX_RANGE_DB);
+    }
+}

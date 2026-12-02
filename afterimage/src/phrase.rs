@@ -68,6 +68,17 @@ impl Bounce {
 const EVENTS: usize = 16;
 pub const PARTIALS: usize = 6;
 pub const MELODY_RANGE: std::ops::RangeInclusive<f32> = 300.0..=2000.0;
+pub const LOW_MELODY_HZ: f32 = 900.;
+pub const COPY_SECONDS: f32 = 0.22;
+
+/// How long a pitch mark has to stay before a nearby one may replace it.
+/// Low marks linger; high marks can move.
+pub fn melody_gap(hz: f32) -> f32 {
+    let low = 300f32.log2();
+    let high = 2000f32.log2();
+    let x = ((hz.max(1.).log2() - low) / (high - low)).clamp(0., 1.);
+    0.26 + (0.05 - 0.26) * x
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Note {
@@ -128,13 +139,48 @@ impl Event {
 struct Bank {
     events: [Event; EVENTS],
     count: usize,
+    copy_len: usize,
+    filled: [[u32; PEAKS]; EVENTS],
+    copies: Box<[f32]>,
 }
 impl Bank {
-    fn new() -> Self {
+    fn new(rate: f32) -> Self {
+        let copy_len = (rate * COPY_SECONDS).round().max(1.) as usize;
         Self {
             events: std::array::from_fn(|_| Event::new()),
             count: 0,
+            copy_len,
+            filled: [[0; PEAKS]; EVENTS],
+            copies: vec![0.; EVENTS * PEAKS * copy_len].into_boxed_slice(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.count = 0;
+        self.filled = [[0; PEAKS]; EVENTS];
+    }
+
+    fn snapshot(&mut self, event: usize, note: usize, hz: f32, memory: &Memory) {
+        if hz <= 0. || hz >= LOW_MELODY_HZ || self.filled[event][note] > 0 {
+            return;
+        }
+        let Some(track) = memory.tracks.iter().find(|track| nearby(track.hz, hz)) else {
+            return;
+        };
+        let start = (event * PEAKS + note) * self.copy_len;
+        let n = track.copy_body(&mut self.copies[start..start + self.copy_len]);
+        if n > 64 {
+            self.filled[event][note] = n as u32;
+        }
+    }
+
+    fn melody_copy(&self, event: usize, note: usize) -> Option<&[f32]> {
+        let n = self.filled[event][note] as usize;
+        if n < 64 {
+            return None;
+        }
+        let start = (event * PEAKS + note) * self.copy_len;
+        Some(&self.copies[start..start + n])
     }
 }
 
@@ -170,8 +216,8 @@ impl Phrase {
     pub fn new(rate: f32) -> Self {
         Self {
             rate,
-            capture: Box::new(Bank::new()),
-            playback: Box::new(Bank::new()),
+            capture: Box::new(Bank::new(rate)),
+            playback: Box::new(Bank::new(rate)),
             last_sound: 0,
             end_gap: 0,
             next_sample: u64::MAX,
@@ -183,20 +229,31 @@ impl Phrase {
         }
     }
     pub fn reset(&mut self) {
-        self.capture.count = 0;
-        self.playback.count = 0;
+        self.capture.clear();
+        self.playback.clear();
         self.last_sound = 0;
+        self.end_gap = 0;
+        self.change_at = 0;
         self.next_sample = u64::MAX;
         self.cursor = 0;
         self.pass = 0;
         self.change = Variation::None;
         self.collision = 0;
     }
-    fn close(&mut self, clock: u64) {
-        self.end_gap = (clock - self.capture.events[self.capture.count - 1].sample)
-            .max((self.rate * 0.25) as u64);
+    fn close(&mut self, clock: u64, memory: &Memory) {
+        for event in 0..self.capture.count {
+            let count = self.capture.events[event].count;
+            for note in 0..count {
+                let hz = self.capture.events[event].notes[note].hz;
+                self.capture.snapshot(event, note, hz, memory);
+            }
+        }
+        let Some(last) = self.capture.events[..self.capture.count].last() else {
+            return;
+        };
+        self.end_gap = (clock - last.sample).max((self.rate * 0.25) as u64);
         std::mem::swap(&mut self.capture, &mut self.playback);
-        self.capture.count = 0;
+        self.capture.clear();
         self.next_sample = clock;
         self.cursor = 0;
         self.pass = 0;
@@ -204,7 +261,13 @@ impl Phrase {
     }
     pub fn observe(&mut self, clock: u64, onsets: [f32; PEAKS], memory: &Memory) {
         let onsets = onsets.map(|hz| if MELODY_RANGE.contains(&hz) { hz } else { 0. });
-        let has_onset = onsets.iter().any(|&f| f > 0.);
+        let mut accepted = [0.; PEAKS];
+        for (i, hz) in onsets.into_iter().enumerate() {
+            if hz > 0. && self.allows(clock, hz) {
+                accepted[i] = hz;
+            }
+        }
+        let has_onset = accepted.iter().any(|&f| f > 0.);
         let merge_samples = (self.rate * 0.060) as u64;
         let last_age = self
             .capture
@@ -213,9 +276,9 @@ impl Phrase {
             .map(|i| clock - self.capture.events[i].sample);
         let new_event = has_onset && last_age.is_none_or(|age| age >= merge_samples);
         if self.capture.count == EVENTS
-            && (new_event || last_age.unwrap() >= (self.rate * 0.10) as u64)
+            && (new_event || last_age.is_some_and(|age| age >= (self.rate * 0.10) as u64))
         {
-            self.close(clock);
+            self.close(clock, memory);
         }
         if new_event {
             let next = &mut self.capture.events[self.capture.count];
@@ -227,19 +290,29 @@ impl Phrase {
             return;
         }
         let event = &mut self.capture.events[self.capture.count - 1];
-        for hz in onsets.into_iter().filter(|&hz| hz > 0.) {
+        for hz in accepted.into_iter().filter(|&hz| hz > 0.) {
             event.add(hz);
         }
         // Overlapping notes keep their own gates across later event boundaries.
-        for event in &mut self.capture.events[..self.capture.count] {
-            let age = clock - event.sample;
-            for note in event.notes[..event.count].iter_mut().filter(|n| n.tracking) {
+        // A finished low note keeps a copy of its streak so the reply can sound like a delay.
+        let count = self.capture.count;
+        for ei in 0..count {
+            let age = clock - self.capture.events[ei].sample;
+            let notes = self.capture.events[ei].count;
+            for ni in 0..notes {
+                let note = &self.capture.events[ei].notes[ni];
+                if !note.tracking {
+                    continue;
+                }
                 let retrigger =
                     age >= merge_samples && onsets.iter().any(|&hz| nearby(note.hz, hz));
                 if retrigger || age - note.gate > (self.rate * 0.095) as u64 {
-                    note.tracking = false;
+                    let hz = note.hz;
+                    self.capture.snapshot(ei, ni, hz, memory);
+                    self.capture.events[ei].notes[ni].tracking = false;
                     continue;
                 }
+                let note = &mut self.capture.events[ei].notes[ni];
                 if let Some(t) = memory
                     .tracks
                     .iter()
@@ -263,11 +336,28 @@ impl Phrase {
             self.last_sound = clock;
         }
         if clock - self.last_sound >= (self.rate * 0.5) as u64 {
-            self.close(clock);
+            self.close(clock, memory);
         }
     }
     pub fn event(&self, index: usize) -> &Event {
         &self.playback.events[index]
+    }
+
+    pub fn melody_copy(&self, event: usize, note: usize) -> Option<&[f32]> {
+        self.playback.melody_copy(event, note)
+    }
+
+    fn allows(&self, clock: u64, hz: f32) -> bool {
+        let gap = (self.rate * melody_gap(hz)) as u64;
+        !self.capture.events[..self.capture.count]
+            .iter()
+            .any(|event| {
+                clock.saturating_sub(event.sample) < gap
+                    && event.notes().iter().any(|note| {
+                        let ratio = (note.hz / hz).max(hz / note.hz);
+                        ratio < 2.2 && !nearby(note.hz, hz)
+                    })
+            })
     }
 
     pub fn due(
@@ -323,7 +413,13 @@ impl Phrase {
             } else {
                 index
             },
-            multiple: if change == Variation::Lift {
+            multiple: if change == Variation::Lift
+                && !self
+                    .event(index)
+                    .notes()
+                    .iter()
+                    .any(|note| note.hz > 0. && note.hz < LOW_MELODY_HZ)
+            {
                 if rng.unit() < 0.2 {
                     3.
                 } else {
@@ -346,6 +442,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overflowing_capture_closes_the_full_phrase_and_starts_the_next() {
+        let rate = 48000.;
+        let mut phrase = Phrase::new(rate);
+        let memory = Memory::new(rate, 480);
+        for i in 0..=EVENTS {
+            let mut onsets = [0.; PEAKS];
+            onsets[0] = 440.;
+            phrase.observe((i * 4000) as u64, onsets, &memory);
+        }
+        assert_eq!(phrase.playback.count, EVENTS);
+        assert_eq!(phrase.capture.count, 1);
+        assert_eq!(phrase.capture.events[0].sample, (EVENTS * 4000) as u64);
+    }
+
+    #[test]
     fn each_reply_keeps_the_rhythm_with_at_most_one_collision_variation() {
         let mut phrase = Phrase::new(48000.);
         for (i, sample) in [1000, 10600, 34600].into_iter().enumerate() {
@@ -353,7 +464,8 @@ mod tests {
         }
         phrase.capture.count = 3;
         let mut clock = 58600;
-        phrase.close(clock);
+        let memory = Memory::new(48000., 512);
+        phrase.close(clock, &memory);
         let mut bounce = Bounce::default();
         let mut rng = Random::default();
         let mut kinds = [false; 4];
@@ -376,5 +488,26 @@ mod tests {
             assert_eq!(changed, usize::from(pass > 0));
         }
         assert_eq!(kinds, [true; 4]);
+    }
+
+    #[test]
+    fn low_marks_wait_longer_than_high_marks_before_a_new_pitch() {
+        let rate = 48000.;
+        let memory = Memory::new(rate, 512);
+        let later = (0.12 * rate) as u64;
+        let mut low = Phrase::new(rate);
+        let mut high = Phrase::new(rate);
+        let mut onset = [0.; PEAKS];
+        onset[0] = 340.;
+        low.observe(0, onset, &memory);
+        onset[0] = 460.;
+        low.observe(later, onset, &memory);
+        assert_eq!(low.capture.count, 1);
+        assert_eq!(low.capture.events[0].count, 1);
+        onset[0] = 1500.;
+        high.observe(0, onset, &memory);
+        onset[0] = 1900.;
+        high.observe(later, onset, &memory);
+        assert_eq!(high.capture.count, 2);
     }
 }

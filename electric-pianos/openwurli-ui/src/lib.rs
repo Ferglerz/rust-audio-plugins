@@ -53,7 +53,47 @@ const OUTPUT_VOLUME_REFERENCE: f32 = 0.5;
 // Upstream's plugin-level alignment, applied after the physical signal chain.
 const OUTPUT_ALIGNMENT_DB: f32 = 14.0;
 
-pub struct OpenWurliUi {
+// The adapter names vary across independently usable instrument crates.
+macro_rules! hosted_operation {
+    (reset, $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.reset() };
+    (held, $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.$($held)* };
+    (ringing, $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.$($ringing)* };
+}
+macro_rules! dispatch_hosted {
+    ($host:expr, $op:ident, $( $model:pat => [$($field:tt)*], [$($held:tt)*], [$($ringing:tt)*]; )*) => {
+        match $host.active {
+            $( $model => hosted_operation!($op, $host.$($field)*, [$($held)*], [$($ringing)*]), )*
+        }
+    };
+}
+macro_rules! instrument_table {
+    ($host:expr, $op:ident) => {
+        dispatch_hosted!($host, $op,
+            Instrument::Piano(PianoType::Wurli) => [engine], [playing_notes()], [active_voice_count() > 0];
+            Instrument::Piano(PianoType::Stage) => [stage], [playing_notes()], [is_ringing()];
+            Instrument::Piano(PianoType::Grand) => [grand], [pressed()], [sounding()];
+            Instrument::Clavinet(_) => [d6], [held_notes()], [sounding()];
+            Instrument::Reed(m) => [reeds[m as usize]], [pressed()], [sounding()];
+            Instrument::Electra => [electra], [held_notes()], [sounding()];
+            Instrument::Duo => [duo], [pressed()], [sounding()];
+            Instrument::Storytone => [storytone], [held_notes()], [sounding()];
+            Instrument::Neo => [neo], [keyboard.held_notes()], [sounding()];
+            Instrument::Elepian => [elepian], [pressed()], [sounding()];
+            Instrument::Valente => [valente], [pressed()], [sounding()];
+            Instrument::Vivi => [vivi], [pressed()], [sounding()];
+            Instrument::Vv64 => [vv64], [held_notes()], [sounding()];
+            Instrument::StereoVibe => [stereovibe], [held_notes()], [sounding()];
+            Instrument::Road => [road], [pressed()], [sounding()];
+            Instrument::Baldwin => [baldwin], [held_notes()], [sounding()];
+            Instrument::Mk8 => [mk8], [held_notes()], [sounding()];
+            Instrument::Vibanet => [vibanet], [held_notes()], [sounding()];
+            Instrument::Claviset(i) => [clavisets[i as usize]], [pressed()], [sounding()];
+        )
+    };
+}
+
+struct PianoHost {
+    engine_rate: f32,
     params: Arc<OpenWurliUiParams>,
     engine: WurliEngine,
     inactive_wurli_settled: bool,
@@ -87,35 +127,36 @@ pub struct OpenWurliUi {
     transition: output::Transition,
 }
 
-impl Default for OpenWurliUi {
-    fn default() -> Self {
+impl PianoHost {
+    fn new(params: Arc<OpenWurliUiParams>, rate: f32) -> Self {
         Self {
-            params: Arc::new(OpenWurliUiParams::default()),
-            engine: WurliEngine::new(44_100.0),
+            params,
+            engine_rate: rate,
+            engine: WurliEngine::new(rate.into()),
             inactive_wurli_settled: false,
-            finish: FastFinish::new(44_100.0),
-            stage: stage73::engine::Stage73Engine::extended(44100.),
-            grand: cp80::engine::Engine::extended(44100.).with_external_volume(),
-            other_grand: cp80::engine::Engine::cp70b(44100., true).with_external_volume(),
+            finish: FastFinish::new(rate),
+            stage: stage73::engine::Stage73Engine::extended(rate.into()),
+            grand: cp80::engine::Engine::extended(rate.into()).with_external_volume(),
+            other_grand: cp80::engine::Engine::cp70b(rate.into(), true).with_external_volume(),
             active_grand: GrandModel::Cp80,
             active: Instrument::Piano(PianoType::Wurli),
-            d6: clavinet_d6::live::Engine::extended(44100.).with_external_volume(),
-            reeds: Self::reed_engines(44100.),
-            electra: Self::electra_engine(44100.),
-            duo: hohner_duo::Engine::extended(44100.),
-            storytone: Self::storytone_engine(44100.),
-            neo: Self::neo_engine(44100.),
-            elepian: Self::elepian_engine(44100.),
-            valente: Self::valente_engine(44100.),
-            vivi: Self::vivi_engine(44100.),
-            vv64: Self::vv64_engine(44100.),
-            stereovibe: Self::stereovibe_engine(44100.),
-            road: Self::road_engine(44100.),
+            d6: clavinet_d6::live::Engine::extended(rate.into()).with_external_volume(),
+            reeds: Self::reed_engines(rate.into()),
+            electra: Self::electra_engine(rate.into()),
+            duo: hohner_duo::Engine::extended(rate.into()),
+            storytone: Self::storytone_engine(rate.into()),
+            neo: Self::neo_engine(rate.into()),
+            elepian: Self::elepian_engine(rate.into()),
+            valente: Self::valente_engine(rate.into()),
+            vivi: Self::vivi_engine(rate.into()),
+            vv64: Self::vv64_engine(rate.into()),
+            stereovibe: Self::stereovibe_engine(rate.into()),
+            road: Self::road_engine(rate.into()),
             road_board_mix: 0.,
-            baldwin: Self::baldwin_engine(44100.),
-            mk8: Self::mk8_engine(44100.),
-            vibanet: clavinet_d6::vibanet::Engine::vibanet(44100., true),
-            clavisets: Self::claviset_engines(44100.),
+            baldwin: Self::baldwin_engine(rate.into()),
+            mk8: Self::mk8_engine(rate.into()),
+            vibanet: clavinet_d6::vibanet::Engine::vibanet(rate.into(), true),
+            clavisets: Self::claviset_engines(rate.into()),
             expression: None,
             bass_pedal: false,
             soft_pedal: false,
@@ -125,7 +166,7 @@ impl Default for OpenWurliUi {
     }
 }
 
-impl OpenWurliUi {
+impl PianoHost {
     fn sync_duo_pedals(&mut self) {
         let (enabled, held) = self.params.sustain_mod.duo.state(self.pedal);
         self.duo.set_sustain_mod(enabled, held);
@@ -344,6 +385,19 @@ impl OpenWurliUi {
                 self.params.keyboard.attack(note);
             }
         }
+        macro_rules! dispatch_notes {
+            ($engine:expr) => {
+                hohner::dispatch(
+                    event,
+                    self.params.key_range(),
+                    |note, action| match action {
+                        Action::Down(v) => $engine.note_on(note, v),
+                        Action::Up => $engine.note_off(note),
+                        Action::Choke => $engine.choke(note),
+                    },
+                )
+            };
+        }
         match self.active {
             Instrument::Piano(PianoType::Stage) => {
                 return stage73::dispatch(&mut self.stage, event)
@@ -351,33 +405,19 @@ impl OpenWurliUi {
             Instrument::Piano(PianoType::Grand) => {
                 return cp80::plugin::dispatch(&mut self.grand, *event)
             }
-            Instrument::Clavinet(_) => {
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.d6.note_on(n, v),
-                    Action::Up => self.d6.note_off(n),
-                    Action::Choke => self.d6.choke(n),
-                })
-            }
+            Instrument::Clavinet(_) => return dispatch_notes!(self.d6),
             Instrument::Vv64 => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.vv64.set_sustain(self.params.vv64.sustain(self.pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.vv64.note_on(n, v),
-                    Action::Up => self.vv64.note_off(n),
-                    Action::Choke => self.vv64.choke(n),
-                });
+                return dispatch_notes!(self.vv64);
             }
             Instrument::StereoVibe => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.stereovibe
                         .set_sustain(self.params.stereovibe.sustain(self.pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.stereovibe.note_on(n, v),
-                    Action::Up => self.stereovibe.note_off(n),
-                    Action::Choke => self.stereovibe.choke(n),
-                });
+                return dispatch_notes!(self.stereovibe);
             }
             Instrument::Road => {
                 if matches!(event, NoteEvent::MidiCC { cc: 120, .. })
@@ -389,11 +429,7 @@ impl OpenWurliUi {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.road.set_sustain(self.params.road.sustain(self.pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.road.note_on(n, v),
-                    Action::Up => self.road.note_off(n),
-                    Action::Choke => self.road.choke(n),
-                });
+                return dispatch_notes!(self.road);
             }
             Instrument::Baldwin => {
                 if matches!(
@@ -405,50 +441,30 @@ impl OpenWurliUi {
                 ) {
                     self.sync_baldwin();
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.baldwin.note_on(n, v),
-                    Action::Up => self.baldwin.note_off(n),
-                    Action::Choke => self.baldwin.choke(n),
-                });
+                return dispatch_notes!(self.baldwin);
             }
             Instrument::Mk8 => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.mk8.set_sustain(self.params.mk8.sustain(self.pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.mk8.note_on(n, v),
-                    Action::Up => self.mk8.note_off(n),
-                    Action::Choke => self.mk8.choke(n),
-                });
+                return dispatch_notes!(self.mk8);
             }
             Instrument::Vibanet => {
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.vibanet.note_on(n, v),
-                    Action::Up => self.vibanet.note_off(n),
-                    Action::Choke => self.vibanet.choke(n),
-                });
+                return dispatch_notes!(self.vibanet);
             }
             Instrument::Elepian => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.elepian
                         .set_sustain(self.params.elepian.sustain(self.pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.elepian.note_on(n, v),
-                    Action::Up => self.elepian.note_off(n),
-                    Action::Choke => self.elepian.choke(n),
-                });
+                return dispatch_notes!(self.elepian);
             }
             Instrument::Valente => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.valente
                         .set_sustain(self.params.valente.sustain(self.pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.valente.note_on(n, v),
-                    Action::Up => self.valente.note_off(n),
-                    Action::Choke => self.valente.choke(n),
-                });
+                return dispatch_notes!(self.valente);
             }
             Instrument::Vivi => {
                 if matches!(
@@ -460,11 +476,7 @@ impl OpenWurliUi {
                 ) {
                     self.sync_vivi();
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.vivi.note_on(n, v),
-                    Action::Up => self.vivi.note_off(n),
-                    Action::Choke => self.vivi.choke(n),
-                });
+                return dispatch_notes!(self.vivi);
             }
             Instrument::Neo => {
                 if matches!(
@@ -476,16 +488,7 @@ impl OpenWurliUi {
                 ) {
                     self.sync_neo();
                 }
-                let keyboard = &mut self.neo.keyboard;
-                return hohner::dispatch(
-                    event,
-                    self.params.key_range(),
-                    |n, action| match action {
-                        Action::Down(v) => keyboard.note_on(n, v),
-                        Action::Up => keyboard.note_off(n),
-                        Action::Choke => keyboard.choke(n),
-                    },
-                );
+                return dispatch_notes!(self.neo.keyboard);
             }
             Instrument::Claviset(which) => {
                 if matches!(
@@ -497,13 +500,8 @@ impl OpenWurliUi {
                 ) {
                     self.sync_claviset(which);
                 }
-                let range = self.params.key_range();
                 let engine = &mut self.clavisets[which as usize];
-                return hohner::dispatch(event, range, |n, a| match a {
-                    Action::Down(v) => engine.note_on(n, v),
-                    Action::Up => engine.note_off(n),
-                    Action::Choke => engine.choke(n),
-                });
+                return dispatch_notes!(engine);
             }
             Instrument::Storytone => {
                 if matches!(
@@ -515,21 +513,13 @@ impl OpenWurliUi {
                 ) {
                     self.sync_storytone();
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.storytone.note_on(n, v),
-                    Action::Up => self.storytone.note_off(n),
-                    Action::Choke => self.storytone.choke(n),
-                });
+                return dispatch_notes!(self.storytone);
             }
             Instrument::Duo => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.sync_duo_pedals();
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.duo.note_on(n, v),
-                    Action::Up => self.duo.note_off(n),
-                    Action::Choke => self.duo.choke(n),
-                });
+                return dispatch_notes!(self.duo);
             }
             Instrument::Electra => {
                 if matches!(event, NoteEvent::MidiCC { .. }) {
@@ -538,24 +528,15 @@ impl OpenWurliUi {
                     self.electra
                         .set_controls(self.params.electra_controls(self.soft_pedal));
                 }
-                return hohner::dispatch(event, self.params.key_range(), |n, a| match a {
-                    Action::Down(v) => self.electra.note_on(n, v),
-                    Action::Up => self.electra.note_off(n),
-                    Action::Choke => self.electra.choke(n),
-                });
+                return dispatch_notes!(self.electra);
             }
             Instrument::Reed(m) => {
                 if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
                     self.sync_pianet_pedal(m);
                 }
 
-                let range = self.params.key_range();
                 let engine = &mut self.reeds[m as usize];
-                return hohner::dispatch(event, range, |n, a| match a {
-                    Action::Down(v) => engine.note_on(n, v),
-                    Action::Up => engine.note_off(n),
-                    Action::Choke => engine.choke(n),
-                });
+                return dispatch_notes!(engine);
             }
             Instrument::Piano(PianoType::Wurli) => {}
         }
@@ -603,37 +584,25 @@ impl OpenWurliUi {
         })
     }
 
+    fn reset_selected_piano(&mut self) {
+        if self.active != Instrument::Piano(PianoType::Wurli) {
+            instrument_table!(self, reset);
+        }
+    }
+
     fn select(&mut self, next: Instrument) {
         let grand_model = self.params.grand_model.value();
-        let swap_grands = next == Instrument::Piano(PianoType::Grand)
-            && grand_model != self.active_grand;
+        let swap_grands =
+            next == Instrument::Piano(PianoType::Grand) && grand_model != self.active_grand;
         if self.active == next && !swap_grands {
             return;
         }
-        match self.active {
-            Instrument::Piano(PianoType::Wurli) => {
-                self.engine.clear_keys();
-                self.inactive_wurli_settled = false;
-                self.finish.reset();
-            }
-            Instrument::Piano(PianoType::Stage) => self.stage.reset(),
-            Instrument::Piano(PianoType::Grand) => self.grand.reset(),
-            Instrument::Electra => self.electra.reset(),
-            Instrument::Duo => self.duo.reset(),
-            Instrument::Storytone => self.storytone.reset(),
-            Instrument::Neo => self.neo.reset(),
-            Instrument::Elepian => self.elepian.reset(),
-            Instrument::Valente => self.valente.reset(),
-            Instrument::Vivi => self.vivi.reset(),
-            Instrument::Vv64 => self.vv64.reset(),
-            Instrument::StereoVibe => self.stereovibe.reset(),
-            Instrument::Road => self.road.reset(),
-            Instrument::Baldwin => self.baldwin.reset(),
-            Instrument::Mk8 => self.mk8.reset(),
-            Instrument::Vibanet => self.vibanet.reset(),
-            Instrument::Claviset(which) => self.clavisets[which as usize].reset(),
-            Instrument::Clavinet(_) => self.d6.reset(),
-            Instrument::Reed(m) => self.reeds[m as usize].reset(),
+        if self.active == Instrument::Piano(PianoType::Wurli) {
+            self.engine.clear_keys();
+            self.inactive_wurli_settled = false;
+            self.finish.reset();
+        } else {
+            self.reset_selected_piano();
         }
         if swap_grands {
             std::mem::swap(&mut self.grand, &mut self.other_grand);
@@ -661,7 +630,7 @@ impl OpenWurliUi {
                 .set_sustain(self.pedal || self.params.electra_sustain.value()),
             Instrument::Clavinet(_) | Instrument::Reed(_) | Instrument::Duo => {}
         }
-        self.transition.start();
+        self.transition.start(self.engine_rate);
     }
 
     fn render_stereo(
@@ -863,8 +832,7 @@ impl OpenWurliUi {
                 }
             },
         );
-        let gain = output::trim(self.active, self.active_grand)
-            / OUTPUT_VOLUME_REFERENCE;
+        let gain = output::trim(self.active, self.active_grand) / OUTPUT_VOLUME_REFERENCE;
         for (l, r) in left.iter_mut().zip(right) {
             let frame = self.transition.apply([*l * gain, *r * gain]);
             let volume = self.params.volume.smoothed.next();
@@ -955,10 +923,11 @@ impl OpenWurliUi {
             }
             Instrument::Road => {
                 let target = f64::from(self.params.road.board.value());
+                let board_step = 44100. / (128. * f64::from(self.engine_rate));
                 for y in l.iter_mut() {
                     let o = self.road.next_outputs();
                     self.road_board_mix +=
-                        (target - self.road_board_mix).clamp(-1. / 128., 1. / 128.);
+                        (target - self.road_board_mix).clamp(-board_step, board_step);
                     let board = o.board_m_s * 0.5127;
                     *y = (o.jack_v + self.road_board_mix * (board - o.jack_v)) as f32;
                 }
@@ -988,27 +957,7 @@ impl OpenWurliUi {
     }
 
     fn held_notes(&self) -> u128 {
-        match self.active {
-            Instrument::Piano(PianoType::Wurli) => self.engine.playing_notes(),
-            Instrument::Piano(PianoType::Stage) => self.stage.playing_notes(),
-            Instrument::Piano(PianoType::Grand) => self.grand.pressed(),
-            Instrument::Clavinet(_) => self.d6.held_notes(),
-            Instrument::Reed(m) => self.reeds[m as usize].pressed(),
-            Instrument::Electra => self.electra.held_notes(),
-            Instrument::Duo => self.duo.pressed(),
-            Instrument::Storytone => self.storytone.held_notes(),
-            Instrument::Neo => self.neo.keyboard.held_notes(),
-            Instrument::Elepian => self.elepian.pressed(),
-            Instrument::Valente => self.valente.pressed(),
-            Instrument::Vivi => self.vivi.pressed(),
-            Instrument::Vv64 => self.vv64.held_notes(),
-            Instrument::StereoVibe => self.stereovibe.held_notes(),
-            Instrument::Road => self.road.pressed(),
-            Instrument::Baldwin => self.baldwin.held_notes(),
-            Instrument::Mk8 => self.mk8.held_notes(),
-            Instrument::Vibanet => self.vibanet.held_notes(),
-            Instrument::Claviset(which) => self.clavisets[which as usize].pressed(),
-        }
+        instrument_table!(self, held)
     }
 
     fn finish_output(&mut self, output: &mut [f32]) {
@@ -1042,6 +991,30 @@ impl OpenWurliUi {
     }
 }
 
+// Scanning a plugin only needs its parameters. Instrument storage is constructed
+// at the negotiated rate before the first audio callback.
+pub struct OpenWurliUi {
+    state: HostState,
+}
+enum HostState {
+    Uninitialized(Arc<OpenWurliUiParams>),
+    Ready(Box<PianoHost>),
+}
+impl Default for OpenWurliUi {
+    fn default() -> Self {
+        Self {
+            state: HostState::Uninitialized(Arc::new(OpenWurliUiParams::default())),
+        }
+    }
+}
+impl OpenWurliUi {
+    fn parameters(&self) -> &Arc<OpenWurliUiParams> {
+        match &self.state {
+            HostState::Uninitialized(params) => params,
+            HostState::Ready(host) => &host.params,
+        }
+    }
+}
 impl Plugin for OpenWurliUi {
     const NAME: &'static str = "Electric Pianos";
     const VENDOR: &'static str = "Fergler";
@@ -1061,7 +1034,7 @@ impl Plugin for OpenWurliUi {
     type BackgroundTask = ();
 
     fn params(&self) -> Arc<dyn Params> {
-        self.params.clone()
+        self.parameters().clone()
     }
 
     fn filter_state(state: &mut PluginState) {
@@ -1140,90 +1113,55 @@ impl Plugin for OpenWurliUi {
         if !(22050.0..=384000.0).contains(&rate) {
             return false;
         }
-        self.stage = stage73::engine::Stage73Engine::extended(f64::from(rate));
-        self.grand = cp80::engine::Engine::extended(f64::from(rate)).with_external_volume();
-        self.other_grand = cp80::engine::Engine::cp70b(f64::from(rate), true).with_external_volume();
-        self.active_grand = GrandModel::Cp80;
-        self.d6 = clavinet_d6::live::Engine::extended(f64::from(rate)).with_external_volume();
-        self.reeds = Self::reed_engines(rate.into());
-        self.electra = Self::electra_engine(rate.into());
-        self.duo = hohner_duo::Engine::extended(rate.into());
-        self.storytone = Self::storytone_engine(rate.into());
-        self.neo = Self::neo_engine(rate.into());
-        self.elepian = Self::elepian_engine(rate.into());
-        self.valente = Self::valente_engine(rate.into());
-        self.vivi = Self::vivi_engine(rate.into());
-        self.vv64 = Self::vv64_engine(rate.into());
-        self.stereovibe = Self::stereovibe_engine(rate.into());
-        self.road = Self::road_engine(rate.into());
-        self.baldwin = Self::baldwin_engine(rate.into());
-        self.mk8 = Self::mk8_engine(rate.into());
-        self.vibanet = clavinet_d6::vibanet::Engine::vibanet(rate.into(), true);
-        self.clavisets = Self::claviset_engines(rate.into());
-        self.active = self.params.instrument();
-        self.select(self.active);
-        self.stage.set_controls(self.params.stage_controls());
-        self.grand.set(self.params.grand_controls());
-        _context.set_latency_samples(self.latency());
-        self.inactive_wurli_settled = false;
-        self.engine
-            .set_sample_rate(buffer_config.sample_rate as f64);
-        self.finish.set_sample_rate(buffer_config.sample_rate);
-        self.engine
+        if !matches!(&self.state, HostState::Ready(host) if host.engine_rate == rate) {
+            self.state =
+                HostState::Ready(Box::new(PianoHost::new(self.parameters().clone(), rate)));
+        }
+        let HostState::Ready(host) = &mut self.state else {
+            return false;
+        };
+        host.select(host.params.instrument());
+        host.stage.set_controls(host.params.stage_controls());
+        host.grand.set(host.params.grand_controls());
+        _context.set_latency_samples(host.latency());
+        host.inactive_wurli_settled = false;
+        host.engine
             .ensure_buffer_capacity(buffer_config.max_buffer_size as usize);
-        self.sync_params();
+        host.sync_params();
+        self.reset();
         true
     }
 
     fn reset(&mut self) {
+        let HostState::Ready(host) = &mut self.state else {
+            return;
+        };
         let wurli = Instrument::Piano(PianoType::Wurli);
-        let inactive = self.active != wurli && self.params.instrument() != wurli;
+        let inactive = host.active != wurli && host.params.instrument() != wurli;
         // An inactive Wurli receives neither audio nor controls. Its first reset
         // clears the previous performance and leaves the analog circuits settled.
-        if !inactive || !self.inactive_wurli_settled {
-            self.engine.reset();
-            self.inactive_wurli_settled = inactive;
+        if !inactive || !host.inactive_wurli_settled {
+            host.engine.reset();
+            host.inactive_wurli_settled = inactive;
         }
-        self.stage.reset();
-        self.grand.reset();
-        self.other_grand.reset();
-        self.d6.reset();
-        self.electra.reset();
-        self.duo.reset();
-        self.storytone.reset();
-        self.neo.reset();
-        self.elepian.reset();
-        self.valente.reset();
-        self.vivi.reset();
-        self.vv64.reset();
-        self.stereovibe.reset();
-        self.road.reset();
-        self.road_board_mix = f64::from(self.params.road.board.value());
-        self.baldwin.reset();
-        self.mk8.reset();
-        self.vibanet.reset();
-        for engine in &mut self.clavisets {
-            engine.reset();
-        }
-        self.expression = None;
-        self.soft_pedal = false;
-        self.bass_pedal = false;
-        self.params
+        host.reset_selected_piano();
+        host.road_board_mix = f64::from(host.params.road.board.value());
+        host.expression = None;
+        host.soft_pedal = false;
+        host.bass_pedal = false;
+        host.params
             .electra_pedals
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        for engine in &mut self.reeds {
-            engine.reset();
-        }
-        self.transition = Default::default();
-        self.pedal = false;
-        self.params.sustain_mod.update_midi(false);
-        self.params.sustain_mod.publish_catches(0);
-        self.finish.reset();
-        self.params.keyboard.publish(|| 0);
+        host.transition = Default::default();
+        host.pedal = false;
+        host.params.sustain_mod.update_midi(false);
+        host.params.sustain_mod.publish_catches(0);
+        host.finish.reset();
+        host.params.keyboard.publish(|| 0);
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        ui::create(self.params.clone())
+        ui::create(self.parameters().clone())
     }
 
     fn process(
@@ -1232,38 +1170,22 @@ impl Plugin for OpenWurliUi {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        if self.active != self.params.instrument() {
-            context.set_latency_samples(self.latency());
+        let HostState::Ready(host) = &mut self.state else {
+            return ProcessStatus::Normal;
+        };
+        if host.active != host.params.instrument() {
+            context.set_latency_samples(host.latency());
         }
-        let (left, right) = buffer.as_slice().split_at_mut(1);
-        self.render_stereo(left[0], right[0], || context.next_event());
-        match self.active {
-            Instrument::Piano(PianoType::Grand) if self.grand.sounding() => {
-                ProcessStatus::KeepAlive
-            }
-            Instrument::Piano(PianoType::Grand) => ProcessStatus::Tail(16384),
-            Instrument::Piano(PianoType::Stage) if self.stage.is_ringing() => {
-                ProcessStatus::KeepAlive
-            }
-            Instrument::Claviset(which) if self.clavisets[which as usize].sounding() => {
-                ProcessStatus::KeepAlive
-            }
-            Instrument::Vv64 if self.vv64.sounding() => ProcessStatus::KeepAlive,
-            Instrument::StereoVibe if self.stereovibe.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Road if self.road.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Baldwin if self.baldwin.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Mk8 if self.mk8.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Vibanet if self.vibanet.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Elepian if self.elepian.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Valente if self.valente.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Vivi if self.vivi.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Neo if self.neo.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Storytone if self.storytone.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Duo if self.duo.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Electra if self.electra.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Clavinet(_) if self.d6.sounding() => ProcessStatus::KeepAlive,
-            Instrument::Reed(m) if self.reeds[m as usize].sounding() => ProcessStatus::KeepAlive,
-            _ => ProcessStatus::Normal,
+        let [left, right, ..] = buffer.as_slice() else {
+            return ProcessStatus::Normal;
+        };
+        host.render_stereo(left, right, || context.next_event());
+        if instrument_table!(host, ringing) {
+            ProcessStatus::KeepAlive
+        } else if host.active == Instrument::Piano(PianoType::Grand) {
+            ProcessStatus::Tail(16384)
+        } else {
+            ProcessStatus::Normal
         }
     }
 }

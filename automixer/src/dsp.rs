@@ -114,7 +114,7 @@ pub fn share_reduction(own: f32, total: f32) -> f32 {
     if !own.is_finite() || !total.is_finite() || total <= 1e-15 {
         return 0.0;
     }
-    -20.0 * (own / total).clamp(1e-9, 1.0).log10()
+    -pleasant_dsp::units::gain_to_db((own / total).clamp(1e-9, 1.0))
 }
 
 pub struct Engine {
@@ -284,7 +284,7 @@ impl Engine {
         }
         let desired_weight = network.params.mics[mic].effective_weight();
         self.weight += (desired_weight - self.weight) * (1.0 - (-dt_ms / 20.0).exp());
-        let own = (self.envelope.sqrt() as f32).max(1e-9) * 10.0_f32.powf(self.weight / 20.0);
+        let own = (self.envelope.sqrt() as f32).max(1e-9) * pleasant_dsp::units::db_to_gain(self.weight);
         if bypass {
             slot.withdraw();
         } else {
@@ -387,7 +387,7 @@ impl Engine {
         self.reduction = (strength * engaged * shared * (1.0 - opened)).max(0.0);
         if self.reduction.to_bits() != self.last_reduction.to_bits() {
             self.last_reduction = self.reduction;
-            self.last_gain = 10.0_f32.powf(-self.reduction / 20.0);
+            self.last_gain = pleasant_dsp::units::db_to_gain(-self.reduction);
         }
         self.last_gain
     }

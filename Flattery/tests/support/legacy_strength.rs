@@ -23,14 +23,10 @@ pub fn fill_bin_weights(
 
 /// Interpolate radius between nodes in log-frequency space using smoothstep.
 pub fn radius_at(nodes: &[StrengthNode], freq: f64, default_radius: usize) -> f64 {
-    if nodes.is_empty() {
+    let mut sorted: Vec<_> = nodes.iter().filter(|node| node.enabled).collect();
+    if sorted.is_empty() {
         return default_radius as f64;
     }
-    if nodes.len() == 1 {
-        return nodes[0].radius as f64;
-    }
-
-    let mut sorted: Vec<&StrengthNode> = nodes.iter().collect();
     sorted.sort_by(|a, b| {
         a.freq
             .partial_cmp(&b.freq)

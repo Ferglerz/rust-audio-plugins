@@ -34,3 +34,23 @@ impl PiezoInput {
         self.voltage
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charge_step_decays_and_reset_restores_first_step() {
+        let mut pickup = PiezoInput::new(48_000., 2e-9, 20e-9, 1e-6, 100_000.);
+        let first = pickup.tick(1.);
+        assert!(first > 0.);
+        let mut last = first;
+        for _ in 0..100 {
+            let next = pickup.tick(1.);
+            assert!(next >= 0. && next < last);
+            last = next;
+        }
+        pickup.reset();
+        assert_eq!(pickup.tick(1.), first);
+    }
+}

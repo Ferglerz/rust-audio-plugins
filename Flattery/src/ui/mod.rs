@@ -32,7 +32,7 @@ use pleasant_ui::graph::AxisMapping;
 use pleasant_ui::{
     draw::{Draw, KnobLayout, READABLE_LABEL_SIZE},
     load_font_once, start_frame_timer,
-    theme::{BG, COLORS, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
+    theme::{COLORS, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
     value_edit::{parse_number_with_units, slider_value_rect, ValueEdit},
     FONT_JETBRAINS_MONO, FRAME_INTERVAL,
 };
@@ -45,6 +45,7 @@ pleasant_ui::appearance_store!("Flattery");
 
 const HEADER_HEIGHT: f32 = 70.0;
 const THEME_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 72.0, 22.0, 72.0, 26.0);
+const BYPASS_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 154.0, 22.0, 72.0, 26.0);
 const KNOB_SIZE: f32 = 100.0;
 const SIDE_BTN_H: f32 = 28.0;
 
@@ -124,7 +125,7 @@ pub struct FlatteryView {
     display: RefCell<probe::DisplayFrame>,
     drag: Option<DragState>,
     stripes: RefCell<graph::BinStripes>,
-    responses: RefCell<pleasant_eq::ResponseCache>,
+    responses: RefCell<graph::CurveCache>,
     selected: Option<u64>,
     last_graph_press: Option<u64>,
     hover: Option<(f32, f32)>,

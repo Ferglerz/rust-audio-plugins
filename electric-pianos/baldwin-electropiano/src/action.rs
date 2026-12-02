@@ -6,7 +6,7 @@ use pleasant_dsp::{
 pub const LOW: u8 = 21;
 pub const HIGH: u8 = 108;
 pub fn frequency(note: u8) -> f64 {
-    440. * 2f64.powf((f64::from(note) - 69.) / 12.)
+    pleasant_dsp::instrument::midi_hz(note)
 }
 
 /// Short vertical scale of the classroom instrument. The cabinet is 31¼ inches

@@ -87,10 +87,18 @@ impl Plugin for Damian {
         if self.shared.note_transport_playing(playing) {
             self.shared.reset_gr_peaks();
         }
-        self.shared.requested_config.store(
-            self.params.processing_config().encode(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let config = self.params.processing_config().encode();
+        if self
+            .shared
+            .requested_config
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != config
+        {
+            self.shared
+                .requested_config
+                .store(config, std::sync::atomic::Ordering::Relaxed);
+            self.shared.wake_worker();
+        }
         self.engine
             .set_display_enabled(self.params.editor_state.is_open());
         let vad_needed = self.params.editor_state.is_open()

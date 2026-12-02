@@ -1,7 +1,7 @@
 //! Saved controls for the Weltmeister 200 and Selmer no. 8701.
 use nih_plug::prelude::*;
 use pianet_n::claviset::{Controls, Instrument, Modulation, Register};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneTab {
@@ -75,7 +75,7 @@ pub struct ClavisetTone {
     #[id = "rate"]
     pub rate: FloatParam,
     midi_swell: AtomicU32,
-    midi_sustain: AtomicBool,
+    midi_sustain: crate::params::MidiPedal,
 }
 impl Default for ClavisetTone {
     fn default() -> Self {
@@ -95,7 +95,7 @@ impl Default for ClavisetTone {
             depth: level("Pianotron Vibrato Depth", 0.),
             rate: level("Pianotron Vibrato Speed", 0.5),
             midi_swell: AtomicU32::new(u32::MAX),
-            midi_sustain: AtomicBool::new(false),
+            midi_sustain: Default::default(),
         }
     }
 }
@@ -126,15 +126,13 @@ impl ClavisetTone {
         self.settings(which, midi_swell)
     }
     pub fn sustain(&self, midi: bool) -> bool {
-        self.midi_sustain.store(midi, Ordering::Relaxed);
-        self.sustain_pedal.value() || midi
+        self.midi_sustain.update(midi, &self.sustain_pedal)
     }
     pub fn display_state(&self, which: Instrument) -> (Controls, bool) {
         let raw = self.midi_swell.load(Ordering::Relaxed);
         (
             self.settings(which, (raw != u32::MAX).then(|| f32::from_bits(raw))),
-            which == Instrument::Claviset200
-                && (self.sustain_pedal.value() || self.midi_sustain.load(Ordering::Relaxed)),
+            which == Instrument::Claviset200 && (self.midi_sustain.down(&self.sustain_pedal)),
         )
     }
 }

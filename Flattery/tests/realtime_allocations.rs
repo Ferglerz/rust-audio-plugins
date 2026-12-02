@@ -7,8 +7,6 @@ use flattery::{
     strength::StrengthNode,
 };
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Barrier,
@@ -19,79 +17,9 @@ use std::{
 #[path = "support/legacy_strength.rs"]
 mod legacy_strength;
 
-struct CountingAllocator;
-
-thread_local! {
-    static COUNTS: Cell<(bool, usize, usize)> = const { Cell::new((false, 0, 0)) };
-}
-
-fn record(allocation: bool, deallocation: bool) {
-    let _ = COUNTS.try_with(|counts| {
-        let (enabled, allocated, freed) = counts.get();
-        if enabled {
-            counts.set((
-                true,
-                allocated + usize::from(allocation),
-                freed + usize::from(deallocation),
-            ));
-        }
-    });
-}
-
-// SAFETY: Every operation delegates the original pointer/layout unchanged to
-// System; the thread-local bookkeeping neither allocates nor touches user memory.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(true, false);
-        // SAFETY: The caller supplies the valid allocation layout.
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(true, false);
-        // SAFETY: The caller supplies the valid allocation layout.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record(false, true);
-        // SAFETY: The caller supplies a live System allocation and its layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record(true, true);
-        // SAFETY: The caller supplies a live System allocation and valid new size.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
+use pleasant_test::{allocations_and_frees, assert_no_allocations_or_frees, CountingAllocator};
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn allocations_and_frees(f: impl FnOnce()) -> (usize, usize) {
-    struct StopCounting;
-    impl Drop for StopCounting {
-        fn drop(&mut self) {
-            COUNTS.with(|counts| {
-                let (_, allocated, freed) = counts.get();
-                counts.set((false, allocated, freed));
-            });
-        }
-    }
-    COUNTS.with(|counts| counts.set((true, 0, 0)));
-    let stop = StopCounting;
-    f();
-    drop(stop);
-    let (_, allocated, freed) = COUNTS.with(Cell::get);
-    (allocated, freed)
-}
-
-fn assert_no_allocations_or_frees(f: impl FnOnce()) {
-    let (allocated, freed) = allocations_and_frees(f);
-    assert_eq!(
-        (allocated, freed),
-        (0, 0),
-        "audio thread allocated or reclaimed heap memory"
-    );
-}
 
 #[test]
 #[ignore = "release allocation comparison; run explicitly with --release --ignored --nocapture"]

@@ -44,12 +44,10 @@ impl ScdEditorView {
         });
         event.map(|window_event, meta| {
             let bounds = cx.bounds();
-            if bounds.w <= 0.0 || bounds.h <= 0.0 {
+            let Some(viewport) = editor_viewport(bounds) else {
                 return;
-            }
-            let scale = artwork_scale(bounds.w);
-            let mouse_x = (cx.mouse().cursorx - bounds.x) / scale;
-            let mouse_y = (cx.mouse().cursory - bounds.y) / scale;
+            };
+            let (mouse_x, mouse_y) = viewport.to_local(cx.mouse().cursorx, cx.mouse().cursory);
             let prev_y = self.mouse.1;
             self.mouse = (mouse_x, mouse_y);
 

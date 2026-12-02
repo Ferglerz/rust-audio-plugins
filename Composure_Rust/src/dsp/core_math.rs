@@ -2,7 +2,7 @@
 
 
 const LOG10_20: f64 = 20.0 / std::f64::consts::LN_10;
-const LOG_10_20: f64 = std::f64::consts::LN_10 / 20.0;
+
 
 #[inline]
 pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
@@ -64,10 +64,7 @@ pub fn tanh_jsfx(x: f64) -> f64 {
     (x * (27.0 + x2) / (27.0 + 9.0 * x2)).clamp(-1.0, 1.0)
 }
 
-#[inline]
-pub fn db_to_linear(db: f64) -> f64 {
-    (db * LOG_10_20).exp()
-}
+pub use pleasant_dsp::units::db_to_linear;
 
 #[inline]
 pub fn linear_to_db(linear: f64) -> f64 {

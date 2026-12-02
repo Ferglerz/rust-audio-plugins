@@ -10,6 +10,9 @@ description = "Neural voice dereverberation with Pleasant UI"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-dsp = { path = "../pleasant-dsp" }
+crossbeam-queue = "0.3"
+pleasant-ort = { path = "../pleasant-ort" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-ui = { path = "../pleasant-ui" }
@@ -17,7 +20,10 @@ atomic_float = "1"
 rustfft = "6"
 # Match the bundled 1.23.2 runtime; never download a second runtime at build time.
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-23"] }
-libc = "0.2"
 
 [dev-dependencies]
+pleasant-test = { path = "../pleasant-test" }
 image = { version = "0.24", default-features = false, features = ["png"] }
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

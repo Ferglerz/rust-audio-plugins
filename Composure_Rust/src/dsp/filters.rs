@@ -1,6 +1,6 @@
 //! Biquad detection filters ported from `02_InputProcessing/02_filters.jsfx-inc`.
 
-use super::dsp_utils::flush_denormal;
+use pleasant_dsp::filters::{BiquadCoefficients, DirectForm1};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BiquadCoeffs {
@@ -26,10 +26,7 @@ impl BiquadCoeffs {
 #[derive(Debug, Clone, Default)]
 pub struct BiquadFilter {
     coeffs: BiquadCoeffs,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
+    state: DirectForm1,
 }
 
 impl BiquadFilter {
@@ -42,35 +39,18 @@ impl BiquadFilter {
     }
 
     pub fn process(&mut self, input: f64) -> f64 {
-        let c = &self.coeffs;
-        let output =
-            c.b0 * input + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = input;
-        self.y2 = self.y1;
-        self.y1 = output;
-        if output.is_nan() || output.is_infinite() {
-            self.y1 = input;
-            self.y2 = 0.0;
-            self.x1 = input;
-            self.x2 = 0.0;
-            return input;
-        }
-        output
+        let c = self.coeffs;
+        self.state.process_with_recovery(input, BiquadCoefficients {
+            b: [c.b0, c.b1, c.b2], a: [c.a1, c.a2],
+        }, input)
     }
 
     pub fn flush_denormals(&mut self) {
-        flush_denormal(&mut self.x1);
-        flush_denormal(&mut self.x2);
-        flush_denormal(&mut self.y1);
-        flush_denormal(&mut self.y2);
+        self.state.flush_below(super::constants::DENORMAL_THRESHOLD);
     }
 
     pub fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.x2 = 0.0;
-        self.y1 = 0.0;
-        self.y2 = 0.0;
+        self.state.reset();
     }
 }
 
@@ -249,8 +229,9 @@ mod tests {
     #[test]
     fn denormal_flush_zeros_tiny_state() {
         let mut f = BiquadFilter::new();
-        f.x1 = 1e-20;
+        f.set_coeffs(BiquadCoeffs { b1: 1.0, ..BiquadCoeffs::default() });
+        f.process(1e-20);
         f.flush_denormals();
-        assert_eq!(f.x1, 0.0);
+        assert_eq!(f.process(0.0), 0.0);
     }
 }

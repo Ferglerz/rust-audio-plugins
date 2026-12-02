@@ -93,7 +93,12 @@ enum DragState {
 pub struct TapeStopView {
     params: Arc<TapeStopParams>,
     telemetry: Arc<TapeStopTelemetry>,
+    parameter_watch: pleasant_ui::param::ParameterWatch,
+    last_levels: Cell<[u32; 8]>,
+    last_sequence: Cell<u64>,
+    animate_until: Cell<std::time::Instant>,
     font: Cell<Option<FontId>>,
+    label_font: Cell<Option<FontId>>,
     drag: Option<DragState>,
     edit: Option<ValueEdit<KnobId>>,
     value_press: Option<pleasant_ui::pointer::ValuePress<KnobId>>,
@@ -105,6 +110,33 @@ pub struct TapeStopView {
     auto_restart_anim: ButtonAnim,
     gesture_params: [Option<ParamPtr>; 2],
     pad_binding: Option<(XAxis, PadMode, bool)>,
+}
+
+impl TapeStopView {
+    fn needs_frame(&self) -> bool {
+        let now = std::time::Instant::now();
+        let levels = [
+            self.telemetry.input_peak.load(Ordering::Relaxed).to_bits(),
+            self.telemetry.output_peak.load(Ordering::Relaxed).to_bits(),
+            self.telemetry.live_envelope.load(Ordering::Relaxed).to_bits(),
+            self.telemetry.transient_flash.load(Ordering::Relaxed).to_bits(),
+            self.telemetry.effective_drop.load(Ordering::Relaxed).to_bits(),
+            self.telemetry.effective_return.load(Ordering::Relaxed).to_bits(),
+            self.telemetry.tempo.load(Ordering::Relaxed).to_bits(),
+            u32::from(prefs().light()),
+        ];
+        let transport_changed = self.telemetry.transport().is_some_and(|(sequence, frame)| {
+            self.last_sequence.replace(sequence) != sequence &&
+                frame.stage != crate::telemetry::TransportStage::Idle && self.params.power.value() && !self.params.bypass.value()
+        });
+        let controls_changed = self.parameter_watch.changed();
+        if self.last_levels.replace(levels) != levels || controls_changed || transport_changed
+            || self.drag.is_some() || self.hover.is_some()
+        {
+            self.animate_until.set(now + std::time::Duration::from_millis(500));
+        }
+        now <= self.animate_until.get()
+    }
 }
 
 impl View for TapeStopView {
@@ -135,11 +167,15 @@ pub fn create(
         params.editor_state.clone(),
         ViziaTheming::Custom,
         move |cx, _| {
-            nih_plug_vizia::assets::register_noto_sans_light(cx);
             TapeStopView {
+                parameter_watch: pleasant_ui::param::ParameterWatch::new(params.clone()),
+                last_levels: Cell::default(),
+                last_sequence: Cell::default(),
+                animate_until: Cell::new(std::time::Instant::now()),
                 params: params.clone(),
                 telemetry: telemetry.clone(),
                 font: Cell::new(None),
+                label_font: Cell::new(None),
                 drag: None,
                 edit: None,
                 value_press: None,
@@ -154,8 +190,10 @@ pub fn create(
             }
             .build(cx, |cx| {
                 start_frame_timer(cx, FRAME_INTERVAL, |cx| {
-                    cx.emit(PerformanceTick);
-                    cx.needs_redraw();
+                    if cx.get_view::<TapeStopView>().is_some_and(TapeStopView::needs_frame) {
+                        cx.emit(PerformanceTick);
+                        cx.needs_redraw();
+                    }
                 });
             })
             .width(Stretch(1.0))

@@ -1,6 +1,41 @@
 use super::*;
 
-impl OpenWurliUi {
+struct TestPiano(OpenWurliUi);
+
+impl std::ops::Deref for TestPiano {
+    type Target = PianoHost;
+    fn deref(&self) -> &Self::Target {
+        match &self.0.state {
+            HostState::Ready(host) => host,
+            _ => panic!("test requires initialized host"),
+        }
+    }
+}
+impl std::ops::DerefMut for TestPiano {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.0.state {
+            HostState::Ready(host) => host,
+            _ => panic!("test requires initialized host"),
+        }
+    }
+}
+impl TestPiano {
+    fn new() -> Self {
+        Self(OpenWurliUi {
+            state: HostState::Ready(Box::new(PianoHost::new(Arc::default(), 44100.))),
+        })
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn initialize(
+        &mut self,
+        layout: &AudioIOLayout,
+        config: &BufferConfig,
+        ctx: &mut impl InitContext<OpenWurliUi>,
+    ) -> bool {
+        self.0.initialize(layout, config, ctx)
+    }
     // Exercise the same stereo path the host calls; most reed tests inspect only the left channel.
     fn render_block(&mut self, left: &mut [f32], next: impl FnMut() -> Option<NoteEvent<()>>) {
         self.params
@@ -142,7 +177,10 @@ fn older_mk8_and_vintage_vibe_presets_recall_their_original_boards() {
     use nih_plug::wrapper::state::ParamValue;
     let params = OpenWurliUiParams::default();
     let parameter_ids = params.param_map();
-    for (legacy_id, option_id) in [("mk8_enable", "mk8_fx_fitted"), ("vv64_enable", "stereovibe_enable")] {
+    for (legacy_id, option_id) in [
+        ("mk8_enable", "mk8_fx_fitted"),
+        ("vv64_enable", "stereovibe_enable"),
+    ] {
         assert!(parameter_ids.iter().any(|(id, _, _)| id == option_id));
         let mut state = PluginState {
             version: "0.3.0".into(),
@@ -152,7 +190,9 @@ fn older_mk8_and_vintage_vibe_presets_recall_their_original_boards() {
         OpenWurliUi::filter_state(&mut state);
         assert!(matches!(state.params[legacy_id], ParamValue::Bool(true)));
         assert!(matches!(state.params[option_id], ParamValue::Bool(false)));
-        state.params.insert(option_id.to_owned(), ParamValue::Bool(true));
+        state
+            .params
+            .insert(option_id.to_owned(), ParamValue::Bool(true));
         OpenWurliUi::filter_state(&mut state);
         assert!(matches!(state.params[option_id], ParamValue::Bool(true)));
     }
@@ -190,8 +230,8 @@ fn recalled_stage_panel_controls_reach_the_instrument() {
 #[test]
 fn midi_event_is_applied_at_its_sample_boundary() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
-        let mut reference = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
+        let mut reference = TestPiano::new();
         plugin.sync_params();
         reference.sync_params();
         let mut output = [0.0; 2048];
@@ -214,7 +254,7 @@ fn midi_event_is_applied_at_its_sample_boundary() {
 #[test]
 fn out_of_range_midi_notes_do_not_strike_or_release_either_end_key() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         let low = openwurli_dsp::tables::MIDI_LO;
         let top = openwurli_dsp::tables::MIDI_HI;
         for note in (0..low).chain(top + 1..=127) {
@@ -252,7 +292,7 @@ fn out_of_range_midi_notes_do_not_strike_or_release_either_end_key() {
     });
 }
 
-fn set_extended(plugin: &mut OpenWurliUi, enabled: bool) {
+fn set_extended(plugin: &mut TestPiano, enabled: bool) {
     Arc::get_mut(&mut plugin.params).unwrap().extended_notes =
         BoolParam::new("Extended Notes", enabled);
 }
@@ -260,7 +300,7 @@ fn set_extended(plugin: &mut OpenWurliUi, enabled: bool) {
 #[test]
 fn extended_notes_keep_their_identity_and_release_after_disabling() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         for note in 0..=127 {
             set_extended(&mut plugin, true);
             plugin.handle_event(&note_on(0, note));
@@ -295,7 +335,7 @@ fn extended_notes_render_finite_distinct_audio() {
     with_circuit_stack(|| {
         for mlp in [false, true] {
             let render = |note| {
-                let mut plugin = OpenWurliUi::default();
+                let mut plugin = TestPiano::new();
                 set_extended(&mut plugin, true);
                 plugin.sync_params();
                 plugin.engine.set_mlp_enabled(mlp);
@@ -329,7 +369,7 @@ fn extended_notes_render_finite_distinct_audio() {
 #[test]
 fn sustain_holds_and_releases_a_note() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         plugin.handle_event(&note_on(0, 60));
         plugin.handle_event(&pedal(1.0));
         plugin.handle_event(&note_off(0, 60));
@@ -385,7 +425,7 @@ fn pickup_height_voicing_changes_new_strikes() {
         let limit = openwurli_dsp::pickup::MAX_HEIGHT_TRIM_MM as f32;
         for note in [52, 53] {
             let render = |height| {
-                let mut plugin = OpenWurliUi::default();
+                let mut plugin = TestPiano::new();
                 let params = Arc::get_mut(&mut plugin.params).unwrap();
                 params.pickup_height = FloatParam::new(
                     "Pickup Height",
@@ -420,7 +460,7 @@ fn pickup_height_voicing_changes_new_strikes() {
 fn wurli_controls_revoice_a_pedal_held_note() {
     with_circuit_stack(|| {
         let render = |note, depth, height, response| {
-            let mut plugin = OpenWurliUi::default();
+            let mut plugin = TestPiano::new();
             Arc::get_mut(&mut plugin.params).unwrap().tremolo_depth =
                 FloatParam::new("Depth", depth, FloatRange::Linear { min: 0., max: 1. });
             plugin.sync_params();
@@ -478,7 +518,7 @@ fn wurli_controls_revoice_a_pedal_held_note() {
 #[test]
 fn default_output_uses_upstream_fourteen_db_alignment() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         plugin.params.volume.smoothed.reset(0.5);
         let mut output = [0.1, -0.1, 0.0];
         plugin.finish_output(&mut output);
@@ -492,13 +532,20 @@ fn default_output_uses_upstream_fourteen_db_alignment() {
 fn repeated_inactive_resets_preserve_wurli_pcm_after_notes_and_pedal_history() {
     with_circuit_stack(|| {
         let return_to_wurli = |force_legacy_reset: bool| {
-            let mut p = OpenWurliUi::default();
+            let mut p = TestPiano::new();
             let mut left = [0.; 512];
-            let mut history =
-                [pedal(1.), note_on(7, 55), note_off(80, 55), note_on(200, 64)].into_iter();
+            let mut history = [
+                pedal(1.),
+                note_on(7, 55),
+                note_off(80, 55),
+                note_on(200, 64),
+            ]
+            .into_iter();
             p.render_block(&mut left, || history.next());
             assert!(left.iter().any(|x| x.abs() > 1e-6));
-            Arc::get_mut(&mut p.params).unwrap().select_model(Instrument::Mk8);
+            Arc::get_mut(&mut p.params)
+                .unwrap()
+                .select_model(Instrument::Mk8);
             let mut other = [cc(11, 0.4), pedal(0.), note_on(0, 48)].into_iter();
             p.render_block(&mut left, || other.next());
             assert!(!p.inactive_wurli_settled);
@@ -512,10 +559,11 @@ fn repeated_inactive_resets_preserve_wurli_pcm_after_notes_and_pedal_history() {
                 }
                 p.reset();
             }
-            Arc::get_mut(&mut p.params).unwrap().select_model(Instrument::Piano(PianoType::Wurli));
+            Arc::get_mut(&mut p.params)
+                .unwrap()
+                .select_model(Instrument::Piano(PianoType::Wurli));
             let mut result = vec![0.; 4096];
-            let mut notes =
-                [note_on(16, 60), note_on(93, 67), note_off(900, 60)].into_iter();
+            let mut notes = [note_on(16, 60), note_on(93, 67), note_off(900, 60)].into_iter();
             p.render_block(&mut result, || notes.next());
             assert!(result.iter().any(|x| x.abs() > 1e-6));
             p.reset();
@@ -594,7 +642,7 @@ fn drive_and_volume_output_scales_linearly_even_with_extra_sag() {
     with_circuit_stack(|| {
         for sag in [false, true] {
             let render = |volume| {
-                let mut plugin = OpenWurliUi::default();
+                let mut plugin = TestPiano::new();
                 let params = Arc::get_mut(&mut plugin.params).unwrap();
                 params.rail_sag = BoolParam::new("Extra Sag", sag);
                 params.volume =
@@ -675,7 +723,7 @@ fn master_volume_moves_the_jack_on_both_grands_and_clavinets() {
             (Instrument::Clavinet(ClavinetModel::E7), GrandModel::Cp80),
         ] {
             let strike = |master| {
-                let mut piano = OpenWurliUi::default();
+                let mut piano = TestPiano::new();
                 let params = Arc::get_mut(&mut piano.params).unwrap();
                 params.select_model(model);
                 if let Instrument::Piano(kind) = model {
@@ -683,9 +731,8 @@ fn master_volume_moves_the_jack_on_both_grands_and_clavinets() {
                 }
                 params.grand_model = EnumParam::new("Grand Model", grand);
                 assert_eq!(params.instrument(), model);
-                params.volume = FloatParam::new(
-                    "Volume", master, FloatRange::Linear { min: 0., max: 1. },
-                );
+                params.volume =
+                    FloatParam::new("Volume", master, FloatRange::Linear { min: 0., max: 1. });
                 let mut left = vec![0.; 8192];
                 let mut event = Some(note_on(256, 40));
                 piano.render_block(&mut left, || event.take());
@@ -694,11 +741,21 @@ fn master_volume_moves_the_jack_on_both_grands_and_clavinets() {
             let full = strike(1.);
             let half = strike(0.5);
             let power: f64 = full.iter().map(|&v| f64::from(v).powi(2)).sum();
-            let pairs = full.iter().copied().map(f64::from).zip(half.iter().copied().map(f64::from));
+            let pairs = full
+                .iter()
+                .copied()
+                .map(f64::from)
+                .zip(half.iter().copied().map(f64::from));
             let gain = pairs.clone().map(|(x, y)| x * y).sum::<f64>() / power;
             let residual: f64 = pairs.map(|(x, y)| (y - gain * x).powi(2)).sum();
-            assert!((0.48..0.53).contains(&gain), "{model:?} {grand:?} gain {gain}");
-            assert!(residual > 1e-12 * power, "{model:?} {grand:?} changed only gain");
+            assert!(
+                (0.48..0.53).contains(&gain),
+                "{model:?} {grand:?} gain {gain}"
+            );
+            assert!(
+                residual > 1e-12 * power,
+                "{model:?} {grand:?} changed only gain"
+            );
         }
     });
 }
@@ -726,7 +783,12 @@ fn host_parameter_ids_and_control_defaults_are_stable() {
     ] {
         assert!(ids.iter().any(|name| name == id));
     }
-    for retired in ["cpu_mode", "grand_jack_vol", "d6_volume", "clavinet_e7_volume"] {
+    for retired in [
+        "cpu_mode",
+        "grand_jack_vol",
+        "d6_volume",
+        "clavinet_e7_volume",
+    ] {
         assert!(!ids.iter().any(|name| name == retired), "{retired}");
     }
     assert_eq!(params.grand_controls().volume, 0.5);
@@ -752,7 +814,7 @@ fn host_parameter_ids_and_control_defaults_are_stable() {
 fn test_clap_wildcard_note_on_is_ignored() {
     with_circuit_stack(|| {
         // CLAP key -1 arrives as 255; it must not play the clamped top key.
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         plugin.handle_event(&note_on(0, 255));
         assert_eq!(plugin.engine.active_voice_count(), 0);
     });
@@ -761,7 +823,7 @@ fn test_clap_wildcard_note_on_is_ignored() {
 #[test]
 fn test_clap_wildcard_note_off_releases_every_key() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         for n in [48u8, 60, 64, 67, 96] {
             plugin.handle_event(&note_on(0, n));
         }
@@ -774,7 +836,7 @@ fn test_clap_wildcard_note_off_releases_every_key() {
 #[test]
 fn test_all_notes_off_cc_releases_every_key() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         for n in [48u8, 60, 64] {
             plugin.handle_event(&note_on(0, n));
         }
@@ -804,7 +866,7 @@ fn choke(note: u8) -> NoteEvent<()> {
 #[test]
 fn test_choke_stops_only_its_note() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         plugin.handle_event(&note_on(0, 60));
         plugin.handle_event(&note_on(0, 64));
         plugin.handle_event(&choke(60));
@@ -815,7 +877,7 @@ fn test_choke_stops_only_its_note() {
 #[test]
 fn test_wildcard_choke_and_all_sound_off_stop_everything() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         for n in [48u8, 60, 64] {
             plugin.handle_event(&note_on(0, n));
         }
@@ -833,7 +895,7 @@ fn test_wildcard_choke_and_all_sound_off_stop_everything() {
 #[test]
 fn test_all_notes_off_cc_keeps_pedal_held_notes_until_pedal_up() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         plugin.handle_event(&cc(control_change::DAMPER_PEDAL, 1.0));
         for n in [48u8, 60] {
             plugin.handle_event(&note_on(0, n));
@@ -850,7 +912,7 @@ fn test_all_notes_off_cc_keeps_pedal_held_notes_until_pedal_up() {
 fn test_mode_messages_cause_all_notes_off() {
     with_circuit_stack(|| {
         for mode_cc in 124u8..=127 {
-            let mut plugin = OpenWurliUi::default();
+            let mut plugin = TestPiano::new();
             for n in [48u8, 60, 64] {
                 plugin.handle_event(&note_on(0, n));
             }
@@ -863,7 +925,7 @@ fn test_mode_messages_cause_all_notes_off() {
 #[test]
 fn test_reset_all_controllers_lifts_the_pedal() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         plugin.handle_event(&cc(control_change::DAMPER_PEDAL, 1.0));
         plugin.handle_event(&note_on(0, 60));
         plugin.handle_event(&note_off(0, 60)); // → Sustained
@@ -876,7 +938,7 @@ fn test_reset_all_controllers_lifts_the_pedal() {
 #[test]
 fn extended_choke_keeps_pitch_identity_after_range_is_disabled() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         set_extended(&mut plugin, true);
         for note in [0, 33, 96, 127] {
             plugin.handle_event(&note_on(0, note));
@@ -894,8 +956,8 @@ fn extended_choke_keeps_pitch_identity_after_range_is_disabled() {
 #[test]
 fn all_sound_off_is_sample_accurate_and_fades_without_resetting_the_chain() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
-        let mut reference = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
+        let mut reference = TestPiano::new();
         for instrument in [&mut plugin, &mut reference] {
             instrument.engine = WurliEngine::new(44100.0);
             instrument.sync_params();
@@ -926,8 +988,8 @@ fn all_sound_off_is_sample_accurate_and_fades_without_resetting_the_chain() {
 #[test]
 fn keyboard_audition_renders_and_releases_only_the_mouse_voice() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
-        let mut reference = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
+        let mut reference = TestPiano::new();
         plugin.sync_params();
         reference.sync_params();
         let mut audio = [0.0; 512];
@@ -972,7 +1034,7 @@ mod calibration;
 #[test]
 fn switching_models_routes_notes_and_preserves_shared_controls() {
     with_circuit_stack(|| {
-        let mut p = OpenWurliUi::default();
+        let mut p = TestPiano::new();
         p.params.volume.smoothed.reset(0.5);
         let (mut l, mut r) = ([0.; 1024], [0.; 1024]);
         let mut renders = Vec::new();
@@ -1024,12 +1086,12 @@ fn switching_models_routes_notes_and_preserves_shared_controls() {
 #[test]
 fn extended_range_routes_extreme_notes_and_releases_them_after_disabling() {
     with_circuit_stack(|| {
-        let mut p = OpenWurliUi::default();
+        let mut p = TestPiano::new();
         p.params.volume.smoothed.reset(0.5);
         for model in PianoType::ALL {
             Arc::get_mut(&mut p.params).unwrap().piano = EnumParam::new("Piano", model);
             for note in [0, 127] {
-                let keys = |p: &OpenWurliUi| match model {
+                let keys = |p: &TestPiano| match model {
                     PianoType::Wurli => p.engine.playing_notes(),
                     PianoType::Stage => p.stage.playing_notes(),
                     PianoType::Grand => p.grand.pressed(),
@@ -1058,7 +1120,7 @@ fn extended_range_routes_extreme_notes_and_releases_them_after_disabling() {
 #[test]
 fn cp70b_switch_releases_old_course_and_uses_its_native_compass() {
     with_circuit_stack(|| {
-        let mut piano = OpenWurliUi::default();
+        let mut piano = TestPiano::new();
         Arc::get_mut(&mut piano.params).unwrap().piano = EnumParam::new("Piano", PianoType::Grand);
         let mut events = [note_on(0, 21), pedal(1.)].into_iter();
         piano.render_block(&mut [0.; 256], || events.next());
@@ -1090,7 +1152,7 @@ fn passive_rail_pedals_sustain_while_cc11_leaves_the_hardware_panels_alone() {
     with_circuit_stack(|| {
         for instrument in [Instrument::Elepian, Instrument::Vv64, Instrument::Valente] {
             let take = |pedal: u8| {
-                let mut piano = OpenWurliUi::default();
+                let mut piano = TestPiano::new();
                 let params = Arc::get_mut(&mut piano.params).unwrap();
                 params.select_model(instrument);
                 params.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
@@ -1127,7 +1189,7 @@ fn claviset_expression_and_damper_follow_the_selected_hardware() {
             let Instrument::Claviset(which) = model else {
                 unreachable!()
             };
-            let mut piano = OpenWurliUi::default();
+            let mut piano = TestPiano::new();
             let p = Arc::get_mut(&mut piano.params).unwrap();
             p.select_model(model);
             p.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
@@ -1152,7 +1214,7 @@ fn claviset_expression_and_damper_follow_the_selected_hardware() {
 fn storytone_pedals_and_swell_reach_the_live_engine() {
     with_circuit_stack(|| {
         let stroke = |controller| {
-            let mut piano = OpenWurliUi::default();
+            let mut piano = TestPiano::new();
             let params = Arc::get_mut(&mut piano.params).unwrap();
             params.select_model(Instrument::Storytone);
             params.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
@@ -1194,7 +1256,7 @@ fn storytone_pedals_and_swell_reach_the_live_engine() {
 #[test]
 fn duo_split_and_recording_jacks_route_held_notes_across_the_tap() {
     with_circuit_stack(|| {
-        let mut piano = OpenWurliUi::default();
+        let mut piano = TestPiano::new();
         let params = Arc::get_mut(&mut piano.params).unwrap();
         params.select_model(Instrument::Duo);
         params.duo.split = EnumParam::new(
@@ -1226,7 +1288,7 @@ fn duo_split_and_recording_jacks_route_held_notes_across_the_tap() {
 fn electra_pedals_change_damping_and_electrical_level_at_the_midi_offset() {
     with_circuit_stack(|| {
         let measure = |cc: u8| {
-            let mut piano = OpenWurliUi::default();
+            let mut piano = TestPiano::new();
             let params = Arc::get_mut(&mut piano.params).unwrap();
             params.select_model(Instrument::Electra);
             params.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
@@ -1265,7 +1327,7 @@ fn electra_pedals_change_damping_and_electrical_level_at_the_midi_offset() {
 #[test]
 fn e7_can_power_up_during_an_already_held_note() {
     with_circuit_stack(|| {
-        let mut p = OpenWurliUi::default();
+        let mut p = TestPiano::new();
         let params = Arc::get_mut(&mut p.params).unwrap();
         params.select_model(Instrument::Clavinet(crate::models::ClavinetModel::E7));
         params.clavinet_e7_power = BoolParam::new("E7 Power", false);
@@ -1284,7 +1346,7 @@ fn e7_can_power_up_during_an_already_held_note() {
 #[test]
 fn every_model_renders_extended_keys_and_releases_after_range_changes() {
     with_circuit_stack(|| {
-        let mut plugin = OpenWurliUi::default();
+        let mut plugin = TestPiano::new();
         for model in PianoType::ALL
             .into_iter()
             .map(Instrument::Piano)
@@ -1333,7 +1395,7 @@ fn wurli_distance_opens_bass_and_treble_comb_faces() {
     with_circuit_stack(|| {
         for note in [40, 81] {
             let strike = |gap| {
-                let mut p = OpenWurliUi::default();
+                let mut p = TestPiano::new();
                 Arc::get_mut(&mut p.params).unwrap().regulation.wurli_gap = FloatParam::new(
                     "OpenWurli Comb Distance",
                     gap,
@@ -1355,7 +1417,7 @@ fn wurli_distance_opens_bass_and_treble_comb_faces() {
 #[test]
 fn hohner_models_route_key_edges_and_ignore_sustain() {
     with_circuit_stack(|| {
-        let mut p = OpenWurliUi::default();
+        let mut p = TestPiano::new();
         p.params.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
         let mut signatures = Vec::new();
         for model in Instrument::HOHNER
@@ -1382,7 +1444,7 @@ fn hohner_models_route_key_edges_and_ignore_sustain() {
                 "{model:?}"
             );
             signatures.push(l);
-            let pressed = |p: &OpenWurliUi| {
+            let pressed = |p: &TestPiano| {
                 p.reeds
                     .iter()
                     .fold(p.d6.held_notes(), |notes, engine| notes | engine.pressed())
@@ -1408,9 +1470,9 @@ fn hohner_models_route_key_edges_and_ignore_sustain() {
 fn sustain_mod_keeps_duo_registration_and_saved_models_independent() {
     with_circuit_stack(|| {
         use pianet_n::Model;
-        let mut p = OpenWurliUi::default();
-        let select = |p: &mut OpenWurliUi, m| Arc::get_mut(&mut p.params).unwrap().select_model(m);
-        let tick = |p: &mut OpenWurliUi, event: Option<NoteEvent<()>>| {
+        let mut p = TestPiano::new();
+        let select = |p: &mut TestPiano, m| Arc::get_mut(&mut p.params).unwrap().select_model(m);
+        let tick = |p: &mut TestPiano, event: Option<NoteEvent<()>>| {
             let mut event = event;
             let (mut l, mut r) = ([0.; 128], [0.; 128]);
             p.render_stereo(&mut l, &mut r, || event.take());

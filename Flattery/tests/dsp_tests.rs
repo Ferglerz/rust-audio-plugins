@@ -1,11 +1,7 @@
 use flattery::{
     dsp::{
-        biquad::PeakingFilter,
         filter_bank::FilterBank,
         ring_buffer::{AnalysisRing, DelayLine},
-        tilt::{
-            apply_tilt_compensation, calculate_tilt_multiplier, calculate_tilt_multiplier_scaled,
-        },
         Engine, Shared,
     },
     params::FlatteryParams,
@@ -57,35 +53,6 @@ fn test_frequency_coordinate_mapping_roundtrip() {
 }
 
 #[test]
-fn test_tilt_multiplier_curve() {
-    let srate = 44100.0;
-    let center_f = 1800.0;
-
-    // Multiplier at 0 Hz should be ~0.25
-    let m_low = calculate_tilt_multiplier(0.0, center_f, srate);
-    assert!((m_low - 0.25).abs() < 0.01);
-
-    // Multiplier at center frequency should be ~1.0
-    let m_center = calculate_tilt_multiplier(center_f, center_f, srate);
-    assert!(
-        (m_center - 1.0).abs() < 0.05,
-        "Center multiplier should be ~1.0, got {m_center}"
-    );
-
-    // Multiplier at Nyquist should be ~4.0
-    let m_nyq = calculate_tilt_multiplier(srate * 0.5, center_f, srate);
-    assert!((m_nyq - 4.0).abs() < 0.01);
-
-    // Scaled with 0% tilt should be 1.0 everywhere
-    let scaled_0 = calculate_tilt_multiplier_scaled(100.0, center_f, 0.0, srate);
-    assert_eq!(scaled_0, 1.0);
-
-    // Compensation with 0% tilt should be identity
-    let comp_0 = apply_tilt_compensation(2.0, 1.0, 0.0);
-    assert_eq!(comp_0, 2.0);
-}
-
-#[test]
 fn test_filter_bank_unity_transparency() {
     let mut fb = FilterBank::new();
     fb.init_frequencies(512, 44100.0);
@@ -93,22 +60,12 @@ fn test_filter_bank_unity_transparency() {
 
     let in_l = 0.707;
     let in_r = -0.5;
-    let (out_l, out_r) = fb.process(in_l, in_r);
-    assert_eq!(out_l, in_l);
-    assert_eq!(out_r, in_r);
+    assert_eq!(fb.process_mono(in_l), in_l);
+    assert_eq!(fb.process_mono(in_r), in_r);
 }
 
 #[test]
-fn test_peaking_filter_transparency() {
-    let mut filter = PeakingFilter::new(1000.0);
-    filter.update_coeffs(44100.0, 10.0);
-    let (diff_l, diff_r) = filter.process_diff(0.5, 0.5);
-    assert_eq!(diff_l, 0.0);
-    assert_eq!(diff_r, 0.0);
-}
-
-#[test]
-fn test_engine_audio_stream_no_nans() {
+fn unity_engine_passes_a_single_impulse_at_the_reported_latency() {
     let shared = Arc::new(Shared::new());
     let mut engine = Engine::new(shared, 44100.0);
     let params = FlatteryParams::default();
@@ -118,14 +75,12 @@ fn test_engine_audio_stream_no_nans() {
     for i in 0..1024 {
         let input = if i == 0 { 1.0 } else { 0.0 };
         let (out_l, out_r) = engine.tick(input, input, &settings);
-        assert!(
-            out_l.is_finite(),
-            "Sample {i} produced non-finite L: {out_l}"
-        );
-        assert!(
-            out_r.is_finite(),
-            "Sample {i} produced non-finite R: {out_r}"
-        );
+        let expected = if i == engine.latency() as usize {
+            1.0
+        } else {
+            0.0
+        };
+        assert_eq!((out_l, out_r), (expected, expected), "sample {i}");
     }
 }
 
@@ -143,7 +98,6 @@ fn channel_response(stereo_link: f64, mid_side: bool) -> (f64, f64) {
     settings.attack_ms = 0.1;
     settings.release_ms = 0.1;
     settings.neighbor_radius = 3;
-    settings.tilt = 0.0;
     let mut energy_l = 0.0;
     let mut energy_r = 0.0;
     for i in 0..16000 {
@@ -442,6 +396,31 @@ fn old_state_converts_both_curves_once() {
     assert_ne!(nodes[0].id, nodes[1].id);
     assert!(nodes.iter().all(|n| n.radius == 4 && n.gain_db < 0.0));
     let saved = serde_json::to_string(&state).unwrap();
+    state.params.insert("tilt".into(), ParamValue::F32(37.0));
+    state
+        .params
+        .insert("tilt_freq_hz".into(), ParamValue::F32(730.0));
     Flattery::filter_state(&mut state);
     assert_eq!(serde_json::to_string(&state).unwrap(), saved);
+}
+
+#[test]
+fn reset_matches_fresh_processing_at_extreme_host_rates() {
+    for rate in [22_050.0, 192_000.0, 384_000.0] {
+        let mut used = Engine::new(Arc::default(), rate);
+        let mut fresh = Engine::new(Arc::default(), rate);
+        let mut settings = FlatteryParams::default().process_settings();
+        settings.contrast_db = 9.0;
+        for i in 0..2048 {
+            used.tick((i as f64 * 0.09).sin(), 0.2, &settings);
+        }
+        used.reset();
+        for i in 0..2048 {
+            let sample = (i as f64 * 0.27).cos();
+            let a = used.tick(sample, -sample, &settings);
+            let b = fresh.tick(sample, -sample, &settings);
+            assert_eq!(a, b, "sample {i} at {rate} Hz");
+            assert!(a.0.is_finite() && a.1.is_finite());
+        }
+    }
 }

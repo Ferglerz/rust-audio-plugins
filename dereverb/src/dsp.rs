@@ -427,6 +427,35 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn maximum_latency(rate: f64) -> u32 {
+        // DPDFNet HQ has the longest 48 kHz path. DTLN uses its own clock.
+        [
+            (MODEL_RATE, Quality::HighQuality.model_latency()),
+            (dtln::RATE, dtln::LATENCY),
+        ]
+        .into_iter()
+        .map(|(model_rate, frames)| {
+            if rate == model_rate {
+                return frames;
+            }
+            let (_, _, latency) = Self::conversion_timing(rate, model_rate, frames);
+            latency
+        })
+        .max()
+        .unwrap_or_default() as u32
+    }
+    fn conversion_timing(rate: f64, model_rate: f64, frames: usize) -> (f64, usize, usize) {
+        let ratio = rate / model_rate;
+        let input_delay = Plan::delay(rate, model_rate);
+        let output_delay = Plan::delay(model_rate, rate);
+        let base = input_delay as f64 + (frames + output_delay) as f64 * ratio;
+        let padding = ratio.ceil() as usize + 2;
+        (
+            (base.ceil() - base) / ratio,
+            padding,
+            base.ceil() as usize + padding,
+        )
+    }
     #[cfg(test)]
     pub fn new(sample_rate: f64, channels: usize, quality: Quality) -> Result<Self, String> {
         Self::prepare(sample_rate, channels, EngineKind::DpdfNet, quality)
@@ -505,21 +534,16 @@ impl Engine {
                 (Backend::Spectral { model, transform }, MODEL_RATE, latency)
             }
         };
-        let ratio = sample_rate / model_rate;
         let conversion = if sample_rate == model_rate {
             None
         } else {
-            let input_delay = Plan::delay(sample_rate, model_rate);
-            let output_delay = Plan::delay(model_rate, sample_rate);
-            let base = input_delay as f64 + (model_latency + output_delay) as f64 * ratio;
-            let padding = ratio.ceil() as usize + 2;
-            // An integer host latency needs a fractional model-rate correction.
-            let extra_delay = (base.ceil() - base) / ratio;
+            let (extra_delay, padding, latency) =
+                Self::conversion_timing(sample_rate, model_rate, model_latency);
             Some((
                 Plan::new(sample_rate, model_rate, 0.0),
                 Plan::new(model_rate, sample_rate, extra_delay),
                 padding,
-                base.ceil() as usize + padding,
+                latency,
             ))
         };
         let latency = conversion.as_ref().map_or(model_latency, |c| c.3);
@@ -584,7 +608,7 @@ impl Engine {
                 (index, level, weight)
             })
             .max_by(|a, b| a.1.absolute_db.total_cmp(&b.1.absolute_db))
-            .expect("engine always has at least one channel")
+            .unwrap_or((0, FrameLevel::default(), 0.))
     }
     pub fn reset(&mut self) {
         for channel in &mut self.channels {

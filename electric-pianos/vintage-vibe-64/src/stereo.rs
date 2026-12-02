@@ -207,8 +207,10 @@ impl Panel {
         self.classic_mix += self.smoothing * (classic - self.classic_mix);
         self.fet_mix += self.smoothing * (fet - self.fet_mix);
         // Local source-degenerated FET transfer with an estimated 2 V knee.
-        let fet_v = 2. * (v * 1.15).tanh();
-        let mut audio = self.classic_mix * (1.8 * v) + self.fet_mix * fet_v;
+        let mut audio = self.classic_mix * (1.8 * v);
+        if self.fet_mix != 0. {
+            audio += self.fet_mix * (2. * (v * 1.15).tanh());
+        }
         for (gain, target) in self.shelf.iter_mut().zip(self.shelf_target) {
             *gain += self.smoothing * (target - *gain);
         }

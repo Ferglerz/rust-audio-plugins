@@ -1,4 +1,4 @@
-//! Graph chrome — point count + axis labels.
+//! Graph chrome — Canvas-drawn point count, axis labels, and range selector popup.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -12,103 +12,67 @@ use super::display::UiDisplay;
 use super::graph_display;
 use super::graph_pages::AXIS_W;
 
-const MAX_AXIS_LABELS: usize = 12;
 const RANGE_MENU_W: f32 = 76.0;
 const RANGE_MENU_H: f32 = 216.0;
 // Vizia's Popup adds 4px of translation; retain a 4px visible gap above the button.
 const RANGE_MENU_TOP: f32 = -RANGE_MENU_H - 8.0;
 
-pub fn build<P, D>(cx: &mut Context, params: P, display: D)
+pub fn build<P, D>(cx: &mut Context, _params: P, _display: D)
 where
     P: Lens<Target = Arc<ComposureParams>> + Clone + 'static,
     D: Lens<Target = Arc<UiDisplay>> + Clone + 'static,
 {
-    let point_lens = display.map(|d: &Arc<UiDisplay>| {
-        let _v = d.graph_points_version.load(Ordering::Relaxed);
-        let interior = d.graph_interior_points.load(Ordering::Relaxed);
-        format!("{interior}/{}", MAX_POINTS - 2)
-    });
-
-    Label::new(cx, point_lens)
-        .class("graph-point-count")
+    let chrome_w = AXIS_W + super::appearance::graph_size();
+    let chrome_h = 12.0 + super::appearance::graph_size();
+    GraphChromeView
+        .build(cx, |_| {})
+        .hoverable(false)
         .position_type(PositionType::SelfDirected)
-        .left(Pixels(AXIS_W + super::appearance::graph_size() - 64.0))
-        .top(Pixels(12.0 + super::appearance::graph_size() - 36.0))
-        .width(Pixels(44.0))
-        .height(Pixels(16.0));
+        .left(Pixels(0.0))
+        .top(Pixels(0.0))
+        .width(Pixels(chrome_w))
+        .height(Pixels(chrome_h));
 
-    build_axis_labels(cx, params);
     build_range_selector(cx);
-
-    let hint_lens = display.map(|d: &Arc<UiDisplay>| {
-        if d.graph_hint_visible.load(Ordering::Relaxed) {
-            "Ctrl/cmd to fine adjust".to_string()
-        } else {
-            String::new()
-        }
-    });
-
-    Label::new(cx, hint_lens)
-        .class("graph-ctrl-hint")
-        .position_type(PositionType::SelfDirected)
-        .left(Pixels(AXIS_W + 16.0))
-        .top(Pixels(12.0 + super::appearance::graph_size() - 20.0))
-        .width(Pixels(160.0))
-        .height(Pixels(14.0));
 }
 
-fn build_axis_labels<P>(cx: &mut Context, params: P)
-where
-    P: Lens<Target = Arc<ComposureParams>> + Clone + 'static,
-{
-    for index in 1..=MAX_AXIS_LABELS {
-        {
-            let top_lens = params.clone().map(move |p: &Arc<ComposureParams>| {
-                Pixels(axis_label_y(p, index) - super::appearance::graph_y() + 12.0)
-            });
-            let label_lens = params.map(move |p: &Arc<ComposureParams>| {
-                let labels = graph_display::axis_label_db_values(graph_range_db(p));
-                if index == labels.len() {
-                    String::new()
-                } else {
-                    axis_label_text(p, index).unwrap_or_default()
-                }
-            });
-            Label::new(cx, label_lens)
-                .class("graph-axis-label")
-                .position_type(PositionType::SelfDirected)
-                .left(Pixels(AXIS_W - 33.10345))
-                .top(top_lens)
-                .width(Pixels(26.0))
-                .height(Pixels(12.0));
+struct GraphChromeView;
+
+impl View for GraphChromeView {
+    fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
+        let params = super::EditorData::params.get(cx);
+        let display = super::EditorData::display.get(cx);
+        let graph_size = super::appearance::graph_size();
+        let chrome_w = AXIS_W + graph_size;
+        let mut d = super::appearance::painter(cx, canvas, chrome_w);
+
+        let _v = display.graph_points_version.load(Ordering::Relaxed);
+        let interior = display.graph_interior_points.load(Ordering::Relaxed);
+        let point_text = format!("{interior}/{}", MAX_POINTS - 2);
+        d.text(
+            AXIS_W + graph_size - 64.0,
+            12.0 + graph_size - 24.0,
+            &point_text,
+            13.0,
+            pleasant_ui::MUTED,
+        );
+
+        let range = graph_range_db(&params);
+        let labels = graph_display::axis_label_db_values(range);
+        let op_min = -range;
+        let last = labels.len();
+        for (idx, &db) in labels.iter().enumerate() {
+            if idx + 1 == last {
+                continue;
+            }
+            let y = 12.0 + graph_display::axis_label_y(db as f64, op_min, range, graph_size) + 4.0;
+            d.text_right(AXIS_W - 7.1, y, &db.to_string(), 13.0, pleasant_ui::MUTED);
         }
     }
 }
 
 fn graph_range_db(p: &ComposureParams) -> f64 {
     p.graph_range_mode.value().range_db()
-}
-
-fn axis_label_text(p: &ComposureParams, index: usize) -> Option<String> {
-    let labels = graph_display::axis_label_db_values(graph_range_db(p));
-    let idx = index.checked_sub(1)?;
-    labels.get(idx).map(|db| db.to_string())
-}
-
-fn axis_label_y(p: &ComposureParams, index: usize) -> f32 {
-    let labels = graph_display::axis_label_db_values(graph_range_db(p));
-    let idx = index - 1;
-    let Some(&db) = labels.get(idx) else {
-        return super::appearance::graph_y();
-    };
-    let op_min = -graph_range_db(p);
-    graph_display::axis_label_y(
-        db as f64,
-        op_min,
-        graph_range_db(p),
-        super::appearance::graph_size(),
-    ) + super::appearance::graph_y()
-        - 5.0
 }
 
 fn range_button_y(p: &ComposureParams) -> f32 {
@@ -142,13 +106,14 @@ impl View for RangeButton {
         } else {
             pleasant_ui::TEXT
         };
-        d.rounded_rect(1.0, 0.0, AXIS_W - 2.0, 20.0, 6.0, pleasant_ui::PANEL);
+        let radius = pleasant_ui::theme::RADII.control;
+        d.rounded_rect(1.0, 0.0, AXIS_W - 2.0, 20.0, radius, pleasant_ui::PANEL);
         d.rounded_rect(
             1.0,
             0.0,
             AXIS_W - 2.0,
             20.0,
-            6.0,
+            radius,
             nih_plug_vizia::vizia::vg::Color {
                 a: if highlighted { 0.14 } else { 0.045 },
                 ..tint
@@ -159,7 +124,7 @@ impl View for RangeButton {
             0.0,
             AXIS_W - 2.0,
             20.0,
-            6.0,
+            radius,
             if highlighted {
                 pleasant_ui::TEAL
             } else {
@@ -206,13 +171,13 @@ impl View for RangeMenu {
     }
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let range = graph_range_db(&super::EditorData::params.get(cx));
-        let mut d = super::appearance::painter(cx, canvas, 76.0);
-        d.rect(0.0, 0.0, 76.0, 216.0, pleasant_ui::PANEL);
-        d.outline((0.0, 0.0, 76.0, 216.0), pleasant_ui::LINE);
+        let mut d = super::appearance::painter(cx, canvas, RANGE_MENU_W);
+        d.rect(0.0, 0.0, RANGE_MENU_W, RANGE_MENU_H, pleasant_ui::PANEL);
+        d.outline((0.0, 0.0, RANGE_MENU_W, RANGE_MENU_H), pleasant_ui::LINE);
         for (i, mode) in crate::params::GraphRangeMode::ALL.iter().enumerate() {
             let y = i as f32 * 18.0;
             if range == mode.range_db() {
-                d.rect(1.0, y, 74.0, 18.0, pleasant_ui::LINE);
+                d.rect(1.0, y, RANGE_MENU_W - 2.0, 18.0, pleasant_ui::LINE);
             }
             d.text(
                 10.0,

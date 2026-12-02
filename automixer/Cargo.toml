@@ -10,6 +10,7 @@ description = "Linked gain-sharing microphone automixer with chorus protection"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-dsp = { path = "../pleasant-dsp" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-ui = { path = "../pleasant-ui" }
@@ -21,6 +22,10 @@ serde_json = "1"
 rustfft = "6"
 
 [dev-dependencies]
+pleasant-test = { path = "../pleasant-test" }
 image = { version = "0.24", default-features = false, features = ["png"] }
 libc = "0.2"
 
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

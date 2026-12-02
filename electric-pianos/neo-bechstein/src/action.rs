@@ -130,7 +130,7 @@ impl Action {
             return None;
         }
         let mut spec = scale(note.clamp(LOW, HIGH))?;
-        spec.frequency_hz = 440. * 2_f64.powf((f64::from(note) - 69.) / 12.);
+        spec.frequency_hz = pleasant_dsp::instrument::midi_hz(note);
         Self::from_spec(spec, host_rate)
     }
     /// A measured or estimated physical course for offline regulation studies.

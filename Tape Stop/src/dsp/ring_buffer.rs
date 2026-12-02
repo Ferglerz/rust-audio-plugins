@@ -8,6 +8,7 @@ pub struct StereoRingBuffer {
     left: Vec<f32>,
     right: Vec<f32>,
     write_head: usize,
+    mask: usize,
 }
 
 impl Default for StereoRingBuffer {
@@ -18,30 +19,41 @@ impl Default for StereoRingBuffer {
 
 impl StereoRingBuffer {
     pub fn new() -> Self {
+        Self::with_capacity(BUFFER_SIZE)
+    }
+
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        debug_assert!(capacity.is_power_of_two());
         Self {
-            left: vec![0.0; BUFFER_SIZE],
-            right: vec![0.0; BUFFER_SIZE],
+            left: vec![0.0; capacity],
+            right: vec![0.0; capacity],
             write_head: 0,
+            mask: capacity - 1,
         }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.left.len()
     }
 
     /// Reset all samples and pointers.
     pub fn reset(&mut self) {
-        let guard_len = 1024.min(BUFFER_SIZE);
+        let size = self.capacity();
+        let guard_len = 1024.min(size);
         self.left[..guard_len].fill(0.0);
-        self.left[BUFFER_SIZE - guard_len..].fill(0.0);
+        self.left[size - guard_len..].fill(0.0);
         self.right[..guard_len].fill(0.0);
-        self.right[BUFFER_SIZE - guard_len..].fill(0.0);
+        self.right[size - guard_len..].fill(0.0);
         self.write_head = 0;
     }
 
     /// Write a stereo sample frame at the current write head and advance.
     #[inline(always)]
     pub fn push(&mut self, sample_l: f32, sample_r: f32) {
-        let idx = self.write_head & BUFFER_MASK;
+        let idx = self.write_head & self.mask;
         self.left[idx] = sample_l;
         self.right[idx] = sample_r;
-        self.write_head = (self.write_head + 1) & BUFFER_MASK;
+        self.write_head = (self.write_head + 1) & self.mask;
     }
 
     /// Current integer write head index.
@@ -53,14 +65,14 @@ impl StereoRingBuffer {
     /// Latest frame that has been written, suitable for a live playback join.
     #[inline(always)]
     pub fn live_head(&self) -> usize {
-        (self.write_head + BUFFER_SIZE - 1) & BUFFER_MASK
+        (self.write_head.wrapping_sub(1)) & self.mask
     }
 
     #[inline(always)]
     fn interpolation_index(&self, index: isize) -> usize {
-        let wrapped = (index as usize) & BUFFER_MASK;
+        let wrapped = (index as usize) & self.mask;
         // Hermite's forward neighbors may extend beyond the recorded live edge.
-        if (wrapped.wrapping_sub(self.write_head) & BUFFER_MASK) <= 1 {
+        if (wrapped.wrapping_sub(self.write_head) & self.mask) <= 1 {
             self.live_head()
         } else {
             wrapped
@@ -70,13 +82,13 @@ impl StereoRingBuffer {
     /// Raw left sample at an integer buffer index (wraps).
     #[inline(always)]
     pub fn left_at(&self, index: isize) -> f32 {
-        self.left[(index as usize) & BUFFER_MASK]
+        self.left[(index as usize) & self.mask]
     }
 
     /// Raw right sample at an integer buffer index (wraps).
     #[inline(always)]
     pub fn right_at(&self, index: isize) -> f32 {
-        self.right[(index as usize) & BUFFER_MASK]
+        self.right[(index as usize) & self.mask]
     }
 
     /// Read an interpolated sample for the Left channel at a fractional position.
@@ -86,8 +98,8 @@ impl StereoRingBuffer {
         let frac = (pos - base) as f32;
         let int_idx = base as isize;
 
-        let y0 = self.left[((int_idx - 1) as usize) & BUFFER_MASK];
-        let y1 = self.left[(int_idx as usize) & BUFFER_MASK];
+        let y0 = self.left[((int_idx - 1) as usize) & self.mask];
+        let y1 = self.left[(int_idx as usize) & self.mask];
         let y2 = self.left[self.interpolation_index(int_idx + 1)];
         let y3 = self.left[self.interpolation_index(int_idx + 2)];
 
@@ -101,8 +113,8 @@ impl StereoRingBuffer {
         let frac = (pos - base) as f32;
         let int_idx = base as isize;
 
-        let y0 = self.right[((int_idx - 1) as usize) & BUFFER_MASK];
-        let y1 = self.right[(int_idx as usize) & BUFFER_MASK];
+        let y0 = self.right[((int_idx - 1) as usize) & self.mask];
+        let y1 = self.right[(int_idx as usize) & self.mask];
         let y2 = self.right[self.interpolation_index(int_idx + 1)];
         let y3 = self.right[self.interpolation_index(int_idx + 2)];
 

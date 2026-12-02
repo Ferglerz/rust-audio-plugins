@@ -4,16 +4,10 @@ impl StripView {
     pub(super) fn handle_event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|e, meta| {
             let bounds = cx.bounds();
-            let Some((x, y)) = pleasant_ui::local_xy(
-                bounds.x,
-                bounds.y,
-                bounds.w,
-                UI_W,
-                cx.mouse().cursorx,
-                cx.mouse().cursory,
-            ) else {
+            let Some(viewport) = view_viewport(bounds) else {
                 return;
             };
+            let (x, y) = viewport.to_local(cx.mouse().cursorx, cx.mouse().cursory);
             let shift_down = !matches!(e, WindowEvent::FocusOut) && cx.modifiers().shift();
             if self.shift_down != shift_down {
                 self.shift_down = shift_down;

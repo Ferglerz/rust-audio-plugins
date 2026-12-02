@@ -91,7 +91,11 @@ impl KickSine {
             return 0.0;
         }
 
-        let freq = BASE_FREQ_HZ * semitone_ratio(self.pitch_env);
+        let freq = if self.pitch_env == 0.0 {
+            BASE_FREQ_HZ
+        } else {
+            BASE_FREQ_HZ * semitone_ratio(self.pitch_env)
+        };
         let raw_sample = (self.phase * 2.0 * PI).sin() * self.amp_env * vol_gain;
         self.phase += freq / self.sample_rate;
         if self.phase >= 1.0 {

@@ -136,13 +136,17 @@ impl<K: Action, P: Board> Keyboard<K, P> {
         self.keys.iter_mut().map(|slot| &mut slot.key)
     }
     pub fn set_pickup_distance_mm(&mut self, offset: f32) {
-        if self.gap_mm == offset {
+        if !offset.is_finite() || self.gap_mm == offset {
             return;
         }
         self.gap_mm = offset;
         self.panel.set_pickup_distance_mm(offset);
-        for slot in &mut self.keys {
-            slot.key.set_pickup_distance_mm(offset);
+        let mut active = self.active;
+        while active != 0 {
+            self.keys[active.trailing_zeros() as usize]
+                .key
+                .set_pickup_distance_mm(offset);
+            active &= active - 1;
         }
     }
     pub fn set_sustain(&mut self, down: bool) {
@@ -194,6 +198,7 @@ impl<K: Action, P: Board> Keyboard<K, P> {
         let s = &mut self.keys[i];
         s.choke = 0;
         s.tail = 0;
+        s.key.set_pickup_distance_mm(self.gap_mm);
         s.key.press(f64::from(v.clamp(0., 1.)));
     }
     fn lift_key(&mut self, n: u8) {
@@ -207,6 +212,9 @@ impl<K: Action, P: Board> Keyboard<K, P> {
         };
     }
     pub fn note_on(&mut self, n: u8, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
         if !self.key_range().contains(&n) {
             return;
         }
@@ -231,6 +239,9 @@ impl<K: Action, P: Board> Keyboard<K, P> {
         }
     }
     pub fn audition(&mut self, n: Option<u8>, v: f32) {
+        if n.is_some() && !v.is_finite() {
+            return;
+        }
         let next = n.filter(|k| self.key_range().contains(k) && v > 0.);
         if next == self.audition {
             return;

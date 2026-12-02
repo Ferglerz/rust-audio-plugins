@@ -1,6 +1,5 @@
 //! Vintage Vibe 64 Classic’s original passive panel and mechanical sustain pedal.
 use nih_plug::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use vintage_vibe_64::panel::Controls;
 
 #[derive(Params)]
@@ -13,7 +12,7 @@ pub struct Vv64Tone {
     pub treble: FloatParam,
     #[id = "hold"]
     pub sustain_pedal: BoolParam,
-    midi_hold: AtomicBool,
+    midi_hold: crate::params::MidiPedal,
 }
 impl Default for Vv64Tone {
     fn default() -> Self {
@@ -27,7 +26,7 @@ impl Default for Vv64Tone {
             bass: knob("Vintage Vibe Bass"),
             treble: knob("Vintage Vibe Treble"),
             sustain_pedal: BoolParam::new("Vintage Vibe Damper Pedal", false),
-            midi_hold: AtomicBool::new(false),
+            midi_hold: Default::default(),
         }
     }
 }
@@ -40,13 +39,9 @@ impl Vv64Tone {
         }
     }
     pub fn sustain(&self, midi: bool) -> bool {
-        self.midi_hold.store(midi, Ordering::Relaxed);
-        self.sustain_pedal.value() || midi
+        self.midi_hold.update(midi, &self.sustain_pedal)
     }
     pub fn display_state(&self) -> (Controls, bool) {
-        (
-            self.controls(),
-            self.sustain_pedal.value() || self.midi_hold.load(Ordering::Relaxed),
-        )
+        (self.controls(), self.midi_hold.down(&self.sustain_pedal))
     }
 }

@@ -6,25 +6,31 @@ impl StripView {
     }
 
     pub(super) fn paint_editor(&self, canvas: &mut Canvas, bounds: BoundingBox, light: bool) {
-        let Some(scale) = view_scale(bounds) else {
+        if view_viewport(bounds).is_none() {
             return;
-        };
+        }
         pleasant_ui::load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
+        let label_font = pleasant_ui::load_font_once(
+            canvas,
+            &self.label_font,
+            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
+        );
         pleasant_ui::load_font_once(
             canvas,
             &self.signature,
             include_bytes!("assets/Allura-Regular.ttf"),
         );
-        let mut d = Draw::new(
+        let Some(mut d) = Draw::new_fitted(
             canvas,
             light,
-            scale,
-            bounds.x,
-            bounds.y,
+            (bounds.x, bounds.y, bounds.w, bounds.h),
+            (UI_W, UI_H),
             self.font.get(),
-        )
-        .with_hover(self.idle_hover());
-        d.square_rect(0.0, 0.0, UI_W, UI_H, BG);
+        ) else {
+            return;
+        };
+        d.label_font = label_font;
+        d.hover = self.idle_hover();
         d.square_rect(0.0, 0.0, UI_W, HEADER_H, PANEL);
         d.text(32.0, 46.0, "dB", 28.0, GOLD);
         d.text(88.0, 46.0, "SIGNATURE CHANNEL STRIP", 16.0, TEXT);

@@ -1,34 +1,27 @@
 [workspace]
 members = [
+    "xtask",
     "afterimage",
-    "afterimage/xtask",
     "chordboard",
-    "chordboard/xtask",
     "pleasant-curves",
     "pleasant-dynamics",
     "pleasant-dsp",
     "pleasant-eq",
     "pleasant-ui",
     "pleasant-voice",
+    "pleasant-ort",
+    "pleasant-test",
     "automixer",
-    "automixer/xtask",
     "dereverb",
-    "dereverb/xtask",
     "Composure_Rust",
-    "Composure_Rust/xtask",
     "examples/pleasant-curves-headless",
     "examples/pleasant-dsp-headless",
     "examples/pleasant-eq-headless",
     "Damian Channel Strip",
-    "Damian Channel Strip/xtask",
     "Flattery",
-    "Flattery/xtask",
     "Tape Stop",
-    "Tape Stop/xtask",
     "electric-pianos/openwurli-ui",
-    "electric-pianos/openwurli-ui/xtask",
     "electric-pianos/stage73",
-    "electric-pianos/stage73/xtask",
     "electric-pianos/clavinet-d6",
     "electric-pianos/hohner-duo",
     "electric-pianos/electra-piano",
@@ -40,7 +33,6 @@ members = [
     "electric-pianos/baldwin-electropiano",
     "electric-pianos/pianet-n",
     "electric-pianos/cp80",
-    "electric-pianos/cp80/xtask",
 ]
 exclude = ["scd-rust", "electric-pianos/openwurli-ui/vendor/openwurli-dsp"]
 resolver = "2"
@@ -49,6 +41,7 @@ resolver = "2"
 baseview = { path = "Damian Channel Strip/vendor/baseview" }
 
 [patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug_xtask = { path = "Damian Channel Strip/vendor/nih-plug/nih_plug_xtask" }
 nih_plug = { path = "Damian Channel Strip/vendor/nih-plug" }
 nih_plug_vizia = { path = "Damian Channel Strip/vendor/nih-plug/nih_plug_vizia" }
 

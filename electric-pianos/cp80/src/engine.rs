@@ -168,6 +168,7 @@ pub struct Engine {
     audition: Option<u8>,
     choke: [u32; 128],
     age: u32,
+    tail: usize,
     panel: Panel,
     wiring: Wiring,
     resampler: Resampler,
@@ -242,6 +243,7 @@ impl Engine {
             audition: None,
             choke: [0; 128],
             age: 0,
+            tail: 0,
             // Original TR values are provisional. Both panels have the same pot types.
             panel: if revision.is_some() {
                 Panel::cp70b(rate * 4.)
@@ -278,6 +280,8 @@ impl Engine {
             k.sustain(false);
         }
         self.choke.fill(0);
+        self.age = 0;
+        self.tail = 0;
         self.active = 0;
         self.held = 0;
         if let Some(frame) = &mut self.frame {
@@ -300,7 +304,8 @@ impl Engine {
         }
         self.resampler = Resampler::new();
     }
-    pub fn set(&mut self, mut c: Controls) {
+    pub fn set(&mut self, c: Controls) {
+        let mut c = c.bounded(self.controls);
         if !matches!(self.wiring, Wiring::Cp80) {
             c.brilliance = 1;
         }
@@ -315,6 +320,9 @@ impl Engine {
         self.controls = c;
     }
     pub fn note_on(&mut self, n: u8, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
         if !(self.low..=self.high).contains(&n) {
             return;
         }
@@ -347,6 +355,9 @@ impl Engine {
         }
     }
     pub fn audition(&mut self, n: Option<u8>, v: f32) {
+        if n.is_some() && !v.is_finite() {
+            return;
+        }
         if let Some(prev) = self.audition.take() {
             if self.held & (1u128 << prev) == 0 {
                 self.keys[usize::from(prev - self.low)].release();
@@ -397,6 +408,14 @@ impl Engine {
         self.active != 0 || self.frame.as_ref().is_some_and(Sympathetic::ringing)
     }
     pub fn sample(&mut self) -> [f32; 2] {
+        if self.sounding() {
+            self.tail = self.rate as usize;
+        } else if self.tail == 0 {
+            self.advance_optical_state();
+            return [0.; 2];
+        } else {
+            self.tail -= 1;
+        }
         let mut mask = self.active;
         let mut voltage = 0.;
         let mut branches = [0.; 3];
@@ -452,7 +471,7 @@ impl Engine {
         self.optical_gain().map(|gain| (dry * gain) as f32)
     }
 
-    fn optical_gain(&mut self) -> [f64; 2] {
+    fn advance_optical_state(&mut self) {
         let c = self.controls;
         if let Some(step) = self.speed_ramp.step() {
             self.speed += step * (c.speed - self.speed);
@@ -464,10 +483,9 @@ impl Engine {
         self.depth += (c.depth - self.depth) * self.control_alpha;
         self.gate_load += (self.target_gate_load - self.gate_load) * self.control_alpha;
         let phase = self.phase * 64.;
-        let i = phase as usize;
-        let frac = phase - i as f64;
-        let mut out = [0.; 2];
-        for (ch, y) in out.iter_mut().enumerate() {
+        let i = phase as usize & 63;
+        let frac = phase.fract();
+        for ch in 0..2 {
             let lookup = |j: usize| {
                 let t = &CYCLES[j].1[ch];
                 t[i] + frac * (t[(i + 1) % 64] - t[i])
@@ -475,15 +493,19 @@ impl Engine {
             let current = lookup(part) * (1. - blend) + lookup(part + 1) * blend;
             let alpha = self.optical_alpha[usize::from(current < self.light[ch])];
             self.light[ch] += (current - self.light[ch]) * alpha;
+        }
+    }
+    fn optical_gain(&mut self) -> [f64; 2] {
+        self.advance_optical_state();
+        self.light.map(|light| {
             // A power law approximates the MCD527 light-dependent resistance.
             let rest = 11343.;
             let series = 20000. * (1. - self.depth).powi(3);
-            let cell = rest / self.light[ch].max(0.02).powf(1.15);
+            let cell = rest / light.max(0.02).powf(1.15);
             let gain = |r: f64| 1. / (1. + 22000. * (1. / r + self.gate_load));
             let modulation = gain(cell + series) / gain(rest + series);
-            *y = 1. + self.wet * (modulation - 1.);
-        }
-        out
+            1. + self.wet * (modulation - 1.)
+        })
     }
 }
 

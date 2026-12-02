@@ -86,3 +86,21 @@ pub fn beam_shape(beta: f64, x: f64) -> f64 {
     let shape = |r: f64| r.cosh() - r.cos() - sigma * (r.sinh() - r.sin());
     shape(beta * x) / shape(beta)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separating_hammer_exerts_no_force_and_compression_slows_it() {
+        assert_eq!(
+            step_hammer_contact(Some((0., 1.)), || 0.1, 20., 1., 0.01),
+            (None, 0.)
+        );
+        let (hammer, force) = step_hammer_contact(Some((0.25, 1.)), || 0., 20., 1., 0.01);
+        assert_eq!(force, 2.5);
+        assert_eq!(hammer.unwrap().1, 0.975);
+        assert_eq!(beam_shape(1.875104, 0.), 0.);
+        assert_eq!(beam_shape(1.875104, 1.), 1.);
+    }
+}

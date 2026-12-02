@@ -1,13 +1,14 @@
 use crate::dsp::{
-    biquad::PeakingFilter,
+    biquad::{BandState, PeakingFilter},
     constants::{
         MAX_FILTERS, MIN_FILTER_NOTE_SPACING, NOTES_PER_OCTAVE, RATE_OF_CHANGE_THRESHOLD_DB,
     },
 };
-use pleasant_dsp::units::{db_to_linear, linear_to_db};
+use pleasant_dsp::units::db_to_linear;
 
 pub struct FilterBank {
     pub filters: Vec<PeakingFilter>,
+    states: Vec<BandState>,
     pub q: f64,
     pub all_unity: bool,
     active_start: usize,
@@ -24,6 +25,7 @@ impl FilterBank {
     pub fn new() -> Self {
         Self {
             filters: Vec::with_capacity(MAX_FILTERS),
+            states: Vec::with_capacity(MAX_FILTERS),
             q: 10.0,
             all_unity: true,
             active_start: 0,
@@ -35,6 +37,7 @@ impl FilterBank {
         for f in &mut self.filters {
             f.reset();
         }
+        self.states.fill(BandState::default());
         self.all_unity = true;
     }
 
@@ -55,6 +58,9 @@ impl FilterBank {
                 }
             }
         }
+        self.states.clear();
+        self.states
+            .resize_with(self.filters.len(), BandState::default);
         self.active_start = 0;
         self.active_end = self.filters.len();
         self.all_unity = true;
@@ -64,7 +70,7 @@ impl FilterBank {
         &mut self,
         target_gains: &[f64],
         srate: f64,
-        max_ratio: f64,
+        max_change_db: f64,
         ramp_samples: usize,
     ) {
         debug_assert_eq!(self.filters.len(), target_gains.len());
@@ -72,31 +78,28 @@ impl FilterBank {
         let mut end_active = 0;
         let mut all_unity = true;
 
+        let limit = max_change_db.max(0.0);
         for (i, (filter, &target)) in self.filters.iter_mut().zip(target_gains).enumerate() {
-            let prev = filter.prev_gain_linear;
-
-            // Rate of change scaling
-            let target_db = linear_to_db(target);
-            let prev_db = linear_to_db(prev);
-            let delta_db = target_db - prev_db;
-            let delta_abs = delta_db.abs();
-
-            let scaled_gain = if target == 1.0 {
-                1.0
-            } else if delta_abs > 0.001 {
-                let scale_factor = 1.0 - (-delta_abs / RATE_OF_CHANGE_THRESHOLD_DB).exp();
-                let scaled_delta_db = delta_db * scale_factor;
-                db_to_linear(prev_db + scaled_delta_db)
+            let target = target.clamp(-limit, limit);
+            let prev_db = filter.prev_gain_db;
+            let delta_db = target - prev_db;
+            let scaled_db = if target == 0.0 {
+                0.0
+            } else if delta_db.abs() > 0.001 {
+                prev_db + delta_db * (1.0 - (-delta_db.abs() / RATE_OF_CHANGE_THRESHOLD_DB).exp())
             } else {
-                prev
-            };
+                prev_db
+            }
+            .clamp(-limit, limit);
 
-            let scaled_gain = scaled_gain.clamp(max_ratio.recip(), max_ratio);
-            filter.gain_linear = scaled_gain;
-            filter.prev_gain_linear = scaled_gain;
-
-            filter.update_coeffs_ramped(srate, self.q, ramp_samples);
-            if (filter.gain_linear - 1.0).abs() >= 0.001 || filter.ramp.is_smoothing() {
+            if scaled_db != prev_db {
+                filter.gain_linear = db_to_linear(scaled_db);
+                filter.prev_gain_db = scaled_db;
+            }
+            if filter.update_coeffs(srate, self.q) {
+                self.states[i].set_target(filter.coeffs, ramp_samples);
+            }
+            if self.states[i].is_active() {
                 first_active = first_active.min(i);
                 end_active = i + 1;
                 all_unity = false;
@@ -114,29 +117,10 @@ impl FilterBank {
             return input;
         }
         let mut sum = 0.0;
-        for filter in &mut self.filters[self.active_start..self.active_end] {
-            if (filter.gain_linear - 1.0).abs() >= 0.001 || filter.ramp.is_smoothing() {
-                sum += filter.state_l.process(input, filter.ramp.next()) - input;
-            }
+        for state in &mut self.states[self.active_start..self.active_end] {
+            sum += state.process_diff(input);
         }
         input + sum
-    }
-
-    #[inline(always)]
-    pub fn process(&mut self, in_l: f64, in_r: f64) -> (f64, f64) {
-        if self.all_unity {
-            return (in_l, in_r);
-        }
-        let mut sum_l = 0.0;
-        let mut sum_r = 0.0;
-
-        for i in self.active_start..self.active_end {
-            let (diff_l, diff_r) = self.filters[i].process_diff(in_l, in_r);
-            sum_l += diff_l;
-            sum_r += diff_r;
-        }
-
-        (in_l + sum_l, in_r + sum_r)
     }
 }
 
@@ -149,20 +133,20 @@ mod tests {
         let mut bank = FilterBank::new();
         bank.init_frequencies(512, 48_000.0);
 
-        let mut targets = vec![1.0; bank.filters.len()];
+        let mut targets = vec![0.0; bank.filters.len()];
         targets[3] = 4.0;
         bank.set_filter_gains_ramped(&targets, 48_000.0, 4.0, 0);
-        let start = bank.filters[3].ramp.current();
-        targets[3] = 1.0;
+        let start = bank.states[3].ramp.current();
+        targets[3] = 0.0;
         bank.set_filter_gains_ramped(&targets, 48_000.0, 4.0, 32);
         assert!(!bank.all_unity);
         bank.process_mono(0.5);
-        let first = bank.filters[3].ramp.current();
+        let first = bank.states[3].ramp.current();
         assert!((first.b[0] - (start.b[0] + (1.0 - start.b[0]) / 32.0)).abs() < 1e-12);
         for _ in 1..32 {
             bank.process_mono(0.5);
         }
         assert_eq!(bank.process_mono(0.5), 0.5);
-        assert!(!bank.filters[3].ramp.is_smoothing());
+        assert!(!bank.states[3].ramp.is_smoothing());
     }
 }

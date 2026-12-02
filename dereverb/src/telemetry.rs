@@ -9,6 +9,7 @@ pub const INACTIVE: u32 = 0;
 pub const ACTIVE: u32 = 1;
 pub const RECOVERING: u32 = 2;
 pub const FAILED: u32 = 3;
+pub const PREPARING: u32 = 4;
 
 pub struct Telemetry {
     pub status: AtomicU32,

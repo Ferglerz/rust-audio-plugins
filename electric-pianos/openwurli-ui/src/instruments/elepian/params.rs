@@ -1,7 +1,6 @@
 //! EP-61C’s passive panel and mechanical sustain pedal.
 use nih_plug::prelude::*;
 use pianet_n::elepian::Controls;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Params)]
 pub struct ElepianTone {
@@ -13,7 +12,7 @@ pub struct ElepianTone {
     pub alignment: FloatParam,
     #[id = "hold"]
     pub sustain_pedal: BoolParam,
-    midi_hold: AtomicBool,
+    midi_hold: crate::params::MidiPedal,
 }
 impl Default for ElepianTone {
     fn default() -> Self {
@@ -33,7 +32,7 @@ impl Default for ElepianTone {
             .with_smoother(SmoothingStyle::Linear(5.))
             .with_unit(" mm"),
             sustain_pedal: BoolParam::new("Elepian Damper Pedal", false),
-            midi_hold: AtomicBool::new(false),
+            midi_hold: Default::default(),
         }
     }
 }
@@ -46,13 +45,9 @@ impl ElepianTone {
         }
     }
     pub fn sustain(&self, midi: bool) -> bool {
-        self.midi_hold.store(midi, Ordering::Relaxed);
-        self.sustain_pedal.value() || midi
+        self.midi_hold.update(midi, &self.sustain_pedal)
     }
     pub fn display_state(&self) -> (Controls, bool) {
-        (
-            self.controls(),
-            self.sustain_pedal.value() || self.midi_hold.load(Ordering::Relaxed),
-        )
+        (self.controls(), self.midi_hold.down(&self.sustain_pedal))
     }
 }

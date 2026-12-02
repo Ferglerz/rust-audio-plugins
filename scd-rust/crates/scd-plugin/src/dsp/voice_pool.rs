@@ -6,6 +6,7 @@ pub const MAX_VOICES: usize = 48;
 pub struct VoicePool {
     voices: [Voice; MAX_VOICES],
     pack: Option<ScdPack>,
+    active: u64,
 }
 
 impl Default for VoicePool {
@@ -13,6 +14,7 @@ impl Default for VoicePool {
         Self {
             voices: std::array::from_fn(|_| Voice::default()),
             pack: None,
+            active: 0,
         }
     }
 }
@@ -23,6 +25,7 @@ impl VoicePool {
     }
 
     pub fn reset(&mut self) {
+        self.active = 0;
         for v in self.voices.iter_mut() {
             v.active = false;
         }
@@ -50,19 +53,17 @@ impl VoicePool {
         let Some(pack) = self.pack.as_ref() else {
             return;
         };
-        let voice_idx = self
-            .voices
-            .iter()
-            .position(|v| !v.active)
-            .unwrap_or_else(|| {
-                self.voices
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.playhead_frame.total_cmp(&b.playhead_frame))
-                    .expect("MAX_VOICES is non-zero")
-                    .0
-            });
-
+        let free = (!self.active).trailing_zeros() as usize;
+        let voice_idx = if free < MAX_VOICES {
+            free
+        } else {
+            self.voices
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.playhead_frame.total_cmp(&b.playhead_frame))
+                .map_or(0, |(index, _)| index)
+        };
+        self.active |= 1 << voice_idx;
         self.voices[voice_idx].trigger(strike, pack, velocity, pitch_semi, punch, pan, sample_rate);
     }
 
@@ -85,13 +86,16 @@ impl VoicePool {
             return;
         };
         let audio_samples = pack.audio_samples();
-        for v in self.voices.iter_mut() {
-            if v.active {
-                let kp = v.kit_piece as usize;
-                let peak = v.process_sample(audio_samples, mic_accum, &mix_gains[kp]);
-                if peak > kit_peaks[kp] {
-                    kit_peaks[kp] = peak;
-                }
+        let mut active = self.active;
+        while active != 0 {
+            let index = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let voice = &mut self.voices[index];
+            let piece = voice.kit_piece as usize;
+            let peak = voice.process_sample(audio_samples, mic_accum, &mix_gains[piece]);
+            kit_peaks[piece] = kit_peaks[piece].max(peak);
+            if !voice.active {
+                self.active &= !(1 << index);
             }
         }
     }

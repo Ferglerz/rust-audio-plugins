@@ -4,3 +4,5 @@ __pycache__/
 
 # Original Composure repository metadata, preserved during workspace migration.
 /.composure-git-backup/
+
+/note/*.wav

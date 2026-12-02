@@ -81,12 +81,17 @@ pub(super) fn quintic_page_progress(progress: f32) -> f32 {
     unit + pleasant_ui::page_slide::ease(frac)
 }
 
-pub(super) fn view_scale(bounds: BoundingBox) -> Option<f32> {
+pub(super) fn view_viewport(bounds: BoundingBox) -> Option<pleasant_ui::draw::EditorViewport> {
     if !bounds.w.is_finite() || !bounds.h.is_finite() || bounds.w < 8.0 || bounds.h < 8.0 {
         return None;
     }
-    let scale = bounds.w / UI_W;
-    (scale.is_finite() && scale > 0.01).then_some(scale)
+    pleasant_ui::draw::EditorViewport::fit((bounds.x, bounds.y, bounds.w, bounds.h), (UI_W, UI_H))
+        .filter(|v| v.scale.is_finite() && v.scale > 0.01)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn view_scale(bounds: BoundingBox) -> Option<f32> {
+    view_viewport(bounds).map(|v| v.scale)
 }
 
 pub(super) const MODULE_SETTINGS_HOLD: Duration = Duration::from_secs(2);

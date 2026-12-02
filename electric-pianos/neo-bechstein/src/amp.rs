@@ -107,7 +107,7 @@ impl Amplifier {
             } else {
                 0.
             }]);
-            let x = self.up.read::<1>()[0];
+            let x = self.up.read_upsampled::<RATE_MULTIPLE>(phase);
             let mut sources = [x, 0., 0., 0., 0.];
             if NONLINEAR {
                 let base = self.circuit.observe(sources);

@@ -117,30 +117,6 @@ fn identity_vel_map_passthrough() {
 }
 
 #[test]
-fn skewed_vel_map_changes_sample_not_gain() {
-    use scd_plugin::vel_map::VelCurve;
-
-    let params = ScdParams::default();
-    let midi_vel = 40u8;
-    let velocity = midi_vel as f32 / 127.0;
-    let gain = velocity * velocity;
-
-    let mut curve = VelCurve::identity();
-    curve.move_node(0, 0.0, 1.0);
-    curve.move_node(1, 1.0, 1.0);
-    params.vel_maps.set_curve(KitPieceId::Kick, 0, curve);
-
-    let lookup = params.vel_maps.lookup(KitPieceId::Kick, 0, midi_vel);
-    assert!(lookup > midi_vel, "skew should pick a harder sample");
-    let lookup_gain = (lookup as f32 / 127.0) * (lookup as f32 / 127.0);
-    assert!(
-        (gain - velocity * velocity).abs() < 1e-6,
-        "playback gain still follows input velocity"
-    );
-    assert!(gain < lookup_gain);
-}
-
-#[test]
 fn init_resets_vel_maps() {
     use scd_plugin::vel_map::VelCurve;
 

@@ -46,14 +46,7 @@ fn electrode<const S: usize>(c: &mut Circuit<S>, bias_cap: f64) {
 }
 
 /// Fixed-load linearized C board with the marked AC107/125/126 stages and two DIN ports.
-fn c_board(
-    f: &mut Filter<C_STATES, 1, 2>,
-    rate: f64,
-    knee: f64,
-    cell: f64,
-    line_load: f64,
-    phones: f64,
-) {
+fn c_board(f: &mut Filter<C_STATES, 2, 4>, rate: f64, knee: f64, line_load: f64, phones: f64) {
     // 4 c1, 5 AC107/125 rail, 6 optical out, 7 knee in, 8 knee out,
     // 9 line, 10 b2, 11 c2, 12 b3/trimmer wiper, 13 AC126 rail, 14 c3,
     // 15 e3, 16 headphones.
@@ -65,7 +58,8 @@ fn c_board(
     c.r(5, 0, 2.4e3);
     c.c(5, 0, 50e-6);
     c.r(4, 6, 250e3);
-    c.r(4, 6, cell);
+    c.input_port(1, 4, 1.);
+    c.input_port(1, 6, -1.);
     c.c(6, 7, 10e-6);
     // Both ends of the wiper contact are tied on the dated drawing.
     c.r(7, 8, (250e3 * (1. - knee).powf(2.4)).max(0.01));
@@ -86,7 +80,7 @@ fn c_board(
     c.c(15, 0, 100e-6); // emitter bypass value unreadable
     c.c(14, 16, 100e-6);
     c.r(16, 0, phones);
-    c.compile_ports([9, 16], f);
+    c.compile_ports([9, 16, 4, 6], f);
 }
 
 /// Mains L preamp and driver. Returns the external DIN and the AD130 base signal.
@@ -138,7 +132,7 @@ impl Speaker {
         c.l(3, 0, 2. * bl.powi(2) * 0.00025);
         let mut load = Filter::default();
         c.compile_ports([1, 3], &mut load);
-        let direct = load.clone().tick_ports([1.])[0];
+        let direct = load.observe([1.])[0];
         Self { load, direct }
     }
     fn tick(&mut self, base: f64) -> [f64; 2] {
@@ -146,7 +140,7 @@ impl Speaker {
         // through both loudspeakers. Check current cutoff and remaining Vce.
         let bias = 0.34;
         let demand = (-4. * base).max(-bias);
-        let trial = self.load.clone().tick_ports([demand])[0];
+        let trial = self.load.observe([demand])[0];
         let limit = 14.6 - bias * 8.2 - 0.20;
         let current = demand - (trial - limit).max(0.) / self.direct;
         self.load.tick_ports([current])
@@ -156,7 +150,7 @@ impl Speaker {
 /// A knee swell is a two-terminal rheostat in these boards. Both loaded outputs
 /// remain available during control movement. The optical circuit is specific to C.
 pub struct CPanel {
-    filter: CrossfadingFilter<C_STATES, 1, 2>,
+    filter: CrossfadingFilter<C_STATES, 2, 4>,
     rate: f64,
     line: f64,
     phones: f64,
@@ -166,6 +160,7 @@ pub struct CPanel {
     target: f64,
     phase: f64,
     light: f64,
+    cell: f64,
     vibrato: bool,
 }
 impl CPanel {
@@ -181,6 +176,7 @@ impl CPanel {
             target: 1.,
             phase: 0.,
             light: 1.,
+            cell: resistance(1.),
             vibrato: false,
         };
         p.reset();
@@ -194,21 +190,21 @@ impl CPanel {
         self.count = 0;
         self.phase = 0.;
         self.light = 1.;
+        self.cell = resistance(1.);
         self.knee = self.target;
         self.filter.reset();
         c_board(
             self.filter.prepare(),
             self.rate,
             self.knee,
-            resistance(self.light),
             self.line,
             self.phones,
         );
     }
-    pub fn tick(&mut self, current: f64) -> Taps {
+    pub(crate) fn advance_controls(&mut self) {
         if self.count == 0 {
             let dt = f64::from(self.interval) / self.rate;
-            let old = (self.knee, self.light);
+            let old = self.knee;
             self.knee = approach(self.knee, self.target, dt, 0.008);
             // 25 µF / 2.4 kΩ and 100 µF / (500 Ω + speed trimmer).
             let t1 = std::f64::consts::LN_2 * 25e-6 * 2400.;
@@ -223,13 +219,12 @@ impl CPanel {
                 dt,
                 if target > self.light { 0.022 } else { 0.046 },
             );
-            if old != (self.knee, self.light) {
-                let cell = resistance(self.light);
+            self.cell = resistance(self.light);
+            if old != self.knee {
                 c_board(
                     self.filter.prepare(),
                     self.rate,
                     self.knee,
-                    cell,
                     self.line,
                     self.phones,
                 );
@@ -237,7 +232,13 @@ impl CPanel {
             self.count = self.interval;
         }
         self.count -= 1;
-        let [line, headphones] = self.filter.tick_ports([current]);
+    }
+    pub fn tick(&mut self, current: f64) -> Taps {
+        self.advance_controls();
+        let [_, _, a, b] = self.filter.observe([current, 0.]);
+        let z = self.filter.feedthrough();
+        let lamp = (b - a) / (self.cell + z[2][1] - z[3][1]);
+        let [line, headphones, _, _] = self.filter.tick_ports([current, lamp]);
         Taps {
             line,
             headphones,
@@ -299,7 +300,7 @@ impl LPanel {
         self.speaker.load.reset();
         l_board(self.filter.prepare(), self.rate, self.knee, self.line);
     }
-    pub fn tick(&mut self, current: f64) -> Taps {
+    pub(crate) fn advance_controls(&mut self) {
         if self.count == 0 {
             let old = self.knee;
             self.knee = approach(
@@ -316,6 +317,9 @@ impl LPanel {
         self.count -= 1;
         // The mains L manual explicitly links the rear knee stop and power switch.
         self.power += (f64::from(self.target > 0.) - self.power) * self.settling;
+    }
+    pub fn tick(&mut self, current: f64) -> Taps {
+        self.advance_controls();
         let [line, base] = self.filter.tick_ports([current * self.power]);
         let [speaker, motion] = self.speaker.tick(base);
         Taps {

@@ -12,6 +12,10 @@ pub struct AfterimageParams {
     pub melody: FloatParam,
     #[id = "motion"]
     pub motion: FloatParam,
+    #[id = "clear"]
+    pub clear: FloatParam,
+    #[id = "bloom"]
+    pub bloom: FloatParam,
     #[id = "mix"]
     pub mix: FloatParam,
 }
@@ -41,12 +45,21 @@ impl Default for AfterimageParams {
             .with_smoother(SmoothingStyle::Linear(30.)),
             melody: percent("Melody", 15.),
             motion: percent("Motion", 25.),
+            clear: percent("Clear", 0.),
+            bloom: percent("Bloom", 0.),
             mix: percent("Mix", 30.),
         }
     }
 }
 impl AfterimageParams {
-    pub fn controls(&self) -> [&FloatParam; 4] {
-        [&self.decay, &self.melody, &self.motion, &self.mix]
+    pub fn controls(&self) -> [&FloatParam; 6] {
+        [
+            &self.decay,
+            &self.clear,
+            &self.bloom,
+            &self.melody,
+            &self.motion,
+            &self.mix,
+        ]
     }
 }

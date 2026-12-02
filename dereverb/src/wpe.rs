@@ -11,7 +11,6 @@ pub(crate) const ALPHA: f64 = 0.99;
 struct Bin {
     covariance: [[C; TAPS]; TAPS],
     filter: [C; TAPS],
-    history: Vec<C>,
     room_filter: [C; TAPS],
     window: [C; TAPS],
     numerator: [C; TAPS],
@@ -21,13 +20,12 @@ struct Bin {
 }
 
 impl Bin {
-    fn new(history: usize) -> Self {
+    fn new() -> Self {
         Self {
             covariance: std::array::from_fn(|i| {
                 std::array::from_fn(|j| C::new(f64::from(i == j), 0.0))
             }),
             filter: [C::ZERO; TAPS],
-            history: vec![C::ZERO; history],
             room_filter: [C::ZERO; TAPS],
             window: [C::ZERO; TAPS],
             numerator: [C::ZERO; TAPS],
@@ -43,7 +41,6 @@ impl Bin {
         }
         self.filter.fill(C::ZERO);
         self.room_filter.fill(C::ZERO);
-        self.history.fill(C::ZERO);
         self.window.fill(C::ZERO);
         self.numerator.fill(C::ZERO);
         self.prediction = C::ZERO;
@@ -54,6 +51,7 @@ impl Bin {
 
 pub(crate) struct OnlineWpe {
     bins: Vec<Bin>,
+    samples: Vec<C>,
     position: usize,
     history: usize,
     lags: [usize; TAPS],
@@ -73,7 +71,8 @@ impl OnlineWpe {
         let lags = std::array::from_fn(|i| ((DELAY + 1 + i) * 480 + hop / 2) / hop);
         let history = ((TAPS + DELAY + 1) * 480 + hop / 2) / hop;
         Self {
-            bins: (0..bins).map(|_| Bin::new(history)).collect(),
+            bins: (0..bins).map(|_| Bin::new()).collect(),
+            samples: vec![C::ZERO; bins * history],
             position: 0,
             history,
             lags,
@@ -87,6 +86,7 @@ impl OnlineWpe {
     }
 
     pub fn reset(&mut self) {
+        self.samples.fill(C::ZERO);
         for bin in &mut self.bins {
             bin.reset();
         }
@@ -104,13 +104,18 @@ impl OnlineWpe {
         let use_room_filter = self.room_rate < 1.0;
 
         let mut largest = 0.0_f64;
-        for (bin, &current) in self.bins.iter_mut().zip(spectrum.iter()) {
-            bin.history[self.position] = current;
+        for ((bin, history), &current) in self
+            .bins
+            .iter_mut()
+            .zip(self.samples.chunks_exact_mut(self.history))
+            .zip(spectrum.iter())
+        {
+            history[self.position] = current;
             // Upstream online_wpe_step excludes delay+1 frames including current.
             for (i, x) in bin.window.iter_mut().enumerate() {
-                *x = bin.history[lag_indices[i]];
+                *x = history[lag_indices[i]];
             }
-            bin.power = bin.history.iter().map(|v| v.norm_sqr()).sum::<f64>() * inv_history;
+            bin.power = history.iter().map(|v| v.norm_sqr()).sum::<f64>() * inv_history;
             bin.prediction = current;
             for (g, x) in bin.filter.iter().zip(&bin.window) {
                 bin.prediction -= g.conj() * x;
@@ -130,7 +135,7 @@ impl OnlineWpe {
         // Same relative spectral floor as NARA-WPE; no absolute input gate.
         let floor = largest * 1e-10;
         let mut valid = true;
-        for (bin, output) in self.bins.iter_mut().zip(spectrum.iter_mut()) {
+        for (index, (bin, output)) in self.bins.iter_mut().zip(spectrum.iter_mut()).enumerate() {
             // Freeze fully empty histories: forgetting through a long silence
             // otherwise grows the inverse covariance without bound.
             if bin.power == 0.0 {
@@ -198,6 +203,7 @@ impl OnlineWpe {
                     }
                 }
             } else {
+                self.samples[index * self.history..(index + 1) * self.history].fill(C::ZERO);
                 bin.reset();
                 valid = false;
             }

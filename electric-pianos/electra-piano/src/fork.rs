@@ -96,7 +96,7 @@ impl Fork {
         assert!(rate.is_finite() && rate >= 8000.);
         let substeps = (176400. / rate).ceil().max(4.) as usize;
         let subrate = substeps as f64 * rate;
-        let fundamental = 440. * 2_f64.powf((f64::from(spec.note) - 69.) / 12.);
+        let fundamental = pleasant_dsp::instrument::midi_hz(spec.note);
         // Mass-normalized stiffness of both offset arms and a compliant root.
         // The common scale is fixed by the *lower coupled* eigenfrequency.
         let m = spec.tip_mass;
@@ -154,10 +154,7 @@ impl Fork {
             inverse_width: 1. / spec.field_width,
             gap_squared: 1.,
             substeps,
-            antialias_coefficients: [1., 3., 5.].map(|pole| {
-                let q = 0.5 / (pole * TAU / 24.).cos();
-                BiquadCoefficients::design(BiquadKind::HighCut, 0.39 * rate, 0., q, subrate)
-            }),
+            antialias_coefficients: Self::antialias_coefficients(rate, subrate),
             antialias: [TransposedDirectForm2::default(); 3],
             previous_flux: 0.,
         }
@@ -224,46 +221,59 @@ impl Fork {
         self.spec.magnet_polarity * 0.018 * self.spec.field_width * (field(x) - field(0.))
     }
 
+    pub(crate) fn antialias_coefficients(rate: f64, subrate: f64) -> [BiquadCoefficients; 3] {
+        [1., 3., 5.].map(|pole| {
+            let q = 0.5 / (pole * TAU / 24.).cos();
+            BiquadCoefficients::design(BiquadKind::HighCut, 0.39 * rate, 0., q, subrate)
+        })
+    }
+    /// Advance the mechanical and magnetic model by one internal sample.
+    pub(crate) fn substep(&mut self) -> (f64, f64, f64) {
+        let force = if let Some((x, v)) = self.hammer {
+            let hit: f64 = self.modes.iter().map(|m| m.hit_displacement()).sum();
+            let penetration = x - hit;
+            if penetration < 0. {
+                self.hammer = None;
+                0.
+            } else {
+                let force = self.spec.contact_k * penetration * penetration.sqrt();
+                let next_v = v - force * self.dt / self.spec.hammer_mass;
+                self.hammer = Some((x + next_v * self.dt, next_v));
+                force
+            }
+        } else {
+            0.
+        };
+        if self.held || self.sustain {
+            self.damper = (self.damper - self.damper_step).max(0.);
+        } else {
+            self.damper = (self.damper + self.damper_step).min(1.);
+        }
+        let damping = 1. - self.damper * self.damper_loss;
+        for m in &mut self.modes {
+            m.step(force * self.dt, damping);
+        }
+        let sensed_m = self
+            .modes
+            .iter()
+            .map(|m| m.sensed_displacement())
+            .sum::<f64>();
+        // Bounded flux linkage with an offset pole. Both the magnetic
+        // nonlinearity and its anti-alias filter run at the mechanical rate.
+        let flux = self.flux(sensed_m);
+        let emf = -(flux - self.previous_flux) * self.internal_rate;
+        self.previous_flux = flux;
+        (sensed_m, force, emf)
+    }
     pub fn tick(&mut self) -> Motion {
         let mut peak: f64 = 0.;
         let mut emf = 0.;
         let mut sensed_m = 0.;
         for _ in 0..self.substeps {
-            let force = if let Some((x, v)) = self.hammer {
-                let hit: f64 = self.modes.iter().map(|m| m.hit_displacement()).sum();
-                let penetration = x - hit;
-                if penetration < 0. {
-                    self.hammer = None;
-                    0.
-                } else {
-                    let force = self.spec.contact_k * penetration * penetration.sqrt();
-                    let next_v = v - force * self.dt / self.spec.hammer_mass;
-                    self.hammer = Some((x + next_v * self.dt, next_v));
-                    force
-                }
-            } else {
-                0.
-            };
+            let (x, force, raw) = self.substep();
+            sensed_m = x;
             peak = peak.max(force);
-            if self.held || self.sustain {
-                self.damper = (self.damper - self.damper_step).max(0.);
-            } else {
-                self.damper = (self.damper + self.damper_step).min(1.);
-            }
-            let damping = 1. - self.damper * self.damper_loss;
-            for m in &mut self.modes {
-                m.step(force * self.dt, damping);
-            }
-            sensed_m = self
-                .modes
-                .iter()
-                .map(|m| m.sensed_displacement())
-                .sum::<f64>();
-            // Bounded flux linkage with an offset pole. Both the magnetic
-            // nonlinearity and its anti-alias filter run at the mechanical rate.
-            let flux = self.flux(sensed_m);
-            emf = -(flux - self.previous_flux) * self.internal_rate;
-            self.previous_flux = flux;
+            emf = raw;
             for (section, coeff) in self.antialias.iter_mut().zip(self.antialias_coefficients) {
                 emf = section.process(emf, coeff);
             }

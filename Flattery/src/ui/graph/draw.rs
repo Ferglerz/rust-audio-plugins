@@ -10,6 +10,60 @@ pub(crate) fn band_color(id: u64) -> Color {
     EQ_COLORS[id.saturating_sub(1) as usize % EQ_COLORS.len()]
 }
 
+#[derive(Default)]
+pub(crate) struct CurveCache {
+    nodes: Vec<StrengthNode>,
+    key: Option<(GraphLayout, Option<u64>, f64)>,
+    response: pleasant_eq::ResponseCache,
+    band: Vec<(f32, f32)>,
+    sum: Vec<(f32, f32)>,
+}
+
+impl CurveCache {
+    pub(crate) fn update(
+        &mut self,
+        layout: GraphLayout,
+        nodes: &[StrengthNode],
+        selected: Option<u64>,
+        overall: f64,
+    ) {
+        let key = (layout, selected, overall);
+        if self.key == Some(key) && self.nodes == nodes {
+            return;
+        }
+        self.key = Some(key);
+        self.nodes.clear();
+        self.nodes.extend_from_slice(nodes);
+        let enabled: Vec<_> = nodes.iter().filter(|n| n.enabled).collect();
+        let coefficients: Vec<_> = enabled.iter().map(|n| n.coefficients()).collect();
+        let mut freqs: Vec<_> = (0..=410)
+            .map(|i| layout.x_to_freq(layout.gx + layout.gw * i as f32 / 410.0))
+            .collect();
+        freqs.extend(enabled.iter().map(|n| n.freq));
+        freqs.sort_unstable_by(f64::total_cmp);
+        self.response
+            .update(&coefficients, &freqs, crate::strength::CURVE_RATE);
+        let points = |out: &mut Vec<(f32, f32)>, values: &[f64], offset| {
+            out.clear();
+            out.extend(
+                freqs
+                    .iter()
+                    .zip(values)
+                    .map(|(&hz, &db)| (layout.freq_to_x(hz), layout.db_to_y(db + offset))),
+            );
+        };
+        self.band.clear();
+        if let Some(i) = enabled.iter().position(|n| Some(n.id) == selected) {
+            points(&mut self.band, self.response.band(i), overall);
+        }
+        points(&mut self.sum, self.response.sum(), overall);
+    }
+
+    pub(crate) fn nodes(&self) -> &[StrengthNode] {
+        &self.nodes
+    }
+}
+
 impl GraphLayout {
     pub fn draw_grid(&self, d: &mut Draw) {
         d.line(
@@ -160,48 +214,23 @@ impl GraphLayout {
         }
     }
 
-    pub fn draw_curve(
+    pub(crate) fn draw_curve(
         &self,
         d: &mut Draw,
-        nodes: &[StrengthNode],
         selected: Option<u64>,
         overall: f64,
         bypassed: bool,
-        cache: &mut pleasant_eq::ResponseCache,
+        cache: &CurveCache,
     ) {
-        let enabled: Vec<_> = nodes.iter().filter(|n| n.enabled).collect();
-        let coefficients: Vec<_> = enabled.iter().map(|n| n.coefficients()).collect();
-        let mut freqs: Vec<_> = (0..=410)
-            .map(|i| self.x_to_freq(self.gx + self.gw * i as f32 / 410.0))
-            .collect();
-        freqs.extend(enabled.iter().map(|n| n.freq));
-        freqs.sort_unstable_by(f64::total_cmp);
-        cache.update(&coefficients, &freqs, crate::strength::CURVE_RATE);
-        let points = |values: &[f64], offset: f64| -> Vec<_> {
-            freqs
-                .iter()
-                .zip(values)
-                .map(|(&hz, &db)| (self.freq_to_x(hz), self.db_to_y(offset + db)))
-                .collect()
-        };
-        if let Some(i) = enabled.iter().position(|n| Some(n.id) == selected) {
-            let color = if bypassed {
-                MUTED
-            } else {
-                band_color(enabled[i].id)
-            };
+        if let Some(id) = selected.filter(|_| !cache.band.is_empty()) {
+            let color = if bypassed { MUTED } else { band_color(id) };
             let mut fill = color;
             fill.a = 0.07;
-            let band = points(cache.band(i), 0.0);
-            d.area(&band, self.zero_y(), fill);
-            d.poly(&band, color, 1.2);
+            d.area(&cache.band, self.db_to_y(overall), fill);
+            d.poly(&cache.band, color, 1.2);
         }
-        d.poly(
-            &points(cache.sum(), overall),
-            if bypassed { MUTED } else { GOLD },
-            2.2,
-        );
-        for n in nodes {
+        d.poly(&cache.sum, if bypassed { MUTED } else { GOLD }, 2.2);
+        for n in &cache.nodes {
             let color = if n.enabled && !bypassed {
                 band_color(n.id)
             } else {
@@ -209,7 +238,7 @@ impl GraphLayout {
             };
             d.eq_node(
                 self.freq_to_x(n.freq),
-                self.db_to_y(n.gain_db),
+                self.node_y(n, overall),
                 color,
                 Some(n.id) == selected,
             );

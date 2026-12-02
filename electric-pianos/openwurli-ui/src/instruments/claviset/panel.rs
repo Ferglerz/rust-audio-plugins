@@ -86,14 +86,8 @@ impl Part {
     }
 }
 fn slider(d: &mut Draw, p: Part, label: &str, value: f64) {
-    let (x, y, w, h) = p.rect();
     let v = value as f32;
-    d.text(x + 6., y + 13., label, 11., TEAL);
-    let ly = y + h * 0.66;
-    d.line(x + 6., ly, x + w - 6., ly, LINE, 4.);
-    let cx = x + 6. + (w - 12.) * v;
-    d.panel((cx - 3., ly - 7., 6., 14.), TEAL, LINE);
-    d.text_right(x + w - 6., y + 13., &format!("{:.0}%", v * 100.), 10., TEXT);
+    d.horizontal_slider(p.rect(), label, &format!("{:.0}%", v * 100.), v, TEAL);
 }
 
 impl PianoView {
