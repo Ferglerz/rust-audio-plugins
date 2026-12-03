@@ -1,0 +1,22 @@
+[package]
+name = "marxophone"
+version = "0.1.0"
+edition = "2021"
+authors = ["Fergler"]
+license = "GPL-3.0-or-later"
+description = "Physically modeled Marxophone with per-note expression"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+pleasant-dsp = { path = "../../pleasant-dsp", features = ["struck-string"] }
+pleasant-ui = { path = "../../pleasant-ui" }
+
+[dev-dependencies]
+pleasant-test = { path = "../../pleasant-test" }
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

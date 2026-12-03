@@ -46,6 +46,12 @@ struct StringModes<V: Lanes> {
     cos_host: V,
     contact_read: V,
     read_weight: V,
+    // Base coefficients for pitch and strike updates. Audio playback does not
+    // read these; `set_pitch_ratio(1)` rebuilds the same rotations as `at_rates`.
+    omega: [f64; 8],
+    radius: [f64; 8],
+    contact: [f64; 8],
+    read_scale: [f64; 8],
 }
 
 impl<V: Lanes> StringModes<V> {
@@ -71,7 +77,10 @@ pub struct Course<V: Lanes> {
     spec: CourseSpec,
     partials: Vec<Partials<V>>,
     steps: usize,
+    rate: f64,
     dt: f64,
+    modal_mass: f64,
+    pitch_ratio: f64,
     hammer_pos: f64,
     hammer_speed: f64,
     hammer_gravity: f64,
@@ -142,7 +151,12 @@ impl<V: Lanes> Course<V> {
                 s.cos_host.set_lane(lane, cs * radius.powi(steps as i32));
                 s.contact_read.set_lane(lane, contact / omega);
                 let weight = 1. + (2. * i as f64 - 1.) * spec.read_imbalance;
-                s.read_weight.set_lane(lane, readout / omega * weight);
+                let read_scale = readout * weight;
+                s.read_weight.set_lane(lane, read_scale / omega);
+                s.omega[lane] = omega;
+                s.radius[lane] = radius;
+                s.contact[lane] = contact;
+                s.read_scale[lane] = read_scale;
             }
             p.impulse.set_lane(lane, contact / (modal_mass * rate));
             p.common_loss
@@ -155,7 +169,10 @@ impl<V: Lanes> Course<V> {
             spec,
             partials,
             steps,
+            rate,
             dt: 1. / rate,
+            modal_mass,
+            pitch_ratio: 1.,
             hammer_pos: 0.,
             hammer_speed: 0.,
             hammer_gravity: 0.,
@@ -165,6 +182,118 @@ impl<V: Lanes> Course<V> {
             rail_loss: Vec::new(),
             rail_down: false,
         }
+    }
+
+    pub fn contact_steps(&self) -> usize {
+        self.steps
+    }
+
+    /// Multiply every partial's frequency. `1` restores the coefficients from `at_rates`.
+    /// A partial that would pass the build cutoff is muted instead of aliasing.
+    pub fn set_pitch_ratio(&mut self, ratio: f64) {
+        self.pitch_ratio = ratio;
+        self.retune();
+    }
+
+    /// Move the hammer's contact point. The geometric weights match `at_rates`.
+    pub fn set_strike_fraction(&mut self, fraction: f64) {
+        if !fraction.is_finite() {
+            return;
+        }
+        let fraction = fraction.clamp(1e-3, 1. - 1e-3);
+        self.spec.strike_fraction = fraction;
+        let length = self.spec.length;
+        let width_m = self.spec.hammer_width_m;
+        let modal_mass = self.modal_mass;
+        let rate = self.rate;
+        let strings = self.spec.strings;
+        for (group, p) in self.partials.iter_mut().enumerate() {
+            for lane in 0..V::WIDTH {
+                if p.strings[0].omega[lane] == 0. {
+                    continue;
+                }
+                let order = (1 + group * V::WIDTH + lane) as f64;
+                let width = PI * order * width_m / (2. * length);
+                let contact = (PI * order * fraction).sin() * width.sin() / width;
+                p.impulse.set_lane(lane, contact / (modal_mass * rate));
+                for s in p.strings.iter_mut().take(strings) {
+                    s.contact[lane] = contact;
+                }
+            }
+        }
+        self.retune();
+    }
+
+    fn tuned_ratio(&self) -> f64 {
+        if self.pitch_ratio.is_finite() && self.pitch_ratio > 0. {
+            self.pitch_ratio.clamp(1e-3, 16.)
+        } else {
+            1.
+        }
+    }
+
+    fn retune(&mut self) {
+        let ratio = self.tuned_ratio();
+        let steps = self.steps;
+        let rate = self.rate;
+        let cutoff = TAU * 19000_f64.min(0.46 * rate / self.steps as f64);
+        for p in &mut self.partials {
+            for s in &mut p.strings {
+                for lane in 0..V::WIDTH {
+                    let omega0 = s.omega[lane];
+                    if omega0 == 0. {
+                        continue;
+                    }
+                    let omega = omega0 * ratio;
+                    if omega > cutoff {
+                        s.sin_step.set_lane(lane, 0.);
+                        s.cos_step.set_lane(lane, 0.);
+                        s.sin_host.set_lane(lane, 0.);
+                        s.cos_host.set_lane(lane, 0.);
+                        s.contact_read.set_lane(lane, 0.);
+                        s.read_weight.set_lane(lane, 0.);
+                        continue;
+                    }
+                    let radius = s.radius[lane];
+                    let (sn, cs) = (omega / rate).sin_cos();
+                    s.sin_step.set_lane(lane, radius * sn);
+                    s.cos_step.set_lane(lane, radius * cs);
+                    let (sn, cs) = (steps as f64 * omega / rate).sin_cos();
+                    s.sin_host.set_lane(lane, sn * radius.powi(steps as i32));
+                    s.cos_host.set_lane(lane, cs * radius.powi(steps as i32));
+                    s.contact_read.set_lane(lane, s.contact[lane] / omega);
+                    s.read_weight.set_lane(lane, s.read_scale[lane] / omega);
+                }
+            }
+        }
+    }
+
+    /// One contact-rate step driven by an outside striker. The piano hammer is left alone.
+    /// The returned surfaces are the strike-point displacements after the step, in metres.
+    pub fn step_external(&mut self, force: [f64; 2]) -> (f64, [f64; 2]) {
+        if self.spec.strings == 1 {
+            self.drive::<false>(force)
+        } else {
+            self.drive::<true>(force)
+        }
+    }
+
+    fn drive<const PAIRED: bool>(&mut self, force: [f64; 2]) -> (f64, [f64; 2]) {
+        let readout = self.advance::<PAIRED, false>(force);
+        let mut surfaces = [V::ZERO; 2];
+        for p in &self.partials {
+            surfaces[0] += p.strings[0].contact_read * p.strings[0].position;
+            if PAIRED {
+                surfaces[1] += p.strings[1].contact_read * p.strings[1].position;
+            }
+        }
+        (
+            readout,
+            [
+                surfaces[0].sum_lanes(),
+                if PAIRED { surfaces[1].sum_lanes() } else { 0. },
+            ],
+        )
     }
 
     pub fn strike_speed(&mut self, speed_m_s: f64) {
@@ -345,5 +474,79 @@ impl<V: Lanes> Course<V> {
             }
         }
         bearing.sum_lanes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> CourseSpec {
+        CourseSpec {
+            frequency_hz: 440.,
+            strings: 2,
+            stiffness: 0.0008,
+            length: 0.32,
+            tension: 110.,
+            hammer_kg: 0.002,
+            contact_k: 4e5,
+            contact_linear: 60.,
+            strike_fraction: 0.13,
+            unison_cents: 2.5,
+            read_imbalance: 0.02,
+            losses_db_s: [2.4, 3.1, 4.2, 5.5, 7.0, 9.0],
+            hammer_width_m: 0.004,
+            has_damper: true,
+            damper_loss: 70.,
+            readout: Readout::BearingForce,
+        }
+    }
+
+    fn render(mut course: LiveCourse, ratio: Option<f64>, strike: Option<f64>) -> Vec<f64> {
+        if let Some(ratio) = ratio {
+            course.set_pitch_ratio(ratio);
+        }
+        if let Some(fraction) = strike {
+            course.set_strike_fraction(fraction);
+        }
+        course.strike_speed(1.4);
+        (0..1500).map(|_| course.host_sample()).collect()
+    }
+
+    #[test]
+    fn unit_pitch_and_original_strike_match_an_untouched_course() {
+        let rate = 48_000. * 4.;
+        let plain = render(LiveCourse::at_rates(spec(), rate, 4), None, None);
+        let tuned = render(LiveCourse::at_rates(spec(), rate, 4), Some(1.), None);
+        let struck = render(LiveCourse::at_rates(spec(), rate, 4), None, Some(0.13));
+        assert_eq!(plain, tuned);
+        assert_eq!(plain, struck);
+        assert!(plain.iter().any(|s| s.abs() > 1e-4));
+        let bent = render(
+            LiveCourse::at_rates(spec(), rate, 4),
+            Some(2f64.powf(1. / 12.)),
+            None,
+        );
+        assert!(bent.iter().any(|s| s.abs() > 1e-4));
+        assert!(plain.iter().zip(&bent).any(|(a, b)| (a - b).abs() > 1e-4));
+    }
+
+    #[test]
+    fn external_zero_force_matches_the_idle_piano_step() {
+        let rate = 48_000. * 4.;
+        let mut piano = LiveCourse::at_rates(spec(), rate, 4);
+        let mut driven = LiveCourse::at_rates(spec(), rate, 4);
+        piano.lift_damper();
+        driven.lift_damper();
+        let force = [1.5, 1.5];
+        for _ in 0..12 {
+            piano.step_external(force);
+            driven.step_external(force);
+        }
+        for _ in 0..80 {
+            let internal = piano.step();
+            let (external, _) = driven.step_external([0., 0.]);
+            assert_eq!(internal, external);
+        }
     }
 }

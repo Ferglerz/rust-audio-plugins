@@ -33,6 +33,7 @@ members = [
     "electric-pianos/baldwin-electropiano",
     "electric-pianos/pianet-n",
     "electric-pianos/cp80",
+    "electric-pianos/marxophone",
 ]
 exclude = ["scd-rust", "electric-pianos/openwurli-ui/vendor/openwurli-dsp"]
 resolver = "2"
