@@ -171,7 +171,7 @@ fn ratio(a: f32, b: f32) -> f32 {
 }
 
 fn shoulder(level: u8, peak: u8) -> bool {
-    level >= FLOOR && level + SHOULDER >= peak
+    level >= FLOOR && level.saturating_add(SHOULDER) >= peak
 }
 
 #[cfg(test)]
@@ -205,6 +205,21 @@ mod tests {
         paint(&mut plot, 340., 0);
         assert!(plot.own(340.).is_none());
         assert!(plot.foreign_rows(460.).is_none());
+    }
+
+    #[test]
+    fn bright_neighbors_stay_in_the_same_streak() {
+        let mut plot = Plot::new();
+        let center = BANDS / 2;
+        for _ in 0..2 {
+            let mut frame = WetBands::default();
+            frame.0[center - 1..=center + 1].copy_from_slice(&[250, 255, 240]);
+            plot.push(frame);
+        }
+
+        let mark = plot.own(band_hz(center)).unwrap();
+        assert_eq!(mark.rows, 2);
+        assert_eq!(mark.width, 3);
     }
 
     #[test]
