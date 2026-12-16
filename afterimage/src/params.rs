@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 #[derive(Params)]
 pub struct AfterimageParams {
+    pub link_full: std::sync::atomic::AtomicBool,
     #[persist = "editor-state"]
     pub editor: Arc<ViziaState>,
     #[id = "decay"]
@@ -28,6 +29,7 @@ impl Default for AfterimageParams {
                 .with_smoother(SmoothingStyle::Linear(20.))
         };
         Self {
+            link_full: Default::default(),
             editor: ViziaState::new_screen_sized("Afterimage", || {
                 (crate::ui::SIZE.0 as u32, crate::ui::SIZE.1 as u32)
             }),

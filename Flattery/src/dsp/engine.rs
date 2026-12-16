@@ -369,11 +369,8 @@ impl Engine {
                         lock.push((l.center_hz as f32, db as f32));
                     }
                 }
+                self.shared.display_revision.publish();
             }
-        }
-
-        if bypassed {
-            return (delayed_l, delayed_r);
         }
 
         let (domain_l, domain_r) = if self.mid_side {
@@ -383,6 +380,9 @@ impl Engine {
         };
         let filtered_l = self.filter_bank.process_mono(domain_l);
         let filtered_r = self.filter_bank_r.process_mono(domain_r);
+        if bypassed {
+            return (delayed_l, delayed_r);
+        }
         let (wet_l, wet_r) = if self.mid_side {
             (filtered_l + filtered_r, filtered_l - filtered_r)
         } else {

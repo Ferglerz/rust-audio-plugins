@@ -70,6 +70,8 @@ impl MidiTape {
         self.reset_pending = true;
     }
 
+    pub fn pending(&self) -> bool { !self.queue.is_empty() }
+
     pub fn begin_block(&mut self, enabled: bool, out: &mut impl FnMut(NoteEvent<()>)) {
         if self.reset_pending || self.enabled != enabled {
             self.cleanup(0, out);

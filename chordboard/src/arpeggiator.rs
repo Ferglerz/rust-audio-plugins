@@ -662,10 +662,8 @@ impl Store {
             return false;
         }
         if let Some(next) = self.updates.pop() {
-            let old = std::mem::replace(current, next);
             // Guarded sole producer; the control thread can only make room after is_full().
-            self.retired
-                .push(old)
+            pleasant_rt::try_adopt(current, next, &self.retired)
                 .expect("retirement space reserved by sole consumer");
             true
         } else {

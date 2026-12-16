@@ -1,0 +1,12 @@
+.venv/
+.ipynb_checkpoints/
+*.pt
+*.onnx
+*.f32
+*.wav
+*.zip
+runs/
+corpus/
+archives/
+reviewed.json
+manifest.json

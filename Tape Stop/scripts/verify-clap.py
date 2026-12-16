@@ -2,18 +2,15 @@
 """Check installed Tape Stop parameter/state compatibility without a DAW.
 
 Usage: python3 'Tape Stop/scripts/verify-clap.py' '/path/to/Tape Stop.clap'
-The existing Chordboard harness supplies the common CLAP ABI and state streams.
+The shared Pleasant harness supplies the common CLAP ABI and state streams.
 """
-import importlib.util
 import json
 import math
 from pathlib import Path
 import sys
 
-source = Path(__file__).resolve().parents[2] / 'chordboard/scripts/verify-clap.py'
-spec = importlib.util.spec_from_file_location('pleasant_clap_harness', source)
-abi = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(abi)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+import pleasant_clap as abi
 
 
 def run_midi(harness, events=(), frames=256, audio_trace=None):
@@ -82,6 +79,14 @@ def verify_expression(harness, defaults):
     # A linear audio input lets the sample-to-sample output difference measure
     # playback speed directly. Move the pedal before any note or stop trigger.
     source = [(97, 11, 32), (720, 11, 127), (1321, 11, 0)]
+    bypass = json.loads(json.dumps(state))
+    abi.state_value(bypass, 'bypass', True)
+    abi.state_value(bypass, 'power', True)
+    harness.load_state(bypass)
+    trace = []
+    for start in range(0, 1536, 256):
+        run_midi(harness, [abi.midi(97, 0xb0, 11, 127)] if not start else [], 256, trace)
+    assert trace == [i / 8192 for i in range(1536)], 'bypass changed audio'
     traces = []
     for block in (64, 233):
         harness.load_state(state)

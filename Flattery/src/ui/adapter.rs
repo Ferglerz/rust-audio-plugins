@@ -7,7 +7,15 @@ pub(super) fn create(params: Arc<FlatteryParams>, shared: Arc<Shared>) -> Option
         move |cx, _| {
             FlatteryView::new(params.clone(), shared.clone())
                 .build(cx, |cx| {
-                    start_frame_timer(cx, FRAME_INTERVAL, |cx| cx.needs_redraw());
+                    start_frame_timer(cx, FRAME_INTERVAL, |cx| {
+                        if cx.get_view::<FlatteryView>().is_some_and(|view| {
+                            let revision = view.shared.display_revision.current();
+                            view.drawn.replace(revision) != revision || view.watch.changed()
+                                || view.drag.is_some() || view.edit.is_some()
+                        }) {
+                            cx.needs_redraw();
+                        }
+                    });
                 })
                 .width(Stretch(1.0))
                 .height(Stretch(1.0));
@@ -18,6 +26,8 @@ pub(super) fn create(params: Arc<FlatteryParams>, shared: Arc<Shared>) -> Option
 impl FlatteryView {
     pub(super) fn new(params: Arc<FlatteryParams>, shared: Arc<Shared>) -> Self {
         Self {
+            watch: pleasant_ui::param::ParameterWatch::new(params.clone()),
+            drawn: Cell::default(),
             params,
             shared,
             layout: GraphLayout::default(),

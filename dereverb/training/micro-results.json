@@ -1,0 +1,121 @@
+{
+  "scope": "Proof of concept on a local Apple Silicon CPU. Only synthetic signals and simulated impulse responses. No pretrained weights.",
+  "weights_license": "WEIGHTS-MIT.txt",
+  "release_eligible": false,
+  "training": {
+    "seed": 73,
+    "device": "cpu",
+    "batch": 2,
+    "seconds": 0.4,
+    "steps": 8,
+    "save_every": 4,
+    "torch": "2.8.0",
+    "recipe_sha256": "e1c39780bc20e95d4dd2cf063c3eb08166578d2dd35e37ecbafae12c78ac795c"
+  },
+  "playback": {
+    "sample_rate": 48000,
+    "frames": 128,
+    "channels": 2,
+    "warmup_calls": 48,
+    "measured_calls_per_run": 384,
+    "runs": 2
+  },
+  "comparison": {
+    "clips_per_split": 10,
+    "split_names": [
+      "val",
+      "test"
+    ],
+    "seed": 0,
+    "seconds": 2,
+    "guard_percent": 100,
+    "target": "natural",
+    "metric": "Median paired difference vs the strongest existing mode on validation. Positive means better for both SI-SDR and tail reduction."
+  },
+  "variants": {
+    "mask": {
+      "sha256": "0674c95e6078cc11dc548aa71f375e639c048c4effa7c37326f10e11c559c73c",
+      "reproduced_identical_onnx": true,
+      "best_step": 8,
+      "validation_loss": 0.46418689,
+      "wave_max_abs": 1.1920929e-07,
+      "sync_rtf": 0.02756,
+      "latency_samples": 2880,
+      "callback_p99_ms": [
+        0.046292,
+        0.042375
+      ],
+      "misses": 0,
+      "fallbacks": 0,
+      "playback_pass": true,
+      "objective_pass": false,
+      "passing_endpoint_groups": 0,
+      "speech_proxy": {
+        "baseline": "dtln",
+        "sisdr_improvement_db": -0.6743,
+        "tail_reduction_db": -7.426
+      },
+      "singing_proxy": {
+        "baseline": "wpe10",
+        "sisdr_improvement_db": 3.4303,
+        "tail_reduction_db": -4.6413
+      }
+    },
+    "corr": {
+      "sha256": "26880157879ab8d80a08414f8e4c2d6713099d9360e6329fcca6dda47374856e",
+      "reproduced_identical_onnx": true,
+      "best_step": 8,
+      "validation_loss": 0.47386738,
+      "wave_max_abs": 1.1920929e-07,
+      "sync_rtf": 0.06618,
+      "latency_samples": 2880,
+      "callback_p99_ms": [
+        0.0345,
+        0.027875
+      ],
+      "misses": 0,
+      "fallbacks": 0,
+      "playback_pass": true,
+      "objective_pass": false,
+      "passing_endpoint_groups": 0,
+      "speech_proxy": {
+        "baseline": "dtln",
+        "sisdr_improvement_db": -0.7119,
+        "tail_reduction_db": -7.5239
+      },
+      "singing_proxy": {
+        "baseline": "wpe10",
+        "sisdr_improvement_db": 3.1489,
+        "tail_reduction_db": -4.754
+      }
+    },
+    "room": {
+      "sha256": "bea9fd23b6ab47c66dccd62ef3e0a6fe93540e467ac8180f79a4ed68b15d9c50",
+      "reproduced_identical_onnx": true,
+      "best_step": 8,
+      "validation_loss": 0.47489698,
+      "wave_max_abs": 1.1920929e-07,
+      "sync_rtf": 0.06745,
+      "latency_samples": 2880,
+      "callback_p99_ms": [
+        0.027375,
+        0.029166
+      ],
+      "misses": 0,
+      "fallbacks": 0,
+      "playback_pass": true,
+      "objective_pass": false,
+      "passing_endpoint_groups": 0,
+      "speech_proxy": {
+        "baseline": "dtln",
+        "sisdr_improvement_db": -0.7556,
+        "tail_reduction_db": -7.5265
+      },
+      "singing_proxy": {
+        "baseline": "wpe10",
+        "sisdr_improvement_db": 3.0124,
+        "tail_reduction_db": -4.776
+      }
+    }
+  }
+}

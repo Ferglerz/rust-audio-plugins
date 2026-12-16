@@ -4,21 +4,29 @@ use std::sync::{atomic::Ordering, Arc};
 mod dsp;
 mod dtln;
 mod loader;
+mod live;
 mod model;
 mod params;
 mod resample;
 mod telemetry;
 mod transients;
 mod ui;
+#[cfg(any(test, feature = "vocal-preview"))]
+mod vocal;
 mod weighting;
 mod wpe;
 
 const MODES: usize = params::EngineKind::MODES.len();
 
+#[cfg(feature = "vocal-preview")]
+fn vocal_bytes() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/vocal.onnx"))
+}
+
 pub struct Dereverb {
     params: Arc<params::DereverbParams>,
     shared: Arc<telemetry::Telemetry>,
-    engines: [Option<dsp::Engine>; MODES],
+    engines: [Option<live::Processor>; MODES],
     loader: Option<loader::Loader>,
     requested: [bool; MODES],
     loaded: [bool; MODES],
@@ -128,6 +136,14 @@ impl Dereverb {
         let latency = self.latency as usize;
         let channels = samples.len();
         let guard_amount = self.params.transient_guard.smoothed.next() * 0.01;
+        #[cfg(feature = "vocal-preview")]
+        {
+            let dryness = self.params.dryness.smoothed.next() * 0.01;
+            let slot = params::EngineKind::Vocal.index(params::Quality::Live);
+            if let Some(processor) = &mut self.engines[slot] {
+                processor.set_dryness(dryness);
+            }
+        }
         // Keep the old path audible while the new path fills, then crossfade
         // the latency-aligned outputs over one 10 ms meter window.
         let blend = self.transition.as_ref().map(|target| {
@@ -230,6 +246,16 @@ impl Plugin for Dereverb {
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
     }
+    fn filter_state(state: &mut PluginState) {
+        use nih_plug::wrapper::state::ParamValue;
+        // Earlier releases stored the on/off switch under the same automation ID.
+        if let Some(value) = state.params.get_mut("transient_guard") {
+            if let ParamValue::Bool(enabled) = value {
+                *value = ParamValue::F32(if *enabled { 100.0 } else { 0.0 });
+            }
+        }
+    }
+
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         ui::create(self.params.clone(), self.shared.clone())
     }
@@ -269,7 +295,9 @@ impl Plugin for Dereverb {
             self.loaded[index] = true;
             match dsp::Engine::prepare(config.sample_rate as f64, channels, kind, quality) {
                 Ok(engine) => {
-                    self.engines[index] = Some(engine);
+                    self.engines[index] = Some(live::Processor::new(engine, channels, self.latency,
+                        matches!(config.process_mode, ProcessMode::Realtime) &&
+                        kind.uses_worker(quality)));
                     errors[index].clear();
                 }
                 Err(error) => {
@@ -289,9 +317,6 @@ impl Plugin for Dereverb {
                 self.latency,
                 self.shared.clone(),
             ));
-        }
-        for engine in self.engines.iter_mut().flatten() {
-            engine.pad_to_latency(self.latency);
         }
         self.input_paths = (0..channels)
             .map(|_| InputPath {
@@ -329,6 +354,8 @@ impl Plugin for Dereverb {
         {
             param.smoothed.reset(param.value());
         }
+        #[cfg(feature = "vocal-preview")]
+        self.params.dryness.smoothed.reset(self.params.dryness.value());
         self.shared.clear();
         self.meter_energy = [0.0; 2];
         self.meter_count = 0;

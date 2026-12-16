@@ -187,6 +187,9 @@ fn wall_lookahead_reports_and_applies_its_latency_in_the_audio_path() {
         ..CompSettings::default()
     };
     let lookahead = crate::dsp::wall_lookahead_samples(48000.0);
+    engine.sync_wall_latency(true);
+    assert_eq!(engine.latency(), base_latency + lookahead as u32);
+    assert_eq!(engine.shared.latency.load(Ordering::Relaxed), engine.latency());
     let mut outputs = Vec::new();
     for index in 0..lookahead + 1 {
         let input = if index == 0 { [0.1, 0.1] } else { [0.0, 0.0] };
@@ -336,18 +339,24 @@ fn recycled_callback_buffers_keep_reserved_capacity() {
                 ..Band::default()
             })
             .collect();
+        // isolated_shared stops the worker. Simulate its prepare and reclaim phases.
+        while shared.retired_aux.pop().is_some() {}
+        let prepared = AuxBuffers::new(
+            &shared.lift_bands.lock().unwrap(), &shared.sc_eq_bands.lock().unwrap(),
+            48000.0, 0,
+        );
+        assert!(shared.pending_aux.push(Box::new(prepared)).is_ok());
         engine.sync();
         assert_eq!(engine.lift_bands.len(), count);
         assert_eq!(engine.sc_eq_bands.len(), count);
         for capacity in [
             engine.lift_bands.capacity(),
-            engine.lift_scratch.capacity(),
             engine.sc_eq_bands.capacity(),
-            engine.sc_eq_scratch.capacity(),
         ] {
             assert!(capacity >= AUX_BAND_RESERVE);
         }
     }
+    while shared.retired_aux.pop().is_some() {}
     let count = AUX_BAND_RESERVE + 1;
     let lift: Vec<_> = (0..count)
         .map(|i| LiftBand {
@@ -373,8 +382,6 @@ fn recycled_callback_buffers_keep_reserved_capacity() {
     engine.sync();
     assert_eq!(engine.lift_bands.len(), count);
     assert_eq!(engine.sc_eq_bands.len(), count);
-    assert!(engine.lift_scratch.capacity() >= count);
-    assert!(engine.sc_eq_scratch.capacity() >= count);
 
     engine.bank = Box::new(Bank::new(
         &(1..=300)

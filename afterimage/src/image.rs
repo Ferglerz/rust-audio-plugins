@@ -63,15 +63,14 @@ impl Plot {
     }
 
     /// Longest lit run of a different pitch inside the melody neighborhood.
-    pub fn foreign_rows(&self, hz: f32) -> Option<u16> {
+    pub fn foreign_mark(&self, hz: f32) -> Option<Mark> {
         if hz <= 0. {
             return None;
         }
         self.marks()
             .into_iter()
             .filter(|mark| mark.rows >= SOLID_ROWS && foreign(mark.hz, hz))
-            .map(|mark| mark.rows)
-            .max()
+            .max_by_key(|mark| mark.rows)
     }
 
     fn marks(&self) -> [Mark; BANDS] {
@@ -150,8 +149,7 @@ pub fn band_hz(band: usize) -> f32 {
     LOW_HZ * (HIGH_HZ / LOW_HZ).powf((band as f32 + 0.5) / BANDS as f32)
 }
 
-#[cfg(test)]
-fn band_for(hz: f32) -> usize {
+pub fn band_for(hz: f32) -> usize {
     let t = (hz.max(LOW_HZ) / LOW_HZ).ln() / (HIGH_HZ / LOW_HZ).ln();
     (t * BANDS as f32 - 0.5)
         .round()
@@ -200,11 +198,11 @@ mod tests {
         let own = plot.own(340.).unwrap();
         assert!(own.rows >= 10, "{}", own.rows);
         assert!(own.width <= 2, "{}", own.width);
-        assert!(plot.foreign_rows(460.).unwrap() >= 10);
+        assert!(plot.foreign_mark(460.).unwrap().rows >= 10);
 
         paint(&mut plot, 340., 0);
         assert!(plot.own(340.).is_none());
-        assert!(plot.foreign_rows(460.).is_none());
+        assert!(plot.foreign_mark(460.).is_none());
     }
 
     #[test]
@@ -213,7 +211,7 @@ mod tests {
         for _ in 0..6 {
             paint(&mut plot, 880., 160);
         }
-        assert!(plot.foreign_rows(880.).is_none());
+        assert!(plot.foreign_mark(880.).is_none());
         assert!(plot.own(880.).unwrap().rows >= 6);
     }
 }

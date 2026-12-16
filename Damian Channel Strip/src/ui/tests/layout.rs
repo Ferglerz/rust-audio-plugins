@@ -330,6 +330,7 @@ pub(in crate::ui) fn test_view() -> StripView {
         last_drag: (0.0, 0.0),
         pending_create: None,
         menu: None,
+        band_cache: Default::default(),
         active_eq: Cell::new(0),
         anim_progress: Cell::new(0.0),
         anim_target: Cell::new(0.0),

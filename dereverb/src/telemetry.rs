@@ -70,6 +70,17 @@ impl Telemetry {
         self.active_level
             .store(u32::from(level.active), Ordering::Relaxed);
     }
+    pub fn display_state(&self) -> (usize, u32, u32, u32, u32, u32) {
+        (
+            self.cursor.load(Ordering::Acquire),
+            self.status.load(Ordering::Relaxed),
+            self.latency.load(Ordering::Relaxed),
+            self.engine.load(Ordering::Relaxed),
+            self.quality.load(Ordering::Relaxed),
+            self.sample_rate.load(Ordering::Relaxed).to_bits(),
+        )
+    }
+
     pub fn snapshot(&self) -> ([f32; POINTS], [f32; POINTS]) {
         let first = self.cursor.load(Ordering::Acquire);
         (

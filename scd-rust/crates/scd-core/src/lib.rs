@@ -250,6 +250,7 @@ pub struct ScdPack {
 
 struct NoteIndex {
     by_note: [Vec<u16>; 128],
+    piece_rr: [[u8; 128]; KitPieceId::COUNT],
     max_rr: [u8; 128],
     kick_notes: [bool; 128],
     kit_pieces: [Option<KitPieceId>; 128],
@@ -258,6 +259,7 @@ struct NoteIndex {
 impl NoteIndex {
     fn build(strikes: &[StrikeEntry]) -> Self {
         let mut by_note: [Vec<u16>; 128] = std::array::from_fn(|_| Vec::new());
+        let mut piece_rr = [[0u8; 128]; KitPieceId::COUNT];
         let mut max_rr = [0u8; 128];
         let mut kick_notes = [false; 128];
         let mut kit_pieces = [None; 128];
@@ -267,6 +269,8 @@ impl NoteIndex {
                 continue;
             }
             by_note[note].push(i as u16);
+            let depth = &mut piece_rr[strike.kit_piece as usize][note];
+            *depth = (*depth).max(strike.rr_group);
             max_rr[note] = max_rr[note].max(strike.rr_group);
             if kit_pieces[note].is_none() {
                 kit_pieces[note] = Some(strike.kit_piece);
@@ -277,6 +281,7 @@ impl NoteIndex {
         }
         Self {
             by_note,
+            piece_rr,
             max_rr,
             kick_notes,
             kit_pieces,
@@ -414,16 +419,10 @@ impl ScdPack {
     }
 
     pub fn max_rr_for_piece(&self, note: u8, piece: Option<KitPieceId>) -> u8 {
-        self.note_index
-            .by_note
-            .get(note as usize)
-            .into_iter()
-            .flatten()
-            .map(|&idx| &self.index.strikes[idx as usize])
-            .filter(|strike| piece.is_none_or(|piece| strike.kit_piece == piece))
-            .map(|strike| strike.rr_group)
-            .max()
-            .unwrap_or(0)
+        match piece {
+            None => self.max_rr(note),
+            Some(id) => self.note_index.piece_rr[id as usize].get(note as usize).copied().unwrap_or(0),
+        }
     }
 
     pub fn is_kick_note(&self, note: u8) -> bool {

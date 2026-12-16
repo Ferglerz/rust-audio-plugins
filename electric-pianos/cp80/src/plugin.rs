@@ -1,11 +1,15 @@
 use crate::{
-    engine::{Engine, HIGH, LATENCY, LOW},
+    engine::Engine,
     panel::Controls,
-    ui,
 };
+#[cfg(feature = "standalone")]
+use crate::{engine::{HIGH, LATENCY, LOW}, ui};
 use nih_plug::{midi::control_change, prelude::*};
+#[cfg(feature = "standalone")]
 use nih_plug_vizia::ViziaState;
+#[cfg(feature = "standalone")]
 use pleasant_ui::playable_keyboard::KeyboardLink;
+#[cfg(feature = "standalone")]
 use std::sync::Arc;
 
 #[derive(Enum, Debug, PartialEq, Eq, Clone, Copy)]
@@ -15,6 +19,7 @@ pub enum Brilliance {
     High,
 }
 
+#[cfg(feature = "standalone")]
 #[derive(Params)]
 pub struct Parameters {
     pub keyboard: Arc<KeyboardLink>,
@@ -25,12 +30,14 @@ pub struct Parameters {
     #[nested]
     pub tone: GrandTone,
 }
+#[cfg(feature = "standalone")]
 impl std::ops::Deref for Parameters {
     type Target = GrandTone;
     fn deref(&self) -> &Self::Target {
         &self.tone
     }
 }
+#[cfg(feature = "standalone")]
 impl Default for Parameters {
     fn default() -> Self {
         Self {
@@ -43,6 +50,7 @@ impl Default for Parameters {
         }
     }
 }
+#[cfg(feature = "standalone")]
 impl Parameters {
     pub fn controls(&self) -> Controls {
         Controls {
@@ -102,10 +110,12 @@ impl GrandTone {
     }
 }
 
+#[cfg(feature = "standalone")]
 pub struct ElectricGrand {
     params: Arc<Parameters>,
     engine: Engine,
 }
+#[cfg(feature = "standalone")]
 impl Default for ElectricGrand {
     fn default() -> Self {
         Self {
@@ -145,6 +155,7 @@ pub fn dispatch(engine: &mut Engine, e: NoteEvent<()>) {
         _ => {}
     }
 }
+#[cfg(feature = "standalone")]
 impl Plugin for ElectricGrand {
     const NAME: &'static str = "Electric Grand 80";
     const VENDOR: &'static str = "Fergler";
@@ -232,6 +243,7 @@ impl Plugin for ElectricGrand {
         }
     }
 }
+#[cfg(feature = "standalone")]
 impl ClapPlugin for ElectricGrand {
     const CLAP_ID: &'static str = "com.fergler.electricgrand80";
     const CLAP_DESCRIPTION: Option<&'static str> =
@@ -241,6 +253,7 @@ impl ClapPlugin for ElectricGrand {
     const CLAP_FEATURES: &'static [ClapFeature] =
         &[ClapFeature::Instrument, ClapFeature::Synthesizer];
 }
+#[cfg(feature = "standalone")]
 impl Vst3Plugin for ElectricGrand {
     const VST3_CLASS_ID: [u8; 16] = *b"FergElecGrand080";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =

@@ -10,17 +10,28 @@ pub mod params;
 pub mod period_panel;
 pub mod peterson;
 mod tine;
+#[cfg(feature = "standalone")]
 pub mod ui;
-use engine::{Stage73Engine, HIGH, LOW};
+#[cfg(not(feature = "standalone"))]
+pub mod ui {
+    pub mod voicing;
+}
+use engine::Stage73Engine;
+#[cfg(feature = "standalone")]
+use engine::{HIGH, LOW};
 use nih_plug::{midi::control_change, prelude::*};
+#[cfg(feature = "standalone")]
 use params::StageParams;
+#[cfg(feature = "standalone")]
 use std::sync::Arc;
 
+#[cfg(feature = "standalone")]
 pub struct Stage73 {
     params: Arc<StageParams>,
     engine: Stage73Engine,
 }
 
+#[cfg(feature = "standalone")]
 impl Default for Stage73 {
     fn default() -> Self {
         Self {
@@ -57,6 +68,7 @@ pub fn dispatch(engine: &mut Stage73Engine, event: &NoteEvent<()>) {
         _ => {}
     }
 }
+#[cfg(feature = "standalone")]
 impl Stage73 {
     fn render_block(
         &mut self,
@@ -94,6 +106,7 @@ impl Stage73 {
     }
 }
 
+#[cfg(feature = "standalone")]
 impl Plugin for Stage73 {
     const NAME: &'static str = "Stage 73";
     const VENDOR: &'static str = "Fergler";
@@ -187,6 +200,7 @@ impl Plugin for Stage73 {
         }
     }
 }
+#[cfg(feature = "standalone")]
 impl ClapPlugin for Stage73 {
     const CLAP_ID: &'static str = "com.fergler.stage73";
     const CLAP_DESCRIPTION: Option<&'static str> =
@@ -196,11 +210,13 @@ impl ClapPlugin for Stage73 {
     const CLAP_FEATURES: &'static [ClapFeature] =
         &[ClapFeature::Instrument, ClapFeature::Synthesizer];
 }
+#[cfg(feature = "standalone")]
 impl Vst3Plugin for Stage73 {
     const VST3_CLASS_ID: [u8; 16] = *b"FergStage73Piano";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
         &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
 }
+#[cfg(feature = "standalone")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +462,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "standalone")]
 #[cfg(test)]
 mod era_tests {
     use super::*;

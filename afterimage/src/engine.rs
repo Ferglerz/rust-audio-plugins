@@ -31,6 +31,9 @@ pub struct Emission {
 pub struct Frame {
     pub number: u64,
     pub wet: WetBands,
+    pub incoming: [Heard; link::PEAKS],
+    pub bloom: [Heard; link::PEAKS],
+    pub decisions: crate::phrase::Decisions,
     pub tracks: [Trace; TRACKS],
     pub grains: [Emission; VOICES],
 }
@@ -292,6 +295,7 @@ pub struct Engine {
     emissions: [Emission; VOICES],
     link: Option<link::Ear>,
     bloom: [BloomVoice; crate::analysis::PEAKS],
+    incoming: [Heard; link::PEAKS],
     bloom_mix: f32,
 }
 
@@ -339,12 +343,20 @@ impl Engine {
             emissions: [Emission::default(); VOICES],
             link: None,
             bloom: [BloomVoice::default(); crate::analysis::PEAKS],
+            incoming: [Heard::default(); link::PEAKS],
             bloom_mix: 1. - pleasant_dsp::envelope::coefficient(0.02, 1. / rate as f64) as f32,
         }
     }
     #[cfg(test)]
     pub(crate) fn wash_rows(&self, hz: f32) -> u16 {
         self.plot.own(hz).map(|mark| mark.rows).unwrap_or(0)
+    }
+
+    pub fn reconnect(&mut self, previous: Option<&mut Self>) -> bool {
+        self.link = previous.and_then(|engine| engine.link.take());
+        self.link();
+        if let Some(ear) = &mut self.link { ear.reset(); }
+        self.link.is_some()
     }
 
     pub fn link(&mut self) {
@@ -354,6 +366,7 @@ impl Engine {
     }
     pub fn set_metering(&mut self, open: bool) {
         if open && !self.metering {
+            self.phrase.decisions = Default::default();
             self.wet_meter.reset();
             self.row_in = self.row_samples;
             self.row_number += 1;
@@ -367,6 +380,7 @@ impl Engine {
         self.metering = open;
     }
     pub fn reset(&mut self) {
+        if let Some(ear) = &mut self.link { ear.reset(); }
         self.analyzer.reset();
         self.memory.reset();
         self.space.reset();
@@ -386,6 +400,7 @@ impl Engine {
         self.release = 0.;
         self.row_number = 0;
         self.emissions.fill(Emission::default());
+        self.incoming.fill(Heard::default());
         self.bloom = [BloomVoice::default(); crate::analysis::PEAKS];
         self.row_in = self.row_samples;
         for g in &mut self.grains {
@@ -447,12 +462,8 @@ impl Engine {
         self.image_space.set_decay(s.decay);
         if let Some(ear) = &mut self.link {
             ear.publish(heard_here(&self.memory));
-            let foreign = if s.bloom > 0. {
-                ear.gather(self.clock, self.rate)
-            } else {
-                [Heard::default(); crate::analysis::PEAKS]
-            };
-            self.steer_bloom(foreign, s.bloom);
+            self.incoming = ear.gather(self.clock, self.rate);
+            self.steer_bloom(self.incoming, s.bloom);
         }
     }
 
@@ -618,8 +629,14 @@ impl Engine {
         }
         let grains = std::mem::take(&mut self.emissions);
         self.history.force_push(Frame {
+            decisions: std::mem::take(&mut self.phrase.decisions),
             number: self.row_number,
             wet: self.wet_meter.frame(),
+            incoming: self.incoming,
+            bloom: self.bloom.map(|voice| Heard {
+                hz: voice.hz,
+                level: voice.amp,
+            }),
             tracks,
             grains,
         });
@@ -643,13 +660,12 @@ impl Engine {
             }
         }
         self.cloud_in = self.cloud_in.saturating_sub(1);
-        let mut tone = [1.; VOICES];
-        for (tone, grain) in tone.iter_mut().zip(self.grains.iter()) {
-            *tone = self.space.linger.gain(grain.hz);
-        }
         let mut grain_bus = [0.; 2];
-        for (grain, tone) in self.grains.iter_mut().zip(tone) {
-            grain.add(&mut grain_bus, s.melody, tone);
+        for grain in &mut self.grains {
+            if grain.length != 0 {
+                let tone = self.space.linger.gain(grain.hz);
+                grain.add(&mut grain_bus, s.melody, tone);
+            }
         }
         let mut excitation = std::array::from_fn(|i| 0.23 * input[i] + 0.85 * grain_bus[i]);
         self.bloom_into(&mut excitation);
@@ -962,7 +978,7 @@ mod performance_tests {
         source.link();
         here.link();
         source.set_metering(false);
-        here.set_metering(false);
+        here.set_metering(true);
         let quiet = Settings {
             bloom: 0.,
             melody: 0.,
@@ -983,6 +999,17 @@ mod performance_tests {
                 rest += (y[0] as f64).powi(2) + (y[1] as f64).powi(2);
             }
         }
+        let has_pitch = |notes: &[Heard]| {
+            notes
+                .iter()
+                .any(|n| (n.hz - 523.25).abs() < 8. && n.level > 0.00012)
+        };
+        let mut received = false;
+        while let Some(row) = here.history.pop() {
+            received |= has_pitch(&row.incoming);
+            assert!(!has_pitch(&row.bloom));
+        }
+        assert!(received);
         here.reset();
         for i in 0..(rate * 0.9) as usize {
             let t = i as f32 / rate;
@@ -993,6 +1020,8 @@ mod performance_tests {
                 bloom += (y[0] as f64).powi(2) + (y[1] as f64).powi(2);
             }
         }
+        assert!(std::iter::from_fn(|| here.history.pop())
+            .any(|row| has_pitch(&row.incoming) && has_pitch(&row.bloom)));
         assert!(bloom > rest * 20. + 1e-6, "bloom {bloom} rest {rest}");
     }
 

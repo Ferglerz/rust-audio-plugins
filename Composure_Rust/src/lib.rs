@@ -211,7 +211,7 @@ impl Plugin for Composure {
             );
         }
 
-        ProcessStatus::Normal
+        pleasant_plugin::output_status(false, self.chain.latency_samples())
     }
 }
 

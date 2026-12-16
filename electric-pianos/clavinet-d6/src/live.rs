@@ -140,6 +140,9 @@ impl LinkedString {
 
     pub fn tick(&mut self) -> (Pickups, f64) {
         let (mut total, mut fraction) = self.string.step_linked_key();
+        if self.steps == 1 {
+            return (total, fraction);
+        }
         for _ in 1..self.steps {
             let (p, f) = self.string.step_linked_key();
             total.centre += p.centre;

@@ -1,8 +1,10 @@
 use crate::{engine::Controls, era::Era};
 use nih_plug::prelude::*;
+#[cfg(feature = "standalone")]
 use nih_plug_vizia::ViziaState;
 use std::sync::Arc;
 
+#[cfg(feature = "standalone")]
 #[derive(Params)]
 pub struct StageParams {
     pub(crate) keyboard: Arc<pleasant_ui::playable_keyboard::KeyboardLink>,
@@ -13,12 +15,14 @@ pub struct StageParams {
     #[nested]
     pub tone: StageTone,
 }
+#[cfg(feature = "standalone")]
 impl std::ops::Deref for StageParams {
     type Target = StageTone;
     fn deref(&self) -> &Self::Target {
         &self.tone
     }
 }
+#[cfg(feature = "standalone")]
 impl Default for StageParams {
     fn default() -> Self {
         Self {
@@ -31,6 +35,7 @@ impl Default for StageParams {
         }
     }
 }
+#[cfg(feature = "standalone")]
 impl StageParams {
     pub fn controls(&self) -> Controls {
         Controls {

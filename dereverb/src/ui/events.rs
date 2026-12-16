@@ -8,8 +8,8 @@ impl DereverbView {
         if let Some((index, _, _)) = self.curve_drag.take() {
             param::end(cx, self.params.weights()[index].as_ptr());
         }
-        if self.guard_drag.take().is_some() {
-            param::end(cx, self.params.transient_guard.as_ptr());
+        if let Some((slider, _, _)) = self.slider_drag.take() {
+            param::end(cx, slider.param(&self.params).as_ptr());
         }
         cx.release();
     }
@@ -38,9 +38,13 @@ impl DereverbView {
             }
             let b = cx.bounds();
             let Some(viewport) = EditorViewport::fit((b.x, b.y, b.w, b.h), SIZE) else {
+                if self.slider_drag.is_some() {
+                    self.end_drag(cx);
+                }
                 return;
             };
             let point = viewport.to_local(cx.mouse().cursorx, cx.mouse().cursory);
+            let slider_hit = ParamSlider::at(self.params.engine.value(), point);
             match readout::handle_press(&mut self.press, window, point) {
                 PressAction::Inactive => {}
                 PressAction::Blocked => return,
@@ -107,19 +111,19 @@ impl DereverbView {
                         self.set_curve(cx, [1.0; NODES]);
                     } else if point_in_rect(point.0, point.1, LOUDER_BUTTON) {
                         self.set_curve(cx, LOUDER);
-                    } else if point_in_rect(point.0, point.1, TRANSIENT_GUARD) {
+                    } else if let Some(slider) = slider_hit {
                         self.end_drag(cx);
-                        let guard = &self.params.transient_guard;
-                        param::begin(cx, guard.as_ptr());
+                        let parameter = slider.param(&self.params);
+                        param::begin(cx, parameter.as_ptr());
                         let value = if cx.modifiers().shift() {
-                            guard.unmodulated_normalized_value()
+                            parameter.unmodulated_normalized_value()
                         } else {
-                            let value =
-                                ((point.0 - GUARD_TRACK_LEFT) / GUARD_TRACK_WIDTH).clamp(0.0, 1.0);
-                            param::set_normalized(cx, guard.as_ptr(), value);
+                            let (left, span) = slider.track();
+                            let value = ((point.0 - left) / span).clamp(0.0, 1.0);
+                            param::set_normalized(cx, parameter.as_ptr(), value);
                             value
                         };
-                        self.guard_drag = Some((point.0, value));
+                        self.slider_drag = Some((slider, point.0, value));
                         cx.capture();
                     } else if point_in_rect(point.0, point.1, THEME) {
                         prefs().toggle();
@@ -173,13 +177,12 @@ impl DereverbView {
                             value + (y - point.1) / CURVE.3 * scale,
                         );
                     }
-                    if let Some((x, value)) = self.guard_drag {
+                    if let Some((slider, x, value)) = self.slider_drag {
                         let scale = if cx.modifiers().shift() { 0.1 } else { 1.0 };
-                        param::set_normalized(
-                            cx,
-                            self.params.transient_guard.as_ptr(),
-                            value + (point.0 - x) / GUARD_TRACK_WIDTH * scale,
-                        );
+                        let next =
+                            (value + (point.0 - x) / slider.track().1 * scale).clamp(0.0, 1.0);
+                        param::set_normalized(cx, slider.param(&self.params).as_ptr(), next);
+                        self.slider_drag = Some((slider, point.0, next));
                     }
                     if let Some((x, y, value)) = self.drag {
                         let sensitivity = if cx.modifiers().shift() {
@@ -212,27 +215,24 @@ impl DereverbView {
                         parameter.unmodulated_normalized_value() + dy * step,
                     );
                 }
-                WindowEvent::MouseDoubleClick(MouseButton::Left)
-                    if point_in_rect(point.0, point.1, TRANSIENT_GUARD) =>
-                {
+                WindowEvent::MouseDoubleClick(MouseButton::Left) if slider_hit.is_some() => {
                     self.end_drag(cx);
-                    let guard = &self.params.transient_guard;
+                    let parameter = slider_hit.unwrap().param(&self.params);
                     param::set_normalized_once(
                         cx,
-                        guard.as_ptr(),
-                        guard.default_normalized_value(),
+                        parameter.as_ptr(),
+                        parameter.default_normalized_value(),
                     );
                 }
                 WindowEvent::MouseScroll(_, dy)
-                    if point_in_rect(point.0, point.1, TRANSIENT_GUARD)
-                        && self.guard_drag.is_none() =>
+                    if slider_hit.is_some() && self.slider_drag.is_none() =>
                 {
-                    let guard = &self.params.transient_guard;
+                    let parameter = slider_hit.unwrap().param(&self.params);
                     let step = if cx.modifiers().shift() { 0.001 } else { 0.01 };
                     param::set_normalized_once(
                         cx,
-                        guard.as_ptr(),
-                        guard.unmodulated_normalized_value() + dy * step,
+                        parameter.as_ptr(),
+                        parameter.unmodulated_normalized_value() + dy * step,
                     );
                 }
                 WindowEvent::MouseDoubleClick(MouseButton::Left)

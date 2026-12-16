@@ -91,9 +91,7 @@ pub struct Engine {
     solo_coeffs: Option<(Band, crate::dsp::BandCoeffs)>,
     lift: LiftProcessor,
     lift_bands: Vec<LiftBand>,
-    lift_scratch: Vec<LiftBand>,
     pub sc_eq_bands: Vec<BandRuntime>,
-    sc_eq_scratch: Vec<BandRuntime>,
     sc_eq_mix: f64,
     lift_mix: f64,
     wall_mix: f64,
@@ -200,9 +198,7 @@ impl Engine {
             solo_coeffs: None,
             lift: LiftProcessor::new(),
             lift_bands,
-            lift_scratch: aux.lift_scratch,
             sc_eq_bands,
-            sc_eq_scratch: aux.sc_eq_scratch,
             sc_eq_mix: 1.0,
             lift_mix: 1.0,
             wall_mix: 1.0,
@@ -291,6 +287,11 @@ impl Engine {
         self.shared
             .speech_env
             .store(self.speech_env, Ordering::Relaxed);
+    }
+
+    pub fn sync_wall_latency(&mut self, enabled: bool) {
+        self.wall_lookahead = enabled;
+        self.shared.latency.store(self.latency(), Ordering::Relaxed);
     }
 
     pub fn latency(&self) -> u32 {

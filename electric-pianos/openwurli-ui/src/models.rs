@@ -100,6 +100,54 @@ pub(crate) enum Instrument {
 }
 
 impl Instrument {
+    pub(crate) fn latency(self) -> u32 {
+        match self {
+            Instrument::Piano(PianoType::Wurli) | Instrument::Electra | Instrument::Storytone => 0,
+            Instrument::Clavinet(_) => clavinet_d6::live::LATENCY,
+            Instrument::Reed(_) => pianet_n::LATENCY,
+            Instrument::Duo => hohner_duo::LATENCY,
+            Instrument::Neo => neo_bechstein::amp::LATENCY,
+            Instrument::Elepian => pianet_n::elepian::LATENCY,
+            Instrument::Valente => pianet_n::valente::LATENCY,
+            Instrument::Vivi => pianet_n::vivi::LATENCY,
+            Instrument::Vv64 => vintage_vibe_64::live::LATENCY as u32,
+            Instrument::StereoVibe => vintage_vibe_64::live::LATENCY as u32,
+            Instrument::Road => roadmaster::LATENCY as u32,
+            Instrument::Baldwin => baldwin_electropiano::LATENCY,
+            Instrument::Mk8 => rhodes_mk8::live::LATENCY as u32,
+            Instrument::Vibanet => clavinet_d6::live::LATENCY,
+            Instrument::Claviset(_) => pianet_n::claviset::LATENCY,
+            Instrument::Piano(PianoType::Stage) => stage73::engine::LATENCY,
+            Instrument::Piano(PianoType::Grand) => cp80::engine::LATENCY,
+        }
+    }
+
+    pub(crate) fn native_range(self, grand: crate::params::GrandModel) -> std::ops::RangeInclusive<u8> {
+        match self {
+            Instrument::Clavinet(_) => clavinet_d6::live::LOW..=clavinet_d6::live::HIGH,
+            Instrument::Reed(model) => model.key_range(),
+            Instrument::Claviset(_) => pianet_n::claviset::LOW..=pianet_n::claviset::HIGH,
+            Instrument::Vv64 => vintage_vibe_64::live::LOW..=vintage_vibe_64::live::HIGH,
+            Instrument::StereoVibe => {
+                vintage_vibe_64::live::LOW..=vintage_vibe_64::live::HIGH
+            }
+            Instrument::Road => roadmaster::LOW..=roadmaster::HIGH,
+            Instrument::Baldwin => {
+                baldwin_electropiano::action::LOW..=baldwin_electropiano::action::HIGH
+            }
+            Instrument::Mk8 => rhodes_mk8::live::LOW..=rhodes_mk8::live::HIGH,
+            Instrument::Vibanet => clavinet_d6::live::LOW..=clavinet_d6::live::HIGH,
+            Instrument::Elepian => pianet_n::elepian::LOW..=pianet_n::elepian::HIGH,
+            Instrument::Valente => pianet_n::valente::LOW..=pianet_n::valente::HIGH,
+            Instrument::Vivi => pianet_n::vivi::LOW..=pianet_n::vivi::HIGH,
+            Instrument::Neo => neo_bechstein::action::LOW..=neo_bechstein::action::HIGH,
+            Instrument::Storytone => ::storytone::engine::LOW..=::storytone::engine::HIGH,
+            Instrument::Duo => hohner_duo::LOW..=hohner_duo::HIGH,
+            Instrument::Electra => electra_piano::live::LOW..=electra_piano::live::HIGH,
+            Instrument::Piano(piano) => piano.native_range(grand),
+        }
+    }
+
     pub const HOHNER: [Self; 10] = [
         Self::Clavinet(ClavinetModel::D6),
         Self::Clavinet(ClavinetModel::E7),

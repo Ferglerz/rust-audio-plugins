@@ -10,6 +10,7 @@ description = "Harmonic granular reverb with a memory of the played phrase"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-rt = { path = "../pleasant-rt" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-ui = { path = "../pleasant-ui" }

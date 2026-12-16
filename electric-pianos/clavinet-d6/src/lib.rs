@@ -199,6 +199,7 @@ pub struct StringVoice {
     gel_tangent_inv: f64,
     tangent: usize,
     rate: f64,
+    stencil: [f64; 3],
     tension_step: f64,
     bending_step: f64,
     viscous_step: f64,
@@ -275,6 +276,11 @@ impl StringVoice {
             gel_tangent_inv: 1.,
             tangent,
             rate,
+            stencil: [
+                tension_step + 4.0 * bending_step + viscous_step,
+                2.0 - 2.0 * tension_step - 6.0 * bending_step - 2.0 * viscous_step,
+                2.0 * viscous_step - 1.0,
+            ],
             tension_step,
             bending_step,
             viscous_step,
@@ -357,10 +363,7 @@ impl StringVoice {
         let next = &mut self.next[..length];
         // Collect the five-point stiff-string and three-point viscous stencils.
         // Every interior point uses these same coefficients, including the afterlength.
-        let adjacent = self.tension_step + 4.0 * self.bending_step + self.viscous_step;
-        let middle =
-            2.0 - 2.0 * self.tension_step - 6.0 * self.bending_step - 2.0 * self.viscous_step;
-        let previous = 2.0 * self.viscous_step - 1.0;
+        let [adjacent, middle, previous] = self.stencil;
         for i in 2..end {
             next[i] = (middle * current[i] + adjacent * (current[i - 1] + current[i + 1])
                 - self.bending_step * (current[i - 2] + current[i + 2])

@@ -171,6 +171,7 @@ impl Engine {
                 m.v = 0.;
             }
         }
+        p.participating = Probe::participants(&p.keys);
         p.inverse_mass = Probe::schur(&p.keys, p.board_mass);
         self.aux.network.reset();
     }

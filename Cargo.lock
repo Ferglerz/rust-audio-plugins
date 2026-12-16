@@ -95,6 +95,7 @@ dependencies = [
  "nih_plug",
  "nih_plug_vizia",
  "pleasant-dsp",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "rustfft",
@@ -567,6 +568,7 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-dsp",
  "pleasant-dynamics",
+ "pleasant-plugin",
  "pleasant-test",
  "pleasant-ui",
  "pleasant-voice",
@@ -823,6 +825,8 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-dsp",
  "pleasant-eq",
+ "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "serde",
@@ -981,6 +985,7 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-dsp",
  "pleasant-eq",
+ "pleasant-plugin",
  "pleasant-test",
  "pleasant-ui",
  "serde",
@@ -1569,6 +1574,7 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-dsp",
  "pleasant-eq",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "rustfft",
@@ -3202,6 +3208,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pleasant-plugin"
+version = "0.1.0"
+dependencies = [
+ "nih_plug",
+]
+
+[[package]]
+name = "pleasant-rt"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-queue",
+]
+
+[[package]]
 name = "pleasant-test"
 version = "0.1.0"
 dependencies = [
@@ -4043,6 +4063,7 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-curves",
  "pleasant-dsp",
+ "pleasant-plugin",
  "pleasant-test",
  "pleasant-ui",
  "serde",

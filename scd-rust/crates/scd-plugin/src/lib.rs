@@ -83,6 +83,9 @@ impl Plugin for ScdPlugin {
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
         self.kick_sine.reset(self.sample_rate);
+        self.hihat_tracker = HiHatTracker::new();
+        self.params.cc_display.store(127, std::sync::atomic::Ordering::Relaxed);
+        self.rr_counter.fill([0; 128]);
         self.voice_pool.reset();
 
         // Attempt to load .scdpack from standard location or next to plugin
@@ -99,6 +102,7 @@ impl Plugin for ScdPlugin {
             }
         }
 
+        self.params.pack_loaded.store(self.voice_pool.pack().is_some(), std::sync::atomic::Ordering::Release);
         // Warm the static kit definition outside the audio thread.
         let _ = scd_core::kit::stonehouse();
 
@@ -106,6 +110,9 @@ impl Plugin for ScdPlugin {
     }
 
     fn reset(&mut self) {
+        self.hihat_tracker = HiHatTracker::new();
+        self.params.cc_display.store(127, std::sync::atomic::Ordering::Relaxed);
+        self.rr_counter.fill([0; 128]);
         self.voice_pool.reset();
         self.kick_sine.reset(self.sample_rate);
     }
@@ -200,7 +207,7 @@ impl Plugin for ScdPlugin {
             }
         }
 
-        ProcessStatus::Normal
+        pleasant_plugin::output_status(self.voice_pool.has_voices() || self.kick_sine.pending(), 0)
     }
 }
 

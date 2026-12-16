@@ -76,7 +76,7 @@ pub(super) fn wash_color(light: bool) -> Color {
 
 /// A single bilinearly filtered texture keeps the field soft at every editor scale.
 pub(super) struct Wash {
-    traces: [Layer; 4],
+    traces: [Layer; 8],
     transform: Option<(f32, f32, f32)>,
     fade: [f32; ROWS],
     pixels: Vec<RGBA8>,
@@ -176,7 +176,7 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
     if changed || wash.transform != Some(transform) {
         wash.transform = Some(transform);
         wash.traces = Default::default();
-        let [memory, input, grain, attacks] = &mut wash.traces;
+        let [memory, input, grain, attacks, holds, copies, incoming, bloom] = &mut wash.traces;
         for (age, row) in rows.iter().rev().enumerate() {
             let y = BOTTOM - age as f32 * DY;
             let fade = wash.fade[age];
@@ -199,6 +199,40 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
                 memory.segment(d, xy, t.memory, fade);
                 input.segment(d, xy, t.level, fade);
             }
+            for (mut bands, is_copy) in [(row.decisions.holds, false), (row.decisions.copies, true)]
+            {
+                while bands != 0 {
+                    let x = x_pos(crate::image::band_hz(bands.trailing_zeros() as usize));
+                    bands &= bands - 1;
+                    if is_copy {
+                        for sign in [-1., 1.] {
+                            copies.segment(d, (x, y, x + sign * 3., y - 3.), 1., fade);
+                            copies.segment(d, (x + sign * 3., y - 3., x, y - 6.), 1., fade);
+                        }
+                    } else {
+                        for side in [-2., 2.] {
+                            holds.segment(d, (x + side, y - 5., x + side, y), 1., fade);
+                        }
+                    }
+                }
+            }
+            for note in row.incoming.iter().filter(|note| note.level > 0.) {
+                let x = x_pos(note.hz);
+                incoming.segment(d, (x - 3., y, x - 1., y), note.level, fade);
+            }
+            for (i, voice) in row
+                .bloom
+                .iter()
+                .enumerate()
+                .filter(|(_, voice)| voice.level > 0.)
+            {
+                let x = x_pos(voice.hz);
+                let prev = older
+                    .map(|frame| frame.bloom[i])
+                    .filter(|prev| prev.level > 0.00012 && nearby(prev.hz, voice.hz));
+                let x0 = prev.map_or(x, |prev| x_pos(prev.hz));
+                bloom.segment(d, (x0, y - DY, x, y), voice.level, fade);
+            }
             for e in row.grains.iter().filter(|e| e.level > 0.) {
                 let x = x_pos(e.hz);
                 grain.segment(d, (x, y - DY, x, y), e.level, fade);
@@ -219,7 +253,7 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
             }
         }
     }
-    let [memory, input, grain, attacks] = &wash.traces;
+    let [memory, input, grain, attacks, holds, copies, incoming, bloom] = &wash.traces;
     let [live, remembered, playing] = colors(d.light);
     memory.stroke(d, remembered, 20., 0.045);
     memory.stroke(d, remembered, 10., 0.12);
@@ -231,4 +265,18 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
     grain.stroke(d, playing, 1.7, 0.9);
     attacks.stroke(d, playing, 3., 0.16);
     attacks.stroke(d, playing, 0.95, 1.);
+    let pink = if d.light {
+        rgb(166, 47, 115)
+    } else {
+        rgb(253, 158, 212)
+    };
+    let green = if d.light {
+        rgb(63, 118, 25)
+    } else {
+        rgb(186, 239, 128)
+    };
+    incoming.stroke(d, pink, 1.3, 1.);
+    bloom.stroke(d, green, 2.2, 1.);
+    holds.stroke(d, live, 1.6, 1.);
+    copies.stroke(d, playing, 1.7, 1.);
 }

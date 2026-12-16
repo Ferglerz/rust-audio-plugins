@@ -8,6 +8,7 @@ impl FlatteryView {
                 WindowEvent::MouseUp(MouseButton::Left)
                     | WindowEvent::FocusOut
                     | WindowEvent::MouseDoubleClick(MouseButton::Left)
+                    | WindowEvent::KeyDown(Code::Escape, _)
                     | WindowEvent::MouseDown(MouseButton::Left)
             ) {
                 if let Some(ptr) = self.drag_param() {

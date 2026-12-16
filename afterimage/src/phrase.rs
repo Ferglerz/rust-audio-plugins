@@ -173,7 +173,7 @@ impl Bank {
         self.filled = [[0; PEAKS]; EVENTS];
     }
 
-    fn snapshot(&mut self, event: usize, note: usize, hz: f32, memory: &Memory) {
+    fn snapshot(&mut self, event: usize, note: usize, hz: f32, memory: &Memory, copies: &mut u128) {
         let rows = self.events[event].notes[note].image;
         let tall = if hz < LOW_MELODY_HZ {
             rows >= TALL_LOW_ROWS
@@ -190,6 +190,7 @@ impl Bank {
         let n = track.copy_body(&mut self.copies[start..start + self.copy_len]);
         if n > 64 {
             self.filled[event][note] = n as u32;
+            *copies |= 1 << crate::image::band_for(hz);
         }
     }
 
@@ -218,7 +219,14 @@ pub struct Reply {
     pub rest: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Decisions {
+    pub holds: u128,
+    pub copies: u128,
+}
+
 pub struct Phrase {
+    pub decisions: Decisions,
     rate: f32,
     capture: Box<Bank>,
     playback: Box<Bank>,
@@ -235,6 +243,7 @@ impl Phrase {
     pub fn new(rate: f32) -> Self {
         Self {
             rate,
+            decisions: Decisions::default(),
             capture: Box::new(Bank::new(rate)),
             playback: Box::new(Bank::new(rate)),
             last_sound: 0,
@@ -248,6 +257,7 @@ impl Phrase {
         }
     }
     pub fn reset(&mut self) {
+        self.decisions = Decisions::default();
         self.capture.clear();
         self.playback.clear();
         self.last_sound = 0;
@@ -264,7 +274,8 @@ impl Phrase {
             let count = self.capture.events[event].count;
             for note in 0..count {
                 let hz = self.capture.events[event].notes[note].hz;
-                self.capture.snapshot(event, note, hz, memory);
+                self.capture
+                    .snapshot(event, note, hz, memory, &mut self.decisions.copies);
             }
         }
         let Some(last) = self.capture.events[..self.capture.count].last() else {
@@ -334,7 +345,8 @@ impl Phrase {
                     age >= merge_samples && onsets.iter().any(|&hz| nearby(note.hz, hz));
                 if retrigger || age - note.gate > (self.rate * 0.095) as u64 {
                     let hz = note.hz;
-                    self.capture.snapshot(ei, ni, hz, memory);
+                    self.capture
+                        .snapshot(ei, ni, hz, memory, &mut self.decisions.copies);
                     self.capture.events[ei].notes[ni].tracking = false;
                     continue;
                 }
@@ -392,17 +404,18 @@ impl Phrase {
         }
     }
 
-    fn allows(&self, clock: u64, hz: f32, image: &crate::image::Plot) -> bool {
+    fn allows(&mut self, clock: u64, hz: f32, image: &crate::image::Plot) -> bool {
         // A lit column holds the lane up to the register cap. A dark column
         // falls back to the short clock, so the first frames and a broken
         // streak can move again.
-        let seconds = if image.foreign_rows(hz).unwrap_or(0) >= 2 {
+        let mark = image.foreign_mark(hz);
+        let seconds = if mark.is_some() {
             hold_cap(hz)
         } else {
             melody_gap(hz)
         };
         let gap = (self.rate * seconds) as u64;
-        !self.capture.events[..self.capture.count]
+        let blocked = self.capture.events[..self.capture.count]
             .iter()
             .any(|event| {
                 clock.saturating_sub(event.sample) < gap
@@ -410,7 +423,13 @@ impl Phrase {
                         let ratio = (note.hz / hz).max(hz / note.hz);
                         ratio < 2.2 && !nearby(note.hz, hz)
                     })
-            })
+            });
+        if blocked {
+            if let Some(mark) = mark {
+                self.decisions.holds |= 1 << crate::image::band_for(mark.hz);
+            }
+        }
+        !blocked
     }
 
     pub fn due(

@@ -71,7 +71,7 @@ impl TapeStop {
                 return_sec,
                 read(&self.params.drop_curve),
                 self.params.auto_restart.value(),
-                self.params.power.value(),
+                self.params.enabled(),
             );
         (bpm, display_drop, return_sec, prepared)
     }
@@ -229,8 +229,8 @@ impl Plugin for TapeStop {
         let midi_assign = self.params.midi_assign.value();
         let override_cc = self.params.override_cc.value() as u8;
         let override_note = self.params.override_note.value() as u8;
-        let power = self.params.power.value();
-        let affect_midi = self.params.affect_midi.value() && power && !self.params.bypass.value();
+        let power = self.params.enabled();
+        let affect_midi = self.params.affect_midi.value() && power;
         self.midi
             .begin_block(affect_midi, &mut |event| context.send_event(event));
         let mut max_in_peak: f32 = 0.0;
@@ -276,9 +276,9 @@ impl Plugin for TapeStop {
             }
 
             // Read live input sample frame
-            let in_l = channels[0][sample_idx];
+            let in_l = pleasant_dsp::finite_or_zero(channels[0][sample_idx]);
             let in_r = if num_channels > 1 {
-                channels[1][sample_idx]
+                pleasant_dsp::finite_or_zero(channels[1][sample_idx])
             } else {
                 in_l
             };
@@ -341,7 +341,10 @@ impl Plugin for TapeStop {
             self.engine.transient_flash(),
         );
 
-        ProcessStatus::Normal
+        pleasant_plugin::output_status(
+            self.midi.pending() || (power && (self.engine.position_active()
+                || self.engine.is_braking() || self.engine.is_returning()
+                || self.engine.is_crossfading())), 0)
     }
 }
 

@@ -1,6 +1,6 @@
 # Pleasant library contracts
 
-The reusable audio layer lives in this repository so plugin adapters and library APIs can evolve together. None of these crates depends on NIH-plug, Vizia, plugin parameter trees, DAW callbacks, or editor state.
+The reusable audio layer lives in this repository so plugin adapters and library APIs can evolve together. The DSP and realtime primitives are independent of host and editor types. Host integration, editor code and test hosts live in separate crates.
 
 ## Dependency direction
 
@@ -8,6 +8,10 @@ The reusable audio layer lives in this repository so plugin adapters and library
 - `pleasant-curves` contains normalized editable Bézier geometry and analytic S-curves.
 - `pleasant-eq` depends on `pleasant-dsp` and contains prepared static, dynamic, oversampled, and linear-phase EQ processors.
 - `pleasant-dynamics` depends on `pleasant-dsp` and contains the vocal compressor, PSE, and the WALL hybrid limiter (linked gain reduction, optional lookahead, optional Even/Odd colour, safety clip).
+- `pleasant-rt` provides revision counters and ownership transfer with bounded deferred reclamation. On a full retirement queue, `try_adopt` leaves the current snapshot untouched and returns the update to its caller. Keep the publisher alive until ownership is resolved.
+- `pleasant-plugin` maps scheduled events and delayed audio to NIH-plug processing status. Report host latency separately. A running sequencer or active voice uses `KeepAlive`, while a fixed delay uses a finite tail.
+- `pleasant-ort` owns runtime discovery and the macOS library under `pleasant-ort/runtime`. Bundle consumers load their own signed copy under `Contents/Frameworks`.
+- `pleasant-test` hosts each declared layout, checks allocation and reclamation on the processing thread, records outgoing MIDI and checks reset equivalence. See [headless checks](headless-checks.md).
 - `pleasant-ui` may consume numerical and curve data. DSP crates never consume `pleasant-ui`.
 - Plugin crates own host parameter IDs, automation gestures, persistence keys, presets, routing, telemetry, and latency publication.
 

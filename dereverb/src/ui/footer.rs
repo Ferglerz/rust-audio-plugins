@@ -27,6 +27,8 @@ impl DereverbView {
             (EngineKind::NaraWpe, Quality::HighQuality) => "NARA-WPE · 20 MS",
             (EngineKind::DpdfNet, Quality::HighQuality) => "DPDFNet high quality",
             (EngineKind::DpdfNet, Quality::Live) => "DPDFNet live",
+            #[cfg(feature = "vocal-preview")]
+            (EngineKind::Vocal, _) => "Vocal preview",
         };
         let state: std::borrow::Cow<'static, str> = if switching {
             format!("{mode} · Switching mode").into()
@@ -62,26 +64,37 @@ impl DereverbView {
                 if d.light { TEXT } else { status_color },
             );
         });
+        let slider = self
+            .slider_drag
+            .map(|(slider, _, _)| slider)
+            .or_else(|| self.hover.and_then(|point| ParamSlider::at(engine, point)));
         let tooltip: std::borrow::Cow<'static, str> = if status == telemetry::FAILED {
             self.shared.errors.lock().unwrap_or_else(|e| e.into_inner())[active_slot]
                 .chars()
                 .take(105)
                 .collect::<String>()
                 .into()
+        } else if let Some(slider) = slider {
+            match slider {
+                ParamSlider::Guard => "Drag or scroll to set protection for attacks and s, sh, and h. Shift for fine adjustment.",
+                #[cfg(feature = "vocal-preview")]
+                ParamSlider::Dryness => "Drag or scroll to remove more early reflections. Shift for fine control. Double-click for Natural.",
+            }.into()
         } else if let Some(sample) = history_hover {
-                sample.tooltip().into()
+            sample.tooltip().into()
         } else if self.hover.is_some_and(|p| point_in_rect(p.0, p.1, THEME)) {
             "Cycle Dark, Light, and Auto appearance.".into()
-        } else if self.hover.is_some_and(|p| point_in_rect(p.0, p.1, DPDFNET)) {
-            "DPDFNet: neural voice restoration with Live and High Quality modes.".into()
-        } else if self
-            .hover
-            .is_some_and(|p| point_in_rect(p.0, p.1, NARA_WPE))
+        } else if let Some((_, _, kind)) = ENGINE_BUTTONS
+            .iter()
+            .find(|(rect, _, _)| self.hover.is_some_and(|p| point_in_rect(p.0, p.1, *rect)))
         {
-            "NARA-WPE: adaptive late reverb reduction. The filter learns from the incoming audio."
-                .into()
-        } else if self.hover.is_some_and(|p| point_in_rect(p.0, p.1, DTLN)) {
-            "DTLN: speech denoising. At full strength, wet audio is limited to about 8 kHz.".into()
+            match kind {
+                EngineKind::DpdfNet => "DPDFNet: neural voice restoration with Live and High Quality modes.",
+                EngineKind::NaraWpe => "NARA-WPE: adaptive late reverb reduction. The filter learns from the incoming audio.",
+                EngineKind::Dtln => "DTLN: speech denoising. At full strength, wet audio is limited to about 8 kHz.",
+                #[cfg(feature = "vocal-preview")]
+                EngineKind::Vocal => "Vocal targets room reflections in speech and singing. Adjust dryness separately from Strength.",
+            }.into()
         } else if engine == EngineKind::NaraWpe
             && self.hover.is_some_and(|p| point_in_rect(p.0, p.1, LIVE))
         {
@@ -112,11 +125,6 @@ impl DereverbView {
             .is_some_and(|p| point_in_rect(p.0, p.1, ABSOLUTE))
         {
             "Absolute: original input RMS in dBFS; gain before Dereverb intentionally changes the weighting.".into()
-        } else if self
-            .hover
-            .is_some_and(|p| point_in_rect(p.0, p.1, TRANSIENT_GUARD))
-        {
-            "Drag or scroll to set protection for attacks and s, sh, and h. Shift for fine adjustment.".into()
         } else if self.hover.is_some_and(|p| point_in_rect(p.0, p.1, FLAT)) {
             "Flat: apply the same Strength at every input level.".into()
         } else if self
@@ -139,7 +147,12 @@ impl DereverbView {
             "Hover the history to inspect aligned levels. The In and Out readouts average the last 200 ms.".into()
         };
         d.bottom_tooltip(
-            (36.0, 588.0, SIZE.0 - 72.0, pleasant_ui::draw::TOOLTIP_HEIGHT),
+            (
+                36.0,
+                588.0,
+                SIZE.0 - 72.0,
+                pleasant_ui::draw::TOOLTIP_HEIGHT,
+            ),
             &tooltip,
             MUTED,
         );

@@ -39,7 +39,7 @@ const COLORS: [nih_plug_vizia::vizia::vg::Color; 6] = [
 const HELP: [&str; 6] = [
     "Decay sets the tail length. Low frequencies fade faster than highs.",
     "Clear turns down a pitch that rings too long, so chords replace the drone. It returns after falling quiet.",
-    "Bloom grows pitches detected by other Afterimage tracks into this reverb.",
+    "Pink ticks show incoming pitches, even at 0%. Green traces show Bloom sounding in this reverb.",
     "Melody repeats 300 Hz to 2 kHz. A lit streak in the plot holds the note and can copy it.",
     "Motion widens the stereo bounce and varies individual notes on later replies.",
     "Mix blends the immediate input with the reverb. Use 100% on a send.",
@@ -165,8 +165,11 @@ impl AfterimageView {
                 return "Cycle dark, light, and system appearance.";
             }
             if point_in_rect(x, y, graph::FIELD) {
-                return "Frequency runs left to right. New sound enters at the bottom. Each small cross-stroke marks a grain attack.";
+                return "Pink tick: incoming pitch. Green line: local Bloom. Twin bars: hold. Diamond: long copy. Cross-stroke: grain attack.";
             }
+        }
+        if self.params.link_full.load(std::sync::atomic::Ordering::Acquire) {
+            return "Pitch sharing unavailable. All eight links are in use.";
         }
         "The soft field shows the wet reverb. Bright strokes mark the grains sounding in it."
     }

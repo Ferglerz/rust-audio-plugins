@@ -5,6 +5,9 @@ const _: () = assert!(MAX_FFT_SIZE.is_power_of_two());
 pub struct DelayLine {
     buffer: Vec<f64>,
     write_pos: usize,
+    delay: Option<usize>,
+    previous: usize,
+    fade: usize,
 }
 
 impl Default for DelayLine {
@@ -18,20 +21,38 @@ impl DelayLine {
         Self {
             buffer: vec![0.0; MAX_FFT_SIZE],
             write_pos: 0,
+            delay: None,
+            previous: 0,
+            fade: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.buffer.fill(0.0);
         self.write_pos = 0;
+        self.delay = None;
+        self.fade = 0;
     }
 
     pub fn write_and_read(&mut self, sample: f64, delay: usize) -> f64 {
         self.buffer[self.write_pos] = sample;
         let delay_clamped = delay.min(MAX_FFT_SIZE - 1);
         let read_pos = (self.write_pos + MAX_FFT_SIZE - delay_clamped) & (MAX_FFT_SIZE - 1);
+        const FADE: usize = 128;
+        if let Some(old) = self.delay.replace(delay_clamped) {
+            if old != delay_clamped {
+                self.previous = old;
+                self.fade = FADE;
+            }
+        }
+        let mut output = self.buffer[read_pos];
+        if self.fade != 0 {
+            let old = (self.write_pos + MAX_FFT_SIZE - self.previous) & (MAX_FFT_SIZE - 1);
+            output += (self.buffer[old] - output) * (self.fade as f64 / FADE as f64);
+            self.fade -= 1;
+        }
         self.write_pos = (self.write_pos + 1) & (MAX_FFT_SIZE - 1);
-        self.buffer[read_pos]
+        output
     }
 }
 

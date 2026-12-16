@@ -7,6 +7,7 @@ mod layers;
 mod midi;
 mod ordering;
 mod performance;
+mod scheduler;
 mod performance_arp;
 pub mod routing;
 mod types;

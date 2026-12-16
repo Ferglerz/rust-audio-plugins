@@ -6,6 +6,13 @@ ONNX Runtime remains a bundled native inference dependency, accessed directly fr
 
 ![Dereverb Pleasant UI](docs/ui-dark.png)
 
+[Light theme](docs/ui-light.png) · [NARA-WPE](docs/ui-wpe-dark.png) · [DTLN](docs/ui-dtln-dark.png)
+
+The experimental [Vocal engine](training/README.md) adds a continuous Natural–Dry
+control for speech and singing. It requires a preview build. The [local pilot](training/micro-results.json)
+used synthesized sounds and did not meet the quality thresholds. Standard builds
+keep the existing engines and parameter list.
+
 ## Build and install
 
 From the `audio-plugins` workspace:
@@ -72,8 +79,11 @@ Matching mono through 16-channel layouts are supported. Host rates from **8–38
 are converted to and from the engine's native rate (48 kHz for DPDFNet and WPE; 16 kHz
 for DTLN) using precomputed windowed-sinc filters (128 taps, or more for high-ratio
 downsampling). Each path builds its FFT plans and tensors and warms the ONNX CPU arena
-before processing audio. The callback reuses these resources. Native inference is synchronous, as in the original engine;
-these Rust allocation checks do not prove that ONNX itself never allocates internally.
+before processing audio. The callback reuses these resources. In real time, DPDFNet Live uses spare latency padding to run inference on a worker
+when at least two 128-frame packets fit. Late results are discarded. The plugin
+plays aligned dry audio during missed deadlines and reports recovery in the footer.
+DPDFNet HQ and offline renders run synchronously. The Rust allocation checks
+do not cover allocations inside ONNX Runtime.
 
 All engines receive audio normalized to a −20 dBFS reference RMS. The original scale is
 restored using the matching delayed analysis frame, so this is not output auto-gain.

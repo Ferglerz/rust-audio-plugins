@@ -53,6 +53,36 @@ struct Mode {
     bridge: f64,
     acceleration: f64,
 }
+impl Mode {
+    #[inline(always)]
+    fn accelerate(&mut self, force: f64, damping: f64, choked: bool) -> f64 {
+        let loss = self.decay + if choked { self.choke_loss } else { damping };
+        self.acceleration = force * self.hammer_over_mass - self.omega2 * self.x - loss * self.v;
+        self.bridge * self.acceleration
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, dt: f64, acc: f64) -> f64 {
+        self.v += dt * (self.acceleration - self.bridge_over_mass * acc);
+        self.x += dt * self.v;
+        self.sensor * self.x
+    }
+}
+
+// Compute independent modes in pairs, reducing in the original physical order.
+#[inline(always)]
+fn modal_sum(modes: &mut [Mode], mut sum: f64, mut update: impl FnMut(&mut Mode) -> f64) -> f64 {
+    let (pairs, remainder) = modes.as_chunks_mut::<2>();
+    for [a, b] in pairs {
+        let x = update(a);
+        let y = update(b);
+        sum += x;
+        sum += y;
+    }
+    if let [last] = remainder { sum += update(last); }
+    sum
+}
+
 struct Course {
     choked: bool,
     band: usize,
@@ -64,6 +94,8 @@ struct Course {
     modes: Vec<Mode>,
     attach: Three,
     count: usize,
+    support_stiffness: f64,
+    #[cfg(test)]
     tension: f64,
     length: f64,
     strike_at: f64,
@@ -171,6 +203,8 @@ impl Course {
             modes,
             attach,
             count,
+            support_stiffness: -(count as f64) * tension / length,
+            #[cfg(test)]
             tension,
             length,
             strike_at,
@@ -193,6 +227,8 @@ pub struct Taps {
     pub surface_m_s: f64,
 }
 pub struct Probe {
+    participating: u128,
+    release_samples: u32,
     keys: Vec<Course>,
     live: bool,
     board_x: Three,
@@ -232,6 +268,8 @@ impl Probe {
         let board_c = std::array::from_fn(|i| board_mass[i] * TAU * board_hz[i] / board_q[i]);
         let inverse_mass = Self::schur(&keys, board_mass);
         Self {
+            participating: Self::participants(&keys),
+            release_samples: (0.42 / (1. / (rate * substeps as f64) * substeps as f64)).ceil() as u32,
             keys,
             live,
             board_x: [0.; 3],
@@ -249,6 +287,13 @@ impl Probe {
             decimator: Decimator::new(substeps, rate, LATENCY),
         }
     }
+    // Native courses remain coupled even with no keys held.
+    fn participants(keys: &[Course]) -> u128 {
+        keys.iter().enumerate().fold(0, |mask, (i, k)| {
+            mask | (u128::from(k.native || k.sounding) << i)
+        })
+    }
+
     fn schur(keys: &[Course], board_mass: Three) -> [Three; 3] {
         let mut m = [[0.; 3]; 3];
         for i in 0..3 {
@@ -265,6 +310,7 @@ impl Probe {
         inverse(m)
     }
     pub fn strike(&mut self, key: usize, velocity: f64) {
+        self.participating |= 1 << key;
         let k = &mut self.keys[key];
         let add_mass = !k.sounding;
         k.held = true;
@@ -309,14 +355,14 @@ impl Probe {
         let mut board_force = std::array::from_fn(|i| {
             -self.board_k[i] * self.board_x[i] - self.board_c[i] * self.board_v[i]
         });
-        for key in &mut self.keys {
-            if !key.native && !key.sounding {
-                continue;
-            }
+        let mut mask = self.participating;
+        while mask != 0 {
+            let key = &mut self.keys[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
             let support = dot(key.attach, self.board_x);
             let middle = key.count;
             let strand_len = key.modes.len() / middle;
-            let mut support_force = -(middle as f64) * key.tension / key.length * support;
+            let mut support_force = key.support_stiffness * support;
             let mut hammer_force = 0.;
             let limit = if key.sounding {
                 strand_len
@@ -338,18 +384,10 @@ impl Probe {
                 };
                 hammer_force += force;
                 support_force += key.strike_at * force;
-                for m in modes {
-                    let loss = m.decay
-                        + if key.choked {
-                            m.choke_loss
-                        } else if key.held || self.sustain {
-                            0.
-                        } else {
-                            100.
-                        };
-                    m.acceleration = force * m.hammer_over_mass - m.omega2 * m.x - loss * m.v;
-                    support_force -= m.bridge * m.acceleration;
-                }
+                let damping = if key.held || self.sustain { 0. } else { 100. };
+                support_force = modal_sum(modes, support_force, |m| {
+                    -m.accelerate(force, damping, key.choked)
+                });
             }
             if key.striking {
                 key.hammer_v -= self.dt * hammer_force / key.hammer_mass;
@@ -378,10 +416,10 @@ impl Probe {
         }
         let mut output = [0.; 4];
         let mut flux = [0.; 3];
-        for key in &mut self.keys {
-            if !key.native && !key.sounding {
-                continue;
-            }
+        let mut mask = self.participating;
+        while mask != 0 {
+            let key = &mut self.keys[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
             let acc = dot(key.attach, acceleration);
             let support = dot(key.attach, self.board_x);
             let mut linkage = 0.;
@@ -393,12 +431,9 @@ impl Probe {
             };
             for group in key.modes.chunks_mut(strand_len) {
                 let modes = &mut group[..limit];
-                let mut displacement = key.listen_at * support;
-                for m in modes {
-                    m.v += self.dt * (m.acceleration - m.bridge_over_mass * acc);
-                    m.x += self.dt * m.v;
-                    displacement += m.sensor * m.x;
-                }
+                let displacement = modal_sum(modes, key.listen_at * support, |m| {
+                    m.advance(self.dt, acc)
+                });
                 // Differentiate a change of flux from rest. The common pickup
                 // offset changes sensitivity without moving the string equilibrium.
                 let field = 0.0035;
@@ -436,7 +471,7 @@ impl Probe {
             for key in &mut self.keys {
                 if key.choked || (key.sounding && !key.held && !self.sustain) {
                     key.returning += 1;
-                    if key.returning >= (0.42 / (self.dt * self.steps as f64)).ceil() as u32 {
+                    if key.returning >= self.release_samples {
                         mass_changed |= key.sounding;
                         key.sounding = false;
                         key.choked = false;
@@ -454,6 +489,7 @@ impl Probe {
                 }
             }
             if mass_changed {
+                self.participating = Self::participants(&self.keys);
                 self.inverse_mass = Self::schur(&self.keys, self.board_mass);
             }
         }

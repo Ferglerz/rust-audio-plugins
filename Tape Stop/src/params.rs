@@ -234,6 +234,10 @@ fn division_param(name: &'static str) -> IntParam {
 }
 
 impl TapeStopParams {
+    pub(crate) fn enabled(&self) -> bool {
+        self.power.value() && !self.bypass.value()
+    }
+
     /// UI durations: nominal full-stop time in sync, legacy drop rate in free.
     pub fn timing(&self, bpm: f64) -> (f32, f32) {
         self.timing_with(bpm, FloatParam::value)

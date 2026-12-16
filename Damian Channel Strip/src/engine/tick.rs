@@ -25,12 +25,8 @@ impl Engine {
                         return;
                     }
                 }
-                // Only the worker can grow these buffers. Keep replaced storage
-                // alive until it can also be destroyed on the worker.
-                if aux.sr == self.sr
-                    && (aux.lift_bands.len() > self.lift_scratch.capacity()
-                        || aux.sc_eq_bands.len() > self.sc_eq_scratch.capacity())
-                {
+                // Keep replaced filter storage alive until the worker reclaims it.
+                if aux.sr == self.sr {
                     for runtime in &mut aux.sc_eq_bands {
                         if let Some(old) = self
                             .sc_eq_bands
@@ -41,42 +37,12 @@ impl Engine {
                         }
                     }
                     std::mem::swap(&mut self.lift_bands, &mut aux.lift_bands);
-                    std::mem::swap(&mut self.lift_scratch, &mut aux.lift_scratch);
                     std::mem::swap(&mut self.sc_eq_bands, &mut aux.sc_eq_bands);
-                    std::mem::swap(&mut self.sc_eq_scratch, &mut aux.sc_eq_scratch);
                     self.shared.latency.store(self.latency(), Ordering::Relaxed);
                 }
                 let result = self.shared.retired_aux.push(aux);
                 debug_assert!(result.is_ok());
                 self.shared.wake_worker();
-            }
-        }
-        if let Ok(guard) = self.shared.lift_bands.try_lock() {
-            if *guard != self.lift_bands && guard.len() <= self.lift_scratch.capacity() {
-                self.lift_scratch.clear();
-                self.lift_scratch.extend_from_slice(&guard);
-                std::mem::swap(&mut self.lift_bands, &mut self.lift_scratch);
-                self.shared.latency.store(self.latency(), Ordering::Relaxed);
-            }
-        }
-        if let Ok(guard) = self.shared.sc_eq_bands.try_lock() {
-            if guard.len() <= self.sc_eq_scratch.capacity()
-                && (self.sc_eq_bands.len() != guard.len()
-                    || self
-                        .sc_eq_bands
-                        .iter()
-                        .zip(guard.iter())
-                        .any(|(r, b)| r.band != *b))
-            {
-                self.sc_eq_scratch.clear();
-                for b in guard.iter() {
-                    let mut runtime = BandRuntime::new(b.clone(), self.sr);
-                    if let Some(old) = self.sc_eq_bands.iter().find(|old| old.band.id == b.id) {
-                        runtime.inherit(old);
-                    }
-                    self.sc_eq_scratch.push(runtime);
-                }
-                std::mem::swap(&mut self.sc_eq_bands, &mut self.sc_eq_scratch);
             }
         }
         if self.transition == 0 && !self.shared.retired.is_full() {

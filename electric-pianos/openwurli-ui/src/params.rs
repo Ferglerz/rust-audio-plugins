@@ -248,30 +248,7 @@ impl OpenWurliUiParams {
         if self.extended_notes.value() {
             return 0..=127;
         }
-        match self.instrument() {
-            Instrument::Clavinet(_) => return clavinet_d6::live::LOW..=clavinet_d6::live::HIGH,
-            Instrument::Reed(model) => return model.key_range(),
-            Instrument::Claviset(_) => return pianet_n::claviset::LOW..=pianet_n::claviset::HIGH,
-            Instrument::Vv64 => return vintage_vibe_64::live::LOW..=vintage_vibe_64::live::HIGH,
-            Instrument::StereoVibe => {
-                return vintage_vibe_64::live::LOW..=vintage_vibe_64::live::HIGH
-            }
-            Instrument::Road => return roadmaster::LOW..=roadmaster::HIGH,
-            Instrument::Baldwin => {
-                return baldwin_electropiano::action::LOW..=baldwin_electropiano::action::HIGH
-            }
-            Instrument::Mk8 => return rhodes_mk8::live::LOW..=rhodes_mk8::live::HIGH,
-            Instrument::Vibanet => return clavinet_d6::live::LOW..=clavinet_d6::live::HIGH,
-            Instrument::Elepian => return pianet_n::elepian::LOW..=pianet_n::elepian::HIGH,
-            Instrument::Valente => return pianet_n::valente::LOW..=pianet_n::valente::HIGH,
-            Instrument::Vivi => return pianet_n::vivi::LOW..=pianet_n::vivi::HIGH,
-            Instrument::Neo => return neo_bechstein::action::LOW..=neo_bechstein::action::HIGH,
-            Instrument::Storytone => return ::storytone::engine::LOW..=::storytone::engine::HIGH,
-            Instrument::Duo => return hohner_duo::LOW..=hohner_duo::HIGH,
-            Instrument::Electra => return electra_piano::live::LOW..=electra_piano::live::HIGH,
-            Instrument::Piano(_) => {}
-        }
-        self.piano.value().native_range(self.grand_model.value())
+        self.instrument().native_range(self.grand_model.value())
     }
 }
 

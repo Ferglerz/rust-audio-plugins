@@ -14,7 +14,7 @@ fn main() -> nih_plug_xtask::Result<()> {
             "automixer" => bundle_voice_licenses(workspace, "Automixer")?,
             "damian-channel-strip" => bundle_voice_licenses(workspace, "Damian Channel Strip")?,
             "dereverb" => {
-                let runtime = workspace.join("dereverb/runtime/libonnxruntime.dylib");
+                let runtime = workspace.join("pleasant-ort/runtime/libonnxruntime.dylib");
                 let licenses = workspace.join("dereverb/licenses");
                 post_bundle(
                     workspace,

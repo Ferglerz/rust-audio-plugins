@@ -2417,6 +2417,13 @@ name = "pleasant-dsp"
 version = "0.1.0"
 
 [[package]]
+name = "pleasant-plugin"
+version = "0.1.0"
+dependencies = [
+ "nih_plug",
+]
+
+[[package]]
 name = "pleasant-test"
 version = "0.1.0"
 dependencies = [
@@ -2918,6 +2925,7 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-curves",
  "pleasant-dsp",
+ "pleasant-plugin",
  "pleasant-test",
  "pleasant-ui",
  "rkyv",

@@ -4,6 +4,7 @@
 No third-party Python packages. Exercises plugin lifecycle, parameter flushing,
 variable block sizes, real inference, resampling, and host latency reporting.
 """
+import argparse
 import ctypes as c
 import json
 import math
@@ -11,102 +12,22 @@ from pathlib import Path
 import sys
 import time
 
-P = c.c_void_p
-U = c.c_uint32
-F = c.CFUNCTYPE
-
-
-class Version(c.Structure):
-    _fields_ = [("major", U), ("minor", U), ("revision", U)]
-
-
-class Entry(c.Structure):
-    _fields_ = [("version", Version), ("init", F(c.c_bool, c.c_char_p)),
-                ("deinit", F(None)), ("factory", F(P, c.c_char_p))]
-
-
-class Host(c.Structure):
-    _fields_ = [("version", Version), ("data", P), ("name", c.c_char_p),
-                ("vendor", c.c_char_p), ("url", c.c_char_p), ("version_text", c.c_char_p),
-                ("extension", F(P, P, c.c_char_p)), ("restart", F(None, P)),
-                ("process", F(None, P)), ("callback", F(None, P))]
-
-
-class Plugin(c.Structure):
-    _fields_ = [("descriptor", P), ("data", P), ("init", F(c.c_bool, P)),
-                ("destroy", F(None, P)), ("activate", F(c.c_bool, P, c.c_double, U, U)),
-                ("deactivate", F(None, P)), ("start", F(c.c_bool, P)), ("stop", F(None, P)),
-                ("reset", F(None, P)), ("process", F(c.c_int32, P, P)),
-                ("extension", F(P, P, c.c_char_p)), ("main", F(None, P))]
-
-
-class Factory(c.Structure):
-    _fields_ = [("count", F(U, P)), ("descriptor", F(P, P, U)),
-                ("create", F(P, P, P, c.c_char_p))]
-
-
-class EventHeader(c.Structure):
-    _fields_ = [("size", U), ("time", U), ("space", c.c_uint16),
-                ("type", c.c_uint16), ("flags", U)]
-
-
-class ParamValue(c.Structure):
-    _fields_ = [("header", EventHeader), ("id", U), ("cookie", P),
-                ("note_id", c.c_int32), ("port", c.c_int16), ("channel", c.c_int16),
-                ("key", c.c_int16), ("value", c.c_double)]
-
-
-class Transport(c.Structure):
-    _fields_ = [("header", EventHeader), ("flags", U),
-                ("song_beats", c.c_int64), ("song_seconds", c.c_int64),
-                ("tempo", c.c_double), ("tempo_inc", c.c_double),
-                ("loop_start_beats", c.c_int64), ("loop_end_beats", c.c_int64),
-                ("loop_start_seconds", c.c_int64), ("loop_end_seconds", c.c_int64),
-                ("bar_start", c.c_int64), ("bar_number", c.c_int32),
-                ("numerator", c.c_uint16), ("denominator", c.c_uint16)]
-
-
-class State(c.Structure):
-    _fields_ = [("save", F(c.c_bool, P, P)), ("load", F(c.c_bool, P, P))]
-
-
-class Stream(c.Structure):
-    _fields_ = [("data", P), ("transfer", F(c.c_int64, P, P, c.c_uint64))]
-
-
-class ParamInfo(c.Structure):
-    _fields_ = [("id", U), ("flags", U), ("cookie", P), ("name", c.c_char * 256),
-                ("module", c.c_char * 1024), ("min", c.c_double), ("max", c.c_double),
-                ("default", c.c_double)]
-
-
-class Params(c.Structure):
-    _fields_ = [("count", F(U, P)), ("info", F(c.c_bool, P, U, P)),
-                ("value", P), ("to_text", P), ("from_text", P), ("flush", F(None, P, P, P))]
-
-
-class InputEvents(c.Structure):
-    _fields_ = [("data", P), ("size", F(U, P)), ("get", F(P, P, U))]
-
-
-class OutputEvents(c.Structure):
-    _fields_ = [("data", P), ("push", F(c.c_bool, P, P))]
-
-
-class Audio(c.Structure):
-    _fields_ = [("f32", c.POINTER(c.POINTER(c.c_float))), ("f64", P),
-                ("channels", U), ("latency", U), ("constant", c.c_uint64)]
-
-
-class Process(c.Structure):
-    _fields_ = [("steady_time", c.c_int64), ("frames", U), ("transport", P),
-                ("inputs", c.POINTER(Audio)), ("outputs", c.POINTER(Audio)),
-                ("num_inputs", U), ("num_outputs", U),
-                ("in_events", c.POINTER(InputEvents)), ("out_events", c.POINTER(OutputEvents))]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from pleasant_clap import (
+    P, U, F, Version, Entry, Host, Factory, Plugin, Header as EventHeader,
+    ParamEvent as ParamValue, Transport, ParamInfo, Params, InputStream, OutputStream,
+    StateExtension as State, InEvents as InputEvents, OutEvents as OutputEvents,
+    Audio, Process, Render,
+)
 
 
 def main():
-    bundle = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / "Library/Audio/Plug-Ins/CLAP/Dereverb.clap"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", nargs="?", type=Path,
+                        default=Path.home() / "Library/Audio/Plug-Ins/CLAP/Dereverb.clap")
+    parser.add_argument("--vocal-preview", action="store_true")
+    args = parser.parse_args()
+    bundle = args.bundle
     library = c.CDLL(str(bundle / "Contents/MacOS/Dereverb"))
     entry = Entry.in_dll(library, "clap_entry")
     assert entry.init(str(bundle).encode()), "CLAP entry initialization failed"
@@ -119,6 +40,8 @@ def main():
     assert plugin_ptr, "CLAP factory did not create Dereverb"
     plugin = c.cast(plugin_ptr, c.POINTER(Plugin)).contents
     assert plugin.init(plugin_ptr), "CLAP plugin initialization failed"
+    render = c.cast(plugin.extension(plugin_ptr, b"clap.render"), c.POINTER(Render)).contents
+    assert render.set(plugin_ptr, 1), "host could not request offline processing"
     params = c.cast(plugin.extension(plugin_ptr, b"clap.params"), c.POINTER(Params)).contents
     parameters = {}
     for index in range(params.count(plugin_ptr)):
@@ -127,15 +50,20 @@ def main():
         parameters[parameter.name] = parameter
     info = parameters[b"Strength"]
     # NIH-plug exposes continuous CLAP values normalized to 0..1; text is percent.
-    assert info.name == b"Strength" and (info.min, info.max, info.default) == (0, 1, 1)
+    assert info.name == b"Strength" and (info.minimum, info.maximum, info.default) == (0, 1, 1)
     guard = parameters[b"Transient Guard"]
-    assert (guard.min, guard.max, guard.default) == (0, 1, 1)
+    assert (guard.minimum, guard.maximum, guard.default) == (0, 1, 1)
     assert not guard.flags & 1, "Transient Guard must be continuous"
     quality = parameters[b"Quality"]
-    assert quality.name == b"Quality" and (quality.min, quality.max, quality.default) == (0, 1, 0)
+    assert quality.name == b"Quality" and (quality.minimum, quality.maximum, quality.default) == (0, 1, 0)
     assert not quality.flags & (1 << 5), "Quality must not be automatable"
     engine = parameters[b"Engine"]
-    assert (engine.min, engine.max, engine.default) == (0, 2, 0)
+    assert (engine.minimum, engine.maximum, engine.default) == (0, 3 if args.vocal_preview else 2, 0)
+    assert (b"Dryness" in parameters) == args.vocal_preview
+    if args.vocal_preview:
+        dryness = parameters[b"Dryness"]
+        assert (dryness.minimum, dryness.maximum, dryness.default) == (0, 1, 0)
+        assert dryness.flags & (1 << 5) and not dryness.flags & 1, "Dryness must be continuous and automatable"
     assert not engine.flags & (1 << 5), "Engine must not be automatable"
     no_events = InputEvents(None, F(U, P)(lambda _: 0), F(P, P, U)(lambda *_: None))
     out_events = OutputEvents(None, F(c.c_bool, P, P)(lambda *_: True))
@@ -163,14 +91,22 @@ def main():
         assert latency == expected, (rate, latency, expected)
         wet_levels = []
         steady_time = 0
-        for algorithm, mode, name in [
+        paths = [
             (0, 0, "Live"), (0, 1, "High Quality"), (1, 0, "NARA-WPE 10 ms"),
             (1, 1, "NARA-WPE 20 ms"), (2, 1, "DTLN Denoise"),
-        ]:
+        ]
+        if args.vocal_preview:
+            paths += [(3, 1, "Vocal Natural"), (3, 1, "Vocal Dry")]
+        for algorithm, mode, name in paths:
             event.id, event.cookie, event.value = engine.id, engine.cookie, algorithm
             params.flush(plugin_ptr, c.byref(change), c.byref(out_events))
             event.id, event.cookie, event.value = quality.id, quality.cookie, mode
             params.flush(plugin_ptr, c.byref(change), c.byref(out_events))
+            if algorithm == 3:
+                event.id, event.cookie = dryness.id, dryness.cookie
+                event.value = float(name == "Vocal Dry")
+                params.flush(plugin_ptr, c.byref(change), c.byref(out_events))
+                vocal_wet = []
             event.id, event.cookie = info.id, info.cookie
             position, calls = 0, 0
             squared_error, squared_signal, wet_energy, processing_time = 0.0, 0.0, 0.0, 0.0
@@ -187,7 +123,7 @@ def main():
                     for i in range(count):
                         value = 0.3 * math.sin(math.tau * 997 * (position + i) / rate)
                         sources[0][i] = sources[1][i] = value
-                    block.frames, block.steady_time = count, steady_time
+                    block.frames, block.steady = count, steady_time
                     start = time.perf_counter()
                     assert plugin.process(plugin_ptr, c.byref(block)) != 0, "CLAP_PROCESS_ERROR"
                     processing_time += time.perf_counter() - start
@@ -202,11 +138,21 @@ def main():
                                 squared_signal += original ** 2
                             else:
                                 wet_energy += value ** 2
+                                if algorithm == 3 and position + i > latency + rate // 4:
+                                    vocal_wet.append(value)
                     position += count
                     steady_time += count
                     calls += 1
             assert latency_fn(plugin_ptr) == latency, "latency changed during playback"
-            assert wet_energy < squared_signal * 0.95, "Strength did not engage the selected engine"
+            if algorithm == 3:
+                # Vocal may leave a clean tone close to unity. Compare the two
+                # settled endpoints to detect missing weights or a disconnected slider.
+                if name == "Vocal Natural":
+                    natural = vocal_wet
+                else:
+                    assert max(abs(a-b) for a, b in zip(natural, vocal_wet)) > 1e-5, "Vocal endpoints identical"
+            else:
+                assert wet_energy < squared_signal * 0.95, "Strength did not engage the selected engine"
             wet_levels.append(10 * math.log10(max(wet_energy / squared_signal, 1e-30)))
             error = math.sqrt(squared_error / squared_signal)
             assert error < 0.001, f"{rate} Hz reconstruction error: {error}"
@@ -225,7 +171,7 @@ def main():
                 for position in range(0, 12000, 480):
                     for i in range(480):
                         sources[0][i] = sources[1][i] = 0.3 * math.sin(math.tau * 997 * (position + i) / rate)
-                    block.frames, block.steady_time = 480, steady_time
+                    block.frames, block.steady = 480, steady_time
                     assert plugin.process(plugin_ptr, c.byref(block)) != 0
                     steady_time += 480
                     for i in range(480):
@@ -241,6 +187,8 @@ def main():
     curve_values = {b"Engine": 2, b"Transient Guard": 0.37, b"Level reference": 1, b"Weight: quietest": 0.05,
                     b"Weight: quiet": 0.2, b"Weight: middle": 0.4,
                     b"Weight: loud": 0.8, b"Weight: loudest": 1.0}
+    if args.vocal_preview:
+        curve_values.update({b"Engine": 3, b"Dryness": 0.61})
     for name, value in curve_values.items():
         parameter = parameters[name]
         event.id, event.cookie, event.value = parameter.id, parameter.cookie, value
@@ -250,7 +198,7 @@ def main():
     def write(_, data, length):
         saved.extend(c.string_at(data, length))
         return length
-    writer = Stream(None, F(c.c_int64, P, P, c.c_uint64)(write))
+    writer = OutputStream(None, F(c.c_int64, P, P, c.c_uint64)(write))
     assert state.save(plugin_ptr, c.byref(writer))
     for name in curve_values:
         parameter = parameters[name]
@@ -265,7 +213,7 @@ def main():
         c.memmove(data, part, len(part))
         offset += len(part)
         return len(part)
-    reader = Stream(None, F(c.c_int64, P, P, c.c_uint64)(read))
+    reader = InputStream(None, F(c.c_int64, P, P, c.c_uint64)(read))
     assert state.load(plugin_ptr, c.byref(reader))
     restored = c.c_double()
     get_value = F(c.c_bool, P, U, c.POINTER(c.c_double))(params.value)
@@ -285,7 +233,7 @@ def main():
         )
     plugin.destroy(plugin_ptr)
     entry.deinit()
-    print("Installed CLAP live mode switching, fixed latency, preset restore (including legacy Transient Guard), variable blocks, DPDFNet, NARA-WPE, and DTLN verified.")
+    print("Installed CLAP offline mode switching, fixed latency, preset restore (including legacy Transient Guard), variable blocks, DPDFNet, NARA-WPE, and DTLN verified.")
 
 
 if __name__ == "__main__":

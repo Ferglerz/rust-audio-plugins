@@ -250,6 +250,10 @@ fn surround_channels_are_independent_and_centre_channel_is_metered() {
 fn fresh_parameter_surface_and_supported_layouts() {
     let params = params::DereverbParams::default();
     let map = params.param_map();
+    assert_eq!(
+        map.iter().any(|entry| entry.0 == "dryness"),
+        cfg!(feature = "vocal-preview")
+    );
     assert!(map.iter().any(|entry| entry.0 == "strength"));
     assert!(map.iter().any(|entry| entry.0 == "quality"));
     assert!(map.iter().any(|entry| entry.0 == "transient_guard"));
@@ -265,8 +269,105 @@ fn fresh_parameter_surface_and_supported_layouts() {
     assert!(Engine::new(48000.0, 17, Quality::HighQuality).is_err());
 }
 
-struct Init {
-    latency: Cell<u32>,
+#[cfg(feature = "vocal-preview")]
+#[test]
+fn vocal_preview_has_one_frame_of_lookahead_and_recovers_at_either_quality() {
+    let params = params::DereverbParams::default();
+    assert_eq!(params.dryness.value(), 0.);
+    assert!(!params.dryness.flags().contains(ParamFlags::NON_AUTOMATABLE));
+    for quality in [Quality::Live, Quality::HighQuality] {
+        let kind = EngineKind::Vocal;
+        assert_eq!(kind.index(quality), 5);
+        assert!(kind.uses_worker(quality));
+        let prepared = Engine::prepare(48_000., 1, kind, quality);
+        if crate::vocal_bytes().is_empty() {
+            assert!(prepared.is_err());
+            continue;
+        }
+        let mut engine = prepared.unwrap();
+        assert_eq!(engine.latency(), 1440);
+        engine.fail_next_frame(0);
+        for hop in 0..3 {
+            for i in 0..480 {
+                let x = signal(hop * 480 + i, 48_000.);
+                assert!(engine.tick(0, x, 1.).1.is_finite());
+            }
+            assert_eq!(engine.recovering(), hop < 2);
+        }
+    }
+}
+
+#[cfg(feature = "vocal-preview")]
+#[test]
+fn vocal_preview_automates_dryness_once_per_stereo_frame_without_channel_leakage() {
+    if crate::vocal_bytes().is_empty() {
+        return;
+    }
+    const CHANGE: usize = 4800;
+    const RAMP: usize = 960;
+    let mut plugin = Dereverb::default();
+    Arc::get_mut(&mut plugin.params).unwrap().engine =
+        EnumParam::new("Engine", EngineKind::Vocal).non_automatable();
+    let mut context = Init {
+        latency: Cell::new(0),
+    };
+    assert!(plugin.initialize(
+        &layout(2),
+        &BufferConfig {
+            sample_rate: 48000.,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Offline,
+        },
+        &mut context,
+    ));
+    assert_eq!(context.latency.get(), 2880);
+    let render = |plugin: &mut Dereverb, initial: f32, ramp: bool| {
+        plugin.reset();
+        assert_eq!(
+            plugin.shared.status.load(Ordering::Relaxed),
+            telemetry::ACTIVE
+        );
+        plugin.params.transient_guard.smoothed.reset(0.);
+        plugin.params.dryness.smoothed.reset(initial);
+        let mut output = vec![0.; 14400];
+        for (i, sample) in output.iter_mut().enumerate() {
+            if ramp && i == CHANGE {
+                plugin.params.dryness.smoothed.set_target(48_000., 100.);
+            }
+            let x = signal(i, 48_000.) + 0.55 * signal(i.saturating_sub(3456), 48_000.);
+            let mut frame = [x, 0.];
+            plugin.process_frame(frame.iter_mut(), 1.);
+            assert_eq!(frame[1], 0., "Vocal leaked left into right at {i}");
+            if ramp && i + 1 == CHANGE + RAMP / 2 {
+                assert_eq!(
+                    plugin.params.dryness.smoothed.steps_left() as usize,
+                    RAMP / 2
+                );
+            }
+            *sample = frame[0];
+        }
+        output
+    };
+    let natural = render(&mut plugin, 0., false);
+    let dry = render(&mut plugin, 100., false);
+    let automated = render(&mut plugin, 0., true);
+    let settled = CHANGE + RAMP + context.latency.get() as usize;
+    assert!(
+        (settled..dry.len()).any(|i| (dry[i] - natural[i]).abs() > 1e-6),
+        "Dryness had no effect on a delayed vocal reflection"
+    );
+    for i in (0..CHANGE).chain(settled..automated.len()) {
+        let expected = if i < CHANGE { natural[i] } else { dry[i] };
+        assert!(
+            (automated[i] - expected).abs() < 1e-6,
+            "Dryness mismatch at {i}"
+        );
+    }
+}
+
+pub(crate) struct Init {
+    pub(crate) latency: Cell<u32>,
 }
 impl InitContext<Dereverb> for Init {
     fn plugin_api(&self) -> PluginApi {
@@ -317,6 +418,10 @@ static ALLOCATOR: pleasant_test::CountingAllocator = pleasant_test::CountingAllo
 #[test]
 fn prepared_processing_and_reset_do_not_allocate_in_rust() {
     for (kind, quality) in EngineKind::MODES {
+        #[cfg(feature = "vocal-preview")]
+        if kind == EngineKind::Vocal && crate::vocal_bytes().is_empty() {
+            continue; // The missing-weight path is covered by the recovery test.
+        }
         let mut engine = Engine::prepare(44100.0, 2, kind, quality).unwrap();
         pleasant_test::assert_no_allocations_or_frees(|| {
             for i in 0..2000 {
@@ -356,9 +461,15 @@ fn live_switch_preserves_latency_audio_and_history_without_allocating() {
         (EngineKind::NaraWpe, Quality::Live),
         (EngineKind::NaraWpe, Quality::HighQuality),
         (EngineKind::Dtln, Quality::HighQuality),
+        #[cfg(feature = "vocal-preview")]
+        (EngineKind::Vocal, Quality::HighQuality),
         (EngineKind::DpdfNet, Quality::HighQuality),
         (EngineKind::DpdfNet, Quality::Live),
     ] {
+        #[cfg(feature = "vocal-preview")]
+        if engine == EngineKind::Vocal && crate::vocal_bytes().is_empty() {
+            continue;
+        }
         let params = Arc::get_mut(&mut plugin.params).unwrap();
         params.engine = EnumParam::new("Engine", engine).non_automatable();
         params.quality = EnumParam::new("Quality", quality).non_automatable();
@@ -387,13 +498,13 @@ fn live_switch_preserves_latency_audio_and_history_without_allocating() {
             plugin.shared.status.load(Ordering::Relaxed),
             telemetry::ACTIVE
         );
-        if engine == EngineKind::Dtln {
+        if !engine.has_quality() {
             Arc::get_mut(&mut plugin.params).unwrap().quality =
                 EnumParam::new("Quality", Quality::Live).non_automatable();
             plugin.apply_selection();
             assert!(
                 plugin.transition.is_none(),
-                "DTLN restarted for a Quality change"
+                "{engine:?} restarted for a Quality change"
             );
         }
         assert!(plugin.transition.is_none());
@@ -561,6 +672,10 @@ fn transient_guard_preserves_consonant_energy_across_all_engine_paths() {
     };
 
     for (engine, quality) in EngineKind::MODES {
+        #[cfg(feature = "vocal-preview")]
+        if engine == EngineKind::Vocal && crate::vocal_bytes().is_empty() {
+            continue;
+        }
         let unprotected = render(engine, quality, 0.0);
         let halfway = render(engine, quality, 50.0);
         let protected = render(engine, quality, 100.0);

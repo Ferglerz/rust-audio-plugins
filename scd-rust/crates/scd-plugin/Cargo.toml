@@ -7,6 +7,7 @@ edition = "2021"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-plugin = { path = "../../../pleasant-plugin" }
 pleasant-dsp = { path = "../../../pleasant-dsp" }
 scd-core = { path = "../scd-core" }
 nih_plug = { path = "../../../Damian Channel Strip/vendor/nih-plug" }

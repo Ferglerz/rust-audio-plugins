@@ -16,8 +16,8 @@ pleasant-ui = { path = "../../pleasant-ui" }
 pleasant-dsp = { path = "../../pleasant-dsp" }
 openwurli-dsp = { path = "vendor/openwurli-dsp" }
 
-stage73 = { path = "../stage73" }
-cp80 = { path = "../cp80" }
+stage73 = { path = "../stage73", default-features = false }
+cp80 = { path = "../cp80", default-features = false }
 clavinet-d6 = { path = "../clavinet-d6" }
 pianet-n = { path = "../pianet-n" }
 electra-piano = { path = "../electra-piano" }

@@ -21,7 +21,7 @@ fn runtime_path() -> Result<PathBuf, String> {
         // Cargo tests and unbundled development builds only. Installed bundles always
         // resolve their own Frameworks directory, even when its runtime is missing.
         Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../dereverb/runtime/libonnxruntime.dylib"))
+            .join("runtime/libonnxruntime.dylib"))
     }
     #[cfg(not(target_os = "macos"))]
     {

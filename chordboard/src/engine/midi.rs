@@ -391,3 +391,31 @@ impl Engine {
         }
     }
 }
+
+impl Engine {
+    pub(super) fn controller_baseline(&self, cc: u8) -> u8 {
+        let index = match cc {
+            1 => Some(1),
+            11 => Some(2),
+            2 => Some(3),
+            74 => Some(5),
+            _ => None,
+        };
+        if let Some(value) = index.and_then(|i| self.source_overrides[i]) {
+            return (value * 127.0).round() as u8;
+        }
+        let source =
+            self.root
+                .filter(|s| s.channel < 16)
+                .map_or(if self.input_upper { 15 } else { 0 }, |s| s.channel) as usize;
+        if self.cc_known[source][cc as usize] {
+            self.cc[source][cc as usize]
+        } else {
+            match cc {
+                7 | 11 => 127,
+                10 => 64,
+                _ => 0,
+            }
+        }
+    }
+}

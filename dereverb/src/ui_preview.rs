@@ -11,7 +11,7 @@ fn render_editor_preview() {
     let shared = Arc::new(Telemetry::default());
     shared.status.store(telemetry::ACTIVE, Ordering::Relaxed);
     shared.sample_rate.store(44100.0, Ordering::Relaxed);
-    shared.latency.store(2772, Ordering::Relaxed);
+    shared.latency.store(crate::dsp::Engine::maximum_latency(44100.), Ordering::Relaxed);
     for i in 0..POINTS {
         let phase = i as f32 / POINTS as f32;
         let dry = 0.12 * (phase * 19.0).sin().abs() + 0.02;
@@ -54,7 +54,7 @@ fn render_editor_preview() {
         hover: None,
         drag: None,
         curve_drag: None,
-        guard_drag: None,
+        slider_drag: None,
         press: None,
         edit: None,
     };
@@ -64,6 +64,10 @@ fn render_editor_preview() {
         (false, "wpe-dark", 1.0, EngineKind::NaraWpe, false),
         (true, "wpe-light", 1.5, EngineKind::NaraWpe, false),
         (false, "dtln-dark", 1.0, EngineKind::Dtln, false),
+        #[cfg(feature = "vocal-preview")]
+        (false, "vocal-dark", 1.0, EngineKind::Vocal, false),
+        #[cfg(feature = "vocal-preview")]
+        (true, "vocal-light", 1.5, EngineKind::Vocal, false),
         (false, "lens-dark-100", 1.0, EngineKind::NaraWpe, true),
         (true, "lens-light-100", 1.0, EngineKind::NaraWpe, true),
         (false, "lens-dark-75", 0.75, EngineKind::NaraWpe, true),
@@ -72,6 +76,19 @@ fn render_editor_preview() {
         Arc::get_mut(&mut view.params).unwrap().engine = EnumParam::new("Engine", engine);
         view.shared.engine.store(engine as u32, Ordering::Relaxed);
         view.hover = inspecting.then_some((GRAPH.0 + GRAPH.2 * 0.64, GRAPH.1 + GRAPH.3 * 0.5));
+        #[cfg(feature = "vocal-preview")]
+        if engine == EngineKind::Vocal {
+            Arc::get_mut(&mut view.params).unwrap().dryness = FloatParam::new(
+                "Dryness",
+                if light { 100.0 } else { 42.5 },
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            );
+            let (left, span) = ParamSlider::Dryness.track();
+            view.hover = Some((left + span * 0.5, ParamSlider::Dryness.rect().1 + 27.0));
+        }
         let width = (SIZE.0 * scale) as u32;
         let height = (SIZE.1 * scale) as u32;
         canvas.set_size(width, height, 1.0);

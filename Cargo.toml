@@ -11,6 +11,8 @@ members = [
     "pleasant-voice",
     "pleasant-ort",
     "pleasant-test",
+    "pleasant-rt",
+    "pleasant-plugin",
     "automixer",
     "dereverb",
     "Composure_Rust",

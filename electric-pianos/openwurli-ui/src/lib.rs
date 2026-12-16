@@ -969,25 +969,7 @@ impl PianoHost {
     }
 
     fn latency(&self) -> u32 {
-        match self.params.instrument() {
-            Instrument::Piano(PianoType::Wurli) | Instrument::Electra | Instrument::Storytone => 0,
-            Instrument::Clavinet(_) => clavinet_d6::live::LATENCY,
-            Instrument::Reed(_) => pianet_n::LATENCY,
-            Instrument::Duo => hohner_duo::LATENCY,
-            Instrument::Neo => neo_bechstein::amp::LATENCY,
-            Instrument::Elepian => pianet_n::elepian::LATENCY,
-            Instrument::Valente => pianet_n::valente::LATENCY,
-            Instrument::Vivi => pianet_n::vivi::LATENCY,
-            Instrument::Vv64 => vintage_vibe_64::live::LATENCY as u32,
-            Instrument::StereoVibe => vintage_vibe_64::live::LATENCY as u32,
-            Instrument::Road => roadmaster::LATENCY as u32,
-            Instrument::Baldwin => baldwin_electropiano::LATENCY,
-            Instrument::Mk8 => rhodes_mk8::live::LATENCY as u32,
-            Instrument::Vibanet => clavinet_d6::live::LATENCY,
-            Instrument::Claviset(_) => claviset_dsp::LATENCY,
-            Instrument::Piano(PianoType::Stage) => stage73::engine::LATENCY,
-            Instrument::Piano(PianoType::Grand) => cp80::engine::LATENCY,
-        }
+        self.params.instrument().latency()
     }
 }
 

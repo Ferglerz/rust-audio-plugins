@@ -528,7 +528,7 @@ impl Plugin for Chordboard {
         ) {
             self.bridge.publish_with(|| self.engine.snapshot());
         }
-        ProcessStatus::Normal
+        pleasant_plugin::output_status(self.engine.next_deadline().is_some(), 0)
     }
 }
 impl ClapPlugin for Chordboard {

@@ -312,7 +312,7 @@ impl Plugin for Automixer {
             slot.chorus_mix
                 .store(self.engine.chorus_mix.value, Ordering::Relaxed);
         }
-        ProcessStatus::Normal
+        pleasant_plugin::output_status(false, if self.spectral_mode { spectral::FFT_SIZE as u32 } else { 0 })
     }
 }
 

@@ -42,19 +42,34 @@ pub enum EngineKind {
     #[name = "DTLN Denoise"]
     #[id = "dtln"]
     Dtln,
+    #[cfg(feature = "vocal-preview")]
+    #[name = "Vocal"]
+    #[id = "vocal"]
+    Vocal,
 }
 
 impl EngineKind {
-    pub const MODES: [(Self, Quality); 5] = [
+    pub const MODES: [(Self, Quality); 5 + cfg!(feature = "vocal-preview") as usize] = [
         (Self::DpdfNet, Quality::Live),
         (Self::DpdfNet, Quality::HighQuality),
         (Self::NaraWpe, Quality::Live),
         (Self::NaraWpe, Quality::HighQuality),
         (Self::Dtln, Quality::Live),
+        #[cfg(feature = "vocal-preview")]
+        (Self::Vocal, Quality::Live),
     ];
 
     pub const fn has_quality(self) -> bool {
-        !matches!(self, Self::Dtln)
+        matches!(self, Self::DpdfNet | Self::NaraWpe)
+    }
+
+    pub const fn uses_worker(self, quality: Quality) -> bool {
+        match self {
+            Self::DpdfNet => matches!(quality, Quality::Live),
+            #[cfg(feature = "vocal-preview")]
+            Self::Vocal => true,
+            _ => false,
+        }
     }
 
     pub const fn index(self, quality: Quality) -> usize {
@@ -62,6 +77,8 @@ impl EngineKind {
             Self::DpdfNet => quality.index(),
             Self::NaraWpe => 2 + quality.index(),
             Self::Dtln => 4,
+            #[cfg(feature = "vocal-preview")]
+            Self::Vocal => 5,
         }
     }
 }
@@ -78,6 +95,9 @@ pub struct DereverbParams {
     pub engine: EnumParam<EngineKind>,
     #[id = "quality"]
     pub quality: EnumParam<Quality>,
+    #[cfg(feature = "vocal-preview")]
+    #[id = "dryness"]
+    pub dryness: FloatParam,
     #[id = "level_mode"]
     pub level_mode: EnumParam<LevelMode>,
     #[id = "weight_0"]
@@ -148,6 +168,11 @@ impl Default for DereverbParams {
             transient_guard: weight("Transient Guard").non_automatable(),
             engine: EnumParam::new("Engine", EngineKind::DpdfNet).non_automatable(),
             quality: EnumParam::new("Quality", Quality::Live).non_automatable(),
+            #[cfg(feature = "vocal-preview")]
+            dryness: FloatParam::new("Dryness", 0.0, FloatRange::Linear { min: 0.0, max: 100.0 })
+                .with_smoother(SmoothingStyle::Linear(20.0))
+                .with_unit(" %")
+                .with_value_to_string(formatters::v2s_f32_rounded(1)),
             level_mode: EnumParam::new("Level reference", LevelMode::Relative),
             weight_0: weight("Weight: quietest"),
             weight_1: weight("Weight: quiet"),

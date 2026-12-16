@@ -18,9 +18,7 @@ pub(super) const AUX_BAND_RESERVE: usize = 64;
 
 pub(super) struct AuxBuffers {
     pub lift_bands: Vec<LiftBand>,
-    pub lift_scratch: Vec<LiftBand>,
     pub sc_eq_bands: Vec<BandRuntime>,
-    pub sc_eq_scratch: Vec<BandRuntime>,
     pub dyn_gr_scratch: Vec<(u64, f32)>,
     pub dyn_input_scratch: Vec<(u64, f32)>,
     pub dyn_gr_slot: Vec<(u64, f32)>,
@@ -38,9 +36,7 @@ impl AuxBuffers {
         sc_eq_bands.extend(sc.iter().cloned().map(|b| BandRuntime::new(b, sr)));
         Self {
             lift_bands,
-            lift_scratch: Vec::with_capacity(lift.len().max(AUX_BAND_RESERVE)),
             sc_eq_bands,
-            sc_eq_scratch: Vec::with_capacity(sc.len().max(AUX_BAND_RESERVE)),
             dyn_gr_scratch: Vec::with_capacity(meter_capacity),
             dyn_input_scratch: Vec::with_capacity(meter_capacity),
             dyn_gr_slot: Vec::with_capacity(meter_capacity),

@@ -23,10 +23,19 @@ impl StripView {
             EQ_PAGE_SC => !sc_eq_on,
             _ => !eq1_on,
         };
-        let bands = self.params.bands.lock().unwrap().clone();
-        let eq2_bands = self.params.eq2_bands.lock().unwrap().clone();
-        let sc_eq_bands = self.params.sc_eq_bands.lock().unwrap().clone();
-        let lift_bands = self.params.lift_bands.lock().unwrap().clone();
+        fn refresh<T: Clone + PartialEq>(cache: &mut Vec<T>, source: &std::sync::Mutex<Vec<T>>) {
+            if let Ok(current) = source.try_lock() {
+                if *cache != *current {
+                    cache.clone_from(&current);
+                }
+            }
+        }
+        let mut cache = self.band_cache.borrow_mut();
+        refresh(&mut cache.0, &self.params.bands);
+        refresh(&mut cache.1, &self.params.eq2_bands);
+        refresh(&mut cache.2, &self.params.sc_eq_bands);
+        refresh(&mut cache.3, &self.params.lift_bands);
+        let (bands, eq2_bands, sc_eq_bands, lift_bands) = &*cache;
 
         let eq_b = self.eq_bounds();
         let eq_x = eq_b.0;
@@ -334,7 +343,7 @@ impl StripView {
                 );
             }
 
-            for b in &bands {
+            for b in bands {
                 let color = if !b.enabled || eq1_bypassed {
                     MUTED
                 } else {

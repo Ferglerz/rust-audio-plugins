@@ -27,3 +27,5 @@ image = { version = "0.24", default-features = false, features = ["png"] }
 
 [features]
 debug-alloc = ["nih_plug/assert_process_allocs"]
+# Local audition only. Normal installers retain the original engine list.
+vocal-preview = []

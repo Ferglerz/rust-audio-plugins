@@ -4,7 +4,36 @@ use super::trajectory::{
     lag_samples, minimum_return_len, return_coeff, return_speed_at, LiveReturn, MAX_RETURN_SPEED,
     SEMI_DROP,
 };
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+#[derive(Default)]
+struct SpeedRamp {
+    value: f32,
+    target: f32,
+    step: f32,
+    remaining: u32,
+}
+
+impl SpeedRamp {
+    fn reset(&mut self, value: f32) {
+        self.value = value;
+        self.remaining = 0;
+    }
+
+    fn set_target(&mut self, rate: f32, target: f32) {
+        self.remaining = (rate * 0.005).round().max(1.0) as u32;
+        self.step = (target - self.value) / self.remaining as f32;
+        self.target = target;
+    }
+
+    fn is_smoothing(&self) -> bool { self.remaining != 0 }
+
+    fn next(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.value = if self.remaining == 0 { self.target } else { self.value + self.step };
+        }
+        self.value
+    }
+}
 
 /// Shortest crossfade when pre/post channels do not match.
 const XFADE_FLOOR_MS: f32 = 5.0;
@@ -168,7 +197,7 @@ pub struct TapeStopEngine {
     // A position controller owns the head while displaced. Smooth each channel
     // from its actual speed so it can take over a divergent brake or a return.
     position: Option<f32>,
-    position_speeds: [Smoother<f32>; 2],
+    position_speeds: [SpeedRamp; 2],
     position_speed_target: Option<f32>,
     position_curve: f32,
     jumped_to_live: bool,
@@ -235,7 +264,7 @@ impl TapeStopEngine {
             last_cc_lsb: None,
             configured_cc: None,
             position: None,
-            position_speeds: std::array::from_fn(|_| Smoother::new(SmoothingStyle::Linear(5.0))),
+            position_speeds: std::array::from_fn(|_| SpeedRamp::default()),
             position_speed_target: None,
             position_curve: 1.0,
             jumped_to_live: false,
@@ -510,7 +539,7 @@ impl TapeStopEngine {
             self.position_curve = prepared.drop_curve;
             let speed = 1.0 - s_curve(position, prepared.drop_curve);
             if self.position_speed_target != Some(speed) {
-                for ramp in &self.position_speeds {
+                for ramp in &mut self.position_speeds {
                     ramp.set_target(self.sample_rate, speed);
                 }
                 self.position_speed_target = Some(speed);

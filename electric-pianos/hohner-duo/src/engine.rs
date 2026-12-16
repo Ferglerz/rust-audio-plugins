@@ -125,6 +125,7 @@ pub struct Engine {
     active: u128,
     held: u128,
     audition: Option<u8>,
+    tail_frames: usize,
     substeps: usize,
     internal_rate: f64,
     release_ticks: usize,
@@ -157,6 +158,7 @@ impl Engine {
             active: 0,
             held: 0,
             audition: None,
+            tail_frames: (internal_rate / substeps as f64 * 1.5) as usize,
             substeps,
             internal_rate,
             release_ticks: (0.80 * internal_rate).ceil() as usize,
@@ -396,7 +398,7 @@ impl Engine {
             return [0.; 3];
         }
         if self.active != 0 {
-            self.panel_tail = (self.internal_rate / self.substeps as f64 * 1.5) as usize;
+            self.panel_tail = self.tail_frames;
         } else {
             self.panel_tail -= 1;
         }

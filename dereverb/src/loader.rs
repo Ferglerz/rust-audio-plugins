@@ -1,5 +1,5 @@
 //! Prepare newly selected models on a parked worker, once per activation.
-use super::{dsp::Engine, params::EngineKind, telemetry::Telemetry, MODES};
+use super::{live::Processor, dsp::Engine, params::EngineKind, telemetry::Telemetry, MODES};
 use crossbeam_queue::ArrayQueue;
 use std::{
     sync::{
@@ -11,7 +11,7 @@ use std::{
 
 struct Mailbox {
     requested: AtomicUsize,
-    ready: [ArrayQueue<Option<Engine>>; MODES],
+    ready: [ArrayQueue<Option<Processor>>; MODES],
 }
 pub(crate) struct Loader {
     mailbox: Arc<Mailbox>,
@@ -35,10 +35,8 @@ impl Loader {
                 }
                 let result = Engine::prepare(rate, channels, kind, quality);
                 let prepared = match result {
-                    Ok(mut engine) => {
-                        engine.pad_to_latency(latency);
-                        Some(engine)
-                    }
+                    Ok(engine) => Some(Processor::new(engine, channels, latency,
+                        kind.uses_worker(quality))),
                     Err(message) => {
                         shared.errors.lock().unwrap_or_else(|e| e.into_inner())[index] = message;
                         None
@@ -61,7 +59,7 @@ impl Loader {
             worker.thread().unpark();
         }
     }
-    pub fn take(&self, index: usize) -> Option<Option<Engine>> {
+    pub fn take(&self, index: usize) -> Option<Option<Processor>> {
         self.mailbox.ready[index].pop()
     }
 }

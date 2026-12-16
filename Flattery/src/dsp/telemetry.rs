@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub struct Shared {
+    pub display_revision: pleasant_rt::Revision,
     pub sample_rate: AtomicF32,
     pub fft_size: AtomicUsize,
     pub spectrum_mags_db: RwLock<Vec<f32>>,
@@ -22,6 +23,7 @@ impl Default for Shared {
 impl Shared {
     pub fn new() -> Self {
         Self {
+            display_revision: Default::default(),
             sample_rate: AtomicF32::new(44100.0),
             fft_size: AtomicUsize::new(512),
             spectrum_mags_db: RwLock::new(Vec::with_capacity(4096)),
@@ -65,12 +67,7 @@ impl Shared {
         // Keep the read guard until adoption (or rollback) completes. A publisher
         // must not retire `next` while this thread could still drop its last Arc.
         let next = Arc::clone(&published);
-        let previous = std::mem::replace(current, next);
-        if let Err(previous) = self.retired_nodes.push(previous) {
-            *current = previous;
-            return false;
-        }
-        true
+        pleasant_rt::try_adopt(current, next, &self.retired_nodes).is_ok()
     }
 }
 

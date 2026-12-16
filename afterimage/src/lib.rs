@@ -68,7 +68,8 @@ impl Plugin for Afterimage {
         _: &mut impl InitContext<Self>,
     ) -> bool {
         let mut engine = Engine::new(config.sample_rate, self.history.clone());
-        engine.link();
+        let connected = engine.reconnect(self.engine.as_mut());
+        self.params.link_full.store(!connected, std::sync::atomic::Ordering::Release);
         engine.mono_output = layout.main_output_channels == NonZeroU32::new(1);
         self.engine = Some(engine);
         true

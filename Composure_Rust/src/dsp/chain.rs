@@ -619,6 +619,9 @@ impl ProcessingChain {
         spl1: f64,
         sidechain: Option<(f64, f64)>,
     ) -> (f64, f64) {
+        use pleasant_dsp::finite_or_zero;
+        let (spl0, spl1) = (finite_or_zero(spl0), finite_or_zero(spl1));
+        let sidechain = sidechain.map(|(l, r)| (finite_or_zero(l), finite_or_zero(r)));
         self.tick_listen_crossfade();
         self.tick_param_smoothing();
 

@@ -367,6 +367,7 @@ pub struct ScdParams {
     pub vu: Arc<VuMeters>,
 
     /// Last processed hi-hat CC (0–127). `255` means none received yet.
+    pub pack_loaded: std::sync::atomic::AtomicBool,
     pub cc_display: AtomicU8,
 
     /// Pending incoming velocity per resolved articulation; zero means no new hit.
@@ -405,6 +406,7 @@ impl Default for ScdParams {
             l_crash: ChannelStripParams::new("L Crash", 0.0, 0.0),
             r_crash: ChannelStripParams::new("R Crash", 0.0, 0.0),
             vu: Arc::new(VuMeters::default()),
+            pack_loaded: Default::default(),
             cc_display: AtomicU8::new(255),
             midi_velocities: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU8::new(0))),
         }

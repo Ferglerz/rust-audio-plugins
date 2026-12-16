@@ -1,0 +1,8 @@
+# Python 3.12. Install the appropriate torch wheel for CPU or CUDA.
+torch==2.8.0
+onnx==1.19.1
+onnxruntime==1.23.2
+numpy==2.2.6
+scipy==1.16.3
+soundfile==0.13.1
+h5py==3.14.0

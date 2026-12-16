@@ -116,6 +116,8 @@ enum DragState {
 }
 
 pub struct FlatteryView {
+    watch: pleasant_ui::param::ParameterWatch,
+    drawn: Cell<u64>,
     params: Arc<FlatteryParams>,
     shared: Arc<Shared>,
     layout: GraphLayout,

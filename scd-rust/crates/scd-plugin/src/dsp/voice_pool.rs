@@ -24,6 +24,8 @@ impl VoicePool {
         Self::default()
     }
 
+    pub fn has_voices(&self) -> bool { self.active != 0 }
+
     pub fn reset(&mut self) {
         self.active = 0;
         for v in self.voices.iter_mut() {

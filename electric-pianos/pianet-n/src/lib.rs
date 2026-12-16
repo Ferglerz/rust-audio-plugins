@@ -3,14 +3,14 @@ mod beam;
 pub mod cembalet;
 pub mod circuit;
 pub mod claviset;
-pub mod early;
 mod contact_reed;
+pub mod early;
 pub mod elepian;
-pub mod valente;
-pub mod vivi;
 mod engine;
 mod keyboard;
 mod scale;
+pub mod valente;
+pub mod vivi;
 pub use engine::{Engine, LATENCY};
 pub use scale::Model;
 
@@ -365,92 +365,109 @@ impl Reed {
             self.pad_height += travel;
         }
         let mut free_x = 0.0;
-        let mut free_v = 0.0;
+        let mut free_tip = 0.0;
         for m in &mut self.modes {
             m.free();
             free_x += m.pad * m.position;
-            free_v += m.pad * m.velocity();
+            free_tip += m.position;
         }
-        // Implicit Kelvin–Voigt force at the reed contact point. A separated pad can
-        // compress the reed again only when their surfaces meet. The compressed
-        // layers dissipate more energy than the thin adhesive film in tension.
-        let damping = if self.pad_height > free_x {
-            self.dashpot * 0.12
-        } else {
-            self.dashpot
-        };
-        let contact = (self.stiffness * (self.pad_height - free_x)
-            + damping * (self.pad_speed - free_v))
-            / (1.0 + self.stiffness * self.force_compliance + damping * self.velocity_compliance);
-        if !self.bonded && can_seat && self.pad_height <= free_x && contact < 0.0 {
-            self.bonded = true;
-            // A suction lip can vent and reseal during the same impact.
-            if self.contact_ticks == 0 {
-                self.contact_ticks = self.contact_length;
-                // Seed both displacement and incident velocity so suppressing the
-                // impact does not create a velocity step at the recontact sample.
-                let prior = self.sensor_at(self.tip);
-                let delta = prior - self.sensor_at(self.previous_tip);
-                self.contact_lag = delta * (1. - self.contact_step) / self.contact_step;
-                self.contact_slow = prior - self.contact_lag;
-            }
-        }
+        // A separated pad cannot load the reed until its next contact. Keep
+        // advancing the arm, pickup and transient filter during free flight.
+        let separated = !self.bonded && self.pad_height > free_x;
         let mut suction_pa = 0.0;
-        match self.model {
-            Model::N | Model::C | Model::L => {
-                let pull_rate = (self.pad_speed / 0.38).clamp(0.0, 1.0);
-                if self.bonded && contact > self.bond_force * self.seated * (1.0 + 0.5 * pull_rate)
-                {
-                    self.bonded = false;
-                    self.seated = 0.0;
-                }
-                self.force = if self.bonded {
-                    contact
-                } else if self.pad_height < free_x {
-                    contact.min(0.0)
-                } else {
-                    0.0
-                };
+        let tip = if separated {
+            self.force = 0.0;
+            if self.model == Model::T {
+                self.air_height = self.cup_depth;
             }
-            Model::Cembalet | Model::CembaletN => unreachable!("pad models only"),
-            Model::T => {
-                let gap = self.pad_height - free_x;
-                self.force = if gap < 0.0 { contact.min(0.0) } else { 0. };
-                if self.bonded && gap > 0.0 {
-                    // Integrate Boyle's law while the lip seals. H = cavity height before
-                    // applying force, c = point compliance. The volume at pressure p is
-                    // proportional to H-cF. Use the smaller root of the force quadratic.
-                    let h = self.cup_depth + gap;
-                    let load = 101325.0 * self.suction_area * self.seated;
-                    let c = self.force_compliance;
-                    let root = ((h - c * load).powi(2) + 4.0 * c * load * self.air_height).sqrt();
-                    let force =
-                        (2.0 * load * (h - self.air_height) / (h + c * load + root)).max(0.0);
-                    let stretch = gap - c * force;
-                    let height = self.cup_depth + stretch;
-                    if stretch > self.peel_height * self.seated {
+            free_tip
+        } else {
+            let free_v = self.modes.iter().map(|m| m.pad * m.velocity()).sum::<f64>();
+            // Implicit Kelvin–Voigt force at the reed contact point. A separated pad can
+            // compress the reed again only when their surfaces meet. The compressed
+            // layers dissipate more energy than the thin adhesive film in tension.
+            let damping = if self.pad_height > free_x {
+                self.dashpot * 0.12
+            } else {
+                self.dashpot
+            };
+            let contact = (self.stiffness * (self.pad_height - free_x)
+                + damping * (self.pad_speed - free_v))
+                / (1.0
+                    + self.stiffness * self.force_compliance
+                    + damping * self.velocity_compliance);
+            if !self.bonded && can_seat && self.pad_height <= free_x && contact < 0.0 {
+                self.bonded = true;
+                // A suction lip can vent and reseal during the same impact.
+                if self.contact_ticks == 0 {
+                    self.contact_ticks = self.contact_length;
+                    // Seed both displacement and incident velocity so suppressing the
+                    // impact does not create a velocity step at the recontact sample.
+                    let prior = self.sensor_at(self.tip);
+                    let delta = prior - self.sensor_at(self.previous_tip);
+                    self.contact_lag = delta * (1. - self.contact_step) / self.contact_step;
+                    self.contact_slow = prior - self.contact_lag;
+                }
+            }
+            match self.model {
+                Model::N | Model::C | Model::L => {
+                    let pull_rate = (self.pad_speed / 0.38).clamp(0.0, 1.0);
+                    if self.bonded
+                        && contact > self.bond_force * self.seated * (1.0 + 0.5 * pull_rate)
+                    {
                         self.bonded = false;
                         self.seated = 0.0;
-                        self.air_height = self.cup_depth;
-                    } else {
-                        self.force = force;
-                        suction_pa = 101325.0 * (1.0 - self.air_height / height);
-                        self.air_height += (height - self.air_height) * self.leak_step;
                     }
-                } else {
-                    self.air_height = self.cup_depth;
+                    self.force = if self.bonded {
+                        contact
+                    } else if self.pad_height < free_x {
+                        contact.min(0.0)
+                    } else {
+                        0.0
+                    };
+                }
+                Model::Cembalet | Model::CembaletN => unreachable!("pad models only"),
+                Model::T => {
+                    let gap = self.pad_height - free_x;
+                    self.force = if gap < 0.0 { contact.min(0.0) } else { 0. };
+                    if self.bonded && gap > 0.0 {
+                        // Integrate Boyle's law while the lip seals. H = cavity height before
+                        // applying force, c = point compliance. The volume at pressure p is
+                        // proportional to H-cF. Use the smaller root of the force quadratic.
+                        let h = self.cup_depth + gap;
+                        let load = 101325.0 * self.suction_area * self.seated;
+                        let c = self.force_compliance;
+                        let root =
+                            ((h - c * load).powi(2) + 4.0 * c * load * self.air_height).sqrt();
+                        let force =
+                            (2.0 * load * (h - self.air_height) / (h + c * load + root)).max(0.0);
+                        let stretch = gap - c * force;
+                        let height = self.cup_depth + stretch;
+                        if stretch > self.peel_height * self.seated {
+                            self.bonded = false;
+                            self.seated = 0.0;
+                            self.air_height = self.cup_depth;
+                        } else {
+                            self.force = force;
+                            suction_pa = 101325.0 * (1.0 - self.air_height / height);
+                            self.air_height += (height - self.air_height) * self.leak_step;
+                        }
+                    } else {
+                        self.air_height = self.cup_depth;
+                    }
                 }
             }
-        }
-        if self.bonded && can_seat && self.force <= 0.0 {
-            self.seated += (1.0 - self.seated) * self.seat_step;
-        }
-        let mut tip = 0.0;
-        for m in &mut self.modes {
-            m.position += m.dx_per_force * self.force;
-            m.quadrature += m.dq_per_force * self.force;
-            tip += m.position;
-        }
+            if self.bonded && can_seat && self.force <= 0.0 {
+                self.seated += (1.0 - self.seated) * self.seat_step;
+            }
+            let mut tip = 0.0;
+            for m in &mut self.modes {
+                m.position += m.dx_per_force * self.force;
+                m.quadrature += m.dq_per_force * self.force;
+                tip += m.position;
+            }
+            tip
+        };
         self.previous_tip = self.tip;
         self.tip = tip;
         self.contact_fast = 0.;

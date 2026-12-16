@@ -1,7 +1,7 @@
 //! Pitches heard by other Afterimage instances in this process.
 //! Detection is shared lock-free. Audio stays inside each plugin.
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     OnceLock,
 };
 
@@ -15,7 +15,7 @@ pub struct Heard {
 }
 
 struct Slot {
-    seq: AtomicU64,
+    seq: pleasant_rt::Revision,
     used: AtomicBool,
     hz: [AtomicU32; PEAKS],
     level: [AtomicU32; PEAKS],
@@ -23,7 +23,7 @@ struct Slot {
 impl Slot {
     fn new() -> Self {
         Self {
-            seq: AtomicU64::new(0),
+            seq: Default::default(),
             used: AtomicBool::new(false),
             hz: std::array::from_fn(|_| AtomicU32::new(0)),
             level: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -31,7 +31,8 @@ impl Slot {
     }
 
     fn write(&self, heard: [Heard; PEAKS]) {
-        self.seq.fetch_add(1, Ordering::Release);
+        self.seq.publish();
+        std::sync::atomic::fence(Ordering::Release);
         for (i, note) in heard.iter().enumerate() {
             let hz = if note.hz.is_finite() { note.hz } else { 0. };
             let level = if note.level.is_finite() {
@@ -42,11 +43,11 @@ impl Slot {
             self.hz[i].store(hz.to_bits(), Ordering::Relaxed);
             self.level[i].store(level.to_bits(), Ordering::Relaxed);
         }
-        self.seq.fetch_add(1, Ordering::Release);
+        self.seq.publish();
     }
 
     fn read(&self) -> Option<[Heard; PEAKS]> {
-        let start = self.seq.load(Ordering::Acquire);
+        let start = self.seq.current();
         if start & 1 == 1 {
             return None;
         }
@@ -60,7 +61,8 @@ impl Slot {
                 Heard::default()
             };
         }
-        if self.seq.load(Ordering::Acquire) == start {
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.current() == start {
             Some(heard)
         } else {
             None
@@ -94,6 +96,12 @@ impl Ear {
         })
     }
 
+    pub fn reset(&mut self) {
+        self.publish([Heard::default(); PEAKS]);
+        self.fresh.fill(0);
+        self.seq = std::array::from_fn(|i| slots()[i].seq.current());
+    }
+
     pub fn publish(&self, heard: [Heard; PEAKS]) {
         slots()[self.index].write(heard);
     }
@@ -105,7 +113,7 @@ impl Ear {
             if i == self.index || !slot.used.load(Ordering::Acquire) {
                 continue;
             }
-            let seq = slot.seq.load(Ordering::Acquire);
+            let seq = slot.seq.current();
             if seq != self.seq[i] {
                 self.seq[i] = seq;
                 self.fresh[i] = clock;

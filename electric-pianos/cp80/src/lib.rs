@@ -8,7 +8,12 @@ pub mod plugin;
 mod scale;
 pub mod seventy;
 pub mod seventy_pickup;
+#[cfg(feature = "standalone")]
 pub mod ui;
+#[cfg(not(feature = "standalone"))]
+pub mod ui {
+    pub mod string_action;
+}
 use pleasant_dsp::struck_string::{Course, CourseSpec, Lanes, Readout};
 #[cfg(test)]
 use std::f64::consts::TAU;

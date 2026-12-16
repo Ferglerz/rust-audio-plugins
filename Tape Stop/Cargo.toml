@@ -14,6 +14,7 @@ default = []
 debug-alloc = ["nih_plug/assert_process_allocs"]
 
 [dependencies]
+pleasant-plugin = { path = "../pleasant-plugin" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-curves = { path = "../pleasant-curves" }

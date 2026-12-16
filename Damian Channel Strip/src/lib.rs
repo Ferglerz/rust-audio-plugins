@@ -70,6 +70,7 @@ impl Plugin for Damian {
         );
         self.engine = Engine::new(self.shared.clone(), c.sample_rate as f64);
         self.engine.start_voice_detector();
+        self.engine.sync_wall_latency(self.params.wall_lookahead.value());
         context.set_latency_samples(self.engine.latency());
         true
     }
@@ -105,6 +106,7 @@ impl Plugin for Damian {
             || (self.params.pse_on.value() && self.params.pse_voice_det.value() > 0.0);
         self.engine.set_vad_enabled(vad_needed);
         self.engine.sync();
+        self.engine.sync_wall_latency(self.params.wall_lookahead.value());
         context.set_latency_samples(self.engine.latency());
         let speech_env = self.engine.speech_env() as f64;
         for mut frame in buffer.iter_samples() {

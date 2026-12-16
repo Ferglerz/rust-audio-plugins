@@ -186,7 +186,7 @@ impl ScdEditorView {
         if self.samples_open {
             draw.rounded_rect(sx, sy + 3.0, sw, sh - 6.0, 4.0, THEME_DIM);
         }
-        draw.text(sx + 8.0, HEADER_H * 0.5 + 4.0, "Mapping", 12.0, THEME);
+        draw.text(sx + 8.0, HEADER_H * 0.5 + 4.0, if self.params.pack_loaded.load(Ordering::Acquire) { "Mapping" } else { "No pack" }, 12.0, THEME);
         draw_spinner(draw, sx + sw - 11.0, HEADER_H * 0.5, THEME);
     }
 

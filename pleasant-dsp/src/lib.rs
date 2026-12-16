@@ -16,3 +16,9 @@ pub mod tempo;
 pub mod units;
 
 pub mod struck_keys;
+
+/// Prevent non-finite host samples from poisoning recursive DSP state.
+#[inline]
+pub fn finite_or_zero<T: Copy + Default + Into<f64>>(sample: T) -> T {
+    if sample.into().is_finite() { sample } else { T::default() }
+}

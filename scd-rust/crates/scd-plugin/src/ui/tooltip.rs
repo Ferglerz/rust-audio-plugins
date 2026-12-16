@@ -71,6 +71,9 @@ impl ScdEditorView {
                 }
             }
         }
+        if !self.params.pack_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            return "Samples unavailable. Install SoundChefDrums.scdpack in /Library/Application Support/SoundChef and reload.";
+        }
         "Hover a control for help · Drag to adjust · Double-click or Alt-click to reset"
     }
 }

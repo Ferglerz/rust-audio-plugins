@@ -127,7 +127,7 @@ impl TapeStopView {
         ];
         let transport_changed = self.telemetry.transport().is_some_and(|(sequence, frame)| {
             self.last_sequence.replace(sequence) != sequence &&
-                frame.stage != crate::telemetry::TransportStage::Idle && self.params.power.value() && !self.params.bypass.value()
+                frame.stage != crate::telemetry::TransportStage::Idle && self.params.enabled()
         });
         let controls_changed = self.parameter_watch.changed();
         if self.last_levels.replace(levels) != levels || controls_changed || transport_changed

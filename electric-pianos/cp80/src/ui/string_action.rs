@@ -8,6 +8,7 @@ use pleasant_ui::{
 };
 use std::f32::consts::PI;
 
+pub(super) const PANEL_WIDTH: f32 = 728.;
 const LEFT: f32 = 151.;
 const BEARING: f32 = 547.;
 const HAMMER: Callout = Callout {
@@ -132,7 +133,7 @@ impl StringAction {
     }
 
     pub fn draw(&self, d: &mut Draw, active: Option<Part>) {
-        action::panel(d, super::SIZE.0, "STRING ACTION", self.note);
+        action::panel(d, PANEL_WIDTH, "STRING ACTION", self.note);
         let wound = self.wound;
         let tip = self.tip();
         action::hardware(d, |m| {

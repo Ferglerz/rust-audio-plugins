@@ -10,6 +10,7 @@ const BASE_FREQ_HZ: f32 = 40.0;
 pub struct KickSine {
     sample_rate: f32,
     phase: f32,
+    drain: usize,
     active: bool,
     amp_env: f32,
     pitch_env: f32,
@@ -39,6 +40,7 @@ impl KickSine {
         Self {
             sample_rate,
             phase: 0.0,
+            drain: 0,
             active: false,
             amp_env: 0.0,
             pitch_env: 0.0,
@@ -57,6 +59,7 @@ impl KickSine {
         self.active = false;
         self.amp_env = 0.0;
         self.pitch_env = 0.0;
+        self.drain = 0;
         self.delay_samples = 0;
         let max_delay = delay_len(sample_rate);
         if self.delay_buffer.len() != max_delay {
@@ -84,11 +87,15 @@ impl KickSine {
         self.read_idx = (self.write_idx + len - self.delay_samples) % len;
     }
 
+    pub fn pending(&self) -> bool { self.active || self.drain != 0 }
+
     pub fn process_sample(&mut self, vol_gain: f32) -> f32 {
         if !self.active || self.amp_env < ENV_FLOOR {
             self.active = false;
             self.amp_env = 0.0;
-            return 0.0;
+            if self.drain == 0 { return 0.0; }
+            self.drain -= 1;
+            return self.delay(0.0);
         }
 
         let freq = if self.pitch_env == 0.0 {
@@ -105,6 +112,11 @@ impl KickSine {
         self.amp_env *= self.decay_coeff;
         self.pitch_env *= self.pitch_decay_coeff;
 
+        self.drain = self.delay_samples;
+        self.delay(raw_sample)
+    }
+
+    fn delay(&mut self, raw_sample: f32) -> f32 {
         if self.delay_samples == 0 {
             return raw_sample;
         }

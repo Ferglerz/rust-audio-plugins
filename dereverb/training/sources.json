@@ -1,0 +1,45 @@
+{
+  "vctk": {
+    "title": "CSTR VCTK Corpus 0.92",
+    "url": "https://datashare.ed.ac.uk/handle/10283/3443",
+    "download": "https://datashare.ed.ac.uk/bitstreams/535f4286-e54c-4038-838c-a02285e32cb2/download",
+    "license": "CC-BY-4.0",
+    "credit": "Junichi Yamagishi, Christophe Veaux and Kirsten MacDonald, University of Edinburgh, 2019. DOI 10.7488/ds/2645.",
+    "files": {
+      "VCTK-Corpus-0.92.zip": "sha256:f96258be9fdc2cbff6559541aae7ea4f59df3fcaf5cf963aae5ca647357e359c"
+    },
+    "review": {"reviewer": "", "evidence": "", "commercial_training_and_mit_weights": false}
+  },
+  "vocalset": {
+    "title": "VocalSet 1.2",
+    "url": "https://zenodo.org/records/1442513",
+    "license": "CC-BY-4.0",
+    "credit": "Julia Wilkins, Prem Seetharaman, Alison Wahl and Bryan Pardo, VocalSet: A Singing Voice Dataset, ISMIR 2018. DOI 10.5281/zenodo.1442513.",
+    "files": {
+      "VocalSet1-2.zip": "md5:c5e5efab412637fc94972b93c343a2f0"
+    },
+    "review": {"reviewer": "", "evidence": "", "commercial_training_and_mit_weights": false}
+  },
+  "meshrir": {
+    "title": "MeshRIR S1-M3969",
+    "url": "https://zenodo.org/records/10852693",
+    "license": "CC-BY-4.0",
+    "credit": "S. Koyama, T. Nishida, K. Kimura, T. Abe, N. Ueno and J. Brunnström, MeshRIR, WASPAA 2021. DOI 10.5281/zenodo.10852693.",
+    "files": {
+      "S1-M3969_npy.zip": "md5:2cb598eb44bb9905560c545db7af3432"
+    },
+    "review": {"reviewer": "", "evidence": "", "commercial_training_and_mit_weights": false}
+  },
+  "upv": {
+    "title": "UPV_RIR_DB 0.2",
+    "url": "https://zenodo.org/records/19371528",
+    "license": "CC-BY-4.0",
+    "credit": "J. García-Gamborino, L. Fuster, D. de la Prida, L. A. Azpicueta-Ruiz and G. Piñero, UPV_RIR_DB: A Structured Room Impulse Response Database with Hierarchical Metadata and Acoustic Indicators, 2026. DOI 10.5281/zenodo.19371528.",
+    "files": {
+      "Room_iTEAM_8G4C_mat.zip": "md5:3ff0762754eb3d038e57e4ee9a66ae9a",
+      "Room_Teleco_4P13_mat.zip": "md5:3210c750061167d4b2744406beb806db",
+      "Room_Teleco_4D26_mat.zip": "md5:fd4c785a1d274065cb240ce3da8566da"
+    },
+    "review": {"reviewer": "", "evidence": "", "commercial_training_and_mit_weights": false}
+  }
+}

@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "vocal-preview"))]
+use crate::vocal::{Estimates, VocalModel, VocalTensors};
 use crate::{
     dtln,
     model::{Model, Tensors, BINS},
@@ -64,9 +66,44 @@ struct Transform {
     room_seconds: f64,
 }
 
+/// One session per engine, with independent tensor history in each channel.
+enum SpectralModel {
+    Dpdf(Model, Quality),
+    Wpe,
+    #[cfg(any(test, feature = "vocal-preview"))]
+    Vocal(VocalModel, f32),
+}
+
+impl SpectralModel {
+    fn delay_frames(&self) -> usize {
+        match self {
+            Self::Dpdf(_, quality) => quality.delay_frames(),
+            Self::Wpe => 0,
+            #[cfg(any(test, feature = "vocal-preview"))]
+            Self::Vocal(..) => Quality::Live.delay_frames(),
+        }
+    }
+}
+
 enum Processor {
     Neural(Tensors),
     Wpe(OnlineWpe),
+    #[cfg(any(test, feature = "vocal-preview"))]
+    Vocal(VocalTensors),
+}
+
+enum Prediction<'a> {
+    Neural(&'a [f32]),
+    Wpe,
+    #[cfg(any(test, feature = "vocal-preview"))]
+    Vocal(Estimates<'a>, f32),
+}
+
+fn copy_spectrum(dst: &mut [f32], spectrum: &[Complex64]) {
+    for (value, complex) in dst.as_chunks_mut::<2>().0.iter_mut().zip(spectrum) {
+        value[0] = complex.re as f32;
+        value[1] = complex.im as f32;
+    }
 }
 
 struct SpectralChannel {
@@ -92,16 +129,14 @@ struct SpectralChannel {
 }
 
 impl SpectralChannel {
-    fn new(
-        model: &mut Option<Model>,
-        transform: &Transform,
-        quality: Quality,
-    ) -> Result<Self, String> {
+    fn new(model: &mut SpectralModel, transform: &Transform) -> Result<Self, String> {
         let fft = transform.window.len();
         Ok(Self {
             processor: match model {
-                Some(model) => Processor::Neural(model.tensors()?),
-                None => Processor::Wpe(OnlineWpe::with_hop(
+                SpectralModel::Dpdf(model, _) => Processor::Neural(model.tensors()?),
+                #[cfg(any(test, feature = "vocal-preview"))]
+                SpectralModel::Vocal(model, _) => Processor::Vocal(model.tensors()?),
+                SpectralModel::Wpe => Processor::Wpe(OnlineWpe::with_hop(
                     fft / 2 + 1,
                     fft / 2,
                     transform.room_seconds,
@@ -117,11 +152,7 @@ impl SpectralChannel {
             ],
             scratch: vec![Complex32::default(); transform.inverse.get_inplace_scratch_len()],
             history: [[Complex32::default(); BINS]; MAX_MODEL_DELAY],
-            delay_frames: if model.is_some() {
-                quality.delay_frames()
-            } else {
-                0
-            },
+            delay_frames: model.delay_frames(),
             position: 0,
             hop: 0,
             history_position: 0,
@@ -134,7 +165,7 @@ impl SpectralChannel {
             fail_next_frame: false,
         })
     }
-    fn reset(&mut self, model: &Option<Model>) {
+    fn reset(&mut self, model: &SpectralModel) {
         self.input.fill(0.0);
         self.output.fill(0.0);
         self.spectrum.fill(Complex32::default());
@@ -149,7 +180,9 @@ impl SpectralChannel {
         self.levels.fill(FrameLevel::default());
         self.activity = (FrameLevel::default(), 1.0);
         match (&mut self.processor, model) {
-            (Processor::Neural(tensors), Some(model)) => model.reset(tensors),
+            (Processor::Neural(tensors), SpectralModel::Dpdf(model, _)) => model.reset(tensors),
+            #[cfg(any(test, feature = "vocal-preview"))]
+            (Processor::Vocal(tensors), SpectralModel::Vocal(model, _)) => model.reset(tensors),
             (Processor::Wpe(wpe), _) => wpe.reset(),
             _ => unreachable!(),
         }
@@ -159,7 +192,7 @@ impl SpectralChannel {
         input: f32,
         strength: f32,
         weighting: Weighting,
-        model: &mut Option<Model>,
+        model: &mut SpectralModel,
         transform: &Transform,
     ) -> f32 {
         let fft = transform.window.len();
@@ -178,7 +211,7 @@ impl SpectralChannel {
         &mut self,
         strength: f32,
         weighting: Weighting,
-        model: &mut Option<Model>,
+        model: &mut SpectralModel,
         transform: &Transform,
     ) {
         let fft = transform.window.len();
@@ -209,31 +242,36 @@ impl SpectralChannel {
                 (normalized.im * normalize_by) as f32,
             );
         }
-        let valid = match (&mut self.processor, model) {
-            (Processor::Neural(tensors), Some(model)) => {
-                for (value, complex) in tensors
-                    .spectrum
-                    .extract_tensor_mut()
-                    .1
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(&self.analysis)
-                {
-                    value[0] = complex.re as f32;
-                    value[1] = complex.im as f32;
-                }
+        let prediction = match (&mut self.processor, model) {
+            (Processor::Neural(tensors), SpectralModel::Dpdf(model, _)) => {
+                copy_spectrum(tensors.spectrum.extract_tensor_mut().1, &self.analysis);
                 let valid = model.run(tensors);
                 #[cfg(test)]
                 let valid = valid && !std::mem::take(&mut self.fail_next_frame);
                 if !valid {
                     model.reset(tensors);
                 }
-                valid
+                valid.then(|| Prediction::Neural(tensors.enhanced.extract_tensor().1))
             }
-            (Processor::Wpe(wpe), _) => wpe.process(&mut self.analysis[..bins]),
+            #[cfg(any(test, feature = "vocal-preview"))]
+            (Processor::Vocal(tensors), SpectralModel::Vocal(model, dryness)) => {
+                copy_spectrum(tensors.spectrum.extract_tensor_mut().1, &self.analysis);
+                let valid = model.run(tensors);
+                #[cfg(test)]
+                let valid = if std::mem::take(&mut self.fail_next_frame) {
+                    model.reset(tensors);
+                    false
+                } else {
+                    valid
+                };
+                valid.then(|| Prediction::Vocal(tensors.estimates(), *dryness))
+            }
+            (Processor::Wpe(wpe), _) => wpe
+                .process(&mut self.analysis[..bins])
+                .then_some(Prediction::Wpe),
             _ => unreachable!(),
         };
+        let valid = prediction.is_some();
         self.failed = !valid || self.recovery > 0;
         if !valid {
             self.recovery = self.delay_frames;
@@ -247,9 +285,12 @@ impl SpectralChannel {
         };
         let weight = weighting.amount(aligned_level);
         self.activity = (aligned_level, weight);
-        let neural_output = match &self.processor {
-            Processor::Neural(tensors) if !self.failed => Some(tensors.enhanced.extract_tensor().1),
-            _ => None,
+        let prediction = prediction.filter(|_| !self.failed);
+        let restore = |enhanced: Complex64| {
+            Complex32::new(
+                (enhanced.re * aligned_level.restore) as f32,
+                (enhanced.im * aligned_level.restore) as f32,
+            )
         };
         for bin in 0..bins {
             let original = if self.delay_frames == 0 {
@@ -257,23 +298,17 @@ impl SpectralChannel {
             } else {
                 self.history[self.history_position][bin]
             };
-            let wet = if self.failed {
-                original
-            } else {
-                let enhanced = match neural_output {
-                    Some(output) => {
-                        Complex64::new(output[bin * 2] as f64, output[bin * 2 + 1] as f64)
-                    }
-                    None => self.analysis[bin],
-                };
-                Complex32::new(
-                    (enhanced.re * aligned_level.restore) as f32,
-                    (enhanced.im * aligned_level.restore) as f32,
-                )
-            };
-            let wet = match &self.processor {
-                Processor::Wpe(_) if !self.failed => suppress_wpe_tail(original, wet),
-                _ => wet,
+            let wet = match &prediction {
+                None => original,
+                Some(Prediction::Neural(output)) => restore(Complex64::new(
+                    output[bin * 2] as f64,
+                    output[bin * 2 + 1] as f64,
+                )),
+                Some(Prediction::Wpe) => suppress_wpe_tail(original, restore(self.analysis[bin])),
+                #[cfg(any(test, feature = "vocal-preview"))]
+                Some(Prediction::Vocal(estimates, dryness)) => {
+                    estimates.wet(bin, original, aligned_level.restore, *dryness)
+                }
             };
             let real = bin == 0 || bin == bins - 1;
             let mut result = spectral_strength(original, wet, strength * weight, real);
@@ -325,10 +360,28 @@ struct Conversion {
 }
 enum Backend {
     Spectral {
-        model: Option<Model>,
+        model: SpectralModel,
         transform: Transform,
     },
     Dtln(dtln::Model),
+}
+
+impl Backend {
+    fn spectral(model: SpectralModel, fft: usize, room_seconds: f64) -> Self {
+        assert!((120..=FFT).contains(&fft) && fft.is_multiple_of(2));
+        let transform = Transform {
+            forward: FftPlanner::<f64>::new().plan_fft_forward(fft),
+            inverse: FftPlanner::<f32>::new().plan_fft_inverse(fft),
+            window: (0..fft)
+                .map(|i| {
+                    let s = (PI * (i as f32 + 0.5) / fft as f32).sin();
+                    (0.5 * PI * s * s).sin()
+                })
+                .collect(),
+            room_seconds,
+        };
+        Self::Spectral { model, transform }
+    }
 }
 
 enum ChannelProcessor {
@@ -466,11 +519,39 @@ impl Engine {
         kind: EngineKind,
         quality: Quality,
     ) -> Result<Self, String> {
-        let (fft, room_seconds) = match (kind, quality) {
-            (EngineKind::NaraWpe, Quality::Live) => (480, 0.5),
-            _ => (FFT, 0.0),
-        };
-        Self::prepare_config(sample_rate, channels, kind, quality, fft, room_seconds)
+        Self::prepare_config(sample_rate, channels, || {
+            Ok(match kind {
+                EngineKind::Dtln => Backend::Dtln(dtln::Model::new()?),
+                EngineKind::DpdfNet => {
+                    Backend::spectral(SpectralModel::Dpdf(Model::new(quality)?, quality), FFT, 0.)
+                }
+                EngineKind::NaraWpe => match quality {
+                    Quality::Live => Backend::spectral(SpectralModel::Wpe, 480, 0.5),
+                    Quality::HighQuality => Backend::spectral(SpectralModel::Wpe, FFT, 0.),
+                },
+                #[cfg(feature = "vocal-preview")]
+                EngineKind::Vocal => Backend::spectral(
+                    SpectralModel::Vocal(VocalModel::from_bytes(crate::vocal_bytes())?, 0.),
+                    FFT,
+                    0.,
+                ),
+            })
+        })
+    }
+    #[cfg(test)]
+    pub fn vocal(
+        sample_rate: f64,
+        channels: usize,
+        path: &std::path::Path,
+        dryness: f32,
+    ) -> Result<Self, String> {
+        Self::prepare_config(sample_rate, channels, || {
+            Ok(Backend::spectral(
+                SpectralModel::Vocal(VocalModel::new(path)?, dryness),
+                FFT,
+                0.,
+            ))
+        })
     }
     #[cfg(test)]
     pub fn wpe_window(
@@ -479,22 +560,14 @@ impl Engine {
         fft: usize,
         room_seconds: f64,
     ) -> Result<Self, String> {
-        Self::prepare_config(
-            sample_rate,
-            channels,
-            EngineKind::NaraWpe,
-            Quality::Live,
-            fft,
-            room_seconds,
-        )
+        Self::prepare_config(sample_rate, channels, || {
+            Ok(Backend::spectral(SpectralModel::Wpe, fft, room_seconds))
+        })
     }
     fn prepare_config(
         sample_rate: f64,
         channels: usize,
-        kind: EngineKind,
-        quality: Quality,
-        fft: usize,
-        room_seconds: f64,
+        build: impl FnOnce() -> Result<Backend, String>,
     ) -> Result<Self, String> {
         if !sample_rate.is_finite()
             || !(8000.0..=384000.0).contains(&sample_rate)
@@ -502,36 +575,12 @@ impl Engine {
         {
             return Err("Supported rates: 8–384 kHz; supported channel counts: 1–16".into());
         }
-        assert!((120..=FFT).contains(&fft) && fft.is_multiple_of(2));
-        let (mut backend, model_rate, model_latency) = match kind {
-            EngineKind::Dtln => (
-                Backend::Dtln(dtln::Model::new()?),
-                dtln::RATE,
-                dtln::LATENCY,
-            ),
-            EngineKind::DpdfNet | EngineKind::NaraWpe => {
-                let model = if kind == EngineKind::DpdfNet {
-                    Some(Model::new(quality)?)
-                } else {
-                    None
-                };
-                let latency = if model.is_some() {
-                    quality.model_latency()
-                } else {
-                    fft
-                };
-                let transform = Transform {
-                    forward: FftPlanner::<f64>::new().plan_fft_forward(fft),
-                    inverse: FftPlanner::<f32>::new().plan_fft_inverse(fft),
-                    window: (0..fft)
-                        .map(|i| {
-                            let s = (PI * (i as f32 + 0.5) / fft as f32).sin();
-                            (0.5 * PI * s * s).sin()
-                        })
-                        .collect(),
-                    room_seconds,
-                };
-                (Backend::Spectral { model, transform }, MODEL_RATE, latency)
+        let mut backend = build()?;
+        let (model_rate, model_latency) = match &backend {
+            Backend::Dtln(_) => (dtln::RATE, dtln::LATENCY),
+            Backend::Spectral { model, transform } => {
+                let fft = transform.window.len();
+                (MODEL_RATE, fft + (fft / 2) * model.delay_frames())
             }
         };
         let conversion = if sample_rate == model_rate {
@@ -552,7 +601,7 @@ impl Engine {
                 Ok(Channel {
                     processor: match &mut backend {
                         Backend::Spectral { model, transform } => ChannelProcessor::Spectral(
-                            Box::new(SpectralChannel::new(model, transform, quality)?),
+                            Box::new(SpectralChannel::new(model, transform)?),
                         ),
                         Backend::Dtln(model) => ChannelProcessor::Dtln {
                             denoiser: Box::new(model.channel()?),
@@ -597,6 +646,26 @@ impl Engine {
     }
     pub fn set_weighting(&mut self, weighting: Weighting) {
         self.weighting = weighting;
+    }
+    #[cfg(any(test, feature = "vocal-preview"))]
+    pub fn set_dryness(&mut self, value: f32) {
+        if let Backend::Spectral {
+            model: SpectralModel::Vocal(_, dryness),
+            ..
+        } = &mut self.backend
+        {
+            *dryness = value.clamp(0., 1.);
+        }
+    }
+    #[cfg(any(test, feature = "vocal-preview"))]
+    pub fn dryness(&self) -> f32 {
+        match &self.backend {
+            Backend::Spectral {
+                model: SpectralModel::Vocal(_, dryness),
+                ..
+            } => *dryness,
+            _ => 0.,
+        }
     }
     /// Show the loudest channel's actual detector and applied curve weight.
     pub fn activity(&self) -> (usize, FrameLevel, f32) {

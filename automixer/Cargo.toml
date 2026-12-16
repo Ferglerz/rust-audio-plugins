@@ -10,6 +10,7 @@ description = "Linked gain-sharing microphone automixer with chorus protection"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+pleasant-plugin = { path = "../pleasant-plugin" }
 pleasant-dsp = { path = "../pleasant-dsp" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }

@@ -30,7 +30,7 @@ impl TapeStopView {
 
     pub(super) fn paint(&self, d: &mut Draw, now: Instant) {
         let mut reels = self.reels.get();
-        let enabled = self.params.power.value() && !self.params.bypass.value();
+        let enabled = self.params.enabled();
         let transport = reels.advance(now, self.telemetry.transport(), enabled);
         self.reels.set(reels);
 

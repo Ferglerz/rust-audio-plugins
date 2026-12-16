@@ -43,7 +43,7 @@ struct DereverbView {
     hover: Option<(f32, f32)>,
     drag: Option<(f32, f32, f32)>,
     curve_drag: Option<(usize, f32, f32)>,
-    guard_drag: Option<(f32, f32)>,
+    slider_drag: Option<(ParamSlider, f32, f32)>,
     press: Option<ValuePress<()>>,
     edit: Option<ValueEdit<()>>,
 }
@@ -73,7 +73,7 @@ impl DereverbView {
         self.hover.filter(|_| {
             self.drag.is_none()
                 && self.curve_drag.is_none()
-                && self.guard_drag.is_none()
+                && self.slider_drag.is_none()
                 && self.press.is_none()
                 && self.edit.is_none()
         })
@@ -85,7 +85,7 @@ impl DereverbView {
         d.text(36.0, 46.0, "DEREVERB", 24.0, GOLD);
         let engine = self.params.engine.value();
         let neural = engine == EngineKind::DpdfNet;
-        for (rect, label, kind) in ENGINE_BUTTONS {
+        for &(rect, label, kind) in ENGINE_BUTTONS {
             d.button_tinted(rect, label, engine == kind, GOLD);
         }
         if engine.has_quality() {
@@ -101,6 +101,10 @@ impl DereverbView {
                 self.params.quality.value() == Quality::HighQuality,
                 GOLD,
             );
+        }
+        #[cfg(feature = "vocal-preview")]
+        if engine == EngineKind::Vocal {
+            self.paint_slider(d, ParamSlider::Dryness);
         }
         d.appearance_button(THEME, prefs().label());
         self.paint_curve(d);
@@ -146,32 +150,40 @@ impl DereverbView {
             if d.light { TEXT } else { TEAL },
         );
 
-        let guard = &self.params.transient_guard;
-        let amount = guard.unmodulated_normalized_value();
-        let track_end = GUARD_TRACK_LEFT + GUARD_TRACK_WIDTH;
-        let thumb = GUARD_TRACK_LEFT + GUARD_TRACK_WIDTH * amount;
-        d.with_label_font(|d| {
-            d.text(
-                TRANSIENT_GUARD.0,
-                529.0,
-                "Transient guard",
-                READABLE_LABEL_SIZE,
-                MUTED,
-            )
-        });
-        d.text_right(
-            TRANSIENT_GUARD.0 + TRANSIENT_GUARD.2,
-            529.0,
-            &format!("{:.1} %", guard.unmodulated_plain_value()),
-            12.0,
-            if d.light { TEXT } else { TEAL },
-        );
-        d.line(GUARD_TRACK_LEFT, 544.0, track_end, 544.0, LINE, 3.0);
-        if amount > 0.0 {
-            d.line(GUARD_TRACK_LEFT, 544.0, thumb, 544.0, TEAL, 3.0);
-        }
-        d.circle(thumb, 544.0, 4.0, TEAL, true);
+        self.paint_slider(d, ParamSlider::Guard);
         self.paint_footer(d, engine, neural, history_hover);
+    }
+
+    fn paint_slider(&self, d: &mut Draw, slider: ParamSlider) {
+        let parameter = slider.param(&self.params);
+        let amount = parameter.unmodulated_normalized_value();
+        let value = format!("{:.1} %", parameter.unmodulated_plain_value());
+        let (x, y, width, _) = slider.rect();
+        let color = if d.light { TEXT } else { TEAL };
+        match slider {
+            ParamSlider::Guard => {
+                d.with_label_font(|d| {
+                    d.text(x, y + 12.0, "Transient guard", READABLE_LABEL_SIZE, MUTED)
+                });
+                d.text_right(x + width, y + 12.0, &value, 12.0, color);
+            }
+            #[cfg(feature = "vocal-preview")]
+            ParamSlider::Dryness => {
+                d.with_label_font(|d| {
+                    d.text(x, y + 12.0, "Natural", READABLE_LABEL_SIZE, MUTED);
+                    d.text_right(x + width, y + 12.0, "Dry", READABLE_LABEL_SIZE, MUTED);
+                });
+                d.text_centered(x + width * 0.5, y + 12.0, &value, 12.0, color);
+            }
+        }
+        let (left, span) = slider.track();
+        let thumb = left + span * amount;
+        let track_y = y + 27.0;
+        d.line(left, track_y, left + span, track_y, LINE, 3.0);
+        if amount > 0.0 {
+            d.line(left, track_y, thumb, track_y, TEAL, 3.0);
+        }
+        d.circle(thumb, track_y, 4.0, TEAL, true);
     }
 }
 
@@ -202,12 +214,23 @@ pub fn create(params: Arc<DereverbParams>, shared: Arc<Telemetry>) -> Option<Box
                 hover: None,
                 drag: None,
                 curve_drag: None,
-                guard_drag: None,
+                slider_drag: None,
                 press: None,
                 edit: None,
             }
             .build(cx, |cx| {
-                start_frame_timer(cx, Duration::from_millis(33), |cx| cx.needs_redraw());
+                let watch = param::ParameterWatch::new(params.clone());
+                let previous = Cell::new(None);
+                start_frame_timer(cx, Duration::from_millis(33), move |cx| {
+                    if cx.get_view::<DereverbView>().is_some_and(|view| {
+                        let frame = view.shared.display_state();
+                        previous.replace(Some(frame)) != Some(frame) || watch.changed()
+                            || view.drag.is_some() || view.curve_drag.is_some()
+                            || view.slider_drag.is_some() || view.edit.is_some()
+                    }) {
+                        cx.needs_redraw();
+                    }
+                });
             })
             .width(Stretch(1.0))
             .height(Stretch(1.0));

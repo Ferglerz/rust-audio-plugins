@@ -133,7 +133,7 @@ impl TapeStopView {
         }
 
         // Grey line when bypassing
-        let is_bypassed = self.params.bypass.value();
+        let is_bypassed = !self.params.enabled();
         let curve_color = if is_bypassed { MUTED } else { GOLD };
         let mut fill = curve_color;
         fill.a = 0.12;
