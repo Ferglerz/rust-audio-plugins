@@ -1,0 +1,28 @@
+[package]
+name = "tableau"
+version = "0.32.0"
+edition = "2021"
+authors = ["Fergler"]
+license = "GPL-3.0-or-later"
+description = "Polyphonic wavetable instrument with scene morphing"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+pleasant-dsp = { path = "../pleasant-dsp" }
+pleasant-eq = { path = "../pleasant-eq", default-features = false }
+pleasant-ui = { path = "../pleasant-ui" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive","rc"] }
+serde_json = "1"
+hound = "3.5"
+rustfft = "6.4"
+
+[dev-dependencies]
+pleasant-test = { path = "../pleasant-test" }
+
+[features]
+debug-alloc = ["nih_plug/assert_process_allocs"]

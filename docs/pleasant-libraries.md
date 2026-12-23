@@ -47,6 +47,14 @@ Configuration publication must retain the last complete prepared state until a n
 
 Damian keeps dual-EQ routing, sidechain EQ, band IDs, audition, Lift, transition ownership, host latency reporting, and serialized `Band` values. The adapter converts each `Band` into host-free `BandSettings`.
 
+## Pleasant UI control choices
+
+Use a toggle for two states. For a short fixed choice, show the options together when they fit. For more than three states, expose named choices in a menu or a visible group. Avoid repeated clicks that reveal only the next choice. Keep the current value visible and let users cancel a menu without changing the sound.
+
+While a menu is open, keep pointer events, hover highlights and keyboard selection inside the menu. A click outside dismisses it without changing the control underneath.
+
+Use a pad when intermediate positions have a defined audible result. Label the corners, expose each axis for modulation and undo a two-axis gesture in one step. Keep usage instructions in the bottom tooltip area.
+
 ## Curve and graph boundaries
 
 `pleasant-curves` preserves the serialized `nodes`, `x`, `y`, `in_handle`, and `out_handle` fields used by SCD. Drum articulation grouping, MIDI rasterization, persisted banks, and atomic lookup tables remain in SCD.

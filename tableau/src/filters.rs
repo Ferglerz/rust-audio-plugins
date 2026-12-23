@@ -1,0 +1,842 @@
+//! Three stereo filter paths per voice. Coefficients update on the modulation
+//! clock, while the integrators run at the oversampled audio rate.
+use crate::{patch::*, waves::shape};
+use rustfft::num_complex::Complex32;
+use std::f32::consts::PI;
+
+#[derive(Default, Clone, Copy)]
+struct State {
+    s1: f32,
+    s2: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Coeff {
+    g: f32,
+    damping: f32,
+    norm: f32,
+    mode: f32,
+}
+
+impl Coeff {
+    fn new(g: f32, damping: f32, mode: f32) -> Self {
+        Self {
+            g,
+            damping,
+            norm: (1. + g * (g + damping)).recip(),
+            mode,
+        }
+    }
+    #[inline]
+    fn tick(self, state: &mut State, input: f32) -> (f32, f32) {
+        // Keep the original SVF operation order for 0.1–0.4 patches.
+        let hp = (input - (self.damping + self.g) * state.s1 - state.s2) * self.norm;
+        let bp = self.g * hp + state.s1;
+        state.s1 = self.g * hp + bp;
+        let lp = self.g * bp + state.s2;
+        state.s2 = self.g * bp + lp;
+        let m = self.mode * 2. - 1.;
+        (bp + m.abs() * ((if m < 0. { lp } else { hp }) - bp), bp)
+    }
+    fn response(self, w: f32) -> (Complex32, Complex32) {
+        let omega = w / self.g;
+        let denom = Complex32::new(1. - omega * omega, self.damping * omega);
+        let m = 2. * self.mode - 1.;
+        let real = if m < 0. { -m } else { -m * omega * omega };
+        (
+            Complex32::new(real, omega * (1. - m.abs())) / denom,
+            Complex32::new(0., omega) / denom,
+        )
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Section {
+    first: Coeff,
+    second: Coeff,
+    model: f32,
+    wet: f32,
+    drive: f32,
+    curve: f32,
+    bridge: f32,
+}
+
+pub fn tracked(k: &[f32; N], j: usize, note: f32) -> f32 {
+    k[FILTER_KEYS[j]] + k[FILTER_TRACKS[j]] * (note - 60.) / (12. * 9.55)
+}
+
+impl Section {
+    pub fn new(k: &[f32; N], j: usize, note: f32, rate: f32) -> Self {
+        let cut = FILTER_KEYS[j];
+        let g = (PI * (cutoff(tracked(k, j, note)) / rate).min(0.225)).tan();
+        let damping = 1.85 - 1.69 * k[cut + 1];
+        let mode = k[cut + 2];
+        let drive = FILTER_DRIVES[j];
+        Self {
+            first: Coeff::new(g, damping, mode),
+            second: Coeff::new(g, std::f32::consts::SQRT_2, mode),
+            model: 3. * k[FILTER_MODELS[j]],
+            wet: k[FILTER_MIX[j]],
+            drive: k[drive],
+            curve: k[drive + 1],
+            bridge: k[curve_y(drive)],
+        }
+    }
+    #[inline]
+    fn tick(self, state: &mut [State; 2], x: f32) -> f32 {
+        let (svf, bp) = self.first.tick(&mut state[0], x);
+        let wet = if self.model == 0. {
+            svf
+        } else {
+            // Butterworth damping on the second stage avoids another
+            // large resonance peak while retaining the steeper skirt.
+            let cascade = if self.model < 2. {
+                self.second.tick(&mut state[1], svf).0
+            } else {
+                0.
+            };
+            let band = bp * self.first.damping;
+            let notch = x - (1. + self.first.mode) * band;
+            let bell = x + (1.5 - 2.25 * self.first.mode) * band;
+            interpolate([svf, cascade, notch, bell], self.model)
+        };
+        let y = shape(wet, self.drive, self.curve, self.bridge);
+        if self.wet == 1. {
+            y
+        } else {
+            x + self.wet * (y - x)
+        }
+    }
+    // Small-signal transfer before the nonlinear output shaper. The
+    // bilinear transform matches the two-times-oversampled processing path.
+    pub fn magnitude(self, hz: f32, rate: f32) -> f32 {
+        let w = (PI * (hz / rate).min(0.49)).tan();
+        let (svf, bp) = self.first.response(w);
+        let cascade = svf * self.second.response(w).0;
+        let band = bp * self.first.damping;
+        let unity = Complex32::new(1., 0.);
+        let notch = unity - band * (1. + self.first.mode);
+        let bell = unity + band * (1.5 - 2.25 * self.first.mode);
+        let wet = interpolate([svf, cascade, notch, bell], self.model);
+        (unity + (wet - unity) * self.wet).norm()
+    }
+}
+fn interpolate<T>(values: [T; 4], x: f32) -> T
+where
+    T: Copy
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<f32, Output = T>,
+{
+    let [a, b, c, d] = values;
+    if x < 1. {
+        a + (b - a) * x
+    } else if x < 2. {
+        b + (c - b) * (x - 1.)
+    } else {
+        c + (d - c) * (x - 2.)
+    }
+}
+
+/// Link gains are indexed by chain position. Output gains, buses and filter
+/// state are indexed by filter identity, even when the order changes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Chain {
+    pub order: [usize; FILTERS],
+    pub links: [f32; 2],
+    pub gains: [f32; FILTERS],
+}
+
+impl Chain {
+    /// Gains reaching the mix after the links divert part of each output.
+    pub fn output_gains(self) -> [f32; FILTERS] {
+        let mut output = self.gains;
+        output[self.order[0]] *= 1. - self.links[0];
+        output[self.order[1]] *= 1. - self.links[1];
+        output
+    }
+
+    pub fn new(k: &[f32; N]) -> Self {
+        let order = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ][crate::studio::pick(k[CHAIN_ORDER], 6)];
+        let links = [k[SERIES], k[PATHS]];
+        let (x, y) = (k[BLEND_X], k[BLEND_Y]);
+        let gains = if x == 0.5 && y == 1. / 3. {
+            [1.; FILTERS]
+        } else {
+            // Barycentric ratios, with unity gain at the centre and vertices.
+            let weights = [(1. - y) * (1. - x), (1. - y) * x, y];
+            let peak = weights.into_iter().fold(0., f32::max);
+            weights.map(|w| w / peak)
+        };
+        Self {
+            order,
+            links,
+            gains,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Rack {
+    note: f32,
+    rate: f32,
+    filters: [Section; FILTERS],
+    tones: [Tone; FILTERS],
+    states: [[[State; 2]; 2]; FILTERS],
+    pub split: bool,
+    pub extra: bool,
+    second_active: bool,
+    third_active: bool,
+    chain: Chain,
+}
+fn extended_path(k: &[f32; N], chain: Chain) -> bool {
+    k[TONE..PATHS + 6].iter().any(|&x| x != 0.)
+        || k[BLEND_X] != 0.5
+        || k[BLEND_Y] != 1. / 3.
+        || (k[SERIES] != 0. && chain.order != [0, 1, 2])
+        || k[TONE3..PAD3].iter().any(|&x| x != 0.)
+}
+impl Rack {
+    pub fn prepare(&mut self, k: &[f32; N], raw: &[f32; N], note: f32, rate: f32) {
+        self.note = note;
+        self.rate = rate;
+        self.chain = Chain::new(k);
+        self.extra = extended_path(k, self.chain);
+        self.second_active |= self.extra;
+        let third = k[SEND3..CHAIN_ORDER] != [0.; 4];
+        // Keep an activated path running for its cutoff and feedback tails.
+        self.third_active |= third || self.extra;
+        self.split = third || k[SEND..SEND + 4] != [1.; 4] || k[SEND + 4..FX] != [0.; 4];
+        self.second_active |= k[SERIES] > 0. || k[SEND + 4..SEND + 8] != [0.; 4];
+        for j in 0..FILTERS {
+            if (j == 1 && !self.second_active) || (j == 2 && !self.third_active) {
+                continue;
+            }
+            let section = Section::new(k, j, note, rate);
+            // Clear dormant cascade state once on the control clock.
+            if section.model == 0. || section.model >= 2. {
+                for channel in &mut self.states[j] {
+                    channel[1] = State::default();
+                }
+            }
+            self.filters[j] = section;
+            if self.extra {
+                // Voice drift affects Section's cutoff. As in earlier patches
+                // the core and feedback delay follow the undrifted control.
+                self.tones[j].prepare(raw, j, note, rate);
+            }
+        }
+    }
+    pub fn resume_right(&mut self, other: &Self) {
+        self.second_active |= other.second_active;
+        self.third_active |= other.third_active;
+        for j in 0..FILTERS {
+            self.states[j][1] = other.states[j][1];
+        }
+    }
+    #[inline]
+    pub fn tick(&mut self, k: &[f32; N], buses: [[f32; 2]; FILTERS], ch: usize) -> f32 {
+        let pre = |x| shape(x, k[MIX], k[MIX + 1], k[curve_y(MIX)]);
+        let pair = self.filtered(
+            pre(buses[0][ch]),
+            if self.second_active {
+                pre(buses[1][ch])
+            } else {
+                0.
+            },
+            k[SERIES],
+            ch,
+        );
+        if self.third_active {
+            pair + self.filters[2].tick(&mut self.states[2][ch], pre(buses[2][ch]))
+        } else {
+            pair
+        }
+    }
+    // The split buses are independent up to the serial filter connection.
+    // Apply the memoryless drive in contiguous runs before the recurrences.
+    pub fn process_channel<const LEN: usize>(
+        &mut self,
+        k: &[f32; N],
+        [a, b, c]: &mut [[f32; LEN]; FILTERS],
+        ch: usize,
+        mem: &mut Memory,
+    ) {
+        if self.extra {
+            // Read active feedback taps first. If a delay reaches back
+            // into this block the recurrence must run sample by sample.
+            if self.tones[..if self.third_active { FILTERS } else { 2 }]
+                .iter()
+                .all(|tone| tone.lag >= LEN as f32)
+            {
+                self.extended_block(k, a, b, c, ch, mem);
+            } else {
+                for ((x, y), z) in a.iter_mut().zip(b).zip(c) {
+                    self.extended_block(
+                        k,
+                        std::array::from_mut(x),
+                        std::array::from_mut(y),
+                        std::array::from_mut(z),
+                        ch,
+                        mem,
+                    );
+                }
+            }
+            return;
+        }
+        let pre = |x: &mut f32| *x = shape(*x, k[MIX], k[MIX + 1], k[curve_y(MIX)]);
+        a.iter_mut().for_each(pre);
+        if self.second_active {
+            b.iter_mut().for_each(pre);
+        }
+        for (x, y) in a.iter_mut().zip(b) {
+            *x = self.filtered(*x, *y, k[SERIES], ch);
+        }
+        if self.third_active {
+            c.iter_mut().for_each(pre);
+            for (x, z) in a.iter_mut().zip(c) {
+                *x += self.filters[2].tick(&mut self.states[2][ch], *z);
+            }
+        }
+    }
+    #[inline]
+    fn filtered(&mut self, a: f32, b: f32, series: f32, ch: usize) -> f32 {
+        let f1 = self.filters[0].tick(&mut self.states[0][ch], a);
+        if !self.second_active {
+            return f1;
+        }
+        let f2 = self.filters[1].tick(&mut self.states[1][ch], b + series * f1);
+        f1 * (1. - series) + f2
+    }
+}
+
+#[inline]
+pub fn send(buses: &mut [[f32; 2]; FILTERS], sound: [f32; 2], k: &[f32; N], index: usize) {
+    for (j, bus) in buses.iter_mut().enumerate() {
+        let gain = k[FILTER_SENDS[j] + index];
+        bus[0] += sound[0] * gain;
+        bus[1] += sound[1] * gain;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RATE: f32 = 96000.;
+
+    #[test]
+    fn plots_match_audio_at_each_model_and_during_blends() {
+        let mut k = Patch::default().knobs;
+        k[CUT2] = 0.59;
+        k[RES2] = 0.78;
+        k[TRACK + 1] = 0.8;
+        for model in [0., 0.17, 1. / 3., 0.5, 2. / 3., 0.81, 1.] {
+            k[MODEL + 1] = model;
+            for mode in [0., 0.33, 0.5, 0.8, 1.] {
+                k[MODE2] = mode;
+                for mix in [0., 0.57, 1.] {
+                    k[WET + 1] = mix;
+                    let section = Section::new(&k, 1, 67., RATE);
+                    for hz in [375., 1500., 6000.] {
+                        let mut state = [State::default(); 2];
+                        let mut power = 0.;
+                        for i in 0..8192 {
+                            let sample = (2. * PI * hz * (i % 256) as f32 / RATE).sin();
+                            let out = section.tick(&mut state, sample);
+                            if mix == 0. {
+                                assert_eq!(out, sample);
+                            }
+                            if i >= 4096 {
+                                power += out * out;
+                            }
+                        }
+                        let gain = (power / 2048.).sqrt();
+                        let plot = section.magnitude(hz, RATE);
+                        assert!(
+                            (gain - plot).abs() < 0.0004,
+                            "{model} {mode} {mix} {hz} {gain} vs {plot}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pad_blends_keep_feedback_sample_exact_at_short_and_long_delays() {
+        const LEN: usize = 16;
+        let mut k = Patch::default().knobs;
+        k[PATHS + 2] = 0.43;
+        k[PATHS + 3] = 0.24;
+        k[SERIES] = 0.32;
+        let mut blocks = Rack::default();
+        let mut single = Rack::default();
+        let mut left = Memory::default();
+        let mut reference = Memory::default();
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            for block in 0..120 {
+                // Switch among all core types and cross the lookback
+                // boundary repeatedly while the feedback rings are live.
+                k[CHAIN_ORDER] = (block % 6) as f32 / 5.;
+                k[BLEND_Y] = (block % 11) as f32 / 10.;
+                k[PATHS] = if block % 8 < 4 { 0. } else { 0.19 };
+                k[CUTOFF] = if block % 5 == 0 { 0.94 } else { 0.71 };
+                k[CUT2] = 0.68;
+                for j in 0..FILTERS {
+                    for (n, key) in core_corners(j).into_iter().enumerate() {
+                        k[key] = ((block / 6 + n + j * 4) % 13) as f32 / 12.;
+                    }
+                    k[FILTER_TONES[j] + 1] = 0.72;
+                    k[FILTER_TONES[j] + 4] = 0.28;
+                    let [x, y] = core_axes(j);
+                    k[x] = (block % 9) as f32 / 8.;
+                    k[y] = 0.4;
+                }
+                blocks.prepare(&k, &k, 57., RATE);
+                single.prepare(&k, &k, 57., RATE);
+                assert_eq!(blocks.tones[0].lag < LEN as f32, block % 5 == 0);
+                let input: [f32; LEN] =
+                    std::array::from_fn(|i| ((block * LEN + i) as f32 * 0.07).sin() * 0.25);
+                let mut buses = [input, [0.03; LEN], [-0.04; LEN]];
+                blocks.process_channel(&k, &mut buses, 0, &mut left);
+                for (i, x) in input.into_iter().enumerate() {
+                    let y = single.extended(
+                        &k,
+                        [[x; 2], [0.03; 2], [-0.04; 2]],
+                        0,
+                        &mut reference,
+                        false,
+                    );
+                    assert_eq!(buses[0][i], y, "block {block} sample {i}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn three_filter_orders_and_blend_match_individual_outputs() {
+        let mut k = Patch::default().knobs;
+        k[MIX] = 0.;
+        k[CUT2] = 0.38;
+        k[CUT3] = 0.74;
+        let input = [0.1, -0.2, 0.3];
+        let mut memory = Memory::default();
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (ix, [i, j, l]) in orders.into_iter().enumerate() {
+            k[CHAIN_ORDER] = ix as f32 / 5.;
+            for (ab, bc) in [(0., 0.), (0.37, 0.63), (1., 1.)] {
+                k[SERIES] = ab;
+                k[PATHS] = bc;
+                for (x, y, gains) in [
+                    (0., 0., [1., 0., 0.]),
+                    (1., 0., [0., 1., 0.]),
+                    (0.5, 1., [0., 0., 1.]),
+                    (0.5, 1. / 3., [1.; 3]),
+                ] {
+                    k[BLEND_X] = x;
+                    k[BLEND_Y] = y;
+                    let mut rack = Rack::default();
+                    rack.prepare(&k, &k, 60., RATE);
+                    let stage = |n: usize, v| rack.filters[n].tick(&mut [State::default(); 2], v);
+                    let a = stage(i, input[i]);
+                    let b = stage(j, input[j] + ab * a);
+                    let c = stage(l, input[l] + bc * b);
+                    let expected =
+                        a * (1. - ab) * gains[i] + b * (1. - bc) * gains[j] + c * gains[l];
+                    let actual = rack.extended(&k, input.map(|v| [v; 2]), 0, &mut memory, false);
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "order {ix} links {ab}/{bc} pad {x}/{y} got {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tracking_and_parallel_serial_routing() {
+        let mut k = Patch::default().knobs;
+        k[TRACK] = 1.;
+        k[MIX] = 0.;
+        k[SEND + 4] = 1.;
+        let ratio = cutoff(tracked(&k, 0, 72.)) / cutoff(tracked(&k, 0, 60.));
+        assert!((ratio - 2.).abs() < 0.00001);
+        assert_eq!(tracked(&k, 1, 48.), k[CUT2]);
+        for series in [0., 0.45, 1.] {
+            k[SERIES] = series;
+            let mut rack = Rack::default();
+            rack.prepare(&k, &k, 60., RATE);
+            let mut a = [State::default(); 2];
+            let mut b = a;
+            let mut side = a;
+            let [f1, f2, _] = rack.filters;
+            for i in 0..1024 {
+                let left = if i == 0 { 1. } else { 0. };
+                let right = if i == 31 { 0.5 } else { 0. };
+                let dry = f1.tick(&mut a, left);
+                let wet = f2.tick(&mut b, dry);
+                let out = [0, 1].map(|ch| rack.tick(&k, [[left, 0.], [0., right], [0.; 2]], ch));
+                assert!((out[0] - (dry * (1. - series) + series * wet)).abs() < 1e-6);
+                assert_eq!(out[1], f2.tick(&mut side, right));
+            }
+        }
+    }
+}
+
+// Per-channel storage lives outside Copy voice snapshots. Reset lifetimes on
+// note starts without clearing a long delay in the audio callback.
+#[derive(Default)]
+pub struct Memory {
+    rings: [Line; FILTERS],
+    cores: [FilterBank; FILTERS],
+    pub body: crate::studio::Body,
+}
+struct Line {
+    data: Vec<f32>,
+    index: usize,
+    valid: usize,
+}
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            data: vec![0.; 16384],
+            index: 0,
+            valid: 0,
+        }
+    }
+}
+impl Line {
+    fn taps<const LEN: usize>(&self, lag: f32) -> [f32; LEN] {
+        let lag = lag.clamp(1., 16382.);
+        let a = lag as usize;
+        debug_assert!(a >= LEN);
+        let part = lag.fract();
+        std::array::from_fn(|i| {
+            if self.valid + i <= a {
+                return 0.;
+            }
+            let j = (self.index + i + 16384 - a) & 16383;
+            self.data[j] + part * (self.data[(j + 16383) & 16383] - self.data[j])
+        })
+    }
+    fn push(&mut self, x: f32) {
+        self.data[self.index] = x;
+        self.index = (self.index + 1) & 16383;
+        self.valid = (self.valid + 1).min(16384);
+    }
+}
+impl Memory {
+    pub fn reset(&mut self) {
+        for l in &mut self.rings {
+            l.valid = 0;
+        }
+        self.cores = Default::default();
+        self.body = Default::default();
+    }
+}
+// Independent integrators for each corner. The feedback loop and the
+// original clean path still wrap the entire filter, once per channel.
+#[derive(Default)]
+struct FilterBank {
+    corners: [Core; 4],
+    dc: f32,
+    low: f32,
+}
+#[derive(Default, Clone, Copy)]
+struct Core {
+    poles: [f32; 4],
+    bands: [State; 6],
+    kind: usize,
+}
+// Delay, corner selection and all input-independent coefficients follow
+// the control clock. Audio-rate modulation refreshes them per sample.
+#[derive(Default, Clone, Copy)]
+struct Tone {
+    hz: f32,
+    lag: f32,
+    pole: f32,
+    kinds: [usize; 4],
+    weights: [f32; 4],
+    bands: [[Coeff; 6]; 3],
+    scale: f32,
+}
+
+impl Tone {
+    fn prepare(&mut self, k: &[f32; N], index: usize, note: f32, rate: f32) {
+        let t = FILTER_TONES[index];
+        let freq = cutoff(tracked(k, index, note)).min(rate * 0.225);
+        self.lag = rate / freq + k[t + 6].powi(2) * rate * 0.06;
+        if k[t + 1] == 0. {
+            return;
+        }
+        let hz = freq / rate;
+        self.hz = hz;
+        let g = (std::f32::consts::TAU * hz).min(1.5);
+        self.pole = g / (1. + g);
+        let [x, y] = core_axes(index);
+        self.weights = core_weights(k[x], k[y]);
+        let mode = k[FILTER_KEYS[index] + 2];
+        let damping = 1. - 0.97 * k[FILTER_KEYS[index] + 1];
+        self.scale = damping.sqrt();
+        for (n, id) in core_corners(index).into_iter().enumerate() {
+            let kind = crate::studio::pick(k[id], crate::studio::CORES.len());
+            self.kinds[n] = kind;
+            if self.weights[n] == 0. || !(8..=10).contains(&kind) {
+                continue;
+            }
+            for (j, coeff) in self.bands[kind - 8].iter_mut().enumerate() {
+                let f = match kind {
+                    8 => {
+                        if j >= 3 {
+                            break;
+                        }
+                        let vowels = [
+                            [800., 1150., 2900.],
+                            [400., 1700., 2600.],
+                            [300., 2250., 2900.],
+                            [450., 800., 2830.],
+                            [325., 700., 2530.],
+                        ];
+                        let t = mode * 4.;
+                        let i = (t as usize).min(3);
+                        hz * (vowels[i][j] + (vowels[i + 1][j] - vowels[i][j]) * (t - i as f32))
+                            / 1000.
+                    }
+                    9 => hz * (1. + j as f32 * (0.5 + mode * 2.)).powf(1.17),
+                    _ => hz * (j + 1) as f32,
+                };
+                *coeff = Coeff::new((PI * f.min(0.225)).tan(), damping, mode);
+            }
+        }
+    }
+}
+
+impl Core {
+    #[inline]
+    fn poles<const LEN: usize, const COUNT: usize>(
+        &mut self,
+        input: &[f32; LEN],
+        tone: &Tone,
+        res: f32,
+        mode: f32,
+        drive: impl Fn(f32) -> f32,
+    ) -> [f32; LEN] {
+        let feedback = (if COUNT == 4 { 4.3 } else { 2.4 }) * res;
+        std::array::from_fn(|i| {
+            let mut v = (input[i] - feedback * self.poles[COUNT - 1]).tanh();
+            for y in &mut self.poles[..COUNT] {
+                *y += tone.pole * drive(v - *y);
+                v = *y;
+            }
+            v + mode * (input[i] - 2. * v)
+        })
+    }
+
+    fn process<const LEN: usize>(
+        &mut self,
+        tone: &Tone,
+        input: &[f32; LEN],
+        ret: &[f32; LEN],
+        res: f32,
+        mode: f32,
+    ) -> [f32; LEN] {
+        // Dispatch the transfer function once for the whole recurrence.
+        match self.kind {
+            1 => self.poles::<LEN, 4>(input, tone, res, mode, f32::tanh),
+            2 => self.poles::<LEN, 4>(input, tone, res, mode, |d| (d + 0.2).tanh() - 0.2f32.tanh()),
+            3 => self.poles::<LEN, 2>(input, tone, res, mode, |d| (1.6 * d).tanh()),
+            4 => self.poles::<LEN, 2>(input, tone, res, mode, |d| d),
+            5..=7 => {
+                let decay = if self.kind == 7 { 0.6 } else { 0.97 };
+                let sign = if self.kind == 6 { -1. } else { 1. };
+                std::array::from_fn(|i| input[i] + ret[i] * decay * res * sign)
+            }
+            8..=10 => {
+                let bands = &tone.bands[self.kind - 8];
+                std::array::from_fn(|i| {
+                    let mut band = |j: usize| {
+                        bands[j].tick(&mut self.bands[j], input[i]).1 * tone.scale / (j + 1) as f32
+                    };
+                    let mut sum = band(0) + band(1) + band(2);
+                    if self.kind != 8 {
+                        sum += band(3);
+                        sum += band(4);
+                        sum += band(5);
+                    }
+                    sum
+                })
+            }
+            kind => std::array::from_fn(|i| {
+                let x = input[i];
+                // Cut warp and Res warp depend on the instantaneous input.
+                let f = if kind == 11 {
+                    tone.hz * (1. + mode * 2. * x.abs().min(1.))
+                } else {
+                    tone.hz
+                };
+                let damping = if kind == 12 {
+                    1.8 - 1.75 * (res + x.abs() * mode).min(1.)
+                } else {
+                    1. - 0.97 * res
+                };
+                let g = (PI * f.min(0.225)).tan();
+                Coeff::new(g, damping, mode).tick(&mut self.bands[0], x).0
+            }),
+        }
+    }
+}
+impl Rack {
+    pub fn extended(
+        &mut self,
+        k: &[f32; N],
+        buses: [[f32; 2]; FILTERS],
+        ch: usize,
+        mem: &mut Memory,
+        fast: bool,
+    ) -> f32 {
+        if fast {
+            self.filters = std::array::from_fn(|j| Section::new(k, j, self.note, self.rate));
+            if !extended_path(k, self.chain) {
+                return self.tick(k, buses, ch);
+            }
+            for j in 0..FILTERS {
+                self.tones[j].prepare(k, j, self.note, self.rate);
+            }
+        } else if !self.extra {
+            return self.tick(k, buses, ch);
+        }
+        let mut a = [buses[0][ch]];
+        self.extended_block(k, &mut a, &mut [buses[1][ch]], &mut [buses[2][ch]], ch, mem);
+        a[0]
+    }
+
+    // Each path consumes the previous delay taps and the output of the
+    // preceding filter. Serial, reverse and cross-feedback share one clock.
+    fn extended_block<const LEN: usize>(
+        &mut self,
+        k: &[f32; N],
+        a: &mut [f32; LEN],
+        b: &mut [f32; LEN],
+        c: &mut [f32; LEN],
+        ch: usize,
+        mem: &mut Memory,
+    ) {
+        let tap: [[f32; LEN]; FILTERS] = std::array::from_fn(|j| {
+            if j == 2 && !self.third_active {
+                [0.; LEN]
+            } else {
+                mem.rings[j].taps(self.tones[j].lag)
+            }
+        });
+        let chain = self.chain;
+        let [first, middle, last] = chain.order;
+        let mut upstream = [0; 3];
+        upstream[first] = last;
+        upstream[middle] = first;
+        upstream[last] = middle;
+        let stereo = [first, last];
+        let mut run = |j: usize, bus: &mut [f32; LEN], feed: &[f32; LEN], gain: f32| {
+            let t = FILTER_TONES[j];
+            let key = FILTER_KEYS[j];
+            let core = &mut mem.cores[j];
+            let tone = &self.tones[j];
+            let mut ret = [0.; LEN];
+            for i in 0..LEN {
+                let fb = tap[j][i] + k[PATHS + 2] * (tap[upstream[j]][i] - tap[j][i]);
+                core.low += (1. - 0.985 * k[t + 5]) * (fb - core.low);
+                core.dc += (0.001 + 0.08 * k[PATHS + 5]) * (core.low - core.dc);
+                ret[i] = core.low - core.dc;
+            }
+            let comb = k[t + 1] > 0.
+                && tone
+                    .kinds
+                    .iter()
+                    .enumerate()
+                    .any(|(n, kind)| tone.weights[n] != 0. && (5..=7).contains(kind));
+            if comb || k[t + 4] != 0. {
+                for v in &mut ret {
+                    *v = crate::studio::distort(k, *v, k[PATHS + 3], k[PATHS + 4]).tanh();
+                }
+            }
+            let side = if j == stereo[1 - ch] {
+                1. - k[PATHS + 1]
+            } else {
+                1.
+            };
+            let mut input = [0.; LEN];
+            for i in 0..LEN {
+                let x = shape(bus[i] * side, k[MIX], k[MIX + 1], k[curve_y(MIX)]) + feed[i] * gain;
+                input[i] =
+                    crate::studio::distort(k, x, k[t + 2], k[t + 3]) + ret[i] * k[t + 4] * 0.98;
+            }
+            let section = self.filters[j];
+            for i in 0..LEN {
+                bus[i] = section.tick(&mut self.states[j][ch], input[i]);
+            }
+            if k[t + 1] > 0. {
+                let mut delta = [0.; LEN];
+                for (n, &kind) in tone.kinds.iter().enumerate() {
+                    let state = &mut core.corners[n];
+                    let weight = tone.weights[n];
+                    if weight == 0. || kind == 0 {
+                        state.kind = 0;
+                        continue;
+                    }
+                    if kind != state.kind {
+                        *state = Core {
+                            kind,
+                            ..Core::default()
+                        };
+                    }
+                    let special = state.process(tone, &input, &ret, k[key + 1], k[key + 2]);
+                    for i in 0..LEN {
+                        let shaped =
+                            shape(special[i], section.drive, section.curve, section.bridge);
+                        delta[i] +=
+                            weight * (input[i] + section.wet * (shaped - input[i]) - bus[i]);
+                    }
+                }
+                for i in 0..LEN {
+                    bus[i] += k[t + 1] * delta[i];
+                }
+            }
+            for &y in bus.iter() {
+                mem.rings[j].push(y.clamp(-4., 4.));
+            }
+        };
+        let mut buses = [*a, *b, *c];
+        let [ab, bc] = chain.links;
+        run(first, &mut buses[first], &[0.; LEN], 0.);
+        let feed = buses[first];
+        run(middle, &mut buses[middle], &feed, ab);
+        if self.third_active {
+            let feed = buses[middle];
+            run(last, &mut buses[last], &feed, bc);
+        } else {
+            buses[last].fill(0.);
+        }
+        // A link diverts that share of the output before the blend. Always
+        // sum by filter ID, preserving the original pair's operation order.
+        for i in 0..LEN {
+            buses[first][i] *= 1. - ab;
+            buses[middle][i] *= 1. - bc;
+            a[i] = buses[0][i] * chain.gains[0]
+                + buses[1][i] * chain.gains[1]
+                + buses[2][i] * chain.gains[2];
+        }
+    }
+}

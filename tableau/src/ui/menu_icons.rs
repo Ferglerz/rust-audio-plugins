@@ -1,0 +1,143 @@
+//! Small vector previews for menus where the shape is part of the choice.
+use super::*;
+use std::f32::consts::TAU;
+
+fn trace(d: &mut Draw, x: f32, y: f32, ink: Ink, f: impl Fn(f32) -> f32) {
+    let points: [_; 33] = std::array::from_fn(|i| {
+        let t = i as f32 / 32.;
+        (x + 22. * t, y - 6. * f(t).clamp(-1., 1.))
+    });
+    d.poly(&points, ink, 1.5);
+}
+
+pub(super) fn engine(d: &mut Draw, x: f32, y: f32, ink: Ink, kind: Kind) {
+    let wave = |t: f32| (t * TAU).sin();
+    let path = |d: &mut Draw, pts: &[(f32, f32)]| {
+        let mut line = [(0., 0.); 8];
+        for (p, &(a, b)) in line.iter_mut().zip(pts) {
+            *p = (x + a, y + b);
+        }
+        d.poly(&line[..pts.len()], ink, 1.5);
+    };
+    match kind {
+        Kind::Table => {
+            for offset in [-4., 0., 4.] {
+                trace(d, x, y + offset, ink, |t| wave(t) * 0.48)
+            }
+        }
+        Kind::Sine => trace(d, x, y, ink, wave),
+        Kind::Saw => path(d, &[(0., 6.), (11., -6.), (11., 6.), (22., -6.)]),
+        Kind::Pulse => path(
+            d,
+            &[
+                (0., 5.),
+                (3., 5.),
+                (3., -5.),
+                (12., -5.),
+                (12., 5.),
+                (22., 5.),
+            ],
+        ),
+        Kind::Triangle => path(d, &[(0., 1.), (5., -6.), (16., 6.), (22., -1.)]),
+        Kind::Noise => {
+            let points = [
+                0., -4., 2., -1., 6., -5., 0., -6., 3., -3., 5., -2., 1., -5., 2.,
+            ];
+            let line = std::array::from_fn::<_, 15, _>(|i| (x + 1.55 * i as f32, y + points[i]));
+            d.poly(&line, ink, 1.35);
+        }
+        Kind::Organ => {
+            for (i, h) in [7., 11., 15., 11., 7.].into_iter().enumerate() {
+                d.rounded_rect(x + 1. + i as f32 * 4.5, y + 7. - h, 2.8, h, 1., ink);
+            }
+        }
+        Kind::Fm => trace(d, x, y, ink, |t| (TAU * t + 1.5 * wave(t * 2.)).sin()),
+        Kind::Sample => {
+            for (i, h) in [2., 4., 7., 4., 6., 3., 4., 2., 3., 1.5, 1.]
+                .into_iter()
+                .enumerate()
+            {
+                let u = x + 1. + i as f32 * 2.;
+                d.line(u, y - h, u, y + h, ink, 1.35);
+            }
+        }
+        Kind::Granular => {
+            for (a, b) in [
+                (1., 0.),
+                (5., -4.),
+                (6., 4.),
+                (10., 0.),
+                (13., -6.),
+                (16., 3.),
+                (21., -2.),
+                (20., 6.),
+            ] {
+                d.circle(x + a, y + b, 1.55, ink, true);
+            }
+        }
+        Kind::Additive => {
+            for (i, h) in [14., 6., 11., 4., 7., 3.].into_iter().enumerate() {
+                let u = x + 1. + i as f32 * 4.;
+                d.line(u, y + 7., u, y + 7. - h, ink, 2.);
+            }
+        }
+        Kind::Resynthesis => {
+            path(d, &[(0., 3.), (5., -5.), (12., 0.), (16., -4.), (22., 2.)]);
+            path(d, &[(0., 7.), (5., 1.), (12., 6.), (16., 2.), (22., 7.)]);
+            d.line(x + 10., y - 8., x + 10., y + 8., ink, 1.5);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Icons {
+    Engine,
+    Response,
+    Shaper,
+}
+impl Icons {
+    pub fn for_hit(hit: Hit) -> Option<Self> {
+        match hit {
+            Hit::Engine(_) => Some(Self::Engine),
+            Hit::Response(_) => Some(Self::Response),
+            Hit::Value(Value::Knob(157 | 164 | 172 | 351)) => Some(Self::Shaper),
+            _ => None,
+        }
+    }
+    pub fn draw(self, d: &mut Draw, at: (f32, f32), ink: Ink, i: usize, k: &[f32; N]) {
+        let (x, y) = at;
+        match self {
+            Self::Engine => engine(d, x, y, ink, Kind::ALL[i]),
+            Self::Response if i == MAPS.len() => {
+                let points = [
+                    (x, y + 6.),
+                    (x + 7., y - 3.),
+                    (x + 14., y + 2.),
+                    (x + 22., y - 6.),
+                ];
+                d.poly(&points, ink, 1.3);
+                for (a, b) in points {
+                    d.circle(a, b, 1.8, ink, true);
+                }
+            }
+            Self::Response => trace(d, x, y, ink, |t| {
+                2. * crate::modulation::remap(i as u8, t) - 1.
+            }),
+            Self::Shaper => trace(d, x, y, ink, |t| {
+                let extent = match i {
+                    3 | 6 => 4.,
+                    7 => 0.45,
+                    8 => 1.,
+                    _ => 1.8,
+                };
+                let input = (2. * t - 1.) * extent / 13.;
+                let output = crate::studio::distort(k, input, 1., i as f32 / 8.);
+                if i == 7 {
+                    output * 2.
+                } else {
+                    output
+                }
+            }),
+        }
+    }
+}

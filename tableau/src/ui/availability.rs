@@ -1,0 +1,590 @@
+//! Editor permissions follow the editable sound, never individual audio frames.
+//! A saved but currently dry stage can still be set up before it is heard.
+use super::*;
+use crate::{modulation::Design, performance::Zone, studio::pick, timing};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum State {
+    Active,
+    Quiet(&'static str),
+    Blocked(&'static str),
+}
+use State::*;
+impl State {
+    pub fn blocked(self) -> bool {
+        matches!(self, Blocked(_))
+    }
+    pub fn draw(self, d: &mut Draw, paint: impl FnOnce(&mut Draw)) {
+        let (alpha, hover) = (d.alpha_mul, d.hover);
+        match self {
+            Active => (),
+            Quiet(_) => d.alpha_mul *= 0.72,
+            Blocked(_) => {
+                d.alpha_mul *= 0.46;
+                d.hover = None;
+            }
+        }
+        paint(d);
+        d.alpha_mul = alpha;
+        d.hover = hover;
+    }
+}
+const SOLO: State = Blocked("Incoming morphs and Orbit pause in Solo. Exit Solo to edit them.");
+const SYNC: State = Blocked("Tempo sync controls the rate. Select Hz to adjust it manually.");
+const INACTIVE: State = Blocked(
+    "This editor shows an inactive engine. Select that engine in the oscillator menu to edit it.",
+);
+const SINGLE: State = Blocked("Raise Voices to at least two to use the unison stack.");
+const CYCLIC: State =
+    Blocked("Choose a cyclic oscillator such as Table, Saw or Pulse to use this control.");
+const NO_WAV: State = Blocked("Load a WAV for this oscillator to edit playback or synthesis.");
+const DRY: State = Quiet("This effect is dry. Raise Mix to hear these settings.");
+const BYPASS: State = Quiet("This effect is bypassed. Turn on its power to hear these settings.");
+
+pub(super) struct Availability {
+    k: [f32; N],
+    changes: [bool; N],
+    engines: [Kind; 3],
+    files: [bool; 3],
+    slots: [bool; SLOTS.len()],
+    solo: bool,
+    design: Design,
+}
+
+impl Availability {
+    pub fn new(ui: &Surface) -> Self {
+        let p = ui.sound();
+        let design = ui.controls.view_design();
+        let lib = ui.controls.view_library();
+        let solo = ui.controls.solo().is_some();
+        let bank = ui.controls.bank.read();
+        let slots = std::array::from_fn(|i| bank.slots[i].is_some());
+        let mut files = std::array::from_fn(|j| lib.clips[j].is_some());
+        let mut changes = [false; N];
+        // Only dependencies of mode switches need motion analysis. A held
+        // chord must not enable/disable controls each time an LFO crosses zero.
+        let keys = [
+            182,
+            189,
+            199,
+            209,
+            175,
+            176,
+            177,
+            stack(0),
+            stack(1),
+            stack(2),
+            cross(0) + 3,
+            cross(1) + 3,
+            cross(2) + 3,
+        ];
+        let enabled = |s, i| design.modifiers.get(s, i) & crate::modulation::MUTE == 0;
+        let modulated = |i: usize| {
+            p.depth
+                .iter()
+                .enumerate()
+                .any(|(s, r)| r[i] != 0. && enabled(s, i))
+        };
+        for &i in &keys {
+            changes[i] = modulated(i);
+        }
+        if !solo {
+            let library = ui.controls.library.read();
+            let orbit = p.knobs[202] > 0. || modulated(202);
+            for (s, slot) in bank.slots.iter().enumerate() {
+                let Some(scene) = slot else { continue };
+                if !((orbit && !design.pad.disabled[s])
+                    || ui.controls.morph[s].amount.value() > 0.
+                    || (0..SOURCES.len()).any(|src| ui.controls.scene_route(src, s, None).active()))
+                {
+                    continue;
+                }
+                for &i in &keys {
+                    changes[i] |= scene.edits.knobs[i].unwrap_or(bank.base.knobs[i]) != p.knobs[i]
+                        || scene
+                            .edits
+                            .depth
+                            .iter()
+                            .zip(&bank.base.depth)
+                            .enumerate()
+                            .any(|(s, (r, b))| r[i].unwrap_or(b[i]) != 0. && enabled(s, i));
+                }
+                for (j, file) in files.iter_mut().enumerate() {
+                    *file |= library.clip_at(j, FIRST + s).is_some();
+                }
+            }
+        }
+        Self {
+            k: p.knobs,
+            changes,
+            engines: lib.engines,
+            files,
+            slots,
+            solo,
+            design,
+        }
+    }
+    // Bound the lanes that can sound without changing the assignments.
+    // Extra cannot be reached in Eco even when the base count is modulated.
+    fn possible_voices(&self, j: usize) -> usize {
+        let u = stack(j);
+        let extra = cross(j) + 3;
+        let base = if self.changes[u] { 4 } else { lanes(self.k[u]) };
+        let added = if self.design.eco {
+            0
+        } else if self.changes[extra] {
+            12
+        } else {
+            voice_count(j, &self.k) - lanes(self.k[u])
+        };
+        base + added
+    }
+    fn stack(&self, j: usize) -> State {
+        if !self.engines[j].cyclic() {
+            CYCLIC
+        } else if self.possible_voices(j) > 1 {
+            Active
+        } else if self.design.eco {
+            Blocked("Raise Voices to at least two. Eco limits stacks to four voices.")
+        } else {
+            SINGLE
+        }
+    }
+    fn value(&self, v: Value) -> State {
+        match v {
+            Value::Depth(_, i) | Value::Knob(i) => self.knob(i),
+            Value::SceneDepth(_, i) | Value::Morph(i) if !self.slots[i] => {
+                Blocked("Save a scene in this slot to enable morphing.")
+            }
+            Value::SceneDepth(..) | Value::Morph(_) if self.solo => SOLO,
+            _ => Active,
+        }
+    }
+    fn knob(&self, i: usize) -> State {
+        let k = &self.k;
+        if !path_enabled(self.engines, i) {
+            return CYCLIC;
+        }
+        if let Some((j, n)) = engine_control(i) {
+            let kind = self.engines[j];
+            if !(match n {
+                0..=13 => kind.player(),
+                14..=20 => kind == Kind::Additive,
+                _ => kind == Kind::Resynthesis,
+            }) {
+                return Blocked(match n {
+                    0..=13 => "Select Sample or Granular for this oscillator to edit WAV playback.",
+                    14..=20 => "Select Additive for this oscillator to edit its partials.",
+                    _ => "Select Resynthesis for this oscillator to edit scanning.",
+                });
+            }
+            if kind.file() && !self.files[j] {
+                return NO_WAV;
+            }
+            return match n {
+                2 if k[grain(j)] == 1. => Quiet(
+                    "Lower Cloud to hear Once or Loop on the sample. Grains use the same WAV.",
+                ),
+                4..=13 if k[grain(j)] == 0. => {
+                    Quiet("Raise Cloud to hear grains from the same WAV.")
+                }
+                _ => Active,
+            };
+        }
+        for (j, &kind) in self.engines.iter().enumerate() {
+            let u = stack(j);
+            if i == POSITIONS[j] && !matches!(kind, Kind::Table | Kind::Pulse | Kind::Fm) {
+                return Blocked(
+                    "Choose Table for Position, Pulse for pulse width or FM for FM index.",
+                );
+            }
+            if (i == u || i == VARIATION[j][3]) && !kind.cyclic() {
+                return CYCLIC;
+            }
+            if i == u + 1 || i == u + 2 || i == DRIFT_MIX + j {
+                return self.stack(j);
+            }
+            if (i == u + 3 || i == u + 4) && kind != Kind::Table {
+                return Blocked("Select Table for this oscillator to edit the wavetable.");
+            }
+            if i == cross(j) + 3 && self.design.eco {
+                return Blocked("Turn Eco off to use the saved lanes above four.");
+            }
+            if i == cross(j) + 2 && !self.changes[175 + j] {
+                let src = match pick(k[175 + j], 5) {
+                    0 => (j + 1) % 3,
+                    4 => j,
+                    n => n - 1,
+                };
+                if !self.engines[src].cyclic() {
+                    return Blocked("Choose a cyclic modulator to provide Sync resets.");
+                }
+            }
+            let t = FILTER_TONES[j];
+            if i == FILTER_MODELS[j] && k[t + 1] == 1. && !uses_core(k, j, 0..=0) {
+                return Quiet("Lower Blend to hear the original filter model.");
+            }
+            if i == t + 3 && k[t + 2] == 0. {
+                return Quiet("Raise Input to hear this filter input shaper.");
+            }
+            if i == t + 6 {
+                // A filter's delay can also feed the next filter via Crossfeed.
+                let order = crate::filters::Chain::new(k).order;
+                let index = order.iter().position(|&id| id == j).unwrap();
+                let next = order[(index + 1) % FILTERS];
+                if !(k[170] < 1. && feedback(k, j) || k[170] > 0. && feedback(k, next)) {
+                    return Quiet("Raise Return or blend in a comb core on a path using this tap.");
+                }
+            }
+            if i == t + 5 && !feedback(k, j) {
+                return Quiet("Raise Return to hear feedback damping.");
+            }
+            if (core_axes(j).contains(&i) || core_corners(j).contains(&i)) && k[t + 1] == 0. {
+                return Quiet("Blend is zero. The original filter response is active.");
+            }
+            for keys in [LOWER[j], UPPER[j]] {
+                if keys[1..].contains(&i) && k[keys[0]] == 0. {
+                    return Quiet("Raise this oscillator's companion Level to hear it.");
+                }
+            }
+        }
+        if STAGES
+            .iter()
+            .any(|&d| (i == d + 1 || i == curve_y(d)) && k[d] == 0.)
+        {
+            return Quiet("Raise Drive to hear this shaper.");
+        }
+        match i {
+            RATE_1..=20 => {
+                let l = &self.design.lfos[(i - RATE_1) / 2];
+                if i % 2 == 1 && l.division != 0 {
+                    SYNC
+                } else if i % 2 == 0 && l.custom {
+                    Blocked(
+                        "The drawn curve sets the shape. Switch Custom to Classic to use Shape.",
+                    )
+                } else {
+                    Active
+                }
+            }
+            FX..GLIDE if (i - FX) % STRIDE < 5 => {
+                let base = effect((i - FX) / STRIDE);
+                if k[base + crate::effects::POWER] == 0. {
+                    BYPASS
+                } else if k[base + 5] == 0. {
+                    DRY
+                } else {
+                    Active
+                }
+            }
+            170..=173 if !(0..FILTERS).any(|j| feedback(k, j)) => {
+                Quiet("Raise a filter Return to hear the feedback loop.")
+            }
+            172 if k[171] == 0. => Quiet("Raise Loop drive to hear the selected curve."),
+            MATH..ORBIT => {
+                let start = i - (i - MATH) % 7;
+                let op = pick(k[start], crate::studio::OPS.len());
+                if i == start || self.changes[start] {
+                    Active
+                } else if op == 0 {
+                    Blocked("Choose a macro operation other than Manual to use the processor.")
+                } else if i == start + 2 && !matches!(op, 1..=4 | 7 | 8) {
+                    Blocked("This operation uses X only. Choose Add, Multiply, Min, Max, Hold or Compare to use Y.")
+                } else {
+                    Active
+                }
+            }
+            ORBIT..GRAIN if self.solo => SOLO,
+            203..=206 if !self.slots[i - 203] => {
+                Blocked("Save a scene in this slot to set its radius.")
+            }
+            203..=206 if self.design.pad.disabled[i - 203] => {
+                Blocked("Right-click this scene on the pad to include it again.")
+            }
+            199..=201
+                if self.design.pad.count < 2
+                    && !(i == 200 && (k[209] > 0. || self.changes[209])) =>
+            {
+                Blocked("Record an Orbit path to enable playback. Jitter can also use Speed.")
+            }
+            200 | 201
+                if pick(k[199], 6) == 0
+                    && !self.changes[199]
+                    && !(i == 200 && (k[209] > 0. || self.changes[209])) =>
+            {
+                Blocked("Choose a playback mode other than Manual to move along the path.")
+            }
+            ORBIT..=201 | 203..=209 if k[202] == 0. => Quiet("Raise Pad mix to hear Scene Orbit."),
+            225..=237 if k[BODY] == 0. && k[226] == 0. && k[227] == 0. => {
+                Quiet("Raise Body mix and either Strike or Bow to hear the resonator.")
+            }
+            225..=237 if k[BODY] == 0. => Quiet("Raise Body mix to hear the resonator."),
+            BODY..=237 if k[226] == 0. && k[227] == 0. && !matches!(i, 226 | 227) => {
+                Quiet("Raise Strike or Bow to excite the resonator.")
+            }
+            SHAPE..=288 if curve_users(k).is_empty() => {
+                Quiet("Raise Shape mix, choose Drawn with drive or select Curve on a macro.")
+            }
+            289..=292 if k[293] == 0. => Quiet("Raise Shape mix to hear the voice shaper."),
+            _ => Active,
+        }
+    }
+    fn inspecting_inactive(&self, ui: &Surface, i: usize) -> bool {
+        let (Page::Sources(j), Some((osc, kind))) = (ui.page, ui.assets.inspect) else {
+            return false;
+        };
+        j == osc
+            && kind != self.engines[j]
+            && (i == POSITIONS[j]
+                || engine_control(i).is_some_and(|(owner, _)| owner == j)
+                || (stack(j)..stack(j) + 5).contains(&i))
+    }
+    fn hit(&self, ui: &Surface, h: Hit) -> State {
+        match h {
+            Hit::Wave(i) | Hit::Value(Value::Knob(i)) if self.inspecting_inactive(ui, i) => {
+                INACTIVE
+            }
+            Hit::Value(v) | Hit::Response(v) | Hit::Via(v) | Hit::Silence(v) => self.value(v),
+            Hit::Wave(i) | Hit::EqPoint(i) => self.knob(i),
+            Hit::Speed(j) if self.design.curves.shapes[j - 2].division != 0 => SYNC,
+            Hit::Offset(j, 5.., v) => {
+                let state = self.stack(j);
+                if state.blocked() {
+                    return state;
+                }
+                if v >= self.possible_voices(j) {
+                    Blocked("Increase the unison voice count to edit this lane.")
+                } else if self.k[DRIFT_MIX + j] == 0. {
+                    Quiet("Move Poly / Stack toward Stack to hear lane offsets.")
+                } else {
+                    Active
+                }
+            }
+            Hit::TimingValue(v, _) => {
+                let state = self.value(v);
+                let (s, i, scene) = routing::parts(v);
+                let t = &self.design.timing;
+                if !state.blocked()
+                    && t.0[timing::LIMIT - 1].key != 0
+                    && t.get(timing::id(s, if scene { N + i } else { i }))
+                        .is_none()
+                {
+                    Blocked("All 32 timing slots are in use. Turn off smoothing and steps on another assignment to free one.")
+                } else {
+                    state
+                }
+            }
+            Hit::Delete(Value::SceneDepth(..)) | Hit::RouteOption(OptionKey::Remove)
+                if self.solo =>
+            {
+                SOLO
+            }
+            Hit::RouteOption(OptionKey::Remove) => Active,
+            Hit::RouteOption(_) => self.value(ui.matrix.selected()),
+            Hit::Cue(c) if c >= FIRST && matches!(ui.drag, Some(events::Drag::Route(_))) => {
+                self.value(Value::Morph(c - FIRST))
+            }
+            Hit::OrbitPad | Hit::OrbitButton(0 | 1 | 3) if self.solo => SOLO,
+            Hit::OrbitButton(1) if self.design.pad.count < 2 => {
+                Blocked("Record an Orbit path to enable playback.")
+            }
+            Hit::Generator(3) if self.design.generators[ui.generator()].mode == 0 => {
+                Blocked("Select a playback mode or draw a curve to enable the generator clock.")
+            }
+            Hit::LibraryOption(LibraryControl::Clear)
+                if self.design.midi[ui.browser.target] == 0 =>
+            {
+                Blocked("Assign a MIDI controller first. Click Listening to cancel MIDI learn.")
+            }
+            Hit::LibraryOption(LibraryControl::Learn)
+                if ui.browser.target >= 4
+                    && self.solo
+                    && ui.monitor.learn.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
+            {
+                SOLO
+            }
+            _ => Active,
+        }
+    }
+}
+
+impl Surface {
+    pub(super) fn state(&self, h: Hit) -> State {
+        match h {
+            Hit::History(redo) => {
+                if (if redo {
+                    &self.history.redo
+                } else {
+                    &self.history.undo
+                })
+                .is_empty()
+                {
+                    Blocked(if redo {
+                        "Undo a change before using Redo."
+                    } else {
+                        "No editor changes to undo."
+                    })
+                } else {
+                    Active
+                }
+            }
+            Hit::Range | Hit::Takeover => {
+                if self.controls.setup.read().zone == Zone::Off {
+                    Blocked(
+                        "Choose the lower or upper MPE zone to enable member bend and takeover.",
+                    )
+                } else {
+                    Active
+                }
+            }
+            Hit::Wavetable(TableTool::Paste) if self.assets.clipboard.is_none() => {
+                Blocked("Copy a frame before pasting.")
+            }
+            Hit::Import
+            | Hit::Restore
+            | Hit::Period
+            | Hit::AddFrames
+            | Hit::Frame(_)
+            | Hit::Pencil
+            | Hit::Wavetable(_) => {
+                if let Page::Sources(j) = self.page {
+                    let lib = self.controls.view_library();
+                    if self.engines()[j] != lib.engines[j] {
+                        return INACTIVE;
+                    }
+                    if h == Hit::Restore {
+                        if lib.engines[j].file() && lib.clips[j].is_none() {
+                            return NO_WAV;
+                        }
+                        if lib.engines[j] == Kind::Table && lib.tables[j].is_none() {
+                            return Blocked("The factory wavetable is already in use.");
+                        }
+                    }
+                    if h == Hit::AddFrames && self.frame_count(j) >= 60 {
+                        return Blocked("This table has reached its 60-frame limit.");
+                    }
+                }
+                Active
+            }
+            Hit::Delete(Value::SceneDepth(..))
+            | Hit::EqPoint(_)
+            | Hit::Wave(_)
+            | Hit::Value(_)
+            | Hit::Response(_)
+            | Hit::Via(_)
+            | Hit::Silence(_)
+            | Hit::Speed(_)
+            | Hit::Offset(..)
+            | Hit::TimingValue(..)
+            | Hit::RouteOption(_)
+            | Hit::MotionGraph
+            | Hit::OrbitButton(_)
+            | Hit::OrbitPad
+            | Hit::Generator(3)
+            | Hit::LibraryOption(_)
+            | Hit::Cue(FIRST..) => {
+                if let Some(a) = self.paint_state.borrow().as_ref() {
+                    a.hit(self, h)
+                } else {
+                    Availability::new(self).hit(self, h)
+                }
+            }
+            _ => Active,
+        }
+    }
+    pub(super) fn knob_state(&self, i: usize) -> State {
+        self.state(Hit::Value(Value::Knob(i)))
+    }
+    pub(super) fn free_orbit(&self) -> bool {
+        if let Some(a) = self.paint_state.borrow().as_ref() {
+            pick(a.k[199], 6) == 5
+        } else {
+            pick(self.sound().knobs[199], 6) == 5
+        }
+    }
+    pub(super) fn effective_voices(&self, j: usize, k: &[f32; N]) -> usize {
+        if !self.controls.library.read().engines[j].cyclic() {
+            1
+        } else if self.controls.design.read().eco {
+            lanes(k[stack(j)])
+        } else {
+            voice_count(j, k)
+        }
+    }
+    pub(super) fn destination_name(&self, i: usize) -> &'static str {
+        if let Some(j) = (0..3).find(|&j| stack(j) == i) {
+            return ["A base voices", "B base voices", "C base voices"][j];
+        }
+        if let Some(j) = (0..3).find(|&j| cross(j) + 3 == i) {
+            return ["A added voices", "B added voices", "C added voices"][j];
+        }
+        if let Some(j) = POSITIONS.iter().position(|&p| p == i) {
+            return match self.controls.library.read().engines[j] {
+                Kind::Pulse => ["A pulse width", "B pulse width", "C pulse width"][j],
+                Kind::Fm => ["A FM index", "B FM index", "C FM index"][j],
+                _ => NAMES[i],
+            };
+        }
+        NAMES[i]
+    }
+    pub(super) fn display_value(&self, i: usize, n: f32) -> String {
+        if i == 200 && self.free_orbit() {
+            return format!("{:.2} Hz", crate::studio::pad_speed(n, 1., 120.));
+        }
+        let text = readout(i, n);
+        if self.controls.design.read().eco {
+            if i == 236 && pick(n, 29) > 8 {
+                return format!("{text} → 12");
+            }
+            if (0..3).any(|j| i == grain(j) + 3) && n > 0.3 {
+                return format!("{text} → 4×");
+            }
+        }
+        text
+    }
+}
+
+pub(super) fn macro_rate(sync: bool, n: f32) -> String {
+    if sync {
+        let labels = crate::studio::choices(200).unwrap();
+        labels[pick(n, labels.len())].into()
+    } else {
+        format!("{:.2} Hz", rate(n))
+    }
+}
+
+fn uses_core(k: &[f32; N], j: usize, kinds: std::ops::RangeInclusive<usize>) -> bool {
+    let [x, y] = core_axes(j);
+    core_corners(j)
+        .into_iter()
+        .zip(core_weights(k[x], k[y]))
+        .any(|(id, w)| w > 0. && kinds.contains(&pick(k[id], crate::studio::CORES.len())))
+}
+pub(super) fn feedback(k: &[f32; N], j: usize) -> bool {
+    let t = FILTER_TONES[j];
+    k[t + 4] > 0. || k[t + 1] > 0. && uses_core(k, j, 5..=7)
+}
+pub(super) fn curve_users(k: &[f32; N]) -> String {
+    let mut users = Vec::new();
+    if k[293] > 0. {
+        users.push("voice");
+    }
+    for (j, t) in FILTER_TONES.into_iter().enumerate() {
+        if k[t + 2] > 0. && pick(k[t + 3], 9) == 8 {
+            users.push(["F1", "F2", "F3"][j]);
+        }
+    }
+    if k[171] > 0. && pick(k[172], 9) == 8 && (0..FILTERS).any(|j| feedback(k, j)) {
+        users.push("feedback");
+    }
+    for (i, name) in [(182, "Macro 1"), (189, "Macro 2")] {
+        if pick(k[i], 13) == 10 {
+            users.push(name);
+        }
+    }
+    if users.is_empty() {
+        String::new()
+    } else {
+        format!("Used by {}.", users.join(", "))
+    }
+}

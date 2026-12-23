@@ -1,0 +1,184 @@
+//! Each voice has two optional fast clocks using LFO 1/2's waveforms.
+//! Compile routes at control boundaries, then evaluate just their targets
+//! inside the oversampled oscillator loop.
+use crate::{
+    modulation::{via, Settings},
+    patch::*,
+};
+
+const FILTER_ROUTES: usize = 7 * FILTERS;
+const TARGETS: [usize; FILTER_ROUTES + 18] = [
+    CUTOFF,
+    RES,
+    MODE,
+    CUT2,
+    RES2,
+    MODE2,
+    FILTER_DRIVES[0],
+    FILTER_DRIVES[1],
+    158,
+    160,
+    165,
+    167,
+    155,
+    162,
+    CUT3,
+    RES3,
+    MODE3,
+    DRIVE3,
+    TONE3 + 4,
+    TONE3 + 6,
+    TONE3 + 1,
+    CROSS,
+    CROSS + 1,
+    CROSS + 2,
+    52,
+    53,
+    DRIVE_A,
+    CROSS + 4,
+    CROSS + 5,
+    CROSS + 6,
+    57,
+    58,
+    DRIVE_B,
+    CROSS + 8,
+    CROSS + 9,
+    CROSS + 10,
+    62,
+    63,
+    DRIVE_C,
+];
+
+#[derive(Clone, Copy, Default)]
+struct Assignment {
+    key: usize,
+    gain: [f32; 2],
+    map: [u8; 2],
+    timing: [u8; 2],
+    base: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fast {
+    phase: [f32; 2],
+    dt: f32,
+    filters: [crate::timing::Filter; crate::timing::LIMIT],
+    step: [f32; 2],
+    len: usize,
+    pub filter: bool,
+    routes: [Assignment; TARGETS.len()],
+}
+impl Default for Fast {
+    fn default() -> Self {
+        Self {
+            phase: [0.; 2],
+            dt: 0.,
+            filters: Default::default(),
+            step: [0.; 2],
+            len: 0,
+            filter: false,
+            routes: [Assignment::default(); TARGETS.len()],
+        }
+    }
+}
+impl Fast {
+    pub fn running(&self) -> bool {
+        self.step != [0.; 2]
+    }
+    pub fn active(&self) -> bool {
+        self.len != 0
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.filter = false;
+        self.step = [0.; 2];
+        self.phase = [0.; 2];
+    }
+    pub fn prepare(
+        &mut self,
+        patch: &Patch,
+        sources: crate::timing::Feed<'_>,
+        settings: &Settings,
+        target: &mut [f32; N],
+        rate: f32,
+    ) {
+        self.len = 0;
+        self.filter = false;
+        let design = &settings.design;
+        self.dt = 1. / rate;
+        for j in 0..2 {
+            self.step[j] = audio_hz(target[AUDIO + j]).min(rate * 0.22) / rate;
+            if self.step[j] == 0. {
+                self.phase[j] = 0.;
+            }
+        }
+        for &key in &TARGETS[if design.filter_fm { 0 } else { FILTER_ROUTES }..] {
+            let mut route = Assignment {
+                key,
+                ..Default::default()
+            };
+            for j in 0..2 {
+                if self.step[j] > 0. {
+                    route.gain[j] =
+                        patch.depth[j][key] * via(design.modifiers.get(j, key), sources.raw);
+                    route.map[j] = design.map(j, key);
+                    if let Some(i) = design.timing.get(crate::timing::id(j, key)) {
+                        route.timing[j] = i as u8 + 1;
+                    }
+                }
+            }
+            if route.gain == [0.; 2] {
+                continue;
+            }
+            // Rebuild the unmodulated baseline before clamping. Subtracting
+            // from an already clipped target would bias full-depth sweeps.
+            let mut base = patch.knobs[key];
+            for (s, row) in patch.depth.iter().enumerate() {
+                if (s >= 2 || self.step[s] == 0.) && row[key] != 0. {
+                    base += design.contribution(s, key, sources, row[key]);
+                }
+            }
+            target[key] = base.clamp(0., 1.);
+            self.filter |= TARGETS[..FILTER_ROUTES].contains(&key);
+            self.routes[self.len] = route;
+            self.len += 1;
+        }
+    }
+    #[inline]
+    pub fn apply(&mut self, k: &mut [f32; N], settings: &Settings, right: bool) {
+        if !self.running() {
+            return;
+        }
+        let mut sample = [0.; 2];
+        for (j, x) in sample.iter_mut().enumerate() {
+            if self.step[j] > 0. {
+                *x = settings.design.lfos[j].value(self.phase[j], k[RATE_1 + 1 + 2 * j], right);
+                self.phase[j] = (self.phase[j] + self.step[j]).fract();
+            }
+        }
+        for route in &mut self.routes[..self.len] {
+            route.base = k[route.key];
+            let mut v = route.base;
+            for (j, x) in sample.iter().enumerate() {
+                let x = if let Some(idx) = route.timing[j].checked_sub(1) {
+                    self.filters[idx as usize].tick(
+                        settings.design.timing.0[idx as usize],
+                        *x,
+                        true,
+                        self.dt,
+                    )
+                } else {
+                    *x
+                };
+                v += settings.design.responses.map(route.map[j], x) * route.gain[j];
+            }
+            k[route.key] = v.clamp(0., 1.);
+        }
+    }
+    #[inline]
+    pub fn restore(&self, k: &mut [f32; N]) {
+        for route in &self.routes[..self.len] {
+            k[route.key] = route.base;
+        }
+    }
+}

@@ -3,6 +3,7 @@ members = [
     "xtask",
     "afterimage",
     "chordboard",
+    "tableau",
     "pleasant-curves",
     "pleasant-dynamics",
     "pleasant-dsp",

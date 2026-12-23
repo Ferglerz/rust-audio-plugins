@@ -16,6 +16,9 @@ name = "Electric Pianos"
 [chordboard]
 name = "Chordboard"
 
+[tableau]
+name = "Tableau"
+
 [composure]
 name = "Composure"
 

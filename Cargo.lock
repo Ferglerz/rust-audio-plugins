@@ -4054,6 +4054,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tableau"
+version = "0.32.0"
+dependencies = [
+ "hound",
+ "nih_plug",
+ "nih_plug_vizia",
+ "parking_lot",
+ "pleasant-dsp",
+ "pleasant-eq",
+ "pleasant-test",
+ "pleasant-ui",
+ "rustfft",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tape_stop"
 version = "0.1.0"
 dependencies = [

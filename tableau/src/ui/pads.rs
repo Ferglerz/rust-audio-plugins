@@ -1,0 +1,322 @@
+//! Shapers and filter pads share the same gesture and split into two
+//! independent destinations when dragging a source or editing depths.
+use super::*;
+use paint::{color, AQUA, IRIS, ROSE, SOURCE};
+use pleasant_ui::{with_alpha as tint, BG, LINE, MUTED, TEXT};
+
+#[derive(Clone, Copy)]
+pub(super) struct Pad {
+    rect: Rect,
+    pub keys: [usize; 2],
+    filter: Option<usize>,
+}
+
+impl Pad {
+    pub fn triangle(key: usize, rect: Rect) -> Option<Self> {
+        matches!(key, 22 | 24 | 26 | 28 | 30 | 48 | 80 | CURVE3).then(|| Self {
+            rect,
+            keys: [key, curve_y(key - 1)],
+            filter: None,
+        })
+    }
+    pub fn blend() -> Self {
+        Self {
+            rect: FILTER_BLEND,
+            keys: [BLEND_X, BLEND_Y],
+            filter: None,
+        }
+    }
+    fn is_blend(self) -> bool {
+        self.keys[0] == BLEND_X
+    }
+    fn core(j: usize) -> Self {
+        Self {
+            rect: core_pad(j),
+            keys: core_axes(j),
+            filter: Some(j),
+        }
+    }
+    pub fn find(page: Page, key: usize) -> Option<Self> {
+        if page == Page::Filters {
+            if key == BLEND_X {
+                return Some(Self::blend());
+            }
+            if let Some(j) = (0..FILTERS).find(|&j| core_axes(j)[0] == key) {
+                return Some(Self::core(j));
+            }
+        }
+        let mut pad = Self::triangle(key, (0., 0., 0., 0.))?;
+        let mut locate = |i, r, _| {
+            if key == i {
+                pad.rect = r
+            }
+        };
+        knobs(page, &mut locate);
+        (pad.rect.2 > 0.).then_some(pad)
+    }
+    pub fn axis(self, y: f32) -> usize {
+        self.keys[usize::from(y >= self.rect.1 + 0.5 * self.rect.3)]
+    }
+    fn plot(self) -> Rect {
+        let (x, y, w, h) = self.rect;
+        if self.filter.is_some() {
+            (x + 7., y + 7., w - 14., h - 14.)
+        } else if self.is_blend() {
+            (x + 18., y + 19., w - 36., h - 38.)
+        } else if h < 50. {
+            (x + 43., y + 10., w - 86., h - 13.)
+        } else {
+            (x + 17., y + 20., w - 34., h - 41.)
+        }
+    }
+    fn point(self, k: &[f32; N]) -> (f32, f32) {
+        let [a, b] = self.keys.map(|i| k[i]);
+        let (x, y, w, h) = self.plot();
+        if self.is_blend() {
+            return (x + w * (a * (1. - b) + 0.5 * b), y + h * (1. - b));
+        }
+        let t = if self.filter.is_some() {
+            b
+        } else {
+            1. - crate::waves::shape_weights(a, b)[1]
+        };
+        (x + w * a, y + t * h)
+    }
+    pub fn coordinates(self, px: f32, py: f32) -> [f32; 2] {
+        let (x, y, w, h) = self.plot();
+        let a = ((px - x) / w).clamp(0., 1.);
+        let b = ((py - y) / h).clamp(0., 1.);
+        if self.filter.is_some() {
+            return [a, b];
+        }
+        if self.is_blend() {
+            // X runs across the triangle at the current height. Keep the
+            // hidden X axis neutral when the two lower vertices coincide.
+            let horizontal = if b < 0.001 {
+                0.5
+            } else {
+                (0.5 + (a - 0.5) / b).clamp(0., 1.)
+            };
+            return [horizontal, 1. - b];
+        }
+        if py <= y && (px - x - 0.5 * w).abs() < 18. {
+            return [0.5, 0.];
+        }
+        let peak = 2. * a.min(1. - a);
+        if peak < 0.0001 {
+            return [a, 1.];
+        }
+        [a, (1. - (1. - b) / peak).clamp(0., 1.)]
+    }
+    pub fn begin(self, ui: &Surface, cx: &mut EventContext) {
+        if let Some(j) = self.filter {
+            ui.enable_blend(cx, j);
+        }
+        for key in self.keys {
+            Value::Knob(key).start(ui, cx);
+        }
+    }
+    pub fn drag(self, ui: &Surface, cx: &mut EventContext, x: f32, y: f32) {
+        for (key, n) in self.keys.into_iter().zip(self.coordinates(x, y)) {
+            Value::Knob(key).set(ui, cx, n);
+        }
+    }
+    pub fn end(self, ui: &Surface, cx: &mut EventContext) {
+        for key in self.keys {
+            Value::Knob(key).end(ui, cx);
+        }
+    }
+}
+
+impl Surface {
+    pub(super) fn enable_blend(&self, cx: &mut EventContext, j: usize) {
+        if let Some(blend) = self.sound().idle_blend(j) {
+            Value::Knob(blend).once(self, cx, 1.);
+        }
+    }
+    pub(super) fn draw_pad(&self, d: &mut Draw, p: &Patch, f: &Frame, pad: Pad) {
+        let (l, t, width, height) = pad.rect;
+        if let Some(s) = self.source() {
+            let h = height * 0.5;
+            for (i, key) in pad.keys.into_iter().enumerate() {
+                let r = (l + 2., t + h * i as f32 + 1., width - 4., h - 2.);
+                let v = p.depth[s][key];
+                let c = SOURCE[s];
+                d.panel_fill(r, tint(c, if d.is_hovered(r) { 0.22 } else { 0.08 }));
+                d.text(r.0 + 7., r.1 + h * 0.5 + 3., ["X", "Y"][i], 12., c);
+                d.text_right(
+                    l + width - 9.,
+                    r.1 + h * 0.5 + 3.,
+                    &format!("{:+.1}%", v * 100.),
+                    11.,
+                    c,
+                );
+                if h > 26. {
+                    d.line(
+                        l + width / 2.,
+                        r.1 + h - 6.,
+                        l + width / 2. + v * (width / 2. - 7.),
+                        r.1 + h - 6.,
+                        c,
+                        2.,
+                    );
+                }
+            }
+            return;
+        }
+        let (x, y, w, h) = pad.plot();
+        let manual = if f.moving && self.controls.solo().is_none() {
+            pad.point(&self.sound().knobs)
+        } else {
+            pad.point(&p.knobs)
+        };
+        let live = pad.point(&f.values);
+        let ink = if let Some(j) = pad.filter {
+            color(FILTER_KEYS[j])
+        } else {
+            color(if pad.is_blend() {
+                BLEND_X
+            } else {
+                pad.keys[0] - 1
+            })
+        };
+        if pad.filter.is_some() {
+            d.panel(pad.rect, tint(BG, 0.78), LINE);
+            for n in 1..4 {
+                let ratio = n as f32 / 4.;
+                d.line(x + w * ratio, y, x + w * ratio, y + h, LINE, 1.);
+                d.line(x, y + h * ratio, x + w, y + h * ratio, LINE, 1.);
+            }
+            d.line(live.0, y, live.0, y + h, tint(ink, 0.47), 1.);
+            d.line(x, live.1, x + w, live.1, tint(ink, 0.47), 1.);
+            for (n, v) in core_weights((live.0 - x) / w, (live.1 - y) / h)
+                .into_iter()
+                .enumerate()
+            {
+                d.circle(
+                    x + (n % 2) as f32 * w,
+                    y + (n / 2) as f32 * h,
+                    2. + v * 2.,
+                    ink,
+                    true,
+                );
+            }
+        } else {
+            let tri = [(x, y + h), (x + w / 2., y), (x + w, y + h)];
+            let (colors, names, weights) = if pad.is_blend() {
+                let [a, b, c] = crate::filters::Chain::new(&f.values).output_gains();
+                (
+                    [0, 2, 1].map(|j| color(FILTER_KEYS[j])),
+                    ["F1", "F3", "F2"],
+                    [a, c, b],
+                )
+            } else {
+                (
+                    [AQUA, IRIS, ROSE],
+                    ["Soft", "Clip", "Fold"],
+                    crate::waves::shape_weights(f.values[pad.keys[0]], f.values[pad.keys[1]]),
+                )
+            };
+            for (i, &(cx, cy)) in tri.iter().enumerate() {
+                let (u, v) = tri[(i + 1) % 3];
+                d.fill_poly(&[(cx, cy), (u, v), live], tint(colors[i], 0.105));
+                d.line(cx, cy, u, v, tint(ink, 0.62), 1.25);
+                d.line(cx, cy, live.0, live.1, tint(colors[i], 0.58), 1.);
+                d.circle(cx, cy, 2.5 + 1.5 * weights[i], colors[i], true);
+                let (tx, ty) = if height < 50. {
+                    [
+                        (l + 19., t + height * 0.5 + 4.),
+                        (l + width / 2. + 23., t + 9.),
+                        (l + width - 19., t + height * 0.5 + 4.),
+                    ][i]
+                } else {
+                    (cx, if i == 1 { cy - 8. } else { cy + 17. })
+                };
+                d.with_label_font(|d| d.text_centered(tx, ty, names[i], 11.5, colors[i]));
+            }
+        }
+        if (manual.0 - live.0).hypot(manual.1 - live.1) > 2. {
+            d.line(manual.0, manual.1, live.0, live.1, ink, 1.3);
+            d.circle(live.0, live.1, 4., ink, true);
+        }
+        d.circle(
+            manual.0,
+            manual.1,
+            if d.is_hovered(pad.rect) { 7. } else { 5.5 },
+            TEXT,
+            true,
+        );
+        d.circle(manual.0, manual.1, 3.2, ink, true);
+    }
+    pub(super) fn draw_core_pads(&self, d: &mut Draw, f: &Frame) {
+        let patch = if self.source().is_some() {
+            self.display_patch(f)
+        } else {
+            self.sound()
+        };
+        for j in 0..FILTERS {
+            let pad = Pad::core(j);
+            let c = color(FILTER_KEYS[j]);
+            self.knob_state(pad.keys[0]).draw(d, |d| {
+                self.draw_pad(d, &patch, f, pad);
+                let [a, b] = pad.keys;
+                let weights = core_weights(f.values[a], f.values[b]);
+                for (n, k) in core_corners(j).into_iter().enumerate() {
+                    let r = core_rect(j, n);
+                    let value = readout(k, patch.knobs[k]);
+                    if let Some(s) = self.source() {
+                        paint::button(
+                            d,
+                            r,
+                            &format!("{value} {:+.0}", 100. * patch.depth[s][k]),
+                            SOURCE[s],
+                            true,
+                        );
+                    } else {
+                        choices::select(d, r, &value, c, weights[n] > 0.001);
+                    }
+                    let y = if n < 2 { r.1 + 41. } else { r.1 - 6. };
+                    let live = readout(k, f.values[k]);
+                    let label = if value == live || weights[n] < 0.005 {
+                        format!("{:.0}%", 100. * weights[n])
+                    } else {
+                        format!("{live}  {:.0}%", 100. * weights[n])
+                    };
+                    d.text_centered(
+                        r.0 + r.2 / 2.,
+                        y,
+                        &label,
+                        11.,
+                        if weights[n] > 0.001 { c } else { MUTED },
+                    );
+                }
+            });
+        }
+    }
+    pub(super) fn discrete(
+        &self,
+        d: &mut Draw,
+        r: Rect,
+        key: usize,
+        label: &str,
+        p: &Patch,
+        f: &Frame,
+    ) -> bool {
+        if key == 200 && self.free_orbit() {
+            return false;
+        }
+        let Some(names) = crate::studio::choices(key) else {
+            return false;
+        };
+        let c = color(key);
+        let manual = crate::studio::pick(p.knobs[key], names.len());
+        let live = crate::studio::pick(f.values[key], names.len());
+        let (x, y, w, _) = r;
+        d.with_label_font(|d| d.text_centered(x + w / 2., y + 14., label, 12., TEXT));
+        choices::select(d, choice_button(r), names[manual], c, live != manual);
+        if live != manual {
+            d.text_centered(x + w / 2., y + 82., names[live], 11., c);
+        }
+        true
+    }
+}

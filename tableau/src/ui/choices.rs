@@ -1,0 +1,590 @@
+//! A single modal chooser for discrete options. No edit until a named choice
+//! is committed. Larger source lists use two columns to stay in the editor.
+use super::*;
+use crate::{
+    modulation::MUTE,
+    spectrum::{Transform, PAGE, PARTIALS},
+    timing::{self, LEVELS, TIMES},
+};
+use paint::AQUA;
+use pleasant_ui::{draw::dropdown_menu_hit, with_alpha as tint, LINE, MUTED, TEXT};
+
+use crate::performance::{Takeover, Zone};
+const ZONES: [Zone; 3] = [Zone::Off, Zone::Lower, Zone::Upper];
+const RANGES: [u8; 5] = [2, 12, 24, 48, 96];
+const TRANSFORMS: [Transform; 6] = [
+    Transform::Stretch,
+    Transform::Shift,
+    Transform::Smear,
+    Transform::Skew,
+    Transform::Odd,
+    Transform::Comb,
+];
+const WIDTH: f32 = 164.;
+const ROW: f32 = 29.;
+
+pub(super) fn select(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool) {
+    selector(d, r, label, c, on, None);
+}
+
+pub(super) fn engine_button(d: &mut Draw, r: Rect, kind: Kind, c: Ink) {
+    selector(d, r, kind.label(), c, false, Some(kind));
+}
+
+fn selector(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, engine: Option<Kind>) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    d.panel_fill(
+        r,
+        if hover || on {
+            tint(c, if hover { 0.19 } else { 0.12 })
+        } else {
+            tint(LINE, 0.8)
+        },
+    );
+    let ink = if on || hover { c } else { TEXT };
+    let compact = engine.is_some() && w < SOURCE_ENGINE.2;
+    let inset = if let Some(kind) = engine {
+        let pad = if compact { 6. } else { 9. };
+        menu_icons::engine(d, x + pad, y + h / 2., c, kind);
+        22. + 2. * pad
+    } else {
+        7.
+    };
+    let size = if compact { 11. } else { 12. };
+    d.with_label_font(|d| {
+        let text = d.fit_text(label, w - inset - 18., size).into_owned();
+        d.text_middle(x + inset, y + h / 2., &text, size, ink);
+    });
+    let (x, y) = (x + w - 11., y + h / 2.);
+    d.poly(
+        &[(x - 3., y - 1.), (x, y + 2.), (x + 3., y - 1.)],
+        if on { ink } else { MUTED },
+        1.5,
+    );
+}
+
+pub(super) struct Menu {
+    hit: Hit,
+    labels: Vec<String>,
+    selected: usize,
+    cursor: Option<usize>,
+    origin: (f32, f32),
+    rows: usize,
+}
+impl Menu {
+    fn new(hit: Hit, labels: Vec<String>, selected: usize, anchor: Rect) -> Self {
+        let (x, y, w, h) = anchor;
+        let below = y + h + 4.;
+        // Keep even Osc C's engine list below its trigger and above the keyboard.
+        let max_rows = if matches!(hit, Hit::Engine(_)) {
+            ((652. - below - 8.) / ROW).floor().clamp(1., 12.) as usize
+        } else {
+            12
+        };
+        let cols = labels.len().div_ceil(max_rows).max(1);
+        let rows = labels.len().div_ceil(cols);
+        let width = WIDTH * cols as f32;
+        let height = rows as f32 * ROW + 8.;
+        let left = (x + (w - width) * 0.5).clamp(8. - LEFT, 1144. - width);
+        let above = y - height - 4.;
+        let top = if below + height <= 652. || above < 8. {
+            below
+        } else {
+            above
+        };
+        Self {
+            hit,
+            labels,
+            selected,
+            cursor: None,
+            origin: (left, top.clamp(8., SIZE.1 - height - 8.)),
+            rows,
+        }
+    }
+    pub fn column(&self, col: usize) -> Rect {
+        let n = (self.labels.len() - self.rows * col).min(self.rows);
+        (
+            self.origin.0 + WIDTH * col as f32,
+            self.origin.1,
+            WIDTH,
+            n as f32 * ROW + 8.,
+        )
+    }
+    pub fn item(&self, i: usize) -> Rect {
+        assert!(i < self.labels.len());
+        let r = self.column(i / self.rows);
+        (r.0, r.1 + 4. + ROW * (i % self.rows) as f32, r.2, ROW)
+    }
+    fn at(&self, x: f32, y: f32) -> Option<usize> {
+        self.labels
+            .chunks(self.rows)
+            .enumerate()
+            .find_map(|(col, labels)| {
+                dropdown_menu_hit(self.column(col), labels.len(), x, y).map(|i| col * self.rows + i)
+            })
+    }
+    pub fn draw(&self, d: &mut Draw, k: &[f32; N]) {
+        let hover = d.hover;
+        if let Some(i) = self.cursor {
+            let r = self.column(i / self.rows);
+            d.hover = Some((r.0 + 12., r.1 + 12. + ROW * (i % self.rows) as f32));
+        }
+        for (col, labels) in self.labels.chunks(self.rows).enumerate() {
+            let r = self.column(col);
+            if let Some(icons) = menu_icons::Icons::for_hit(self.hit) {
+                d.panel(r, pleasant_ui::PANEL, LINE);
+                for (row, label) in labels.iter().enumerate() {
+                    let i = col * self.rows + row;
+                    let (x, y, w, h) = self.item(i);
+                    let area = (x + 4., y, w - 8., h);
+                    let hover = d.is_hovered(area);
+                    let selected = self.selected == i;
+                    if hover || selected {
+                        d.panel_fill(area, if hover { LINE } else { tint(LINE, 0.55) });
+                    }
+                    let ink = if selected { AQUA } else { TEXT };
+                    icons.draw(
+                        d,
+                        (x + 13., y + h / 2.),
+                        if selected || hover { ink } else { MUTED },
+                        i,
+                        k,
+                    );
+                    d.with_label_font(|d| {
+                        d.text_middle(
+                            x + 46.,
+                            y + h / 2.,
+                            label,
+                            pleasant_ui::theme::TYPOGRAPHY.label,
+                            ink,
+                        )
+                    });
+                }
+            } else {
+                let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+                d.dropdown_menu(r, &labels, self.selected.checked_sub(col * self.rows), AQUA);
+            }
+        }
+        d.hover = hover;
+    }
+}
+fn strings(labels: &[&str]) -> Vec<String> {
+    labels.iter().map(|v| v.to_string()).collect()
+}
+
+impl Surface {
+    // Use the pointer only to disambiguate duplicated route controls.
+    fn menu_anchor(&self, hit: Hit, x: f32, y: f32) -> Option<Rect> {
+        Some(match hit {
+            Hit::Engine(j) => {
+                if self.page == Page::Oscillators {
+                    osc_engine(j)
+                } else {
+                    SOURCE_ENGINE
+                }
+            }
+            Hit::Value(Value::Knob(i)) => {
+                let (_, r) = self.locate(i)?;
+                if r.3 == 90. {
+                    choice_button(r)
+                } else {
+                    r
+                }
+            }
+            Hit::LibraryOption(option) => library_option(option),
+            Hit::Tag(i, star) => tag_rect(i, star),
+            Hit::Takeover => TAKEOVER,
+            Hit::Zone => ZONE,
+            Hit::Range => RANGE,
+            Hit::Lfo(j, b) if j < 2 => lfo_buttons(j).into_iter().find(|v| v.0 == b)?.1,
+            Hit::Lfo(j, b) => shape_buttons(j).into_iter().find(|v| v.0 == b)?.1,
+            Hit::Period => PERIOD,
+            Hit::Wavetable(tool) => TABLE_TOOLS.into_iter().find(|v| v.0 == tool)?.1,
+            Hit::Generator(i) => gen_button(i),
+            Hit::EnvMarker(j, start) => marker(j, start),
+            Hit::Via(key) | Hit::Response(key) | Hit::TimingValue(key, _) => {
+                if point_in_rect(x, y, MOD_STRIP) {
+                    (0..inspector::ROWS)
+                        .flat_map(|n| inspector::row(n, key, self.inspector.timing))
+                        .find(|(r, _)| point_in_rect(x, y, *r))?
+                        .0
+                } else if self.page == Page::Matrix {
+                    MAPPING
+                } else {
+                    (0..routing::ROWS)
+                        .flat_map(|n| routing::columns(n, key))
+                        .find(|(r, _)| point_in_rect(x, y, *r))?
+                        .0
+                }
+            }
+            _ => return None,
+        })
+    }
+    pub(super) fn menu_for(&self, hit: Hit, x: f32, y: f32) -> Option<Menu> {
+        if self.state(hit).blocked() {
+            return None;
+        }
+        let b = &self.browser;
+        let (labels, selected) = match hit {
+            Hit::Engine(j) => (
+                strings(&crate::studio::ENGINES),
+                self.controls.library.read().engines[j] as usize,
+            ),
+            Hit::Value(Value::Knob(i)) if self.selected.is_none() => {
+                if i == 200 && self.free_orbit() {
+                    return None;
+                }
+                let names: &[&str] = if (175..=177).contains(&i) {
+                    &[
+                        "Next oscillator",
+                        "Oscillator A",
+                        "Oscillator B",
+                        "Oscillator C",
+                        "Self",
+                    ]
+                } else {
+                    crate::studio::choices(i)?
+                };
+                (
+                    strings(names),
+                    crate::studio::pick(self.sound().knobs[i], names.len()),
+                )
+            }
+            Hit::LibraryOption(LibraryControl::Component) => (strings(&IMPORTS), b.component),
+            Hit::LibraryOption(LibraryControl::Category) => (strings(&CATEGORIES), b.filter),
+            Hit::LibraryOption(LibraryControl::Target) => (
+                (1..=4)
+                    .map(|i| format!("Macro {i}"))
+                    .chain(SLOTS.map(|s| format!("Morph {s}")))
+                    .collect(),
+                b.target,
+            ),
+            Hit::Tag(i, false) => {
+                let tag = b.tags(b.paths.get(b.first + i)?).0;
+                let mut items = strings(&CATEGORIES[1..]);
+                items[0] = "Untagged".into();
+                (items, tag.saturating_sub(1))
+            }
+            Hit::Takeover => (
+                strings(&Takeover::ALL.map(Takeover::label)),
+                self.controls.setup.read().takeover as usize,
+            ),
+            Hit::Zone => (
+                strings(&["MPE off", "MPE lower", "MPE upper"]),
+                ZONES
+                    .iter()
+                    .position(|z| *z == self.controls.setup.read().zone)
+                    .unwrap_or(0),
+            ),
+            Hit::Lfo(j, LfoButton::Mode) => {
+                let labels = if j >= 4 {
+                    ["Sustain", "Loop", "Once"]
+                } else {
+                    MODES
+                };
+                (
+                    strings(&labels),
+                    self.controls.view_design().curve_mut(j).mode.min(2),
+                )
+            }
+            Hit::Range => (
+                RANGES.map(|n| format!("±{n} st")).to_vec(),
+                RANGES
+                    .iter()
+                    .position(|&n| n == self.controls.setup.read().range)
+                    .unwrap_or(0),
+            ),
+            Hit::Period => (
+                PERIODS
+                    .map(|v| {
+                        if v == 0 {
+                            "One cycle".into()
+                        } else {
+                            format!("{v} / cycle")
+                        }
+                    })
+                    .to_vec(),
+                self.assets.period,
+            ),
+            Hit::Wavetable(TableTool::Band) => (
+                (0..PARTIALS / PAGE)
+                    .map(|n| format!("{}–{}", n * PAGE + 1, (n + 1) * PAGE))
+                    .collect(),
+                self.assets.band,
+            ),
+            Hit::Wavetable(TableTool::Transform) => {
+                let Page::Sources(osc @ 0..=2) = self.page else {
+                    return None;
+                };
+                let lib = self.controls.view_library();
+                let table = lib.tables[osc].as_ref();
+                let mode = table.map_or(Transform::default(), |t| t.drawing.transform);
+                (
+                    TRANSFORMS.map(|v| format!("{v:?}")).to_vec(),
+                    TRANSFORMS.iter().position(|&v| v == mode).unwrap_or(0),
+                )
+            }
+            Hit::Generator(2) => (
+                strings(&crate::studio::GENERATOR_MODES),
+                self.controls.design.read().generators[self.generator()].mode as usize,
+            ),
+            Hit::Lfo(j, option @ (LfoButton::Division | LfoButton::Stereo)) => {
+                let mut design = self.controls.view_design();
+                let l = design.curve_mut(j);
+                if option == LfoButton::Division {
+                    (strings(&DIVISIONS), l.division)
+                } else {
+                    (
+                        (0..5).map(|i| format!("R  {}°", 45 * i)).collect(),
+                        l.stereo,
+                    )
+                }
+            }
+            Hit::EnvMarker(j, start) => {
+                let c = self.controls.view_design().curves;
+                let (from, hold) = c.bounds(j - 2);
+                if start {
+                    (
+                        (0..hold.max(1))
+                            .map(|i| format!("From point {}", i + 1))
+                            .collect(),
+                        from,
+                    )
+                } else {
+                    let end = c.shapes[j - 2].nodes().len().saturating_sub(2).max(1);
+                    (
+                        (1..=end).map(|i| format!("Hold point {}", i + 1)).collect(),
+                        hold.saturating_sub(1),
+                    )
+                }
+            }
+            Hit::Response(key) => {
+                let (s, i, scene) = routing::parts(key);
+                if scene && self.controls.bank.read().slots[i].is_none() {
+                    return None;
+                }
+                let d = self.controls.design.read();
+                let mode = if scene { d.scene[s][i] } else { d.map(s, i) };
+                let mut labels = strings(&MAPS);
+                labels.push("Draw curve…".into());
+                (labels, (mode as usize).min(MAPS.len()))
+            }
+            Hit::Via(k) => {
+                let (s, i, scene) = routing::parts(k);
+                let d = self.controls.design.read();
+                let via = if scene {
+                    d.scene_via[s][i]
+                } else {
+                    d.modifiers.get(s, i)
+                };
+                (
+                    std::iter::once("Direct".into())
+                        .chain(strings(&SOURCES))
+                        .collect(),
+                    (via & !MUTE) as usize,
+                )
+            }
+            Hit::TimingValue(k, steps) => {
+                let (s, i, scene) = routing::parts(k);
+                let d = self.controls.design.read();
+                let opt = d
+                    .timing
+                    .get(timing::id(s, if scene { N + i } else { i }))
+                    .map(|v| d.timing.0[v])
+                    .unwrap_or_default();
+                if steps {
+                    (
+                        LEVELS
+                            .map(|v| {
+                                if v == 0 {
+                                    "Continuous".into()
+                                } else {
+                                    format!("{v} levels")
+                                }
+                            })
+                            .to_vec(),
+                        opt.steps as usize,
+                    )
+                } else {
+                    (
+                        TIMES
+                            .map(|v| {
+                                if v == 0 {
+                                    "Off".into()
+                                } else {
+                                    format!("{v} ms")
+                                }
+                            })
+                            .to_vec(),
+                        opt.time as usize,
+                    )
+                }
+            }
+            _ => return None,
+        };
+        let anchor = self.menu_anchor(hit, x, y)?;
+        Some(Menu::new(hit, labels, selected, anchor))
+    }
+
+    fn choose(&mut self, cx: &mut EventContext, hit: Hit, n: usize) {
+        if self.state(hit).blocked() || (hit == Hit::Value(Value::Knob(200)) && self.free_orbit()) {
+            return;
+        }
+        match hit {
+            Hit::Response(key) if n == MAPS.len() => {
+                self.response = Some(response::Editor::new(
+                    key,
+                    self.inspector.open && !matches!(self.page, Page::Active | Page::Matrix),
+                ));
+            }
+            Hit::LibraryOption(LibraryControl::Component) => self.browser.component = n,
+            Hit::LibraryOption(LibraryControl::Category) => {
+                self.browser.filter = n;
+                self.browser.first = 0;
+                self.browser.refresh();
+            }
+            Hit::LibraryOption(LibraryControl::Target) => {
+                self.browser.target = n;
+                self.monitor
+                    .learn
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            Hit::Tag(i, false) => self.browser.mark(i, Some(if n == 0 { 0 } else { n + 1 })),
+            Hit::Period => self.assets.period = n,
+            Hit::Wavetable(TableTool::Band) => {
+                self.assets.band = n;
+                if self.assets.mode == TableTool::Wave {
+                    self.assets.mode = TableTool::Levels;
+                }
+            }
+            _ => {
+                self.history.staged =
+                    Some(Box::new(crate::program::Program::capture(&self.controls)));
+                self.dirty.set(false);
+                match hit {
+                    Hit::Engine(j) => {
+                        let kind = Kind::ALL[n];
+                        self.assets.inspect = None;
+                        self.assets.error = None;
+                        self.controls.library.write().engines[j] = kind;
+                        if kind.player() {
+                            Value::Knob(grain(j)).once(self, cx, f32::from(kind == Kind::Granular));
+                        }
+                        self.bank_edited(cx);
+                    }
+                    Hit::Value(Value::Knob(i)) => {
+                        if i == 199 && self.controls.design.read().pad.paused {
+                            self.controls.design.write().pad.paused = false;
+                            self.bank_edited(cx);
+                        }
+                        let names = crate::studio::choices(i).unwrap();
+                        Value::Knob(i).once(self, cx, n as f32 / (names.len() - 1) as f32);
+                        if let Some(j) = (0..FILTERS).find(|&j| core_corners(j).contains(&i)) {
+                            self.enable_blend(cx, j);
+                        }
+                    }
+                    Hit::TimingValue(k, steps) => self.set_timing(cx, k, steps, n),
+                    Hit::Via(k) => self.set_via(cx, k, n.checked_sub(1)),
+                    Hit::Wavetable(TableTool::Transform) => {
+                        if let Page::Sources(osc) = self.page {
+                            let mut table = self.table_drawing(osc);
+                            table.transform = TRANSFORMS[n];
+                            self.assets.error = self.publish_table(osc, table).err();
+                            if self.assets.error.is_none() {
+                                self.bank_edited(cx);
+                            }
+                        }
+                    }
+                    _ => {
+                        match hit {
+                            Hit::Takeover => {
+                                self.controls.setup.write().takeover = Takeover::ALL[n]
+                            }
+                            Hit::Zone => self.controls.setup.write().zone = ZONES[n],
+                            Hit::Lfo(j, LfoButton::Mode) => self.controls.edit_curve(j).mode = n,
+                            Hit::Range => self.controls.setup.write().range = RANGES[n],
+                            Hit::EnvMarker(j, start) => {
+                                let mut c = self.controls.edit_curves();
+                                if start {
+                                    c.loop_from[j - 4] = (n + 1) as u8;
+                                } else {
+                                    c.hold[j - 4] = if n + 1 == c.shapes[j - 2].nodes().len() - 2 {
+                                        0
+                                    } else {
+                                        (n + 1) as u8
+                                    };
+                                }
+                            }
+                            Hit::Generator(2) => {
+                                self.controls.design.write().generators[self.generator()].mode =
+                                    n as u8;
+                            }
+                            Hit::Lfo(j, LfoButton::Division) => {
+                                self.controls.edit_curve(j).division = n
+                            }
+                            Hit::Lfo(j, LfoButton::Stereo) => {
+                                self.controls.edit_curve(j).stereo = n
+                            }
+                            Hit::Response(k) => {
+                                let (s, i, scene) = routing::parts(k);
+                                *self.controls.design.write().map_mut(s, i, scene) = n as u8;
+                            }
+                            _ => unreachable!(),
+                        }
+                        self.bank_edited(cx);
+                    }
+                }
+                if self.dirty.get() {
+                    self.history.commit();
+                }
+                self.history.staged = None;
+            }
+        }
+    }
+
+    pub(super) fn menu_input(&mut self, cx: &mut EventContext, e: &WindowEvent, x: f32, y: f32) {
+        let menu = self.menu.as_mut().unwrap();
+        let choice = match *e {
+            WindowEvent::MouseMove(..) => {
+                menu.cursor = None;
+                self.hover = Some((x, y));
+                return;
+            }
+            WindowEvent::KeyDown(key @ (Code::ArrowDown | Code::ArrowUp), _) => {
+                let len = menu.labels.len();
+                let n = menu.cursor.unwrap_or(menu.selected);
+                menu.cursor = Some((n + if key == Code::ArrowDown { 1 } else { len - 1 }) % len);
+                return;
+            }
+            WindowEvent::KeyDown(Code::Enter | Code::NumpadEnter, _) => {
+                Some(menu.cursor.unwrap_or(menu.selected))
+            }
+            WindowEvent::MouseDown(MouseButton::Left) => menu.at(x, y),
+            WindowEvent::MouseDown(_)
+            | WindowEvent::KeyDown(Code::Escape, _)
+            | WindowEvent::FocusOut => None,
+            _ => return,
+        };
+        let menu = self.menu.take().unwrap();
+        if choice.is_none()
+            && matches!(e, WindowEvent::MouseDown(MouseButton::Left))
+            && self.page == Page::Library
+            && point_in_rect(x, y, PRESET)
+        {
+            self.open_page(Page::Library);
+            return;
+        }
+        if matches!(menu.hit, Hit::Engine(_)) && choice == Some(menu.selected) {
+            self.assets.inspect = None;
+        }
+        if let Some(n) = choice.filter(|&n| {
+            n < menu.labels.len()
+                && (n != menu.selected
+                    || menu.hit == Hit::Wavetable(TableTool::Band)
+                    || n == MAPS.len() && matches!(menu.hit, Hit::Response(_)))
+        }) {
+            self.choose(cx, menu.hit, n);
+        }
+    }
+}
