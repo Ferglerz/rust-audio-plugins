@@ -99,14 +99,7 @@ impl Default for StripParams {
                 .with_unit(display_unit)
                 .with_value_to_string(Arc::new(move |v| format!("{:.1}", v)))
                 .with_string_to_value(Arc::new(move |text| {
-                    let text = text.trim();
-                    let unit_trim = unit.trim();
-                    let stripped = if unit_trim.is_empty() {
-                        text
-                    } else {
-                        text.trim_end_matches(unit_trim).trim()
-                    };
-                    stripped.parse::<f32>().ok().filter(|v| v.is_finite())
+                    pleasant_plugin::formatters::parse_number_with_units(text, &[unit.trim()])
                 }))
         }
         Self {
@@ -138,12 +131,7 @@ impl Default for StripParams {
             threshold: param("Threshold", 0.0, -48.0, 0.0, " dB")
                 .with_value_to_string(Arc::new(|v| format!("{v:.1}")))
                 .with_string_to_value(Arc::new(|text| {
-                    text.trim()
-                        .trim_end_matches("dB")
-                        .trim()
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|v| v.is_finite())
+                    pleasant_plugin::formatters::parse_number_with_units(text, &["dB"])
                 })),
             comp_ratio: param("Ratio", 4.0, 1.0, 20.0, ":1"),
             comp_attack: FloatParam::new(
@@ -160,12 +148,7 @@ impl Default for StripParams {
             .with_smoother(SmoothingStyle::Linear(20.0))
             .with_value_to_string(Arc::new(|v| format!("{:.1}", v)))
             .with_string_to_value(Arc::new(|text| {
-                text.trim()
-                    .trim_end_matches("ms")
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
+                pleasant_plugin::formatters::parse_number_with_units(text, &["ms"])
             })),
             comp_release: FloatParam::new(
                 "Release",
@@ -178,13 +161,7 @@ impl Default for StripParams {
             )
             .with_step_size(1.0)
             .with_smoother(SmoothingStyle::Linear(20.0))
-            .with_value_to_string(Arc::new(|v| {
-                if v >= 1000.0 {
-                    format!("{:.2} s", v / 1000.0)
-                } else {
-                    format!("{:.0} ms", v)
-                }
-            }))
+            .with_value_to_string(pleasant_plugin::formatters::v2s_time_ms())
             .with_string_to_value(Arc::new(|text| {
                 let text = text.trim().to_ascii_lowercase();
                 if let Some(s) = text.strip_suffix("ms") {
@@ -221,12 +198,7 @@ impl Default for StripParams {
             .with_smoother(SmoothingStyle::Linear(20.0))
             .with_value_to_string(Arc::new(|v| format!("{:.1}", v)))
             .with_string_to_value(Arc::new(|text| {
-                text.trim()
-                    .trim_end_matches("dB")
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
+                pleasant_plugin::formatters::parse_number_with_units(text, &["dB"])
             })),
             comp_depth: param("Dynamics depth", 30.0, 0.0, 30.0, " dB"),
             auto_makeup: BoolParam::new("Auto makeup", true),

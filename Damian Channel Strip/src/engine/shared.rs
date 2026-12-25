@@ -5,7 +5,7 @@ use crate::{
     processing::Config,
 };
 use atomic_float::AtomicF32;
-use crossbeam_queue::ArrayQueue;
+use pleasant_rt::PublishedSlot;
 use std::sync::OnceLock;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -76,10 +76,8 @@ pub struct Shared {
     pub band_gr: AtomicF32,
     pub dyn_gr_uncapped: Mutex<Vec<(u64, f32)>>,
     pub dyn_band_input: Mutex<Vec<(u64, f32)>>,
-    pub pending: ArrayQueue<Box<Bank>>,
-    pub retired: ArrayQueue<Box<Bank>>,
-    pub(super) pending_aux: ArrayQueue<Box<AuxBuffers>>,
-    pub(super) retired_aux: ArrayQueue<Box<AuxBuffers>>,
+    pub bank_slot: PublishedSlot<Box<Bank>>,
+    pub(super) aux_slot: PublishedSlot<Box<AuxBuffers>>,
     wake: OnceLock<std::thread::Thread>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -121,10 +119,8 @@ impl Shared {
             band_gr: AtomicF32::new(0.0),
             dyn_gr_uncapped: Mutex::new(Vec::with_capacity(DYNAMIC_BAND_METER_RESERVE)),
             dyn_band_input: Mutex::new(Vec::with_capacity(DYNAMIC_BAND_METER_RESERVE)),
-            pending: ArrayQueue::new(1),
-            retired: ArrayQueue::new(2),
-            pending_aux: ArrayQueue::new(1),
-            retired_aux: ArrayQueue::new(2),
+            bank_slot: PublishedSlot::with_capacities(1, 2),
+            aux_slot: PublishedSlot::with_capacities(1, 2),
             wake: OnceLock::new(),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
@@ -136,9 +132,9 @@ impl Shared {
             let mut last_aux: Option<(Vec<LiftBand>, Vec<Band>, f64, usize)> = None;
             while !stop.load(Ordering::Relaxed) {
                 if let Some(s) = weak.upgrade() {
-                    while s.retired.pop().is_some() {}
-                    while s.retired_aux.pop().is_some() {}
-                    if !s.pending_aux.is_full() {
+                    s.bank_slot.reclaim();
+                    s.aux_slot.reclaim();
+                    if !s.aux_slot.is_pending_full() {
                         let sr = s.sample_rate.load(Ordering::Relaxed) as f64;
                         let lift = lift_bands.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let sc = sc_eq_bands
@@ -157,12 +153,12 @@ impl Shared {
                             })
                         {
                             let aux = Box::new(AuxBuffers::new(&lift, &sc, sr, count));
-                            if s.pending_aux.push(aux).is_ok() {
+                            if s.aux_slot.try_publish(aux).is_ok() {
                                 last_aux = Some((lift, sc, sr, count));
                             }
                         }
                     }
-                    if !s.pending.is_full() {
+                    if !s.bank_slot.is_pending_full() {
                         let sr = s.sample_rate.load(Ordering::Relaxed) as f64;
                         let config = Config::decode(s.requested_config.load(Ordering::Relaxed));
                         let snapshot = bands.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -174,7 +170,7 @@ impl Shared {
                                 || *old_config != config
                         }) {
                             let bank = Box::new(Bank::new(&snapshot, &snapshot2, sr, config));
-                            if s.pending.push(bank).is_ok() {
+                            if s.bank_slot.try_publish(bank).is_ok() {
                                 last = Some((snapshot, snapshot2, sr, config));
                             }
                         }

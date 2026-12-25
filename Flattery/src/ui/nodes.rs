@@ -2,12 +2,8 @@ use super::*;
 
 impl FlatteryView {
     pub(super) fn hit_node(&self, x: f32, y: f32) -> Option<u64> {
-        self.layout.hit_node(
-            &self.nodes(),
-            f64::from(self.params.contrast_db.value()),
-            x,
-            y,
-        )
+        self.layout
+            .hit_node(&self.nodes(), f64::from(self.params.amount.value()), x, y)
     }
 
     pub(super) fn nodes(&self) -> std::sync::MutexGuard<'_, Vec<StrengthNode>> {
@@ -43,7 +39,7 @@ impl FlatteryView {
             let mut node = StrengthNode::new(
                 id,
                 self.layout.x_to_freq(x),
-                self.layout.y_to_db(y) - f64::from(self.params.contrast_db.value()),
+                self.layout.y_to_amount(y) - f64::from(self.params.amount.value()),
             );
             let position = (x - self.layout.gx) / self.layout.gw;
             node.shape = if position < 0.22 {
@@ -53,17 +49,78 @@ impl FlatteryView {
             } else {
                 BandShape::Bell
             };
-            node.radius = self.params.neighbor_radius.value() as usize;
             nodes.push(node);
             id
         });
         self.selected = Some(id);
         self.drag = Some(DragState::StrengthNode { id, last_y: y });
+        self.active_preset = None;
     }
 
     pub(super) fn delete_selected(&mut self) {
         if let Some(id) = self.selected.take() {
             self.with_nodes_mut(|nodes| nodes.retain(|n| n.id != id));
+            self.active_preset = None;
         }
+    }
+
+    pub(super) fn apply_preset(&mut self, cx: &mut EventContext, index: usize) {
+        let Some(preset) = PRESETS.get(index) else {
+            return;
+        };
+        let p = &self.params;
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.amount.as_ptr(),
+            p.amount.preview_normalized(preset.amount_pct),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.drive.as_ptr(),
+            p.drive.preview_normalized(preset.drive_pct),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.color.as_ptr(),
+            p.color.preview_normalized(preset.color_pct),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.space.as_ptr(),
+            p.space.preview_normalized(preset.space_pct),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.speed.as_ptr(),
+            p.speed.preview_normalized(preset.speed_pct),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.tilt.as_ptr(),
+            p.tilt.preview_normalized(preset.tilt_db),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.ceiling_db.as_ptr(),
+            p.ceiling_db.preview_normalized(preset.ceiling_db),
+        );
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.mix.as_ptr(),
+            p.mix.preview_normalized(preset.mix_pct),
+        );
+        pleasant_ui::param::set_normalized_once(cx, p.quality.as_ptr(), preset.quality.as_norm());
+        pleasant_ui::param::set_normalized_once(
+            cx,
+            p.auto_gain.as_ptr(),
+            f32::from(preset.auto_gain),
+        );
+        pleasant_ui::param::set_normalized_once(cx, p.delta.as_ptr(), 0.0);
+        self.with_nodes_mut(|nodes| {
+            *nodes = preset.build_nodes();
+        });
+        self.selected = None;
+        self.active_preset = Some(index);
+        self.preset_menu_open = false;
     }
 }

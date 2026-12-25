@@ -10,10 +10,12 @@ description = "Physically modeled electromechanical keyboards"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
-nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug = { workspace = true }
+nih_plug_vizia = { workspace = true }
 pleasant-ui = { path = "../../pleasant-ui" }
 pleasant-dsp = { path = "../../pleasant-dsp" }
+pleasant-plugin = { path = "../../pleasant-plugin" }
+pleasant-rt = { path = "../../pleasant-rt" }
 openwurli-dsp = { path = "vendor/openwurli-dsp" }
 
 stage73 = { path = "../stage73", default-features = false }

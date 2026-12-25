@@ -398,6 +398,14 @@ impl PianoHost {
                 )
             };
         }
+        macro_rules! dispatch_sustain_notes {
+            ($engine:expr, $field:ident) => {{
+                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
+                    $engine.set_sustain(self.params.$field.sustain(self.pedal));
+                }
+                dispatch_notes!($engine)
+            }};
+        }
         match self.active {
             Instrument::Piano(PianoType::Stage) => {
                 return stage73::dispatch(&mut self.stage, event)
@@ -406,19 +414,8 @@ impl PianoHost {
                 return cp80::plugin::dispatch(&mut self.grand, *event)
             }
             Instrument::Clavinet(_) => return dispatch_notes!(self.d6),
-            Instrument::Vv64 => {
-                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
-                    self.vv64.set_sustain(self.params.vv64.sustain(self.pedal));
-                }
-                return dispatch_notes!(self.vv64);
-            }
-            Instrument::StereoVibe => {
-                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
-                    self.stereovibe
-                        .set_sustain(self.params.stereovibe.sustain(self.pedal));
-                }
-                return dispatch_notes!(self.stereovibe);
-            }
+            Instrument::Vv64 => return dispatch_sustain_notes!(self.vv64, vv64),
+            Instrument::StereoVibe => return dispatch_sustain_notes!(self.stereovibe, stereovibe),
             Instrument::Road => {
                 if matches!(event, NoteEvent::MidiCC { cc: 120, .. })
                     || matches!(event, NoteEvent::Choke { note, .. } if *note > 127)
@@ -426,10 +423,7 @@ impl PianoHost {
                     self.road.all_sound_off();
                     return;
                 }
-                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
-                    self.road.set_sustain(self.params.road.sustain(self.pedal));
-                }
-                return dispatch_notes!(self.road);
+                return dispatch_sustain_notes!(self.road, road);
             }
             Instrument::Baldwin => {
                 if matches!(
@@ -443,29 +437,12 @@ impl PianoHost {
                 }
                 return dispatch_notes!(self.baldwin);
             }
-            Instrument::Mk8 => {
-                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
-                    self.mk8.set_sustain(self.params.mk8.sustain(self.pedal));
-                }
-                return dispatch_notes!(self.mk8);
-            }
+            Instrument::Mk8 => return dispatch_sustain_notes!(self.mk8, mk8),
             Instrument::Vibanet => {
                 return dispatch_notes!(self.vibanet);
             }
-            Instrument::Elepian => {
-                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
-                    self.elepian
-                        .set_sustain(self.params.elepian.sustain(self.pedal));
-                }
-                return dispatch_notes!(self.elepian);
-            }
-            Instrument::Valente => {
-                if matches!(event, NoteEvent::MidiCC { cc: 64 | 121, .. }) {
-                    self.valente
-                        .set_sustain(self.params.valente.sustain(self.pedal));
-                }
-                return dispatch_notes!(self.valente);
-            }
+            Instrument::Elepian => return dispatch_sustain_notes!(self.elepian, elepian),
+            Instrument::Valente => return dispatch_sustain_notes!(self.valente, valente),
             Instrument::Vivi => {
                 if matches!(
                     event,
@@ -915,8 +892,6 @@ impl PianoHost {
                 }
                 self.duo.render(l);
             }
-            Instrument::Claviset(which) => self.clavisets[which as usize].render(l),
-            Instrument::Vv64 => self.vv64.render(l),
             Instrument::StereoVibe => {
                 self.stereovibe.render_stereo(l, r);
                 return;
@@ -932,11 +907,20 @@ impl PianoHost {
                     *y = (o.jack_v + self.road_board_mix * (board - o.jack_v)) as f32;
                 }
             }
-            Instrument::Baldwin => self.baldwin.render(l),
             Instrument::Mk8 => {
                 self.mk8.render_stereo(l, r);
                 return;
             }
+            Instrument::Piano(PianoType::Grand) => {
+                for (l, r) in l.iter_mut().zip(r) {
+                    [*l, *r] = self.grand.sample();
+                }
+                return;
+            }
+            Instrument::Claviset(which) => self.clavisets[which as usize].render(l),
+            Instrument::Reed(m) => self.reeds[m as usize].render(l),
+            Instrument::Vv64 => self.vv64.render(l),
+            Instrument::Baldwin => self.baldwin.render(l),
             Instrument::Vibanet => self.vibanet.render(l),
             Instrument::Elepian => self.elepian.render(l),
             Instrument::Valente => self.valente.render(l),
@@ -945,13 +929,6 @@ impl PianoHost {
             Instrument::Storytone => self.storytone.render(l),
             Instrument::Electra => self.electra.render(l),
             Instrument::Clavinet(_) => self.d6.render(l),
-            Instrument::Reed(m) => self.reeds[m as usize].render(l),
-            Instrument::Piano(PianoType::Grand) => {
-                for (l, r) in l.iter_mut().zip(r) {
-                    [*l, *r] = self.grand.sample();
-                }
-                return;
-            }
         }
         r.copy_from_slice(l);
     }
@@ -1027,46 +1004,44 @@ impl Plugin for OpenWurliUi {
         sustain_mod::Settings::restore_missing(state);
         // A preset saved before the new output paths can be loaded over an
         // instance with either path enabled.
-        for (id, value) in [
-            ("stage_peterson", ParamValue::Bool(false)),
-            ("stage_peterson_hz", ParamValue::F32(5.)),
-            ("stage_peterson_depth", ParamValue::F32(0.7)),
-            ("stage_peterson_volume", ParamValue::F32(1.)),
-            ("stage_peterson_bass", ParamValue::F32(0.5)),
-            ("stage_peterson_treble", ParamValue::F32(0.5)),
-            ("model_bank", ParamValue::String("original".into())),
-            ("electra_enable", ParamValue::Bool(false)),
-            ("claviset_model", ParamValue::String("off".into())),
-            ("vv64_enable", ParamValue::Bool(false)),
-            ("stereovibe_enable", ParamValue::Bool(false)),
-            ("road_enable", ParamValue::Bool(false)),
-            ("baldwin_enable", ParamValue::Bool(false)),
-            ("mk8_enable", ParamValue::Bool(false)),
-            ("mk8_fx_fitted", ParamValue::Bool(false)),
-            ("vibanet_enable", ParamValue::Bool(false)),
-            ("elepian_enable", ParamValue::Bool(false)),
-            ("valente_enable", ParamValue::Bool(false)),
-            ("vivi_enable", ParamValue::Bool(false)),
-            ("neo_enable", ParamValue::Bool(false)),
-            ("storytone_enable", ParamValue::Bool(false)),
-            ("duo_enable", ParamValue::Bool(false)),
-            ("clavinet_model", ParamValue::String("d6".into())),
-            ("early_reed_model", ParamValue::String("pianet_n".into())),
-            ("pianet_revision", ParamValue::String("n".into())),
-            ("clavinet_e7_power", ParamValue::Bool(true)),
-            ("grand_model", ParamValue::String("cp80".into())),
-            ("stage_panel_vol", ParamValue::F32(1.)),
-            (
-                "stage_cable_pf",
-                ParamValue::F32(stage73::circuit::DEFAULT_CABLE_PF as f32),
-            ),
-        ] {
-            state.params.entry(id.into()).or_insert(value);
-        }
-        state
-            .params
-            .entry("piano_type".into())
-            .or_insert_with(|| ParamValue::String("wurli".into()));
+        pleasant_plugin::backfill_state(
+            state,
+            &[
+                ("stage_peterson", ParamValue::Bool(false)),
+                ("stage_peterson_hz", ParamValue::F32(5.)),
+                ("stage_peterson_depth", ParamValue::F32(0.7)),
+                ("stage_peterson_volume", ParamValue::F32(1.)),
+                ("stage_peterson_bass", ParamValue::F32(0.5)),
+                ("stage_peterson_treble", ParamValue::F32(0.5)),
+                ("model_bank", ParamValue::String("original".into())),
+                ("electra_enable", ParamValue::Bool(false)),
+                ("claviset_model", ParamValue::String("off".into())),
+                ("vv64_enable", ParamValue::Bool(false)),
+                ("stereovibe_enable", ParamValue::Bool(false)),
+                ("road_enable", ParamValue::Bool(false)),
+                ("baldwin_enable", ParamValue::Bool(false)),
+                ("mk8_enable", ParamValue::Bool(false)),
+                ("mk8_fx_fitted", ParamValue::Bool(false)),
+                ("vibanet_enable", ParamValue::Bool(false)),
+                ("elepian_enable", ParamValue::Bool(false)),
+                ("valente_enable", ParamValue::Bool(false)),
+                ("vivi_enable", ParamValue::Bool(false)),
+                ("neo_enable", ParamValue::Bool(false)),
+                ("storytone_enable", ParamValue::Bool(false)),
+                ("duo_enable", ParamValue::Bool(false)),
+                ("clavinet_model", ParamValue::String("d6".into())),
+                ("early_reed_model", ParamValue::String("pianet_n".into())),
+                ("pianet_revision", ParamValue::String("n".into())),
+                ("clavinet_e7_power", ParamValue::Bool(true)),
+                ("grand_model", ParamValue::String("cp80".into())),
+                ("stage_panel_vol", ParamValue::F32(1.)),
+                (
+                    "stage_cable_pf",
+                    ParamValue::F32(stage73::circuit::DEFAULT_CABLE_PF as f32),
+                ),
+                ("piano_type", ParamValue::String("wurli".into())),
+            ],
+        );
         // NIH-plug restores plain floats without clamping them to the range.
         if let Some(nih_plug::wrapper::state::ParamValue::F32(drive)) =
             state.params.get_mut("pickup_drive")
@@ -1152,6 +1127,7 @@ impl Plugin for OpenWurliUi {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         let HostState::Ready(host) = &mut self.state else {
             return ProcessStatus::Normal;
         };
@@ -1162,13 +1138,13 @@ impl Plugin for OpenWurliUi {
             return ProcessStatus::Normal;
         };
         host.render_stereo(left, right, || context.next_event());
-        if instrument_table!(host, ringing) {
-            ProcessStatus::KeepAlive
-        } else if host.active == Instrument::Piano(PianoType::Grand) {
-            ProcessStatus::Tail(16384)
+        let ringing = instrument_table!(host, ringing);
+        let tail = if host.active == Instrument::Piano(PianoType::Grand) {
+            16384
         } else {
-            ProcessStatus::Normal
-        }
+            0
+        };
+        pleasant_plugin::output_status(ringing, tail)
     }
 }
 

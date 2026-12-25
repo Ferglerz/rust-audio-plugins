@@ -165,7 +165,11 @@ impl Pse {
         }
         self.peak_envelope = self.peak_envelope * self.peak_coefficient
             + filtered.abs() * (1.0 - self.peak_coefficient);
-        let level = if settings.peak {
+        let level = if threshold <= -79.9 && self.reduction_db == 0.0 {
+            self.effective_threshold = self.effective_threshold * self.hysteresis_coefficient
+                + threshold * (1.0 - self.hysteresis_coefficient);
+            return 1.0;
+        } else if settings.peak {
             if self.peak_envelope > 1.0e-7 {
                 linear_to_db_with_floor(self.peak_envelope, 1.0e-12)
             } else {
@@ -208,7 +212,11 @@ impl Pse {
         if self.reduction_db.abs() < 1.0e-20 {
             self.reduction_db = 0.0;
         }
-        10.0_f64.powf(self.reduction_db / 20.0)
+        if self.reduction_db == 0.0 {
+            1.0
+        } else {
+            10.0_f64.powf(self.reduction_db / 20.0)
+        }
     }
 }
 

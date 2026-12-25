@@ -207,6 +207,7 @@ impl Plugin for ElectricGrand {
         _: &mut AuxiliaryBuffers,
         ctx: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         self.engine.set(self.params.controls());
         self.params
             .keyboard

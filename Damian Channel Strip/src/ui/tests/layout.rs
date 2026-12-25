@@ -306,6 +306,9 @@ pub(in crate::ui) fn test_view() -> StripView {
         params.lift_bands.clone(),
     );
     StripView {
+        watch: pleasant_ui::param::ParameterWatch::new(params.clone()),
+        last_light: Cell::new(false),
+        last_fingerprint: Cell::new(0),
         eq_response_caches: std::array::from_fn(|_| RefCell::default()),
         eq_scratch: RefCell::default(),
         params: params.clone(),
@@ -318,8 +321,7 @@ pub(in crate::ui) fn test_view() -> StripView {
         drag: None,
         hover: None,
         shift_down: false,
-        font: Cell::new(None),
-        label_font: Cell::new(None),
+        fonts: pleasant_ui::UiFonts::default(),
         signature: Cell::new(None),
         graph_db: 24.0,
         scale_menu: false,

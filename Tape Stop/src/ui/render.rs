@@ -7,19 +7,14 @@ impl TapeStopView {
         if bounds.w <= 0.0 || bounds.h <= 0.0 {
             return;
         }
-        load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
-        let label_font = load_font_once(
-            canvas,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (font, label_font) = self.fonts.load(canvas);
 
         let Some(mut d) = Draw::new_fitted(
             canvas,
             prefs().light(),
             (bounds.x, bounds.y, bounds.w, bounds.h),
             (UI_W, UI_H),
-            self.font.get(),
+            font,
         ) else {
             return;
         };

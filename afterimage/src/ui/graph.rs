@@ -152,7 +152,7 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
     d.c.fill_path(&field, &gradient);
     wash.draw(d, rows, changed);
     d.text_right(46., BOTTOM + 19., "Hz", 11., MUTED);
-    for (hz, label) in [
+    const FREQ_TICKS: [(f32, &str); 9] = [
         (50., "50"),
         (100., "100"),
         (200., "200"),
@@ -162,16 +162,20 @@ pub(super) fn paint(d: &mut Draw, rows: &VecDeque<Frame>, wash: &mut Wash, chang
         (5000., "5k"),
         (10000., "10k"),
         (20000., "20k"),
-    ] {
+    ];
+    const AGE_TICKS: [(f32, &str); 4] = [(0., "now"), (2., "2s"), (4., "4s"), (6., "6s")];
+    let mut grid = [((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32)); 13];
+    for (i, &(hz, label)) in FREQ_TICKS.iter().enumerate() {
         let x = x_pos(hz);
-        d.line(x, TOP, x, BOTTOM, with_alpha(MUTED, 0.12), 0.7);
+        grid[i] = ((x, TOP), (x, BOTTOM));
         d.text_centered(x.min(RIGHT - 8.), BOTTOM + 19., label, 11., MUTED);
     }
-    for (age, label) in [(0., "now"), (2., "2s"), (4., "4s"), (6., "6s")] {
+    for (i, &(age, label)) in AGE_TICKS.iter().enumerate() {
         let y = BOTTOM - age / 6. * (BOTTOM - TOP);
         d.text_right(46., y + 3., label, 11., MUTED);
-        d.line(LEFT, y, RIGHT, y, with_alpha(MUTED, 0.12), 0.7);
+        grid[9 + i] = ((LEFT, y), (RIGHT, y));
     }
+    d.stroke_segments(&grid, with_alpha(MUTED, 0.12), 0.7);
     let transform = (d.ox, d.oy, d.s);
     if changed || wash.transform != Some(transform) {
         wash.transform = Some(transform);

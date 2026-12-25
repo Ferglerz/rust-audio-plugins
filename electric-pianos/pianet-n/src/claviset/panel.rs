@@ -8,7 +8,12 @@ pub struct Panel {
     rate: f64,
     filter: CrossfadingFilter<6>,
     controls: Controls,
-    phase: f64,
+    lfo_sin: f64,
+    lfo_cos: f64,
+    lfo_rate: f64,
+    lfo_step_sin: f64,
+    lfo_step_cos: f64,
+    lfo_renorm: u16,
     depth: f64,
     swell: f64,
     approach: f64,
@@ -21,7 +26,12 @@ impl Panel {
             rate,
             filter: CrossfadingFilter::new(rate),
             controls: Controls::default(),
-            phase: 0.,
+            lfo_sin: 0.,
+            lfo_cos: 1.,
+            lfo_rate: 0.,
+            lfo_step_sin: 0.,
+            lfo_step_cos: 1.,
+            lfo_renorm: 0,
             depth: 0.,
             swell: 1.,
             approach: -(-1. / (0.006 * rate)).exp_m1(),
@@ -31,7 +41,9 @@ impl Panel {
     }
     pub fn reset(&mut self) {
         self.filter.reset();
-        self.phase = 0.;
+        self.lfo_sin = 0.;
+        self.lfo_cos = 1.;
+        self.lfo_renorm = 0;
         self.depth = self.modulation().1;
         self.swell = self.controls.swell;
     }
@@ -113,11 +125,27 @@ impl Panel {
     #[inline]
     pub fn step(&mut self, emf: f64) -> f64 {
         let (rate, target) = self.modulation();
-        self.phase = (self.phase + rate / self.rate).fract();
+        if rate != self.lfo_rate {
+            self.lfo_rate = rate;
+            (self.lfo_step_sin, self.lfo_step_cos) = (TAU * rate / self.rate).sin_cos();
+        }
+        (self.lfo_sin, self.lfo_cos) = pleasant_dsp::instrument::rotate(
+            self.lfo_sin,
+            self.lfo_cos,
+            self.lfo_step_sin,
+            self.lfo_step_cos,
+        );
+        self.lfo_renorm = self.lfo_renorm.wrapping_add(1);
+        if self.lfo_renorm & 1023 == 0 {
+            let r2 = self.lfo_sin * self.lfo_sin + self.lfo_cos * self.lfo_cos;
+            let corr = 0.5 * (3.0 - r2);
+            self.lfo_sin *= corr;
+            self.lfo_cos *= corr;
+        }
         self.depth += self.approach * (target - self.depth);
         self.swell += self.approach * (self.controls.swell - self.swell);
         let ac = self.filter.tick(emf);
-        let gain = 1. - 0.5 * self.depth * (1. - (TAU * self.phase).sin());
+        let gain = 1. - 0.5 * self.depth * (1. - self.lfo_sin);
         if self.instrument == Instrument::Claviset200 && !self.controls.power {
             0.
         } else {

@@ -2,7 +2,7 @@
 //! lighter prong. Suspension flexibility enters through the coupling spring.
 use crate::circuit::winding_sign;
 use pleasant_dsp::{
-    beam::{beam_shape, BeamMode},
+    beam::{beam_shape, BeamBank, BeamMode},
     filters::{BiquadCoefficients, BiquadKind, TransposedDirectForm2},
 };
 use std::f64::consts::TAU;
@@ -74,7 +74,7 @@ pub struct Motion {
 
 pub struct Fork {
     spec: ForkSpec,
-    modes: [BeamMode; 4],
+    modes: BeamBank<4>,
     held: bool,
     sustain: bool,
     hammer: Option<(f64, f64)>,
@@ -142,7 +142,7 @@ impl Fork {
         ];
         Self {
             spec,
-            modes,
+            modes: BeamBank::from_modes(modes),
             held: false,
             sustain: false,
             hammer: None,
@@ -168,10 +168,7 @@ impl Fork {
         }
         self.held = true;
         self.damper = 0.;
-        self.hammer = Some((
-            self.modes.iter().map(|m| m.hit_displacement()).sum(),
-            speed.min(3.),
-        ));
+        self.hammer = Some((self.modes.hit_displacement(), speed.min(3.)));
     }
 
     pub fn release(&mut self) {
@@ -182,9 +179,7 @@ impl Fork {
     }
 
     pub(crate) fn clear(&mut self) {
-        for mode in &mut self.modes {
-            mode.clear();
-        }
+        self.modes.clear();
         self.previous_flux = 0.;
         self.antialias.fill(TransposedDirectForm2::default());
         self.held = false;
@@ -196,7 +191,7 @@ impl Fork {
     /// Conservative envelope of observable prong speed. Inspecting both
     /// quadratures prevents retirement at a zero crossing.
     pub(crate) fn at_rest(&self) -> bool {
-        self.hammer.is_none() && self.modes.iter().all(|m| m.speed_bound() < 1e-10)
+        self.hammer.is_none() && self.modes.all_speed_below(1e-10)
     }
 
     /// Radial pickup setback relative to the fitted nominal field width.
@@ -210,7 +205,7 @@ impl Fork {
         let squared = gap * gap;
         if self.gap_squared != squared {
             self.gap_squared = squared;
-            let x = self.modes.iter().map(|m| m.sensed_displacement()).sum();
+            let x = self.modes.sensed_displacement();
             self.previous_flux = self.flux(x);
         }
     }
@@ -230,7 +225,7 @@ impl Fork {
     /// Advance the mechanical and magnetic model by one internal sample.
     pub(crate) fn substep(&mut self) -> (f64, f64, f64) {
         let force = if let Some((x, v)) = self.hammer {
-            let hit: f64 = self.modes.iter().map(|m| m.hit_displacement()).sum();
+            let hit: f64 = self.modes.hit_displacement();
             let penetration = x - hit;
             if penetration < 0. {
                 self.hammer = None;
@@ -250,14 +245,8 @@ impl Fork {
             self.damper = (self.damper + self.damper_step).min(1.);
         }
         let damping = 1. - self.damper * self.damper_loss;
-        for m in &mut self.modes {
-            m.step(force * self.dt, damping);
-        }
-        let sensed_m = self
-            .modes
-            .iter()
-            .map(|m| m.sensed_displacement())
-            .sum::<f64>();
+        self.modes.step(force * self.dt, damping);
+        let sensed_m = self.modes.sensed_displacement();
         // Bounded flux linkage with an offset pole. Both the magnetic
         // nonlinearity and its anti-alias filter run at the mechanical rate.
         let flux = self.flux(sensed_m);
@@ -278,7 +267,7 @@ impl Fork {
                 emf = section.process(emf, coeff);
             }
         }
-        let return_m = self.modes.iter().map(|m| m.return_displacement()).sum();
+        let return_m = self.modes.return_displacement();
         Motion {
             sensed_m,
             return_m,

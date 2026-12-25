@@ -9,7 +9,6 @@ pub(super) enum Drag {
         key: Value,
         last: (f32, f32),
         n: f32,
-        horizontal: bool,
         started: bool,
     },
     Voices(VoiceDial),
@@ -25,6 +24,7 @@ pub(super) enum Drag {
     Eq(eq::DragPoint),
     Pad(pads::Pad),
     Speed(usize, f32, f32),
+    GestureBar(usize, usize),
     Insert(usize, f32),
     Route(usize),
     Offset {
@@ -499,7 +499,6 @@ impl Surface {
         }
         if let Some(i) = from.section_index() {
             self.last_editor[i] = match from {
-                Page::Sources(_) => Page::Oscillators,
                 Page::Body => Page::Paths,
                 _ => from,
             };
@@ -507,12 +506,16 @@ impl Surface {
         self.highlight = None;
         self.assets.error = None;
         self.rack_motion.set(None);
+        if from == Page::Library {
+            self.browser.searching = false;
+            self.browser.naming = None;
+        }
         if page == Page::Library {
             self.previous = from;
             self.browser.refresh();
         }
-        if let Page::Unison(j) = page {
-            self.last_unison = j;
+        if let Page::Unison(j) | Page::Sources(j) = page {
+            self.last_osc = j;
         }
         self.page = page;
         self.slide = (!matches!(
@@ -537,11 +540,21 @@ impl Surface {
             Hit::History(redo) => self.history_step(cx, redo),
             Hit::Mode(_) | Hit::Scale(_) => self.play_action(cx, h),
             Hit::LibraryOption(_)
-            | Hit::Tag(..)
+            | Hit::Preset(_)
+            | Hit::Fav(_)
+            | Hit::FilterTag(_)
+            | Hit::FilterFav
+            | Hit::FilterAll
+            | Hit::FilterMode
+            | Hit::PresetTag(_)
+            | Hit::LoadPart(_)
+            | Hit::LoadAll
+            | Hit::Search
+            | Hit::ClearSearch
+            | Hit::SaveDirect
             | Hit::Save
-            | Hit::Refresh
-            | Hit::Factory(_)
-            | Hit::User(_) => self.library_action(cx, h),
+            | Hit::ImportPreset
+            | Hit::Refresh => self.library_action(cx, h),
             Hit::Import => {
                 if let Page::Sources(osc) = self.page {
                     self.assets.error = None;
@@ -589,16 +602,160 @@ impl Surface {
             Hit::InspectBack => self.inspector.back(),
             Hit::EditSource(s) => self.edit_source(s),
             Hit::Reveal(k) => self.reveal(k),
-            Hit::Oscillator(j) => self.focus_control(Page::Oscillators, voice_row(j)),
+            Hit::Oscillator(j) => self.focus_control(Page::Oscillators, osc_column(j)),
             Hit::Eco => {
                 let mut design = self.controls.design.write();
                 design.eco = !design.eco;
                 drop(design);
                 self.bank_edited(cx);
             }
-            Hit::EqToggle => self.set_eq_expanded(!self.eq_expanded),
+            Hit::EqToggle => {
+                self.vocoder_expanded = false;
+                self.set_eq_expanded(!self.eq_expanded);
+            }
+            Hit::VocToggle => {
+                self.eq_expanded = false;
+                self.vocoder_expanded = !self.vocoder_expanded;
+            }
             Hit::RackSlot(slot) => self.focus_rack_slot(slot),
+            Hit::OscInputBus(j) => {
+                let mut lib = self.controls.library.write();
+                lib.input_bus[j] = 1 - lib.input_bus[j];
+                drop(lib);
+                self.bank_edited(cx);
+            }
+            Hit::CaptureLive(j, to_table) => {
+                let bus = usize::from(self.controls.library.read().input_bus[j] != 0);
+                self.monitor
+                    .capture_request
+                    .store((bus + 1) as u8, std::sync::atomic::Ordering::Relaxed);
+                if let Some(slot) = self.monitor.capture_slot.try_read() {
+                    if slot.len >= 2 {
+                        let clip = std::sync::Arc::new(crate::assets::Clip {
+                            name: if bus == 0 {
+                                "Captured Main.wav".into()
+                            } else {
+                                "Captured Aux.wav".into()
+                            },
+                            rate: slot.rate,
+                            analysis: crate::studio::Analysis::new(&slot.pcm[..slot.len], slot.rate),
+                            pcm: slot.pcm[..slot.len].to_vec(),
+                        });
+                        if to_table {
+                            let drawing = crate::assets::Drawing::from_clip(&clip, 512);
+                            if let Ok(custom) = crate::assets::Custom::try_from(drawing) {
+                                *self.controls.edit_table(j) = Some(std::sync::Arc::new(custom));
+                                self.controls.library.write().engines[j] = Kind::Table;
+                            }
+                        } else {
+                            *self.controls.edit_clip(j) = Some(clip);
+                            self.controls.library.write().engines[j] = Kind::Sample;
+                        }
+                        self.bank_edited(cx);
+                    }
+                }
+            }
+            Hit::InputAction(action) => {
+                use crate::input::*;
+                let mut d = self.controls.design.write();
+                let inp = &mut d.input;
+                match action {
+                    InputControl::Channel(b) => {
+                        let idx = (inp.buses[b].channel as usize + 1) % ChannelMode::ALL.len();
+                        inp.buses[b].channel = ChannelMode::ALL[idx];
+                    }
+                    InputControl::Feature(b) => {
+                        let idx = (inp.buses[b].feature as usize + 1) % FeatureMode::ALL.len();
+                        inp.buses[b].feature = FeatureMode::ALL[idx];
+                    }
+                    InputControl::StereoEnv(b) => {
+                        inp.buses[b].stereo_env = !inp.buses[b].stereo_env;
+                    }
+                    InputControl::FreezeRing(b) => {
+                        self.monitor
+                            .capture_request
+                            .store((b + 1) as u8, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    InputControl::Thru => {
+                        let idx = (inp.thru as usize + 1) % ThruMode::ALL.len();
+                        inp.thru = ThruMode::ALL[idx];
+                    }
+                    InputControl::GateSource => {
+                        inp.gate_source = 1 - inp.gate_source;
+                    }
+                    InputControl::GatePitch => {
+                        inp.gate_pitch = !inp.gate_pitch;
+                    }
+                    InputControl::AuxSend => {
+                        let idx = (inp.aux_send as usize + 1) % AuxSendSource::ALL.len();
+                        inp.aux_send = AuxSendSource::ALL[idx];
+                    }
+                    InputControl::BodyExcite => {
+                        let idx = (inp.body_excite as usize + 1) % BodyExciteSource::ALL.len();
+                        inp.body_excite = BodyExciteSource::ALL[idx];
+                    }
+                    InputControl::ScSource => {
+                        let idx = (inp.sc_source as usize + 1) % ScSource::ALL.len();
+                        inp.sc_source = ScSource::ALL[idx];
+                    }
+                    InputControl::VocRouting => {
+                        let idx = (inp.vocoder_routing as usize + 1) % VocoderRouting::ALL.len();
+                        inp.vocoder_routing = VocoderRouting::ALL[idx];
+                    }
+                    InputControl::VocStereo => {
+                        inp.vocoder_stereo = !inp.vocoder_stereo;
+                    }
+                    InputControl::SpectralMode => {
+                        let idx = (inp.spectral_mode as usize + 1) % SpectralMode::ALL.len();
+                        inp.spectral_mode = SpectralMode::ALL[idx];
+                    }
+                }
+                drop(d);
+                self.bank_edited(cx);
+            }
+            Hit::ExpressiveSetup => {
+                self.history.staged =
+                    Some(Box::new(crate::program::Program::capture(&self.controls)));
+                {
+                    let mut setup = self.controls.setup.write();
+                    setup.amp_mode = crate::performance::AmpMode::Blend;
+                    setup.zone = crate::performance::Zone::Lower;
+                    setup.touch_persist = 8;
+                }
+                {
+                    let mut d = self.controls.design.write();
+                    d.gestures[0].apply_recipe(0); // Bow Swell
+                }
+                let route = &self.controls.connections[connection(GESTURE_1, 1)];
+                pleasant_ui::param::set_normalized_once(cx, route.depth.as_ptr(), 1.0);
+                pleasant_ui::param::set_normalized_once(cx, route.per_note.as_ptr(), 1.0);
+                pleasant_ui::param::set_normalized_once(cx, route.bypass.as_ptr(), 0.0);
+                self.bank_edited(cx);
+                self.history.commit();
+            }
+            Hit::GestureMode => {
+                if let Some(idx) = self.page_gesture() {
+                    let mut d = self.controls.design.write();
+                    let g = &mut d.gestures[idx];
+                    g.formula_mode = !g.formula_mode;
+                    drop(d);
+                    self.bank_edited(cx);
+                }
+            }
             Hit::Generator(i) => {
+                if let Some(idx) = self.page_gesture() {
+                    if i == 4 {
+                        let d = self.controls.design.read();
+                        let g = &d.gestures[idx];
+                        let seed = if g.formula_mode && !g.formula.text().is_empty() {
+                            g.formula.text().to_string()
+                        } else {
+                            g.spec.to_formula_string()
+                        };
+                        self.expression = Some((2 + idx, seed));
+                    }
+                    return;
+                }
                 let j = self.generator();
                 if i == 4 {
                     self.expression = Some((
@@ -653,14 +810,25 @@ impl Surface {
                 self.record_path = false;
                 self.bank_edited(cx);
             }
-            Hit::AddFrames => {
+            Hit::DuplicateFrame | Hit::DeleteFrame => {
                 if let Page::Sources(osc) = self.page {
                     let mut drawing = self.table_drawing(osc);
                     let n = drawing.cycles.len();
-                    if n < 60 {
-                        drawing.cycles.extend_from_within(n - 5..n);
-                        self.assets.frame = n;
-                        self.assets.error = self.publish_table(osc, drawing).err();
+                    let i = self.assets.frame % n;
+                    let next = match h {
+                        Hit::DuplicateFrame if n < 60 => {
+                            drawing.cycles.insert(i + 1, drawing.cycles[i].clone());
+                            i + 1
+                        }
+                        Hit::DeleteFrame if n > 2 => {
+                            drawing.cycles.remove(i);
+                            i.min(n - 2)
+                        }
+                        _ => return,
+                    };
+                    self.assets.error = self.publish_table(osc, drawing).err();
+                    if self.assets.error.is_none() {
+                        self.assets.frame = next;
                         self.bank_edited(cx);
                     }
                 }
@@ -845,28 +1013,110 @@ impl Surface {
         cx.release();
     }
 
-    fn rename_event(&mut self, cx: &mut EventContext, e: &WindowEvent) -> bool {
-        let Some((slot, name)) = &mut self.rename else {
+    fn rename_event(&mut self, cx: &mut EventContext, e: &WindowEvent, x: f32, y: f32) -> bool {
+        let Some(rename) = &mut self.rename else {
             return false;
         };
+        let slot = rename.slot;
+        let r = row(slot);
+        let nx = r.0 + 20.;
+        let width = arm(slot).0 - nx - 4.;
+        let field_rect = (nx - 3., r.1 + 8., width + 6., r.3 - 16.);
+        let cmd = cx.modifiers().command();
+        let ctrl = cx.modifiers().contains(Modifiers::CTRL);
+        let alt = cx.modifiers().alt();
+        let shift = cx.modifiers().shift();
+        let select_mod = cmd || ctrl;
         match *e {
             WindowEvent::KeyDown(Code::Enter | Code::NumpadEnter, _) => {
-                if !name.trim().is_empty() {
-                    if let Some(scene) = &mut self.controls.bank.write().slots[*slot] {
-                        scene.name = name.trim().into();
+                let trimmed = rename.text.trim().to_owned();
+                if !trimmed.is_empty() {
+                    if let Some(scene) = &mut self.controls.bank.write().slots[slot] {
+                        scene.name = trimmed;
                     }
                 }
                 self.rename = None;
                 self.bank_edited(cx);
             }
             WindowEvent::KeyDown(Code::Escape, _) => self.rename = None,
-            WindowEvent::KeyDown(Code::Backspace, _) => {
-                name.pop();
-            }
-            WindowEvent::CharInput(ch) if ch.is_ascii_graphic() || ch == ' ' => {
-                if name.len() < 10 {
-                    name.push(ch);
+            WindowEvent::KeyDown(Code::KeyA, _) if select_mod => rename.select_all(),
+            WindowEvent::KeyDown(Code::KeyC | Code::KeyX, _) if select_mod => {
+                let selected = rename.text[rename.selection()].to_owned();
+                let _ = cx.set_clipboard(selected);
+                if matches!(e, WindowEvent::KeyDown(Code::KeyX, _)) {
+                    rename.replace_selection("");
                 }
+            }
+            WindowEvent::KeyDown(Code::KeyV, _) if select_mod => {
+                if let Ok(clip) = cx.get_clipboard() {
+                    rename.replace_selection(&clip);
+                }
+            }
+            WindowEvent::KeyDown(Code::Backspace, _) => {
+                if cmd {
+                    rename.erase_to_edge(true);
+                } else if alt || ctrl {
+                    rename.erase_word(true);
+                } else {
+                    rename.erase_char(true);
+                }
+            }
+            WindowEvent::KeyDown(Code::Delete, _) => {
+                if cmd {
+                    rename.erase_to_edge(false);
+                } else if alt || ctrl {
+                    rename.erase_word(false);
+                } else {
+                    rename.erase_char(false);
+                }
+            }
+            WindowEvent::KeyDown(Code::ArrowLeft, _) => {
+                if cmd {
+                    rename.move_to(0, shift);
+                } else if alt || ctrl {
+                    let next = rename.prev_word(rename.cursor);
+                    rename.move_to(next, shift);
+                } else if !shift && rename.cursor != rename.anchor {
+                    let start = rename.selection().start;
+                    rename.move_to(start, false);
+                } else {
+                    let next = rename.prev_char(rename.cursor);
+                    rename.move_to(next, shift);
+                }
+            }
+            WindowEvent::KeyDown(Code::ArrowRight, _) => {
+                if cmd {
+                    let end = rename.text.len();
+                    rename.move_to(end, shift);
+                } else if alt || ctrl {
+                    let next = rename.next_word(rename.cursor);
+                    rename.move_to(next, shift);
+                } else if !shift && rename.cursor != rename.anchor {
+                    let end = rename.selection().end;
+                    rename.move_to(end, false);
+                } else {
+                    let next = rename.next_char(rename.cursor);
+                    rename.move_to(next, shift);
+                }
+            }
+            WindowEvent::KeyDown(Code::Home | Code::ArrowUp, _) => rename.move_to(0, shift),
+            WindowEvent::KeyDown(Code::End | Code::ArrowDown, _) => {
+                let end = rename.text.len();
+                rename.move_to(end, shift);
+            }
+            WindowEvent::CharInput(ch)
+                if !cmd && !ctrl && !alt && (ch.is_ascii_graphic() || ch == ' ') =>
+            {
+                let mut buf = [0u8; 4];
+                rename.replace_selection(ch.encode_utf8(&mut buf));
+            }
+            WindowEvent::MouseDoubleClick(MouseButton::Left)
+                if point_in_rect(x, y, field_rect) =>
+            {
+                rename.select_all();
+            }
+            WindowEvent::MouseDown(MouseButton::Left) if point_in_rect(x, y, field_rect) => {
+                rename.place_cursor_at_x(x - nx);
             }
             WindowEvent::KeyDown(..) | WindowEvent::KeyUp(..) | WindowEvent::CharInput(_) => (),
             WindowEvent::MouseDown(_) | WindowEvent::FocusOut => {
@@ -887,12 +1137,28 @@ impl Surface {
     ) -> bool {
         if let Some((j, text)) = &mut self.expression {
             match *e {
+                WindowEvent::MouseDown(MouseButton::Left) => {
+                    if let Some(ci) = (0..FORMULA_CHIPS.len()).find(|&ci| point_in_rect(x, y, formula_chip(ci))) {
+                        let tok = FORMULA_CHIPS[ci];
+                        if text.len() + tok.len() <= 128 {
+                            text.push_str(tok);
+                        }
+                        return true;
+                    }
+                    self.expression = None;
+                }
                 WindowEvent::KeyDown(Code::Enter | Code::NumpadEnter, _) => {
                     if let Ok(f) = crate::formula::Formula::compile(text) {
                         let mut d = self.controls.design.write();
-                        let g = &mut d.generators[*j];
-                        g.formula = f;
-                        g.mode = 5;
+                        if *j < 2 {
+                            let g = &mut d.generators[*j];
+                            g.formula = f;
+                            g.mode = 5;
+                        } else {
+                            let g = &mut d.gestures[*j - 2];
+                            g.formula = f;
+                            g.formula_mode = true;
+                        }
                         drop(d);
                         self.expression = None;
                         self.bank_edited(cx);
@@ -903,7 +1169,7 @@ impl Surface {
                 }
                 WindowEvent::KeyDown(Code::Escape, _) => self.expression = None,
                 WindowEvent::CharInput(ch) if ch.is_ascii_graphic() || ch == ' ' => {
-                    if text.len() < 64 {
+                    if text.len() < 128 {
                         text.push(ch.to_ascii_lowercase());
                     }
                 }
@@ -913,7 +1179,7 @@ impl Surface {
             }
             return true;
         }
-        if self.rename_event(cx, e) {
+        if self.rename_event(cx, e, x, y) {
             return true;
         }
         let over = self.hit_at(x, y);
@@ -1045,17 +1311,29 @@ impl Surface {
                         key,
                         last: (x, y),
                         n: key.value(self),
-                        horizontal: matches!(key,Value::Fade | Value::Macro(_) | Value::Knob(OUT | ORBIT..GRAIN | 17..=20 | 40..=41 | GLIDE | NETWORK..=MATRIX_MIX))
-                            || self.page == Page::Effects && matches!(key, Value::Knob(FX..GLIDE))
-                            || matches!(key, Value::Knob(_)) && matches!(over, Some(Hit::Wave(_)))
-                            || self.page == Page::Filters
-                                && matches!(key, Value::Knob(i) if horizontal_filter(i)),
                         started: false,
                     });
                 } else {
                     match over {
                         Some(Hit::EqPoint(i)) => {
                             self.drag = Some(Drag::Eq(eq::DragPoint::new(self, i, x, y)))
+                        }
+                        Some(Hit::GestureBar(bar_idx)) => {
+                            if let Some(g_idx) = self.page_gesture() {
+                                let rect = [GESTURE_BAR_0, GESTURE_BAR_1, GESTURE_BAR_2][bar_idx];
+                                let val = ((x - rect.0) / rect.2).clamp(0., 1.);
+                                {
+                                    let mut d = self.controls.design.write();
+                                    let spec = &mut d.gestures[g_idx].spec;
+                                    match bar_idx {
+                                        0 => spec.curve = val,
+                                        1 => spec.key_tilt = val,
+                                        _ => spec.slide_mod = val,
+                                    }
+                                }
+                                self.bank_edited(cx);
+                                self.drag = Some(Drag::GestureBar(g_idx, bar_idx));
+                            }
                         }
                         Some(Hit::Speed(j)) => {
                             if self.controls.view_design().curves.shapes[j - 2].division != 0 {
@@ -1152,8 +1430,20 @@ impl Surface {
                 }
             }
             WindowEvent::MouseDown(MouseButton::Right) if self.drag.is_none() => {
-                if let Some(Hit::TimingValue(k, steps)) = over {
-                    self.set_timing(cx, k, steps, 0);
+                if let Some(Hit::LoadPart(bit)) = over {
+                    self.browser.load_parts = 1 << bit;
+                } else if let Some(Hit::FilterTag(bit)) = over {
+                    self.browser.filter_tags = 1 << bit;
+                    self.browser.first = 0;
+                    self.browser.refresh();
+                } else if let Some(Hit::Preset(i)) = over {
+                    self.browser.tag_target = self
+                        .browser
+                        .entries
+                        .get(self.browser.first + i)
+                        .map(|e| e.name.clone());
+                } else if let Some(Hit::TimingValue(k, field)) = over {
+                    self.set_timing(cx, k, field, 0);
                 } else if let Some(Hit::Via(k)) = over {
                     self.set_via(cx, k, None);
                 } else if let Some(Hit::Curve(j)) = over {
@@ -1164,13 +1454,6 @@ impl Surface {
                         d.pad.disabled[i] = !d.pad.disabled[i];
                         drop(d);
                         self.bank_edited(cx);
-                    }
-                } else if let Some(Hit::Cue(cue)) =
-                    over.filter(|h| matches!(h,Hit::Cue(c) if *c >= FIRST))
-                {
-                    if let Some(scene) = &self.controls.bank.read().slots[cue - FIRST] {
-                        cx.focus();
-                        self.rename = Some((cue - FIRST, scene.name.clone()));
                     }
                 } else if let Some(key @ Value::SceneDepth(s, i)) = self.key_for(over) {
                     self.matrix.select(key);
@@ -1263,10 +1546,10 @@ impl Surface {
                     key,
                     last,
                     n,
-                    horizontal,
                     started,
                 }) => {
-                    let delta = if horizontal { x - last.0 } else { last.1 - y };
+                    let (dx, dy) = (x - last.0, last.1 - y);
+                    let delta = if dx.abs() > dy.abs() { dx } else { dy };
                     if delta != 0. {
                         if !started {
                             key.start(self, cx);
@@ -1287,10 +1570,23 @@ impl Surface {
                             key,
                             last: (x, y),
                             n,
-                            horizontal,
                             started: true,
                         });
                     }
+                }
+                Some(Drag::GestureBar(g_idx, bar_idx)) => {
+                    let rect = [GESTURE_BAR_0, GESTURE_BAR_1, GESTURE_BAR_2][bar_idx];
+                    let val = ((x - rect.0) / rect.2).clamp(0., 1.);
+                    {
+                        let mut d = self.controls.design.write();
+                        let spec = &mut d.gestures[g_idx].spec;
+                        match bar_idx {
+                            0 => spec.curve = val,
+                            1 => spec.key_tilt = val,
+                            _ => spec.slide_mod = val,
+                        }
+                    }
+                    self.bank_edited(cx);
                 }
                 Some(Drag::Speed(j, start, v)) => {
                     self.controls.edit_curves().rates[j - 2] = (v
@@ -1402,6 +1698,15 @@ impl Surface {
             }
             WindowEvent::MouseDoubleClick(MouseButton::Left) => {
                 self.stop(cx);
+                if let Some(Hit::Cue(cue)) =
+                    over.filter(|h| matches!(h, Hit::Cue(c) if *c >= FIRST))
+                {
+                    if let Some(scene) = &self.controls.bank.read().slots[cue - FIRST] {
+                        cx.focus();
+                        self.rename = Some(SceneRename::new(cue - FIRST, scene.name.clone()));
+                        return true;
+                    }
+                }
                 if let Some(Hit::Offset(j, row, v)) = over {
                     self.controls
                         .edit_offsets()
@@ -1626,7 +1931,10 @@ impl Surface {
             return "Release on a row to move this effect. Escape or release outside the rack to cancel.".into();
         }
         if self.browser.naming.is_some() {
-            return "Type a new name. Enter saves the preset and Escape cancels.".into();
+            return "Type a name and press Enter to save or overwrite. Escape cancels.".into();
+        }
+        if self.browser.searching {
+            return "Type to filter presets by name or tag. Enter or Escape closes search.".into();
         }
         if let Some((_, text)) = &self.expression {
             if let Err(msg) = crate::formula::Formula::compile(text) {
@@ -1680,10 +1988,10 @@ impl Surface {
             if c >= FIRST {
                 if let Some(scene) = &self.controls.bank.read().slots[c - FIRST] {
                     if self.armed.is_some() {
-                        return format!("{}   ·   Copy this scene’s moves into Live, keeping your other edits. Right-click to rename.", scene.name);
+                        return format!("{}   ·   Copy this scene’s moves into Live, keeping your other edits. Double-click to rename.", scene.name);
                     }
                     let n = scene.edits.count();
-                    return format!("{}   ·   {n} {}   ·   Click to cue and reset morphs. Right-click to rename.",scene.name,if n==1 {"move"} else {"moves"});
+                    return format!("{}   ·   {n} {}   ·   Click to cue and reset morphs. Double-click to rename.",scene.name,if n==1 {"move"} else {"moves"});
                 }
             }
         }
@@ -1734,7 +2042,7 @@ impl Surface {
         }
         if let Some(Value::Depth(s, i)) = target {
             let depth = self.sound().depth[s][i] * 100.;
-            return format!("{} to {}   {depth:+.1}%     Drag vertically to set depth. Right-click to remove. Tab toggles depth editing.",SOURCES[s],self.destination_name(i));
+            return format!("{} to {}   {depth:+.1}%     Drag right or up to increase depth. Right-click to remove. Tab toggles depth editing.",SOURCES[s],self.destination_name(i));
         }
         if let Some(Value::Knob(i)) = target {
             if voice_osc(Value::Knob(i)).is_some() {
@@ -1775,7 +2083,7 @@ impl Surface {
                 return "Choose the order of the three filters.".into();
             }
             if (175..=177).contains(&i) {
-                return "Choose the oscillator driving this row’s FM, ring and sync. Next oscillator follows the A–B–C cycle.".into();
+                return "Choose the oscillator driving this row’s FM, ring and sync. Self feeds this oscillator back into itself.".into();
             }
             if (170..=173).contains(&i) {
                 let k = self.sound().knobs;
@@ -1804,7 +2112,7 @@ impl Surface {
             }
             let help = match i {
                 SHAPE..=288 => "Draw across the curve. Shift-drag a single knot for fine control. Drop a source on a knot to modulate it.",
-                178..=180 => "Fold the oscillator before the filter sends. Drag vertically for more or less folding.",
+                178..=180 => "Fold the oscillator before the filter sends. Drag right or up for more folding.",
                 181 => "Fold the combined signal after the filters and resonator.",
                 _ if engine_control(i).is_some()=>crate::studio::help(i),
                 268 | 270 => "Drag to widen the crossfade around the split. Shift-drag vertically for fine changes.",
@@ -1813,8 +2121,8 @@ impl Surface {
                 POS_A | POS_B | POS_C => {
                     "Scan the wavetable by dragging across the waveform or changing Position."
                 }
-                1 | 6 |43 => "Drag vertically or scroll to tune in semitones. Hold Shift for finer pitch changes.",
-                2 | 7 |44 => "Drag vertically to detune by up to 50 cents in either direction. Double-click to reset.",
+                1 | 6 |43 => "Drag or scroll to tune in semitones. Hold Shift for finer pitch changes.",
+                2 | 7 |44 => "Drag horizontally or vertically to detune by up to 50 cents in either direction. Double-click to reset.",
                 3 | 8 |45|272 => "Point left or right to position the sound. The middle snaps to centre. Shift-drag vertically for fine changes.",
                 169=>"Spread the first input left and the last input right. The middle filter keeps its stereo input.",
                 216|372|397|278=>"Pull the circles apart for more stereo width. Drag toward the centre to narrow the field.",
@@ -1835,9 +2143,9 @@ impl Surface {
                 158 | 165 | 352 => "Feed the delayed output back into the filter. Crossfeed blends in another filter’s delay tap.",
                 159 | 166 | 353 => "Roll off high frequencies in the feedback loop.",
                 160 | 167 | 354 => "Add delay to the cutoff-tuned feedback path. Comb cores also use this delay.",
-                MIX => "Drag the graph vertically to shape each direct input bus before filtering. Zero bypasses the stage.",
-                AMP => "Drag the graph vertically to shape the voice after its amp envelope. Zero bypasses the stage.",
-                DRIVE_A | DRIVE_B | DRIVE_C | FILTER | DRIVE2 | DRIVE3 => "Drag the graph vertically to change output drive. Blend Soft, Clip and Fold on the triangle. Zero bypasses this stage.",
+                MIX => "Drag the graph to shape each direct input bus before filtering. Zero bypasses the stage.",
+                AMP => "Drag the graph to shape the voice after its amp envelope. Zero bypasses the stage.",
+                DRIVE_A | DRIVE_B | DRIVE_C | FILTER | DRIVE2 | DRIVE3 => "Drag the graph to change output drive. Blend Soft, Clip and Fold on the triangle. Zero bypasses this stage.",
                 TONE.. =>crate::studio::help(i), AUDIO.. =>"Turn up to run this LFO shape at audio rate on FM, Ring, Sync, spectral warp, phase warp and oscillator drive. Zero restores normal routing.",
                 CROSS.. =>match (i-CROSS)%4{
                     0=>"Bend the carrier frequency through zero using the other oscillator, taken before its level control.",
@@ -1874,14 +2182,17 @@ impl Surface {
                     || matches!(i, MODE | MODE2 | MODE3)
                     || FILTER_TONES.iter().any(|&t| (t + 1..=t + 6).contains(&i)))
             {
-                return format!("{}    Drag vertically. {help}", self.destination_name(i));
+                return format!(
+                    "{}    Drag horizontally or vertically. {help}",
+                    self.destination_name(i)
+                );
             }
             return format!("{}    {help}", self.destination_name(i));
         }
         match h {
             Some(Hit::Cue(LIVE)) => "Return to your working sound and zero the morph knobs.",
             Some(Hit::Cue(BASE)) => "Recall the reference sound and zero the morph knobs. Live keeps your previous edits.",
-            Some(Hit::Cue(_)) => "Click to cue this scene. Right-click to rename.",
+            Some(Hit::Cue(_)) => "Click to cue this scene. Double-click to rename.",
             Some(Hit::SetBase) => "Make this sound the new Base. Saved scenes inherit it wherever they have no stored move.",
             Some(Hit::Solo(i)) if self.controls.solo()==Some(i)=>"Exit Solo and restore the cue and all scene movement. Your scene edits stay saved.",
             Some(Hit::Solo(_))=>"Edit this scene directly with incoming morphs paused. Sound modulation keeps playing. Undo reverses edits.",
@@ -1905,8 +2216,14 @@ impl Surface {
             Some(Hit::InspectAxis(_))=>"Inspect this pad axis and its incoming routes. Drop a source here to connect it.",
             Some(Hit::InspectScene(_))=>"Inspect the modulation feeding this scene without recalling it.",
             Some(Hit::Eco)=>"Eco limits unison to 4 voices per stack, 4 overlapping grains and 12 Body modes. Turn it off to hear the saved values.",
-            Some(Hit::EqToggle) if self.eq_expanded=>"Collapse the EQ and return to all seven inserts. Escape also closes the graph.",
+            Some(Hit::EqToggle) if self.eq_expanded=>"Collapse the EQ and return to the rack. Escape also closes the graph.",
             Some(Hit::EqToggle)=>"Expand the EQ in the rack. Drag the graph handles to shape the sound.",
+            Some(Hit::VocToggle) if self.vocoder_expanded=>"Collapse the Vocoder and return to the rack.",
+            Some(Hit::VocToggle)=>"Expand the 24-band stereo Vocoder spectrum and routing view.",
+            Some(Hit::OscInputBus(_))=>"Switch which stereo input bus (Main Ch 1/2 or Aux Ch 3/4) feeds this live oscillator.",
+            Some(Hit::CaptureLive(_, false))=>"Copy the recent 2 s live input ring buffer into this oscillator's Sample slot.",
+            Some(Hit::CaptureLive(_, true))=>"Extract cycles from the recent live input ring buffer into a custom wavetable.",
+            Some(Hit::InputAction(_))=>"Configure dual stereo audio input routing, analysis, thru, and insert modes.",
             Some(Hit::RackSlot(slot))=> {
                 let unit = self.controls.view_design().order.ids()[slot];
                 return format!("Open {} in the rack. The signal flows through these inserts from left to right.",crate::effects::TITLES[unit])
@@ -1925,7 +2242,7 @@ impl Surface {
             Some(Hit::Engine(_))=>"Choose this oscillator’s engine across all scenes. Sample and Granular share a WAV. Selecting them sets Cloud to 0% and 100% respectively.",
             Some(Hit::Page(Page::Body))=>"Edit the resonances on the combined filter output before the amplifier.",
             Some(Hit::Page(Page::Sources(_)))=>"Open the selected oscillator’s full engine editor.",
-            Some(Hit::Oscillator(_))=>"Show this oscillator in the three-row editor.",
+            Some(Hit::Oscillator(_))=>"Highlight this oscillator in the side-by-side overview.",
             Some(Hit::Import)=>"Import a mono or stereo WAV of up to 1,200,000 frames. The project embeds the sound.",
             Some(Hit::Generator(4))=>"Edit a formula, e.g. tri(3*t+x*d)*v. Enter selects Formula mode. An empty expression restores the default.",
             Some(Hit::Generator(_))=>"Choose a mode, then draw. Its macro slider controls speed. Formula uses Macro 1 and 2 for phase modulation.",
@@ -1944,7 +2261,9 @@ impl Surface {
             Some(Hit::Period)=>"Choose the number of samples in each wavetable cycle before import. One cycle uses the entire file.",
             Some(Hit::Restore) if matches!(self.page,Page::Sources(j) if self.engines()[j].file())=>"Clear this oscillator’s WAV. Sample, Granular and Resynthesis share the file.",
             Some(Hit::Restore)=>"Replace this oscillator’s edited frames with its factory wavetable.",
-            Some(Hit::AddFrames)=>"Append a copy of the last five frames, up to 60 per table.",
+            Some(Hit::DuplicateFrame)=>"Insert a copy immediately after the selected frame, up to 60 frames.",
+            Some(Hit::DeleteFrame)=>"Remove the selected frame. Undo restores it.",
+            Some(Hit::OscRate(_))=>"Choose this oscillator’s processing rate. Higher rates reduce aliasing and use more CPU.",
             Some(Hit::Frame(_))=>"Click, drag or scroll to select a frame to draw. The position marker follows the sounding blend.",
             Some(Hit::Wavetable(tool))=>tool.help(),
             Some(Hit::Pencil) if self.assets.mode==TableTool::Levels=>"Draw harmonic levels from silence to full. Release to apply, or press Escape to cancel.",
@@ -1955,25 +2274,46 @@ impl Surface {
             Some(Hit::History(true))=>"Redo a change undone in this editor session.",
             Some(Hit::Page(Page::Settings))=>"Set voicing, glide, tuning, MIDI assignments and expression.",
             Some(Hit::Page(Page::Library)) if self.page==Page::Library=>"Close presets and return to the previous page.",
-            Some(Hit::Page(Page::Library))=>"Browse factory sounds and saved presets, or save this sound with all its scenes and samples.",
+            Some(Hit::Page(Page::Library))=>"Browse, tag, filter, import or overwrite presets.",
             Some(Hit::Mode(_))=>"Poly plays chords. Mono retriggers envelopes. Legato keeps them running while keys overlap.",
             Some(Hit::Takeover)=>"Follow tracks the member throughout. Hold on reuse freezes older notes when a new one starts. Hold on release also freezes on key-up. Master expression stays live.",
             Some(Hit::Zone)=>"Choose MPE off, lower zone (master channel 1) and upper zone (master channel 16).",
             Some(Hit::Range)=>"Set the member-channel pitch bend range in semitones. The master channel bends two semitones.",
             Some(Hit::Scale(true))=>"Load a Scala .scl scale anchored at A4 (440 Hz). The tuning is saved with the preset.",
             Some(Hit::Scale(false))=>"Return to twelve-tone equal temperament.",
-            Some(Hit::Tag(_,true))=>"Toggle favourite for this user preset.",
-            Some(Hit::Tag(_,false))=>"Select the category of this user preset. Tags are kept in your local preset index.",
+            Some(Hit::Fav(_))=>"Toggle favourite for this preset. Saved in the local preset index.",
+            Some(Hit::FilterTag(_))=>"Toggle this tag filter chip. Right-click to solo this tag.",
+            Some(Hit::FilterFav)=>"Show only favourited presets.",
+            Some(Hit::FilterAll)=>"Clear all active tag and favourite filters.",
+            Some(Hit::FilterMode)=>"Switch tag matching between Any (OR) and All (AND).",
+            Some(Hit::PresetTag(_))=>"Toggle this tag on the targeted preset. Right-click a preset row to target it without loading.",
+            Some(Hit::LoadPart(_))=>"Include or exclude this section when loading a preset. Right-click to solo this section.",
+            Some(Hit::LoadAll)=>"Toggle all load-part chips on or off.",
+            Some(Hit::Search)=>"Search presets by name or tag.",
+            Some(Hit::ClearSearch)=>"Clear the search query.",
+            Some(Hit::SaveDirect)=>"Save and overwrite the current preset in Music/Tableau/Presets.",
+            Some(Hit::ImportPreset)=>"Import a .tableau preset file into Music/Tableau/Presets and load the enabled parts.",
             Some(Hit::LibraryOption(option))=>match option{
-                LibraryControl::Component=>"Choose what the next preset click replaces in either bank. Full patch replaces the entire instrument.",
-                LibraryControl::Category=>"Filter user sounds by favourite or category.",
                 LibraryControl::Target=>"Choose a macro or scene for MIDI learn.",
                 LibraryControl::Learn=>"Arm, then move the MIDI controller you want to assign. Click again to cancel.",
                 LibraryControl::Clear=>"Clear the selected MIDI assignment.",
             },
-            Some(Hit::Save)=>"Save a new preset in Music/Tableau/Presets. Type a unique name and press Enter.",
-            Some(Hit::Factory(_)|Hit::User(_))=>return format!("Load {} from this preset. Undo restores the previous sound.",IMPORTS[self.browser.component]),
-            Some(Hit::Refresh)=>"Change pages or refresh the user preset list.",
+            Some(Hit::Save)=>"Save as a new or overwritten preset in Music/Tableau/Presets. Type a name and press Enter.",
+            Some(Hit::Preset(_))=>{
+                let mask = self.browser.load_parts;
+                return if mask == LOAD_ALL {
+                    "Load full patch from this preset. Right-click to edit its tags without loading. Undo restores the previous sound.".into()
+                } else if mask == 0 {
+                    "Enable at least one load-part chip before clicking a preset.".into()
+                } else {
+                    format!(
+                        "Load {} of {} parts from this preset. Right-click to edit its tags. Undo restores the previous sound.",
+                        mask.count_ones(),
+                        LOAD_PARTS.len()
+                    )
+                };
+            }
+            Some(Hit::Refresh)=>"Refresh the preset list and index from Music/Tableau/Presets.",
             Some(Hit::Page(Page::Effects))=>"Edit the stereo effects chain. Drag an effect by its name to change the processing order.",
 
             Some(Hit::Page(Page::Oscillators)) => "Show all three oscillators, their output shapers and the shared transfer curve.",
@@ -1989,8 +2329,22 @@ impl Surface {
             Some(Hit::Delete(Value::Depth(..))) if self.controls.solo().is_some()=>"Remove this sound assignment from the soloed scene.",
             Some(Hit::Delete(_))=>"Remove this assignment. Sound depths change in Live. Scene assignments clear across the preset.",
             Some(Hit::Timing)=>"Switch between routing and timing for these same connections. Up to 32 can have independent smoothing and steps.",
-            Some(Hit::TimingValue(_,true))=>"Choose the number of levels before smoothing. Right-click turns steps off.",
-            Some(Hit::TimingValue(_,false))=>"Smooth this connection only. Choose a time or right-click for Off.",
+            Some(Hit::TimingValue(_,2))=>"Choose the number of levels before smoothing. Right-click turns steps off.",
+            Some(Hit::TimingValue(_,1))=>"Asymmetric persistence: decay time in ms when the source falls. Match rise uses the Rise time.",
+            Some(Hit::TimingValue(_,0))=>"Rise smoothing time in ms for this connection only. Right-click for Off.",
+            Some(Hit::AmpMode)=>"Envelope uses ADSR × velocity. Touch (Z) swells continuously from Pressure. Blend combines strike transient and Touch sustain.",
+            Some(Hit::TouchPersist)=>"Decay persistence time in ms when releasing Pressure in Touch or Blend amp mode.",
+            Some(Hit::ExpressiveSetup)=>"One-click setup: Blend amp, MPE lower zone, Bow Swell on Gesture 1 routed Per note to Morph 2.",
+            Some(Hit::BodyPlace)=>"Place Body resonator after filters (default), before filters, or in parallel with the filter rack.",
+            Some(Hit::GestureMode)=>"Switch between visual Gesture shaping and compiled Formula evaluation.",
+            Some(Hit::GestureRecipe)=>"Load a one-click EaganMatrix-style gesture recipe (Bow Swell, Strike vs Bow, Keyboard Tilt, Pressure × Slide, Touch Vibrato, Resonance Duck).",
+            Some(Hit::GestureDriver)=>"Primary expressive signal feeding this gesture shaper.",
+            Some(Hit::GestureCombine)=>"How Curve, Key (X) tilt and Slide (Y) combine into the gesture output.",
+            Some(Hit::GestureRise)=>"Attack rise smoothing time in ms for this gesture output.",
+            Some(Hit::GesturePersist)=>"Asymmetric persistence decay time in ms when the gesture falls.",
+            Some(Hit::GestureBar(0))=>"Curve shaping exponent: left is concave/sensitive, center is linear, right is convex/gradual.",
+            Some(Hit::GestureBar(1))=>"Key (X) tilt across the 88-key range: left favors bass, right favors treble.",
+            Some(Hit::GestureBar(2))=>"Slide (Y) scaling depth: left inverts slide, center is neutral, right scales up with slide.",
             Some(Hit::ActiveFilter)=> "Filter by the last selected source. Click a source tile to change the filter.",
             Some(Hit::Page(Page::Active))=>"Inspect all assignments, including muted and paused routes. Drag a source to Via to control another route's depth.",
             Some(Hit::EnvMarker(_,true))=>"Choose the first point in the loop. Playback repeats from here to Hold until release.",
@@ -2006,8 +2360,8 @@ impl Surface {
             Some(Hit::Lfo(_,LfoButton::Stereo))=>"Offset the right channel’s LFO phase in 45 degree steps, including its scene routes.",
             Some(Hit::Lfo(_,LfoButton::Reset))=>"Restore this LFO’s original curve and playback options.",
             Some(Hit::Page(Page::Motion(_)))=>"Edit LFO curves, timing, stereo phase, modulation envelopes and random rates.",
-            Some(Hit::Page(Page::Matrix)) => "Scroll through scene and sound destinations. Drag a cell vertically to edit or right-click to clear.",
-            _ if self.selected.is_some() => "Drag vertically to set depth. Click another source to switch. Press Tab to return to control values.",
+            Some(Hit::Page(Page::Matrix)) => "Scroll through scene and sound destinations. Drag a cell to edit or right-click to clear.",
+            _ if self.selected.is_some() => "Drag right or up to increase depth. Click another source to switch. Press Tab to return to control values.",
             _ if self.controls.solo().is_some()=>"Solo edits the scene directly. Morph inputs are paused. Press Escape to hear the full mix.",
             _ if self.armed.is_some() => "Recall a scene to copy its moves, or change controls. Save writes only the differences from Base.",
             _ => "Drag a source onto a knob or scene, or hover over a source and press Tab to edit depths.",

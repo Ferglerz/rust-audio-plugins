@@ -9,11 +9,21 @@ pub(in crate::ui) fn gain_axis_values(range: f64) -> Vec<i32> {
 }
 
 pub(in crate::ui) fn freq_x_at(freq: f64, gx: f32, gw: f32) -> f32 {
-    gx + gw * (freq / 20.0).log(1000.0).clamp(0.0, 1.0) as f32
+    use pleasant_ui::graph::{AxisMapping, LogFrequencyAxis};
+    let axis = LogFrequencyAxis {
+        minimum_hz: 20.0,
+        maximum_hz: 20_000.0,
+    };
+    gx + gw * axis.value_to_position(freq) as f32
 }
 
 pub(in crate::ui) fn x_freq_at(x: f32, gx: f32, gw: f32) -> f64 {
-    20.0 * 1000.0_f64.powf(((x - gx) / gw).clamp(0.0, 1.0) as f64)
+    use pleasant_ui::graph::{AxisMapping, LogFrequencyAxis};
+    let axis = LogFrequencyAxis {
+        minimum_hz: 20.0,
+        maximum_hz: 20_000.0,
+    };
+    axis.position_to_value(((x - gx) / gw) as f64)
 }
 
 pub(in crate::ui) fn db_y(db: f64, range: f64) -> f32 {

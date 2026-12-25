@@ -4,19 +4,18 @@ use crate::{era::Era, params::StageParams};
 use nih_plug::prelude::*;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{prelude::*, vg::FontId},
+    vizia::prelude::*,
     ViziaTheming,
 };
 use pleasant_ui::{
     draw::{Draw, EditorViewport, TOOLTIP_HEIGHT},
-    load_font_once, param,
+    param,
     piano::Piano,
     playable_keyboard::{self, PlayableKeyboard},
     point_in_rect,
     preferences::Appearance,
-    start_frame_timer,
+    start_frame_timer, UiFonts,
     theme::{GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
-    FONT_JETBRAINS_MONO,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 use voicing::{Part, Voicing};
@@ -147,8 +146,7 @@ impl Drag {
 struct View73 {
     keyboard: Rc<PlayableKeyboard>,
     params: Arc<StageParams>,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     hover: Option<(f32, f32)>,
     drag: Option<Drag>,
 }
@@ -200,11 +198,7 @@ impl View73 {
     }
 
     fn paint(&self, d: &mut Draw, appearance: Appearance) {
-        let label_font = load_font_once(
-            d.c,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (_, label_font) = self.fonts.load(d.c);
         d.with_readable_style(label_font, |d| self.paint_content(d, appearance));
     }
 
@@ -364,14 +358,14 @@ impl View for View73 {
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let b = cx.bounds();
-        load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
+        let (font, _) = self.fonts.load(canvas);
         let appearance = prefs().mode();
         if let Some(mut d) = Draw::new_fitted(
             canvas,
             appearance.resolved() == Appearance::Light,
             (b.x, b.y, b.w, b.h),
             SIZE,
-            self.font.get(),
+            font,
         ) {
             self.paint(&mut d, appearance);
         }
@@ -391,8 +385,7 @@ pub fn create(params: Arc<StageParams>) -> Option<Box<dyn Editor>> {
             View73 {
                 keyboard: keyboard.clone(),
                 params: params.clone(),
-                font: Cell::new(None),
-                label_font: Cell::new(None),
+                fonts: UiFonts::default(),
                 hover: None,
                 drag: None,
             }
@@ -443,12 +436,11 @@ fn render_voicing_preview() {
                 },
                 ..Default::default()
             }),
-            font: Cell::new(None),
-            label_font: Cell::new(None),
+            fonts: UiFonts::default(),
             hover: None,
             drag: None,
         };
-        load_font_once(gl.canvas_mut(), &view.font, FONT_JETBRAINS_MONO);
+        let (mono_font, _) = view.fonts.load(gl.canvas_mut());
         let (w, h) = (SIZE.0 * 2.0, SIZE.1 * 2.0);
         let path = std::env::temp_dir().join(name);
         gl.render_ppm(w as u32, h as u32, path, |canvas| {
@@ -457,7 +449,7 @@ fn render_voicing_preview() {
                 appearance == Appearance::Light,
                 (0.0, 0.0, w, h),
                 SIZE,
-                view.font.get(),
+                mono_font,
             )
             .unwrap();
             view.paint(&mut d, appearance);

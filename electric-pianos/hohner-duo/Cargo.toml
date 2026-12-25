@@ -10,4 +10,4 @@ pianet-n = { path = "../pianet-n" }
 pleasant-dsp = { path = "../../pleasant-dsp" }
 
 [dev-dependencies]
-hound = "3.5"
+hound = { workspace = true }

@@ -11,18 +11,18 @@ use layout::*;
 use nih_plug::prelude::*;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{prelude::*, vg::FontId},
+    vizia::prelude::*,
     widgets::util::ModifiersExt,
     ViziaTheming,
 };
 use pleasant_ui::{
     draw::{Draw, EditorViewport, KnobLayout},
-    load_font_once, param,
+    param,
     pointer::ValuePress,
     readout::{self, EditAction, PressAction},
-    start_frame_timer,
+    start_frame_timer, UiFonts,
     value_edit::ValueEdit,
-    with_alpha, BG, FONT_JETBRAINS_MONO, GOLD, LINE, MUTED, PANEL, TEAL, TEXT,
+    with_alpha, BG, GOLD, LINE, MUTED, PANEL, TEAL, TEXT,
 };
 use pulls::PullMotion;
 use std::{
@@ -126,8 +126,7 @@ struct AutomixerView {
     params: Arc<AutomixerParams>,
     network: Arc<Network>,
     local_slot: Option<usize>,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     hover: Option<(f32, f32)>,
     page: usize,
     selected: usize,
@@ -158,8 +157,7 @@ impl AutomixerView {
             params,
             network,
             local_slot,
-            font: Cell::new(None),
-            label_font: Cell::new(None),
+            fonts: UiFonts::default(),
             hover: None,
             page,
             bypass_buttons: Cell::new([None; PER_PAGE]),
@@ -284,12 +282,7 @@ impl View for AutomixerView {
         pleasant_ui::value_edit::sync_text_input(cx, editing, self.edit.is_some());
     }
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
-        let font = load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
-        let label_font = load_font_once(
-            canvas,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (font, label_font) = self.fonts.load(canvas);
         let b = cx.bounds();
         if let Some(mut d) =
             Draw::new_fitted(canvas, prefs().light(), (b.x, b.y, b.w, b.h), SIZE, font)
@@ -302,15 +295,55 @@ impl View for AutomixerView {
 
 struct RefreshMembership;
 
-struct LiveView(AutomixerView);
+fn network_fingerprint(network: &Network) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(network.conflict_mask());
+    for slot in &network.slots {
+        let owner = slot.owner.load(Relaxed);
+        if owner == 0 {
+            continue;
+        }
+        mix(owner);
+        mix(slot.mic.load(Relaxed) as u64);
+        mix(slot.signal.load(Relaxed));
+        mix(slot.input_db.load(Relaxed).to_bits() as u64);
+        mix(slot.output_db.load(Relaxed).to_bits() as u64);
+        mix(slot.reduction_db.load(Relaxed).to_bits() as u64);
+        mix(slot.chorus_mix.load(Relaxed).to_bits() as u64);
+        mix(slot.speech.load(Relaxed).to_bits() as u64);
+        mix(slot.vad_ready.load(Relaxed) as u64);
+        mix(slot.active.load(Relaxed) as u64);
+        mix(slot.voice.load(Relaxed) as u64);
+        mix(slot.state.load(Relaxed) as u64);
+    }
+    hash
+}
+
+struct LiveView {
+    inner: AutomixerView,
+    watch: param::ParameterWatch,
+    last_fingerprint: u64,
+    last_light: bool,
+}
 
 impl View for LiveView {
     fn element(&self) -> Option<&'static str> {
-        self.0.element()
+        self.inner.element()
     }
 
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
-        let view = &mut self.0;
+        let mut is_refresh = false;
+        event.map(|_: &RefreshMembership, meta| {
+            is_refresh = true;
+            meta.consume();
+        });
+        let mut membership_changed = false;
+        let view = &mut self.inner;
         let membership = view.params.membership.load_full();
         if let Some(member) = membership.as_ref() {
             if !Arc::ptr_eq(&member.network, &view.network) || member.index != view.local_slot {
@@ -318,13 +351,28 @@ impl View for LiveView {
                 pleasant_ui::value_edit::sync_text_input(cx, view.edit.is_some(), false);
                 *view =
                     AutomixerView::new(view.params.clone(), member.network.clone(), member.index);
+                membership_changed = true;
             }
+        }
+        if is_refresh {
+            let fingerprint = network_fingerprint(&view.network);
+            let light = prefs().light();
+            let dirty = membership_changed
+                || self.watch.changed()
+                || fingerprint != self.last_fingerprint
+                || light != self.last_light;
+            if dirty {
+                self.last_fingerprint = fingerprint;
+                self.last_light = light;
+                cx.needs_redraw();
+            }
+            return;
         }
         view.event(cx, event);
     }
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
-        self.0.draw(cx, canvas);
+        self.inner.draw(cx, canvas);
     }
 }
 
@@ -337,15 +385,22 @@ pub fn create(params: Arc<AutomixerParams>) -> Option<Box<dyn Editor>> {
                 .membership
                 .load_full()
                 .expect("editor has a membership");
-            LiveView(AutomixerView::new(
-                params.clone(),
-                membership.network.clone(),
-                membership.index,
-            ))
+            let watch = param::ParameterWatch::new(params.clone());
+            let last_fingerprint = network_fingerprint(&membership.network);
+            let last_light = prefs().light();
+            LiveView {
+                inner: AutomixerView::new(
+                    params.clone(),
+                    membership.network.clone(),
+                    membership.index,
+                ),
+                watch,
+                last_fingerprint,
+                last_light,
+            }
             .build(cx, |cx| {
                 start_frame_timer(cx, Duration::from_millis(33), |cx| {
                     cx.emit(RefreshMembership);
-                    cx.needs_redraw();
                 });
             })
             .width(Stretch(1.0))

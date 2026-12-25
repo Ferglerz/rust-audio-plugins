@@ -146,13 +146,12 @@ fn render_previews(pulls_only: bool) {
                 }
             }
         }
-        let font = canvas.add_font_mem(FONT_JETBRAINS_MONO).unwrap();
         let mut view = AutomixerView::new(
             instances[0].params.clone(),
             network,
             instances[0].registration.index,
         );
-        view.font.set(Some(font));
+        let (font, _) = view.fonts.load(canvas);
         view.selected = 0;
         if mode_name == "spectral-page2" {
             view.page = 1;
@@ -202,7 +201,7 @@ fn render_previews(pulls_only: bool) {
                 light,
                 (0.0, 0.0, width as f32, height as f32),
                 SIZE,
-                Some(font),
+                font,
             )
             .unwrap();
             if show_pull {
@@ -214,7 +213,7 @@ fn render_previews(pulls_only: bool) {
                     light,
                     (0.0, 0.0, width as f32, height as f32),
                     SIZE,
-                    Some(font),
+                    font,
                 )
                 .unwrap();
                 view.paint_at(&mut draw, now + Duration::from_millis(95));

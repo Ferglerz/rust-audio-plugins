@@ -41,18 +41,17 @@ use cp80::{
 use nih_plug::prelude::*;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{prelude::*, vg::FontId},
+    vizia::prelude::*,
     ViziaTheming,
 };
 use pleasant_ui::{
     draw::{Draw, EditorViewport, TOOLTIP_HEIGHT},
     instrument_action::StrikePreview,
-    load_font_once, param,
+    param,
     piano::Piano,
     playable_keyboard::{self, PlayableKeyboard},
     point_in_rect, start_frame_timer,
     theme::{BG, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
-    FONT_JETBRAINS_MONO,
 };
 use slide::Slide;
 use stage73::{
@@ -203,8 +202,7 @@ struct PianoView {
     params: Arc<OpenWurliUiParams>,
     keyboard: Rc<PlayableKeyboard>,
     strikes: Rc<[StrikePreview; Instrument::VIEW_COUNT]>,
-    font: Cell<Option<FontId>>,
-    labels: Cell<Option<FontId>>,
+    fonts: pleasant_ui::UiFonts,
     hover: Option<(f32, f32)>,
     drag: Option<Drag>,
     era_open: bool,
@@ -1040,19 +1038,8 @@ impl View for PianoView {
     }
     fn draw(&self, cx: &mut DrawContext, c: &mut Canvas) {
         let b = cx.bounds();
-        load_font_once(c, &self.font, FONT_JETBRAINS_MONO);
-        let labels = load_font_once(
-            c,
-            &self.labels,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
-        if let Some(mut d) = Draw::new_fitted(
-            c,
-            prefs().light(),
-            (b.x, b.y, b.w, b.h),
-            SIZE,
-            self.font.get(),
-        ) {
+        let (font, labels) = self.fonts.load(c);
+        if let Some(mut d) = Draw::new_fitted(c, prefs().light(), (b.x, b.y, b.w, b.h), SIZE, font) {
             d.with_readable_style(labels, |d| self.paint(d));
         }
     }
@@ -1067,6 +1054,7 @@ pub fn create(params: Arc<OpenWurliUiParams>) -> Option<Box<dyn Editor>> {
                 gui.request_process()
             }));
             let strikes: Rc<[StrikePreview; Instrument::VIEW_COUNT]> = Rc::default();
+            let watch = pleasant_ui::param::ParameterWatch::new(params.clone());
             let poll = params.clone();
             let last = Cell::new(None);
             PianoView {
@@ -1074,8 +1062,7 @@ pub fn create(params: Arc<OpenWurliUiParams>) -> Option<Box<dyn Editor>> {
                 params: params.clone(),
                 keyboard: keyboard.clone(),
                 strikes: strikes.clone(),
-                font: Cell::default(),
-                labels: Cell::default(),
+                fonts: pleasant_ui::UiFonts::default(),
                 hover: None,
                 drag: None,
                 era_open: false,
@@ -1085,98 +1072,18 @@ pub fn create(params: Arc<OpenWurliUiParams>) -> Option<Box<dyn Editor>> {
             .build(cx, |cx| {
                 start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, move |cx| {
                     cx.emit(Frame);
-                    let mut knobs = [0; 10];
-                    for (slot, k) in knobs.iter_mut().zip(visible(
-                        poll.piano.value(),
-                        poll.stage.era.value(),
-                        poll.stage.peterson.value(),
-                    )) {
-                        *slot = k.param(&poll).value().to_bits();
-                    }
                     let mode = prefs().mode();
+                    let inst = poll.instrument();
                     let key = (
-                        (
-                            (
-                                (
-                                    poll.instrument(),
-                                    match poll.instrument() {
-                                        Instrument::Claviset(which) => {
-                                            Some(poll.claviset.display_state(which))
-                                        }
-                                        _ => None,
-                                    },
-                                ),
-                                (
-                                    (
-                                        poll.duo.display_state(),
-                                        poll.sustain_mod.display(poll.instrument()),
-                                        poll.sustain_mod
-                                            .pad_is_caught(strikes[poll.instrument().index()].note()),
-                                    ),
-                                    {
-                                        let model = poll.instrument();
-                                        let mut values = [0; 4];
-                                        for (slot, &kind) in values
-                                            .iter_mut()
-                                            .zip(crate::regulation::adjustments(model))
-                                        {
-                                            *slot = crate::regulation::param(&poll, model, kind)
-                                                .value()
-                                                .to_bits();
-                                        }
-                                        values
-                                    },
-                                ),
-                                (
-                                    (
-                                        poll.storytone.display(),
-                                        poll.neo.master.value(),
-                                        (
-                                            poll.neo.display(),
-                                            poll.elepian.display_state(),
-                                            poll.vv64.display_state(),
-                                            poll.stereovibe.display_state(),
-                                            poll.road.display_state(),
-                                            (poll.baldwin.volume.value(), poll.baldwin.display()),
-                                            poll.mk8.display_state(),
-                                            poll.vibanet.controls(),
-                                            poll.valente.display_state(),
-                                            poll.vivi.display_state(),
-                                        ),
-                                    ),
-                                    poll.storytone.optimum.value(),
-                                    poll.storytone.manual.value(),
-                                ),
-                            ),
-                            poll.grand_model.value(),
-                            (poll.d6.pickup.value(), poll.clavinet_e7_power.value()),
-                            poll.d6.mask(),
-                            poll.d6.mute.value(),
-                            poll.d6.invert_da.value(),
-                            (
-                                poll.electra_volume.value().to_bits(),
-                                poll.electra_soft_depth.value().to_bits(),
-                                poll.electra_pedal_state(),
-                            ),
-                            poll.reed_controls().0.value().to_bits(),
-                            (
-                                poll.reed_controls().1.value(),
-                                poll.early_local_output.value(),
-                            ),
-                        ),
-                        (poll.stage.era.value(), poll.stage.peterson.value()),
-                        poll.stage.tremolo.value(),
-                        poll.grand.tremolo.value(),
-                        poll.grand.brilliance.value(),
-                        poll.rail_sag.value(),
-                        poll.extended_notes.value(),
-                        poll.volume.value().to_bits(),
+                        inst,
                         mode,
                         mode.resolved(),
-                        knobs,
+                        poll.sustain_mod.display(inst),
+                        poll.sustain_mod.pad_is_caught(strikes[inst.index()].note()),
+                        poll.electra_pedal_state(),
                     );
-                    let changed = last.replace(Some(key)) != Some(key);
-                    if strikes[poll.instrument().index()].poll(&keyboard) || changed {
+                    let changed = last.replace(Some(key)) != Some(key) || watch.changed();
+                    if strikes[inst.index()].poll(&keyboard) || changed {
                         cx.needs_redraw();
                     }
                 })

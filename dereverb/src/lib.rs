@@ -366,6 +366,7 @@ impl Plugin for Dereverb {
         _: &mut AuxiliaryBuffers,
         _: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         self.apply_selection();
         // Both paths of a mode transition follow one host-rate ramp.
         let ramp_samples = self
@@ -400,11 +401,7 @@ impl Plugin for Dereverb {
                 Ordering::Relaxed,
             );
         }
-        if self.latency == 0 {
-            ProcessStatus::Normal
-        } else {
-            ProcessStatus::Tail(self.latency)
-        }
+        pleasant_plugin::output_status(false, self.latency)
     }
 }
 impl ClapPlugin for Dereverb {

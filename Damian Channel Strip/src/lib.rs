@@ -84,6 +84,7 @@ impl Plugin for Damian {
         _: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         let playing = context.transport().playing;
         if self.shared.note_transport_playing(playing) {
             self.shared.reset_gr_peaks();
@@ -172,11 +173,7 @@ impl Plugin for Damian {
         let num_samples = buffer.samples();
         let block_secs = num_samples as f32 / self.engine.sample_rate() as f32;
         self.engine.end_block(block_secs);
-        if self.engine.latency() > 0 {
-            ProcessStatus::Tail(self.engine.latency() * 2)
-        } else {
-            ProcessStatus::Normal
-        }
+        pleasant_plugin::output_status(false, self.engine.latency().saturating_mul(2))
     }
 }
 impl Vst3Plugin for Damian {

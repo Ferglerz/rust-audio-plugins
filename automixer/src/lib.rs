@@ -192,6 +192,7 @@ impl Plugin for Automixer {
         _: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         let spectral_mode = !self.registration.network.params.spectral_bypass.value();
         if spectral_mode != self.spectral_mode {
             self.spectral_mode = spectral_mode;

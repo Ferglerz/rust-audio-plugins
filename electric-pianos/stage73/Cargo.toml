@@ -10,14 +10,15 @@ description = "Physically modeled 73-key tine electric piano"
 crate-type = ["lib"]
 
 [dependencies]
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
-nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug = { workspace = true }
+nih_plug_vizia = { workspace = true }
 pleasant-ui = { path = "../../pleasant-ui" }
 pleasant-dsp = { path = "../../pleasant-dsp" }
+pleasant-rt = { path = "../../pleasant-rt" }
 
 [dev-dependencies]
 pleasant-test = { path = "../../pleasant-test" }
-hound = "3.5"
+hound = { workspace = true }
 
 [features]
 default = ["standalone"]

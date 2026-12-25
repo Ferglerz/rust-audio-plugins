@@ -7,7 +7,7 @@ use std::{array, sync::Arc};
 
 #[derive(Params)]
 pub struct Destination {
-    #[id = "t32_v"]
+    #[id = "t33_v"]
     pub knob: FloatParam,
     #[nested(array)]
     pub routes: [Depth; SOURCES.len()],
@@ -15,19 +15,19 @@ pub struct Destination {
 
 #[derive(Params)]
 pub struct Depth {
-    #[id = "t32_d"]
+    #[id = "t33_d"]
     pub amount: FloatParam,
 }
 
 #[derive(Params)]
 pub struct Morph {
-    #[id = "t32_m"]
+    #[id = "t33_m"]
     pub amount: FloatParam,
 }
 
 #[derive(Params)]
 pub struct Macro {
-    #[id = "t32_macro"]
+    #[id = "t33_macro"]
     pub amount: FloatParam,
 }
 
@@ -35,20 +35,20 @@ pub struct Macro {
 pub struct Controls {
     // Editor audition only. Never serialized, automated.
     solo: std::sync::atomic::AtomicUsize,
-    #[persist = "t32_editor"]
+    #[persist = "t33_editor"]
     pub editor: Arc<ViziaState>,
-    #[persist = "t32_scenes"]
+    #[persist = "t33_scenes"]
     pub bank: RwLock<Bank>,
-    #[persist = "t32_performance"]
+    #[persist = "t33_performance"]
     pub setup: RwLock<crate::performance::Setup>,
-    #[persist = "t32_source-library"]
+    #[persist = "t33_source-library"]
     pub library: RwLock<crate::assets::Library>,
     // A bank-only change (for example a rename) also needs a host gesture.
-    #[id = "t32_edit"]
+    #[id = "t33_edit"]
     pub edited: BoolParam,
-    #[id = "t32_cue"]
+    #[id = "t33_cue"]
     pub cue: IntParam,
-    #[id = "t32_fade"]
+    #[id = "t33_fade"]
     pub fade: FloatParam,
     #[nested(array, group = "Morph")]
     pub morph: [Morph; STORED_SLOTS],
@@ -56,7 +56,7 @@ pub struct Controls {
     pub live: Box<[Destination]>,
     #[nested(array, group = "Scene routing")]
     pub connections: Box<[SceneRoute]>,
-    #[persist = "t32_modulators"]
+    #[persist = "t33_modulators"]
     pub design: RwLock<crate::modulation::Design>,
     #[nested(array, group = "Macros")]
     pub macros: [Macro; 4],
@@ -158,19 +158,24 @@ impl Controls {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
-    pub fn working(&self) -> Patch {
-        Patch {
-            knobs: array::from_fn(|i| self.live[CHANNEL[i]].knob.value()),
-            depth: array::from_fn(|s| {
-                array::from_fn(|i| {
-                    if retired(i) {
-                        0.
-                    } else {
-                        self.live[CHANNEL[i]].routes[s].amount.value()
-                    }
-                })
-            }),
+    pub fn working_into(&self, out: &mut Patch) {
+        for (i, dst) in out.knobs.iter_mut().enumerate() {
+            *dst = self.live[CHANNEL[i]].knob.value();
         }
+        for (s, row) in out.depth.iter_mut().enumerate() {
+            for (i, dst) in row.iter_mut().enumerate() {
+                *dst = if retired(i) {
+                    0.
+                } else {
+                    self.live[CHANNEL[i]].routes[s].amount.value()
+                };
+            }
+        }
+    }
+    pub fn working(&self) -> Patch {
+        let mut patch = Patch::default();
+        self.working_into(&mut patch);
+        patch
     }
     pub fn weights(&self) -> [f32; STORED_SLOTS] {
         array::from_fn(|i| {
@@ -191,13 +196,13 @@ impl Controls {
 
 #[derive(Params)]
 pub struct SceneRoute {
-    #[id = "t32_md"]
+    #[id = "t33_md"]
     pub depth: FloatParam,
-    #[id = "t32_mb"]
+    #[id = "t33_mb"]
     pub bypass: BoolParam,
-    #[id = "t32_mp"]
+    #[id = "t33_mp"]
     pub bipolar: BoolParam,
-    #[id = "t32_mn"]
+    #[id = "t33_mn"]
     pub per_note: BoolParam,
 }
 
@@ -254,6 +259,7 @@ impl Controls {
         array::from_fn(|k| self.scene_route(pair(k).0, pair(k).1, preview))
     }
 
+    #[inline(never)]
     pub fn update_engine(&self, synth: &mut crate::engine::Engine, preview: Option<Preview>) {
         if let Some(setup) = self.setup.try_read() {
             synth.set_performance(setup.performance());
@@ -289,14 +295,8 @@ impl Controls {
                 return;
             }
             let cue = self.cue.value() as usize;
-            synth.configure(
-                &bank,
-                self.working(),
-                cue,
-                self.fade.value(),
-                weights,
-                self.routes(preview),
-            );
+            self.working_into(synth.live_scratch_mut());
+            synth.configure_live(&bank, cue, self.fade.value(), weights, self.routes(preview));
         }
         synth.preview = preview;
     }

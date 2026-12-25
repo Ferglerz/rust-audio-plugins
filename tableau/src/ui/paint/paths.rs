@@ -3,14 +3,7 @@ use super::*;
 
 const OSC: [Ink; 3] = [AQUA, IRIS, LIME];
 
-fn modulator(i: usize, n: f32) -> usize {
-    match crate::studio::pick(n, 5) {
-        0 => (i + 1) % 3,
-        4 => i,
-        n => n - 1,
-    }
-}
-
+use crate::studio::modulator;
 fn cable(d: &mut Draw, a: (f32, f32), b: (f32, f32), ink: Ink, gain: f32) {
     let x = (a.0 + b.0) * 0.5;
     d.stroke_cubic(
@@ -51,7 +44,17 @@ impl Surface {
             let (x, y, w, h) = r;
             let input = modulator(i, k[175 + i]);
             let cy = y + h * 0.5;
-            d.line(151., cy, x, cy, c, 1.3);
+            choices::select(
+                d,
+                osc_rate(i),
+                &format!(
+                    "Rate   {}",
+                    crate::assets::OscRate::LABELS[library.rates[i] as usize]
+                ),
+                c,
+                false,
+            );
+            d.line(151., y + 14., x, y + 14., c, 1.3);
             plots::grid(d, r, 4);
             for osc in [input, i] {
                 let kind = library.engines[osc];
@@ -173,6 +176,14 @@ impl Surface {
         self.title(d, 806., 297., "Amp", 12., SKY);
         d.panel_fill(AMP_PANEL, PANEL);
         self.title(d, 29., 547., "Amp envelope", 14., SKY);
+        let amp_mode = self.controls.setup.read().amp_mode;
+        choices::select(
+            d,
+            PATH_AMP_MODE,
+            amp_mode.label(),
+            SKY,
+            amp_mode != crate::performance::AmpMode::Envelope,
+        );
         d.line(621., 535., 621., 639., LINE, 1.);
         plots::envelope(d, f, SKY);
         path_controls(|key, r| {
@@ -204,7 +215,15 @@ impl Surface {
                     choices::select(
                         d,
                         r,
-                        &format!("Osc {}  →  {}", OSC_NAMES[input], OSC_NAMES[i]),
+                        &format!(
+                            "{} → {}",
+                            if input == i {
+                                "Self"
+                            } else {
+                                ["Osc A", "Osc B", "Osc C"][input]
+                            },
+                            OSC_NAMES[i]
+                        ),
                         c,
                         k[key] > 0.,
                     );
@@ -234,18 +253,24 @@ impl Surface {
             }
         });
         self.network_matrix(d, p, f);
-        self.title(d, 638., PATH_AUDIO.1 + 34., "Audio rate", 14., TEXT);
+        self.title(d, 638., PATH_AUDIO.1 + 20., "Audio rate", 14., TEXT);
         let design = self.controls.view_design();
         for (i, ink) in OSC.into_iter().take(2).enumerate() {
             plots::low_freq(
                 d,
                 i,
-                (640. + i as f32 * 118., PATH_AUDIO.1 + 45., 98., 39.),
+                (640. + i as f32 * 118., PATH_AUDIO.1 + 26., 98., 26.),
                 f,
                 ink,
                 self.global(i),
                 &design.lfos[i],
             );
+        }
+        for (r, key, label, ink) in [
+            (PATH_EXT_MAIN, AUDIO_EXT_MAIN, "Ext Main", SOURCE[MAIN_MOD]),
+            (PATH_EXT_AUX, AUDIO_EXT_AUX, "Ext Aux", SOURCE[AUX_MOD]),
+        ] {
+            bar(d, r, label, &readout(key, p.knobs[key]), p.knobs[key], ink);
         }
     }
 

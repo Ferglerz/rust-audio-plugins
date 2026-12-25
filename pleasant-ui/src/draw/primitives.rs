@@ -97,6 +97,115 @@ impl Draw<'_> {
         self.c.fill_path(&path, &Paint::color(self.color(color)));
     }
 
+    /// Fill multiple axis-aligned rectangles with a single `Path` and draw call.
+    pub fn fill_rects(&mut self, rects: &[(f32, f32, f32, f32)], color: Color) {
+        if rects.is_empty() {
+            return;
+        }
+        let mut path = Path::new();
+        for &(x, y, w, h) in rects {
+            path.rect(
+                self.ox + (x + self.offset_x) * self.s,
+                self.oy + y * self.s,
+                w * self.s,
+                h * self.s,
+            );
+        }
+        self.c.fill_path(&path, &Paint::color(self.color(color)));
+    }
+
+    /// Stroke multiple disconnected line segments with a single `Path` and draw call.
+    pub fn stroke_segments(
+        &mut self,
+        segments: &[((f32, f32), (f32, f32))],
+        color: Color,
+        width: f32,
+    ) {
+        if segments.is_empty() {
+            return;
+        }
+        let mut path = Path::new();
+        for &((x0, y0), (x1, y1)) in segments {
+            path.move_to(self.ox + (x0 + self.offset_x) * self.s, self.oy + y0 * self.s);
+            path.line_to(self.ox + (x1 + self.offset_x) * self.s, self.oy + y1 * self.s);
+        }
+        let mut paint = Paint::color(self.color(color));
+        paint.set_line_width(width * self.s);
+        self.c.stroke_path(&path, &paint);
+    }
+
+    /// Stroke a dashed polyline using one multi-subpath `Path` and draw call.
+    pub fn stroke_dashed_poly(
+        &mut self,
+        points: &[(f32, f32)],
+        on_segments: usize,
+        off_segments: usize,
+        color: Color,
+        width: f32,
+    ) {
+        if on_segments == 0 || points.len() < 2 {
+            return;
+        }
+        let step = on_segments + off_segments;
+        let mut path = Path::new();
+        let mut start = 0;
+        while start + 1 < points.len() {
+            let end = (start + on_segments).min(points.len() - 1);
+            let p0 = points[start];
+            path.move_to(
+                self.ox + (p0.0 + self.offset_x) * self.s,
+                self.oy + p0.1 * self.s,
+            );
+            for &p in &points[start + 1..=end] {
+                path.line_to(
+                    self.ox + (p.0 + self.offset_x) * self.s,
+                    self.oy + p.1 * self.s,
+                );
+            }
+            start += step;
+        }
+        let mut paint = Paint::color(self.color(color));
+        paint.set_line_width(width * self.s);
+        paint.set_line_cap(LineCap::Round);
+        self.c.stroke_path(&path, &paint);
+    }
+
+    /// Draw the standard 10-tick logarithmic frequency grid in a single batched stroke.
+    pub fn log_freq_grid(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        axis: crate::graph::LogFrequencyAxis,
+        label_y: Option<f32>,
+        line_color: Color,
+        label_color: Color,
+        label_size: f32,
+    ) {
+        use crate::graph::{AxisMapping, LOG_FREQ_TICKS};
+        let (x, y, w, h) = rect;
+        let mut path = Path::new();
+        for &(hz, _) in &LOG_FREQ_TICKS {
+            if hz < axis.minimum_hz || hz > axis.maximum_hz {
+                continue;
+            }
+            let px = x + axis.value_to_position(hz) as f32 * w;
+            let sx = self.ox + (px + self.offset_x) * self.s;
+            path.move_to(sx, self.oy + y * self.s);
+            path.line_to(sx, self.oy + (y + h) * self.s);
+        }
+        let mut paint = Paint::color(self.color(line_color));
+        paint.set_line_width(self.s);
+        self.c.stroke_path(&path, &paint);
+        if let Some(ly) = label_y {
+            for &(hz, label) in &LOG_FREQ_TICKS {
+                if hz < axis.minimum_hz || hz > axis.maximum_hz {
+                    continue;
+                }
+                let px = x + axis.value_to_position(hz) as f32 * w;
+                self.text_centered(px, ly, label, label_size, label_color);
+            }
+        }
+    }
+
     fn panel_path(&self, r: (f32, f32, f32, f32)) -> Path {
         let mut path = Path::new();
         path.rounded_rect(

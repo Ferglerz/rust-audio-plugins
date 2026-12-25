@@ -166,10 +166,7 @@ impl Engine {
             k.choked = false;
             k.striking = false;
             k.returning = 0;
-            for m in &mut k.modes {
-                m.x = 0.;
-                m.v = 0.;
-            }
+            k.modes.zero_tail(0);
         }
         p.participating = Probe::participants(&p.keys);
         p.inverse_mass = Probe::schur(&p.keys, p.board_mass);
@@ -236,7 +233,7 @@ mod tests {
             for i in 0..(rate * 0.1) as usize {
                 let output = engine.next_outputs();
                 assert!(output.jack_v.is_finite());
-                let x = engine.mechanics.keys[60].modes[0].x;
+                let x = engine.mechanics.keys[60].modes.x[0];
                 if i > (rate * 0.01) as usize && previous < 0. && x >= 0. {
                     changes += 1;
                 }
@@ -274,7 +271,7 @@ mod tests {
             let mut prior = 0.;
             for i in 0..length {
                 assert!(e.next_outputs().jack_v.is_finite());
-                let voice = e.mechanics.keys[note as usize].modes[0].x;
+                let voice = e.mechanics.keys[note as usize].modes.x[0];
                 if prior < 0. && voice >= 0. && i as f64 > 2. * period {
                     crossings.push(i as f64 - voice / (voice - prior));
                 }

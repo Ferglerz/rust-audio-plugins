@@ -12,44 +12,16 @@ pub(super) fn color(key: usize) -> Ink {
     }
 }
 impl Surface {
-    pub(in crate::ui) fn stack_summary(&self, d: &mut Draw, f: &Frame, j: usize, detail: bool) {
-        let r = stack_link(j, detail);
-        let (x, y, w, h) = r;
-        let c = super::color(POSITIONS[j]);
-        let count = self.effective_voices(j, &f.values);
-        let u = stack(j);
-        let (detune, width) = (f.values[u + 1], f.values[u + 2]);
-        d.panel(
-            r,
-            tint(c, if d.is_hovered(r) { 0.11 } else { 0.035 }),
-            if d.is_hovered(r) { c } else { LINE },
-        );
-        self.title(d, x + 12., y + 20., "Unison", 12., TEXT);
-        d.text_right(x + w - 23., y + 20., &format!("{count}×"), 12., c);
-        chevron(d, (x, y + 3., w - 2., 25.), c);
-        let mid = x + w * 0.5;
-        let cy = y + 45.;
-        d.line(x + 12., cy, x + w - 12., cy, LINE, 1.);
-        for i in 0..count {
-            let side = if count == 1 {
-                0.
-            } else {
-                2. * i as f32 / (count - 1) as f32 - 1.
-            };
-            let px = mid + side * (w * 0.42 * width).max((count - 1) as f32 * 3.);
-            let py = cy - side * detune * 13.;
-            d.line(px, cy, px, py, c, 1.5);
-            d.circle(px, py, 3., c, true);
+    pub(in crate::ui) fn osc_tabs(&self, d: &mut Draw, j: usize) {
+        for osc in 0..3 {
+            let c = super::color(POSITIONS[osc]);
+            let r = osc_tab(osc);
+            d.panel_fill(r, PANEL);
+            quiet(d, r, &format!("Osc {}", OSC_NAMES[osc]), c, j == osc);
+            if j == osc {
+                d.rect(r.0, r.1 + r.3 - 2., r.2, 2., c);
+            }
         }
-        let c = if count > 1 { c } else { MUTED };
-        d.text(x + 12., y + h - 9., &readout(u + 1, detune), 11., c);
-        d.text_right(
-            x + w - 12.,
-            y + h - 9.,
-            &format!("{:.0}% wide", width * 100.),
-            11.,
-            c,
-        );
     }
     pub(super) fn voices(&self, d: &mut Draw, j: usize, p: &Patch, r: Rect) {
         let key = stack(j);
@@ -110,15 +82,6 @@ impl Surface {
         let design = self.controls.view_design();
         let cyclic = self.engines()[j].cyclic();
         let count = self.effective_voices(j, k);
-        for osc in 0..3 {
-            let c = super::color(POSITIONS[osc]);
-            let r = unison_tab(osc);
-            d.panel_fill(r, PANEL);
-            quiet(d, r, &format!("Osc {}", OSC_NAMES[osc]), c, j == osc);
-            if j == osc {
-                d.rect(r.0, r.1 + r.3 - 2., r.2, 2., c);
-            }
-        }
         let accent = super::color(POSITIONS[j]);
         // The stack controls join the lane graph along its column boundary.
         d.panel_fill(SPREAD_PANEL, PANEL);
@@ -243,13 +206,14 @@ impl Surface {
             }
             bar(d, (r.0 + 4., y + 6., r.2 - 8., 40.), label, &value, n, c);
             if self.source().is_none() {
+                let step = ((r.2 - 14.) / SOURCES.len() as f32).min(6.);
                 for (i, _) in p
                     .depth
                     .iter()
                     .enumerate()
                     .filter(|(_, a)| a[key].abs() > 1e-5)
                 {
-                    d.circle(r.0 + 7. + i as f32 * 7., y + 45., 1.6, SOURCE[i], true);
+                    d.circle(r.0 + 7. + i as f32 * step, y + 45., 1.6, SOURCE[i], true);
                 }
             }
             let limit = range(k, j, row) * if row == 1 { 200. } else { 100. };

@@ -82,7 +82,7 @@ impl ChordboardView {
         if self.fx_ui.open {
             self.draw_midi_fx(&mut d);
         } else {
-            self.draw_row_modules(&mut d);
+            self.draw_row_modules(&mut d, &base_controls);
         }
         if self.slide_panel == Panel::Custom && self.route_progress > 0.0 {
             let r = CUSTOM_SURFACE;
@@ -98,12 +98,8 @@ impl ChordboardView {
             self.draw_learn_overlay(&mut d);
             return;
         }
-        let panel_controls = self.panel_controls();
-        let hint = self.hover_hint(if self.panel.is_some() {
-            &panel_controls
-        } else {
-            &base_controls
-        });
+        let panel_controls = self.panel.is_some().then(|| self.panel_controls());
+        let hint = self.hover_hint(panel_controls.as_deref().unwrap_or(&base_controls));
         let feedback =
             self.memory_ui.flash.iter().any(|v| *v > 0.0) || self.status.starts_with("Saving");
         let footer = if feedback {
@@ -189,15 +185,15 @@ impl ChordboardView {
     }
 
     // A complete row page: nested module slides keep their own local offsets.
-    pub(super) fn draw_top_page(&self, d: &mut Draw) {
+    pub(super) fn draw_top_page(&self, d: &mut Draw, base_controls: &[(Control, Rect)]) {
         if self.programming {
             self.draw_tracker(d);
         } else {
-            self.draw_performance_modules(d);
+            self.draw_performance_modules(d, base_controls);
         }
     }
 
-    fn draw_performance_modules(&self, d: &mut Draw) {
+    fn draw_performance_modules(&self, d: &mut Draw, base_controls: &[(Control, Rect)]) {
         let expand = self.expand_t();
         let chords = shrink_width(CHORDS_SURFACE, expand);
         let performance = perf_surface_rect(expand);
@@ -233,9 +229,8 @@ impl ChordboardView {
         d.disabled = !self.params.strum_enabled.value();
         self.draw_pad(d);
         d.font = self.ui_font.get();
-        let base_controls = self.base_controls();
         if expand == 0.0 {
-            for (c, r) in &base_controls {
+            for (c, r) in base_controls {
                 if r.0 >= PAD.0 && r.1 >= PAD.1 && r.1 < PAD.1 + PAD.3 {
                     self.draw_control(d, c, *r, GOLD);
                 }
@@ -244,7 +239,7 @@ impl ChordboardView {
         d.offset_x = 0.0;
         d.reset_scissor();
         d.disabled = false;
-        for (c, r) in &base_controls {
+        for (c, r) in base_controls {
             if r.1 < HEADER_H || globals::is_global(c.id) || matches!(c.id, "swing" | "humanize") {
                 continue;
             }

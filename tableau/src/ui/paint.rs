@@ -46,6 +46,12 @@ pub(super) const SOURCE: [Ink; SOURCES.len()] = [
     ROSE,
     LIME,
     SKY,
+    GOLD,
+    ROSE,
+    IRIS,
+    AQUA,
+    rgb(90, 232, 168),
+    rgb(255, 164, 92),
 ];
 const STAGE: [Ink; 5] = [AQUA, IRIS, GOLD, APRICOT, SKY];
 
@@ -173,6 +179,13 @@ fn grip(d: &mut Draw, x: f32, y: f32, c: Ink) {
     }
 }
 
+pub(super) fn page_osc(page: Page) -> Option<usize> {
+    match page {
+        Page::Sources(j) | Page::Unison(j) => Some(j),
+        _ => None,
+    }
+}
+
 impl Surface {
     pub(super) fn title(&self, d: &mut Draw, x: f32, y: f32, label: &str, size: f32, color: Ink) {
         let prev = d.font;
@@ -195,11 +208,13 @@ impl Surface {
         d.offset_x = -LEFT;
         plots::logo(d);
         self.title(d, 58., 28., "TABLEAU", 19., TEXT);
-        let preset = d.with_label_font(|d| {
-            d.fit_text(&self.controls.setup.read().name, 99., 11.5)
-                .into_owned()
-        });
-        d.with_label_font(|d| d.text(59., 45., &preset, 11.5, AQUA));
+        {
+            let setup = self.controls.setup.read();
+            d.with_label_font(|d| {
+                let preset = d.fit_text(&setup.name, 99., 11.5);
+                d.text(59., 45., &preset, 11.5, AQUA);
+            });
+        }
         d.poly(&[(157., 39.), (161., 43.), (165., 39.)], AQUA, 1.5);
         d.offset_x = 0.;
         let eco = self.controls.design.read().eco;
@@ -391,7 +406,7 @@ impl Surface {
 
     fn sources(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let design = self.controls.view_design();
-        for y in [219., 334., 448., 518.] {
+        for y in [201., 303., 381., 439., 497.] {
             d.line(
                 MOD_STRIP.0 + 12.,
                 y,
@@ -426,9 +441,13 @@ impl Surface {
                 2 => "Amp",
                 4 => "Wheel",
                 7 => "Hold",
+                21 => "Key",
+                22 => "Strike",
+                23 => "Gest 1",
+                24 => "Gest 2",
                 _ => SOURCES[s],
             };
-            let compact_env = matches!(s, 5 | 6 | 17..=20);
+            let compact_env = matches!(s, 3..=6 | 13 | 14 | 17..=22);
             let cy = y + if matches!(s, 7 | 8) {
                 15.
             } else if compact_env {
@@ -749,10 +768,24 @@ impl Surface {
             let name = slot.map_or("New", |v| v.name.as_str());
             let nx = x + 20.;
             let width = arm(i).0 - nx - 4.;
-            if let Some((_, text)) = self.rename.as_ref().filter(|(k, _)| *k == i) {
-                let input = d.fit_text(text, width, 13.);
-                d.text(nx, cy + 4., &input, 13., TEXT);
-                d.line(nx, cy + 9., nx + width, cy + 9., c, 1.5);
+            if let Some(rename) = self.rename.as_ref().filter(|r| r.slot == i) {
+                d.panel_fill((nx - 3., cy - 11., width + 6., 22.), tint(BG, 0.72));
+                let sel = rename.selection();
+                let cursor_px = d.text_width(&rename.text[..rename.cursor], 13.);
+                let scroll = (cursor_px - (width - 2.)).max(0.);
+                d.scissor(nx - 2., cy - 11., width + 4., 22.);
+                if !sel.is_empty() {
+                    let x0 = nx - scroll + d.text_width(&rename.text[..sel.start], 13.);
+                    let x1 = nx - scroll + d.text_width(&rename.text[..sel.end], 13.);
+                    d.rect(x0, cy - 9., (x1 - x0).max(1.), 17., tint(c, 0.30));
+                }
+                d.text(nx - scroll, cy + 4., &rename.text, 13., TEXT);
+                if (rename.blink_start.elapsed().as_secs_f32() % 1.06) < 0.56 {
+                    let caret_x = nx - scroll + cursor_px;
+                    d.line(caret_x, cy - 9., caret_x, cy + 8., c, 1.5);
+                }
+                d.reset_scissor();
+                d.line(nx - 2., cy + 10., nx + width + 2., cy + 10., c, 1.5);
             } else {
                 let prev = d.font;
                 d.font = self.bold.get();
@@ -1092,16 +1125,18 @@ impl Surface {
             (elapsed < pleasant_ui::page_slide::DURATION).then_some((from, elapsed))
         });
         let fading = self.scope.borrow_mut().update(&self.monitor, f);
-        self.animating.set(motion.is_some() || fading);
+        self.animating
+            .set(motion.is_some() || fading || self.rename.is_some());
         if let Some((from, elapsed)) = motion {
-            let shared = matches!(
+            let shared_osc = page_osc(from).is_some() && page_osc(self.page).is_some();
+            let shared_sources = matches!(
                 (from, self.page),
                 (Page::Sources(0..=2), Page::Sources(0..=2))
             );
             let travel = if matches!(self.page, Page::Unison(_))
                 || from.position() < self.page.position()
                 || (from == Page::Oscillators && matches!(self.page, Page::Sources(0..=2)))
-                || (shared
+                || (shared_sources
                     && matches!((from,self.page), (Page::Sources(a),Page::Sources(b)) if a < b))
             {
                 874.
@@ -1109,13 +1144,18 @@ impl Surface {
                 -874.
             };
             let entry = pleasant_ui::page_slide::position(travel, 0., elapsed);
-            let top = if shared { 99. } else { 62. };
+            let top = if shared_osc { 99. } else { 62. };
             d.scissor(14., top, 862., 654. - top);
             let hover = d.hover.take();
             for (page, offset) in [(from, entry - travel), (self.page, entry)] {
                 d.offset_x = offset;
-                if let Page::Sources(osc) = page {
-                    if !shared {
+                if !shared_osc {
+                    if let Some(osc) = page_osc(page) {
+                        self.osc_tabs(d, osc);
+                    }
+                }
+                if !shared_sources {
+                    if let Page::Sources(osc) = page {
                         self.source_toolbar(d, osc, p);
                     }
                 }
@@ -1124,12 +1164,20 @@ impl Surface {
             d.offset_x = 0.;
             d.hover = hover;
             d.reset_scissor();
-            if let Page::Sources(osc) = self.page {
-                if shared {
+            if shared_osc {
+                if let Some(osc) = page_osc(self.page) {
+                    self.osc_tabs(d, osc);
+                }
+            }
+            if shared_sources {
+                if let Page::Sources(osc) = self.page {
                     self.source_toolbar(d, osc, p);
                 }
             }
         } else {
+            if let Some(osc) = page_osc(self.page) {
+                self.osc_tabs(d, osc);
+            }
             if let Page::Sources(osc) = self.page {
                 self.source_toolbar(d, osc, p);
             }
@@ -1196,6 +1244,8 @@ impl Surface {
         let c = color(BODY);
         quiet(d, BODY_BACK, "‹  Paths", c, false);
         self.title(d, 143., 96., "Body", 15., c);
+        let place = self.controls.view_design().body_place;
+        choices::select(d, BODY_PLACE, place.label(), c, place != crate::studio::BodyPlace::PostFilters);
         let n = 4 + crate::studio::pick(
             if self.controls.design.read().eco {
                 k[236].min(0.28)

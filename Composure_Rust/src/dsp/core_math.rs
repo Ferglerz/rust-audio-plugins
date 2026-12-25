@@ -32,22 +32,7 @@ pub fn ms_to_coeff(time_ms: f64, srate: f64) -> f64 {
     (-1000.0 / (time_ms * srate)).exp()
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct OnePole {
-    pub y: f64,
-}
-
-impl OnePole {
-    pub fn new() -> Self {
-        Self { y: 0.0 }
-    }
-
-    #[inline]
-    pub fn process(&mut self, x: f64, coeff: f64) -> f64 {
-        self.y = coeff * x + (1.0 - coeff) * self.y;
-        self.y
-    }
-}
+pub use pleasant_dsp::filters::OnePole;
 
 /// Fast tanh (Padé approximant) with JSFX hard clamp beyond ±10.
 ///

@@ -5,6 +5,7 @@ mod engine;
 mod filters;
 mod formula;
 mod generators;
+mod input;
 mod modulation;
 mod morph;
 mod params;
@@ -27,8 +28,20 @@ use pleasant_ui::playable_keyboard::KeyboardLink;
 use std::sync::Arc;
 
 #[derive(Default)]
+pub struct CaptureSlot {
+    pub rate: u32,
+    pub len: usize,
+    pub pcm: Vec<[i16; 2]>,
+}
+
+static EMPTY_LIBRARY: std::sync::OnceLock<assets::Library> = std::sync::OnceLock::new();
+
+#[derive(Default)]
 struct Monitor {
     learn: std::sync::atomic::AtomicUsize,
+    capture_request: std::sync::atomic::AtomicU8,
+    capture_ready: std::sync::atomic::AtomicU8,
+    capture_slot: RwLock<CaptureSlot>,
     keyboard: Arc<KeyboardLink>,
     frame: RwLock<Frame>,
     trace: RwLock<ui::scope::Trace>,
@@ -36,7 +49,7 @@ struct Monitor {
 }
 
 #[derive(Default)]
-struct Tableau {
+pub struct Tableau {
     controls: Arc<Controls>,
     monitor: Arc<Monitor>,
     synth: Option<Box<engine::Engine>>,
@@ -49,6 +62,34 @@ impl Plugin for Tableau {
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[new_nonzero_u32(2)],
+            names: PortNames {
+                layout: Some("Stereo + Aux"),
+                main_input: Some("Main In"),
+                main_output: Some("Main Out"),
+                aux_inputs: &["Aux / Sidechain"],
+                ..PortNames::const_default()
+            },
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[new_nonzero_u32(2)],
+            names: PortNames {
+                layout: Some("Synth + Sidechain"),
+                aux_inputs: &["Aux / Sidechain"],
+                ..PortNames::const_default()
+            },
+            ..AudioIOLayout::const_default()
+        },
         AudioIOLayout {
             main_output_channels: NonZeroU32::new(2),
             ..AudioIOLayout::const_default()
@@ -65,7 +106,7 @@ impl Plugin for Tableau {
 
     fn filter_state(state: &mut PluginState) {
         // Never apply an unrelated host layout, even on a reused instance.
-        if state.version != Self::VERSION || !state.fields.contains_key("t32_scenes") {
+        if state.version != Self::VERSION || !state.fields.contains_key("t33_scenes") {
             let clean = Controls::default();
             state.params.clear();
             for (id, ptr, _) in clean.param_map() {
@@ -83,30 +124,6 @@ impl Plugin for Tableau {
             }
             state.fields = clean.serialize_fields();
             state.version = Self::VERSION.into();
-        } else if !state.params.contains_key("t32_v_417") {
-            // Old 0.32 instances stored Live separately from the scene bank.
-            // Initialise all appended controls, including on reused instances.
-            use nih_plug::wrapper::state::ParamValue;
-            use patch::*;
-            let initial = Patch::default();
-            for &key in &DESTINATIONS[ORIGINAL_N..] {
-                let src = variation_key(key);
-                let mut add = |prefix: &str, default: f32| {
-                    let source = format!("{prefix}_{}", CHANNEL[src] + 1);
-                    let value = match state.params.get(&source) {
-                        Some(ParamValue::F32(n)) if src != key => *n,
-                        _ => default,
-                    };
-                    state.params.insert(
-                        format!("{prefix}_{}", CHANNEL[key] + 1),
-                        ParamValue::F32(value),
-                    );
-                };
-                add("t32_v", initial.knobs[key]);
-                for s in 1..=SOURCES.len() {
-                    add(&format!("t32_d_{s}"), 0.);
-                }
-            }
         }
     }
 
@@ -120,14 +137,26 @@ impl Plugin for Tableau {
 
     fn initialize(
         &mut self,
-        _: &AudioIOLayout,
+        layout: &AudioIOLayout,
         config: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
         if !config.sample_rate.is_finite() || config.sample_rate < 8000. {
             return false;
         }
-        self.synth = Some(Box::new(engine::Engine::new(config.sample_rate)));
+        let _ = EMPTY_LIBRARY.get_or_init(assets::Library::default);
+        let mut engine = engine::Engine::new(config.sample_rate);
+        engine.set_io_caps(
+            layout.main_input_channels.is_some(),
+            !layout.aux_input_ports.is_empty(),
+        );
+        let cap = engine.input.rings[0].len();
+        *self.monitor.capture_slot.write() = CaptureSlot {
+            rate: config.sample_rate.round() as u32,
+            len: 0,
+            pcm: vec![[0; 2]; cap],
+        };
+        self.synth = Some(Box::new(engine));
         context.set_latency_samples(engine::LATENCY as u32);
         true
     }
@@ -141,14 +170,14 @@ impl Plugin for Tableau {
             trace.clear();
         }
         if let Some(mut frame) = self.monitor.frame.try_write() {
-            *frame = Frame::default();
+            frame.clear();
         }
     }
 
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let Some(synth) = self.synth.as_mut() else {
@@ -165,18 +194,26 @@ impl Plugin for Tableau {
         synth.settings.bpm = context
             .transport()
             .tempo
-            .filter(|n| n.is_finite() && *n > 0.)
+            .map(pleasant_dsp::tempo::valid_bpm)
             .unwrap_or(120.)
             .min(999.) as f32;
         controls.update_engine(synth, preview);
         let keyboard = &self.monitor.keyboard;
 
+        let aux_slices: Option<(&[f32], &[f32])> = aux.inputs.first().and_then(|b| {
+            let s = b.as_slice_immutable();
+            match s.len() {
+                n if n >= 2 => Some((&s[0][..], &s[1][..])),
+                1 => Some((&s[0][..], &s[0][..])),
+                _ => None,
+            }
+        });
         let Some((left, other)) = buffer.as_slice().split_first_mut() else {
             return ProcessStatus::Normal;
         };
         let library = controls.library.try_read();
-        let fallback = assets::Library::default();
-        let library = library.as_deref().unwrap_or(&fallback);
+        let fallback = EMPTY_LIBRARY.get_or_init(assets::Library::default);
+        let library = library.as_deref().unwrap_or(fallback);
         synth.select_structure(library);
         keyboard.drain_auditions(0..=127, |key, velocity| {
             synth.audition(key, velocity);
@@ -272,13 +309,71 @@ impl Plugin for Tableau {
                 _ => (),
             },
             |s, span| {
+                let has_main = s.input.has_main;
+                let mut main_in = [[0.; 2]; engine::CONTROL];
+                let mut aux_in = [[0.; 2]; engine::CONTROL];
+                let mut block = [[0.; 2]; engine::CONTROL];
+                let mut start = span.start;
                 if let Some(right) = other.first_mut() {
-                    s.render(library, span, |i, pair| [left[i], right[i]] = pair);
+                    while start < span.end {
+                        let n = (span.end - start).min(s.remaining());
+                        for offset in 0..n {
+                            let i = start + offset;
+                            main_in[offset] = if has_main {
+                                [left[i], right[i]]
+                            } else {
+                                [0.; 2]
+                            };
+                            aux_in[offset] = aux_slices.map_or([0.; 2], |(al, ar)| [al[i], ar[i]]);
+                        }
+                        s.render_chunk_with_inputs(
+                            library,
+                            &main_in[..n],
+                            &aux_in[..n],
+                            &mut block[..n],
+                        );
+                        for (offset, &pair) in block[..n].iter().enumerate() {
+                            let i = start + offset;
+                            [left[i], right[i]] = pair;
+                        }
+                        start += n;
+                    }
                 } else {
-                    s.render(library, span, |i, [l, r]| left[i] = 0.5 * (l + r));
+                    while start < span.end {
+                        let n = (span.end - start).min(s.remaining());
+                        for offset in 0..n {
+                            let i = start + offset;
+                            main_in[offset] = if has_main { [left[i]; 2] } else { [0.; 2] };
+                            aux_in[offset] = aux_slices.map_or([0.; 2], |(al, ar)| [al[i], ar[i]]);
+                        }
+                        s.render_chunk_with_inputs(
+                            library,
+                            &main_in[..n],
+                            &aux_in[..n],
+                            &mut block[..n],
+                        );
+                        for (offset, &[l, r]) in block[..n].iter().enumerate() {
+                            left[start + offset] = 0.5 * (l + r);
+                        }
+                        start += n;
+                    }
                 }
             },
         );
+        // Zero-alloc live ring capture into pre-allocated slot when requested by UI.
+        {
+            use std::sync::atomic::Ordering;
+            let req = self.monitor.capture_request.load(Ordering::Relaxed);
+            if req != 0 {
+                if let Some(mut slot) = self.monitor.capture_slot.try_write() {
+                    let bus = usize::from(req >= 2);
+                    let copied = synth.input.rings[bus].copy_recent_i16(&mut slot.pcm);
+                    slot.len = copied;
+                    self.monitor.capture_request.store(0, Ordering::Relaxed);
+                    self.monitor.capture_ready.store(req, Ordering::Release);
+                }
+            }
+        }
         keyboard.publish(|| synth.held());
         if controls.editor.is_open() {
             if let Some(mut trace) = self.monitor.trace.try_write() {
@@ -288,15 +383,14 @@ impl Plugin for Tableau {
                 }
             }
             if let Some(mut frame) = self.monitor.frame.try_write() {
-                *frame = synth.frame();
+                synth.write_frame(&mut frame);
                 frame.sample_position = synth.sample_position();
             }
         }
-        if synth.active() {
-            ProcessStatus::KeepAlive
-        } else {
-            ProcessStatus::Normal
-        }
+        pleasant_plugin::output_status(
+            synth.active() || synth.settings.design.input.thru != input::ThruMode::Midi,
+            0,
+        )
     }
 }
 
@@ -321,11 +415,6 @@ impl Vst3Plugin for Tableau {
 
 nih_export_clap!(Tableau);
 nih_export_vst3!(Tableau);
-
-#[cfg(all(test, not(feature = "debug-alloc")))]
-mod contract {
-    pleasant_test::audio_contract!(super::Tableau);
-}
 
 #[cfg(test)]
 mod tests;

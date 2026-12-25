@@ -6,4 +6,15 @@ publish = false
 
 [dependencies]
 pleasant-dsp = { path = "../../pleasant-dsp" }
-hound = "3.5"
+hound = { workspace = true, optional = true }
+
+[dev-dependencies]
+hound = { workspace = true }
+
+[features]
+cli = ["dep:hound"]
+
+[[bin]]
+name = "pianet-n"
+path = "src/main.rs"
+required-features = ["cli"]

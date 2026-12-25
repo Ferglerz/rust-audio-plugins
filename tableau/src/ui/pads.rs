@@ -57,23 +57,23 @@ impl Pad {
     pub fn axis(self, y: f32) -> usize {
         self.keys[usize::from(y >= self.rect.1 + 0.5 * self.rect.3)]
     }
-    fn plot(self) -> Rect {
+    pub(super) fn plot(self) -> Rect {
         let (x, y, w, h) = self.rect;
         if self.filter.is_some() {
-            (x + 7., y + 7., w - 14., h - 14.)
-        } else if self.is_blend() {
-            (x + 18., y + 19., w - 36., h - 38.)
-        } else if h < 50. {
+            return (x + 7., y + 7., w - 14., h - 14.);
+        }
+        let (bx, by, bw, bh) = if h < 50. {
             (x + 43., y + 10., w - 86., h - 13.)
         } else {
-            (x + 17., y + 20., w - 34., h - 41.)
-        }
+            (x + 17., y + 18., w - 34., h - 37.)
+        };
+        pleasant_ui::triangle_pad::fit_equilateral((bx, by, bw, bh))
     }
     fn point(self, k: &[f32; N]) -> (f32, f32) {
         let [a, b] = self.keys.map(|i| k[i]);
         let (x, y, w, h) = self.plot();
         if self.is_blend() {
-            return (x + w * (a * (1. - b) + 0.5 * b), y + h * (1. - b));
+            return pleasant_ui::triangle_pad::blend_to_point(self.plot(), a, b);
         }
         let t = if self.filter.is_some() {
             b
@@ -92,12 +92,7 @@ impl Pad {
         if self.is_blend() {
             // X runs across the triangle at the current height. Keep the
             // hidden X axis neutral when the two lower vertices coincide.
-            let horizontal = if b < 0.001 {
-                0.5
-            } else {
-                (0.5 + (a - 0.5) / b).clamp(0., 1.)
-            };
-            return [horizontal, 1. - b];
+            return pleasant_ui::triangle_pad::point_to_blend(self.plot(), px, py);
         }
         if py <= y && (px - x - 0.5 * w).abs() < 18. {
             return [0.5, 0.];
@@ -230,7 +225,7 @@ impl Surface {
                         (l + width - 19., t + height * 0.5 + 4.),
                     ][i]
                 } else {
-                    (cx, if i == 1 { cy - 8. } else { cy + 17. })
+                    (cx, if i == 1 { cy - 8. } else { cy + 16. })
                 };
                 d.with_label_font(|d| d.text_centered(tx, ty, names[i], 11.5, colors[i]));
             }

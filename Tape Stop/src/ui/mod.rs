@@ -7,18 +7,15 @@ use nih_plug::prelude::*;
 use nih_plug_vizia::widgets::util::ModifiersExt;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{
-        prelude::*,
-        vg::{Color, FontId},
-    },
+    vizia::{prelude::*, vg::Color},
     ViziaState, ViziaTheming,
 };
 use pleasant_ui::{
     draw::{ButtonAnim, Draw, EditorViewport},
-    load_font_once, start_frame_timer,
+    start_frame_timer, UiFonts,
     theme::{rgb, COLORS, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
     value_edit::{parse_number_with_units, ValueEdit},
-    FONT_JETBRAINS_MONO, FRAME_INTERVAL,
+    FRAME_INTERVAL,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -97,8 +94,7 @@ pub struct TapeStopView {
     last_levels: Cell<[u32; 8]>,
     last_sequence: Cell<u64>,
     animate_until: Cell<std::time::Instant>,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     drag: Option<DragState>,
     edit: Option<ValueEdit<KnobId>>,
     value_press: Option<pleasant_ui::pointer::ValuePress<KnobId>>,
@@ -174,8 +170,7 @@ pub fn create(
                 animate_until: Cell::new(std::time::Instant::now()),
                 params: params.clone(),
                 telemetry: telemetry.clone(),
-                font: Cell::new(None),
-                label_font: Cell::new(None),
+                fonts: UiFonts::default(),
                 drag: None,
                 edit: None,
                 value_press: None,

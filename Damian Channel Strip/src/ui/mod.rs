@@ -46,7 +46,7 @@ use pleasant_dsp::spectrum::smooth_bins;
 use pleasant_ui::{
     start_frame_timer,
     theme::{rgb, BG, EQ_COLORS as BAND_COLORS, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
-    ButtonAnim, Draw, ValueEdit, FONT_JETBRAINS_MONO, FRAME_INTERVAL,
+    ButtonAnim, Draw, ValueEdit, FRAME_INTERVAL,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -149,7 +149,12 @@ pub fn create(params: Arc<StripParams>, shared: Arc<Shared>) -> Option<Box<dyn E
         params.editor_state.clone(),
         ViziaTheming::Custom,
         move |cx, _| {
+            let watch = pleasant_ui::param::ParameterWatch::new(params.clone());
+            let last_light = Cell::new(preferences::light());
             StripView {
+                watch,
+                last_light,
+                last_fingerprint: Cell::new(0),
                 params: params.clone(),
                 shared: shared.clone(),
                 selected: None,
@@ -162,8 +167,7 @@ pub fn create(params: Arc<StripParams>, shared: Arc<Shared>) -> Option<Box<dyn E
                 drag: None,
                 hover: None,
                 shift_down: false,
-                font: Cell::new(None),
-                label_font: Cell::new(None),
+                fonts: pleasant_ui::UiFonts::default(),
                 signature: Cell::new(None),
                 graph_db: display_range(*params.graph_range.lock().unwrap()),
                 scale_menu: false,
@@ -204,7 +208,9 @@ pub fn create(params: Arc<StripParams>, shared: Arc<Shared>) -> Option<Box<dyn E
                 band_bypass_anim: ButtonAnim::new(),
             }
             .build(cx, |cx| {
-                start_frame_timer(cx, FRAME_INTERVAL, |cx| cx.needs_redraw());
+                start_frame_timer(cx, FRAME_INTERVAL, |cx| {
+                    cx.emit(StripTick);
+                });
             })
             .width(Stretch(1.0))
             .height(Stretch(1.0))
@@ -212,7 +218,12 @@ pub fn create(params: Arc<StripParams>, shared: Arc<Shared>) -> Option<Box<dyn E
         },
     )
 }
+struct StripTick;
+
 struct StripView {
+    watch: pleasant_ui::param::ParameterWatch,
+    last_light: Cell<bool>,
+    last_fingerprint: Cell<u64>,
     dyn_page: Cell<DynPage>,
     pse_page: Cell<PsePage>,
     wall_page: Cell<WallPage>,
@@ -225,8 +236,7 @@ struct StripView {
     drag: Option<Target>,
     hover: Option<(f32, f32)>,
     shift_down: bool,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: pleasant_ui::UiFonts,
     signature: Cell<Option<FontId>>,
     graph_db: f64,
     scale_menu: bool,
@@ -308,8 +318,73 @@ fn format_pse_time(time_val: f64, peak: bool) -> String {
     }
 }
 
+impl StripView {
+    fn shared_fingerprint(&self) -> u64 {
+        let s = &self.shared;
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for f in [
+            s.input.load(Ordering::Relaxed),
+            s.output.load(Ordering::Relaxed),
+            s.gr.load(Ordering::Relaxed),
+            s.gr_uncapped.load(Ordering::Relaxed),
+            s.gr_peak.load(Ordering::Relaxed),
+            s.pse_gr.load(Ordering::Relaxed),
+            s.pse_gr_peak.load(Ordering::Relaxed),
+            s.sc_level.load(Ordering::Relaxed),
+            s.wall_level.load(Ordering::Relaxed),
+            s.speech_env.load(Ordering::Relaxed),
+            s.band_gr.load(Ordering::Relaxed),
+        ] {
+            mix(f.to_bits() as u64);
+        }
+        mix(s.active_config.load(Ordering::Relaxed) as u64);
+        mix(s.latency.load(Ordering::Relaxed) as u64);
+        mix(s.selected_id.load(Ordering::Relaxed));
+        mix(s.solo_id.load(Ordering::Relaxed));
+        for bin in &s.spectrum {
+            mix(bin.load(Ordering::Relaxed).to_bits() as u64);
+        }
+        h
+    }
+
+    fn has_active_animation(&self) -> bool {
+        self.drag.is_some()
+            || (self.anim_progress.get() - self.anim_target.get()).abs() > 1.0e-4
+            || (self.dyn_anim_progress.get() - self.dyn_anim_target.get()).abs() > 1.0e-4
+            || (self.pse_anim_progress.get() - self.pse_anim_target.get()).abs() > 1.0e-4
+            || (self.wall_anim_progress.get() - self.wall_anim_target.get()).abs() > 1.0e-4
+            || (self.band_dyn_anim_progress.get() - self.band_dyn_anim_target.get()).abs() > 1.0e-4
+            || self.knee_bulge.get() > 1.0e-4
+            || self.pse_knee_bulge.get() > 1.0e-4
+            || self.dyn_away_since.get().is_some()
+            || self.pse_away_since.get().is_some()
+            || self.wall_away_since.get().is_some()
+    }
+}
+
 impl View for StripView {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        let mut is_tick = false;
+        event.map(|_: &StripTick, meta| {
+            is_tick = true;
+            meta.consume();
+        });
+        if is_tick {
+            let light = preferences::light();
+            let fp = self.shared_fingerprint();
+            let dirty = self.watch.changed()
+                || self.last_light.replace(light) != light
+                || self.last_fingerprint.replace(fp) != fp
+                || self.has_active_animation();
+            if dirty {
+                cx.needs_redraw();
+            }
+            return;
+        }
         let was_editing = self.edit.is_some();
         self.handle_event(cx, event);
         pleasant_ui::value_edit::sync_text_input(cx, was_editing, self.edit.is_some());

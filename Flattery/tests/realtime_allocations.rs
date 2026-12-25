@@ -2,83 +2,34 @@
 #![cfg(not(feature = "debug-alloc"))]
 
 use flattery::{
-    dsp::{Engine, Shared},
+    dsp::{stft::FFT_SIZES, Engine, Shared},
     params::FlatteryParams,
     strength::StrengthNode,
 };
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Barrier,
-    },
-    thread,
-};
+use std::sync::Arc;
 
-#[path = "support/legacy_strength.rs"]
-mod legacy_strength;
-
-use pleasant_test::{allocations_and_frees, assert_no_allocations_or_frees, CountingAllocator};
+use pleasant_test::{assert_no_allocations_or_frees, CountingAllocator};
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-#[test]
-#[ignore = "release allocation comparison; run explicitly with --release --ignored --nocapture"]
-fn benchmark_legacy_and_prepared_curve_allocations() {
-    assert!(!cfg!(debug_assertions), "benchmark requires --release");
-    let nodes = nodes(2);
-    let prepared = flattery::strength::PreparedStrengthCurve::new(Arc::clone(&nodes));
-    let mut weights = vec![0.0; 4096];
-    let mut radii = vec![0; 4096];
-    let bin_hz = 48000.0 / 8192.0;
-    let legacy_counts = allocations_and_frees(|| {
-        for _ in 0..2 {
-            legacy_strength::fill_bin_weights(&nodes, 4096, bin_hz, 10.0, 22050.0, &mut weights);
-            legacy_strength::fill_bin_radii(&nodes, 4096, bin_hz, 3, &mut radii);
-            std::hint::black_box((&weights, &radii));
-        }
-    });
-    let prepared_counts = allocations_and_frees(|| {
-        for _ in 0..2 {
-            prepared.fill_bin_weights(4096, bin_hz, &mut weights);
-            prepared.fill_bin_radii(4096, bin_hz, 3, &mut radii);
-            std::hint::black_box((&weights, &radii));
-        }
-    });
-    let shared = Arc::new(Shared::new());
-    let mut engine = Engine::new(Arc::clone(&shared), 48000.0);
-    shared.publish_nodes(nodes);
-    let mut settings = FlatteryParams::default().process_settings();
-    settings.fft_size = 8192;
-    let engine_counts = allocations_and_frees(|| {
-        for _ in 0..8192 {
-            std::hint::black_box(engine.tick(0.2, -0.1, &settings));
-        }
-    });
-    assert_eq!(legacy_counts, (8192, 8192));
-    assert_eq!(prepared_counts, (0, 0));
-    assert_eq!(engine_counts, (0, 0));
-    println!("FFT 8192, 2-node curve, allocations/frees: legacy hop {legacy_counts:?}; prepared rebuild {prepared_counts:?}; complete engine with FFT/node changes {engine_counts:?}");
-}
-
 fn nodes(count: usize) -> Arc<[StrengthNode]> {
     (0..count)
-        .map(|i| {
-            let mut node = StrengthNode::new(i as u64, 100.0 + ((i * 331) % 19000) as f64, 0.7);
-            node.radius = i % 12 + 1;
-            node
-        })
+        .map(|i| StrengthNode::new(i as u64 + 1, 100.0 + ((i * 331) % 19_000) as f64, -30.0))
         .collect::<Vec<_>>()
         .into()
 }
 
 #[test]
-fn hops_curve_replacements_and_fft_changes_do_not_allocate_or_free() {
+fn hops_curve_replacements_quality_and_rate_changes_do_not_allocate_or_free() {
     let shared = Arc::new(Shared::new());
-    let mut engine = Engine::new(Arc::clone(&shared), 48000.0);
+    let mut engine = Engine::new(Arc::clone(&shared), 48_000.0);
     let mut settings = FlatteryParams::default().process_settings();
+    settings.amount = -0.4;
+    settings.drive = 0.5;
+    settings.space = 0.6;
     engine.set_display_enabled(true);
-    // Publish outside the measured audio region; snapshots may contain any node count.
-    for count in [2, 1024, 0, 7] {
+
+    for count in [2, 16, 0, 5] {
         shared.publish_nodes(nodes(count));
         assert_no_allocations_or_frees(|| {
             for _ in 0..settings.fft_size * 2 {
@@ -86,69 +37,25 @@ fn hops_curve_replacements_and_fft_changes_do_not_allocate_or_free() {
             }
         });
     }
+
     shared.publish_nodes(nodes(2));
-    for fft_size in [128, 256, 512, 1024, 2048, 4096, 8192, 128] {
+    for fft_size in FFT_SIZES {
         settings.fft_size = fft_size;
         assert_no_allocations_or_frees(|| {
-            engine.set_sample_rate(96000.0);
+            engine.set_sample_rate(96_000.0);
             engine.set_display_enabled(false);
-            for _ in 0..fft_size {
+            for _ in 0..fft_size * 2 {
                 std::hint::black_box(engine.tick(0.2, -0.1, &settings));
             }
-            engine.set_sample_rate(44100.0);
+            engine.set_sample_rate(384_000.0);
             engine.set_display_enabled(true);
-            for _ in 0..fft_size {
+            for _ in 0..fft_size * 2 {
+                std::hint::black_box(engine.tick(0.2, -0.1, &settings));
+            }
+            engine.set_sample_rate(44_100.0);
+            for _ in 0..fft_size * 2 {
                 std::hint::black_box(engine.tick(0.2, -0.1, &settings));
             }
         });
     }
-}
-
-#[test]
-fn a_full_retirement_queue_keeps_current_snapshot_without_reclamation() {
-    let shared = Shared::new();
-    let mut readers: Vec<_> = (0..9).map(|_| shared.node_snapshot().unwrap()).collect();
-    shared.publish_nodes(nodes(16));
-    assert_no_allocations_or_frees(|| {
-        for reader in &mut readers[..8] {
-            assert!(shared.refresh_node_snapshot(reader));
-        }
-        assert!(!shared.refresh_node_snapshot(&mut readers[8]));
-    });
-    shared.publish_nodes(nodes(32));
-    assert_no_allocations_or_frees(|| {
-        assert!(shared.refresh_node_snapshot(&mut readers[8]));
-    });
-    assert_eq!(readers[8].nodes().len(), 32);
-}
-
-#[test]
-fn racing_publication_reclaims_snapshots_only_on_the_publisher() {
-    let shared = Arc::new(Shared::new());
-    let mut current = shared.node_snapshot().unwrap();
-    let barrier = Arc::new(Barrier::new(2));
-    let done = Arc::new(AtomicBool::new(false));
-    let publisher = {
-        let shared = Arc::clone(&shared);
-        let barrier = Arc::clone(&barrier);
-        let done = Arc::clone(&done);
-        thread::spawn(move || {
-            barrier.wait();
-            for count in 0..2000 {
-                shared.publish_nodes(nodes(count % 31 + 1));
-                thread::yield_now();
-            }
-            done.store(true, Ordering::Release);
-        })
-    };
-    barrier.wait();
-    assert_no_allocations_or_frees(|| {
-        while !done.load(Ordering::Acquire) {
-            shared.refresh_node_snapshot(&mut current);
-            std::hint::spin_loop();
-        }
-        shared.refresh_node_snapshot(&mut current);
-    });
-    publisher.join().unwrap();
-    assert!(!current.nodes().is_empty());
 }

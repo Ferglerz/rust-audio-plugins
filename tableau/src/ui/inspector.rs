@@ -42,7 +42,7 @@ pub(super) fn row(n: usize, key: Value, timing: bool) -> [(Rect, Hit); 5] {
         (
             (X, y + 25., width, 27.),
             if timing {
-                Hit::TimingValue(key, false)
+                Hit::TimingValue(key, 0)
             } else {
                 Hit::Value(key)
             },
@@ -50,12 +50,19 @@ pub(super) fn row(n: usize, key: Value, timing: bool) -> [(Rect, Hit); 5] {
         (
             (X, y + 55., half, 28.),
             if timing {
-                Hit::TimingValue(key, true)
+                Hit::TimingValue(key, 1)
             } else {
                 Hit::Via(key)
             },
         ),
-        ((X + half + 4., y + 55., half, 28.), Hit::Response(key)),
+        (
+            (X + half + 4., y + 55., half, 28.),
+            if timing {
+                Hit::TimingValue(key, 2)
+            } else {
+                Hit::Response(key)
+            },
+        ),
         ((X + width - 77., y - 3., 42., 27.), Hit::Silence(key)),
         ((X + width - 23., y - 3., 23., 27.), Hit::Delete(key)),
     ]
@@ -441,7 +448,7 @@ impl Surface {
                 d.text_right(X + depth.2, y + 17., "Scene", 10., MUTED);
             }
             let timing = if inspector.timing {
-                self.state(Hit::TimingValue(k, false))
+                self.state(Hit::TimingValue(k, 0))
             } else {
                 state
             };
@@ -454,17 +461,23 @@ impl Surface {
                         .map(|n| design.timing.0[n])
                         .unwrap_or_default();
                     let time = if opt.ms() == 0 {
-                        "Smoothing off".into()
+                        "Rise off".into()
                     } else {
-                        format!("Smoothing   {} ms", opt.ms())
+                        format!("Rise   {} ms", opt.ms())
+                    };
+                    let persist = if opt.fall == 0 {
+                        "Match".into()
+                    } else {
+                        format!("{} ms", opt.fall_ms())
                     };
                     let levels = if opt.levels() == 0 {
-                        "Off".into()
+                        "Cont.".into()
                     } else {
-                        format!("{} levels", opt.levels())
+                        format!("{} lvl", opt.levels())
                     };
                     choices::select(d, depth, &time, c, opt.ms() != 0);
-                    choices::select(d, via_rect, &levels, c, opt.levels() != 0);
+                    choices::select(d, via_rect, &persist, c, opt.fall != 0);
+                    choices::select(d, map, &levels, c, opt.levels() != 0);
                 } else {
                     let span = (depth.2 - 57.) / 2.;
                     let mid = X + span;
@@ -509,15 +522,17 @@ impl Surface {
                     );
                 }
             });
-            state.draw(d, |d| {
-                choices::select(
-                    d,
-                    map,
-                    MAPS.get(mode as usize).copied().unwrap_or("Custom"),
-                    c,
-                    mode != 0,
-                );
-            });
+            if !inspector.timing {
+                state.draw(d, |d| {
+                    choices::select(
+                        d,
+                        map,
+                        MAPS.get(mode as usize).copied().unwrap_or("Custom"),
+                        c,
+                        mode != 0,
+                    );
+                });
+            }
         }
     }
 }

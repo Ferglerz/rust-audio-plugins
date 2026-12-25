@@ -14,12 +14,21 @@ impl Surface {
     }
 
     pub(super) fn focus_rack_slot(&mut self, slot: usize) {
-        let eq = self.controls.view_design().order.ids()[slot] == crate::effects::EQ;
+        let unit = self.controls.view_design().order.ids()[slot];
+        let eq = unit == crate::effects::EQ;
+        let voc = unit == crate::effects::VOCODER;
         self.set_eq_expanded(eq);
-        if eq {
+        self.vocoder_expanded = voc;
+        if eq || voc {
             self.open_page(Page::Effects);
         } else {
-            self.focus_control(Page::Effects, insert_row(slot));
+            if slot < self.rack_first {
+                self.rack_first = slot;
+            } else if slot >= self.rack_first + RACK_VISIBLE {
+                self.rack_first = slot + 1 - RACK_VISIBLE;
+            }
+            let vis = slot.saturating_sub(self.rack_first).min(RACK_VISIBLE - 1);
+            self.focus_control(Page::Effects, insert_row(vis));
         }
     }
 
@@ -66,10 +75,32 @@ impl Surface {
             _ => return,
         };
         let Value::Knob(i) = target else { return };
-        if let Some((page, r)) = self.locate(i) {
-            if (FX..GLIDE).contains(&i) {
-                self.set_eq_expanded((i - FX) / STRIDE == crate::effects::EQ);
+        if (FX..GLIDE).contains(&i) || i >= FX_EXT {
+            let unit = if i >= FX_EXT {
+                7 + (i - FX_EXT) / STRIDE
+            } else {
+                (i - FX) / STRIDE
+            };
+            self.set_eq_expanded(unit == crate::effects::EQ);
+            self.vocoder_expanded = unit == crate::effects::VOCODER;
+            if unit != crate::effects::EQ && unit != crate::effects::VOCODER {
+                if let Some(slot) = self
+                    .controls
+                    .view_design()
+                    .order
+                    .ids()
+                    .iter()
+                    .position(|&v| v == unit)
+                {
+                    if slot < self.rack_first {
+                        self.rack_first = slot;
+                    } else if slot >= self.rack_first + RACK_VISIBLE {
+                        self.rack_first = slot + 1 - RACK_VISIBLE;
+                    }
+                }
             }
+        }
+        if let Some((page, r)) = self.locate(i) {
             if (NETWORK..MATRIX_MIX).contains(&i) {
                 self.network = (i - NETWORK) / 9;
             }
@@ -132,21 +163,35 @@ impl Surface {
             RATE_1..=20 => return Some((Page::Motion((i - RATE_1) / 2), motion_bar(i))),
             ORBIT..GRAIN if !retired(i) => return Some((self.page, orbit_control(i))),
             RANDOM..=41 => return Some((self.page, motion_bar(i))),
-            FX..GLIDE => {
-                let unit = (i - FX) / STRIDE;
-                let param = (i - FX) % STRIDE;
-                let row = if unit == crate::effects::EQ {
+            FX..GLIDE | FX_EXT.. => {
+                let (unit, param) = if i >= FX_EXT {
+                    (7 + (i - FX_EXT) / STRIDE, (i - FX_EXT) % STRIDE)
+                } else {
+                    ((i - FX) / STRIDE, (i - FX) % STRIDE)
+                };
+                let row = if unit == crate::effects::EQ || unit == crate::effects::VOCODER {
                     EQ_ROW
                 } else {
-                    self.controls
+                    let slot = self
+                        .controls
                         .view_design()
                         .order
                         .ids()
                         .iter()
-                        .position(|&v| v == unit)?
+                        .position(|&v| v == unit)?;
+                    slot.saturating_sub(self.rack_first).min(RACK_VISIBLE - 1)
                 };
                 return Some((Page::Effects, insert_control(row, param)));
             }
+            IN_MAIN_GAIN => return Some((Page::Motion(MAIN_MOD), audio_bus_gain(0))),
+            IN_MAIN_WIDTH => return Some((Page::Motion(MAIN_MOD), audio_bus_width(0))),
+            IN_AUX_GAIN => return Some((Page::Motion(AUX_MOD), audio_bus_gain(1))),
+            IN_AUX_WIDTH => return Some((Page::Motion(AUX_MOD), audio_bus_width(1))),
+            IN_THRU_LEVEL => return Some((Page::Motion(MAIN_MOD), AUDIO_THRU_BAR)),
+            IN_GATE_THRESH => return Some((Page::Motion(MAIN_MOD), AUDIO_GATE_BAR)),
+            BODY_EXT_EXCITE => return Some((Page::Motion(MAIN_MOD), AUDIO_BODY_EXCITE_BAR)),
+            AUDIO_EXT_MAIN => return Some((Page::Paths, PATH_EXT_MAIN)),
+            AUDIO_EXT_AUX => return Some((Page::Paths, PATH_EXT_AUX)),
             BLEND_X | BLEND_Y => return Some((Page::Filters, FILTER_BLEND)),
             SHAPE..=288 => {
                 let (x, y, w, h) = TRANSFER;

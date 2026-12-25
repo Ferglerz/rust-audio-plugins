@@ -23,7 +23,7 @@ def channels():
     source = (Path(__file__).resolve().parents[1] / "src/patch.rs").read_text()
     body = source.split("pub const DESTINATIONS:", 1)[1].split("= [", 1)[1].split("];", 1)[0]
     layout = [int(v) for v in re.findall(r"\d+", re.sub(r"//.*", "", body))]
-    assert sorted(layout) == list(range(449))
+    assert len(layout) >= 449 and sorted(layout) == list(range(len(layout)))
     return {index: n for n, index in enumerate(layout)}
 
 

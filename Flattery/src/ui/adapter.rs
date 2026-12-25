@@ -10,8 +10,11 @@ pub(super) fn create(params: Arc<FlatteryParams>, shared: Arc<Shared>) -> Option
                     start_frame_timer(cx, FRAME_INTERVAL, |cx| {
                         if cx.get_view::<FlatteryView>().is_some_and(|view| {
                             let revision = view.shared.display_revision.current();
-                            view.drawn.replace(revision) != revision || view.watch.changed()
-                                || view.drag.is_some() || view.edit.is_some()
+                            view.drawn.replace(revision) != revision
+                                || view.watch.changed()
+                                || view.drag.is_some()
+                                || view.edit.is_some()
+                                || view.preset_menu_open
                         }) {
                             cx.needs_redraw();
                         }
@@ -31,18 +34,18 @@ impl FlatteryView {
             params,
             shared,
             layout: GraphLayout::default(),
-            font: Cell::new(None),
-            label_font: Cell::new(None),
+            fonts: UiFonts::default(),
             bold_font: Cell::new(None),
             display: RefCell::new(probe::DisplayFrame::default()),
             drag: None,
-            stripes: RefCell::default(),
             responses: RefCell::default(),
             selected: None,
             last_graph_press: None,
             hover: None,
             edit: None,
             value_press: None,
+            preset_menu_open: false,
+            active_preset: Some(0),
         }
     }
 }

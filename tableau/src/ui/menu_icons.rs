@@ -86,6 +86,23 @@ pub(super) fn engine(d: &mut Draw, x: f32, y: f32, ink: Ink, kind: Kind) {
             path(d, &[(0., 7.), (5., 1.), (12., 6.), (16., 2.), (22., 7.)]);
             d.line(x + 10., y - 8., x + 10., y + 8., ink, 1.5);
         }
+        Kind::Dsf => {
+            for (i, h) in [14., 10., 7., 4.5, 2.5].into_iter().enumerate() {
+                let u = x + 2. + i as f32 * 4.5;
+                d.line(u, y + 7., u, y + 7. - h, ink, 1.8);
+            }
+            path(d, &[(2., -7.), (11., 0.), (20., 4.5)]);
+        }
+        Kind::LiveIn => {
+            path(d, &[(0., 0.), (5., 0.), (7., -6.), (10., 6.), (13., -3.), (16., 0.), (22., 0.)]);
+            d.circle(19., -5., 2., ink, true);
+        }
+        Kind::LiveCloud => {
+            for (a, b) in [(2., 1.), (6., -5.), (10., 3.), (14., -3.), (18., 4.), (20., -5.)] {
+                d.circle(x + a, y + b, 1.7, ink, true);
+            }
+            d.line(x, y + 6., x + 22., y + 6., ink, 1.2);
+        }
     }
 }
 

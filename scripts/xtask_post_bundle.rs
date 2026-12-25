@@ -78,7 +78,7 @@ pub fn post_bundle(workspace: &std::path::Path, bundle_name: &str, copies: &[Bun
 pub fn bundle_voice_licenses(workspace: &std::path::Path, bundle_name: &str) -> nih_plug_xtask::Result<()> {
     let licenses = workspace.join("pleasant-voice/licenses");
     let runtime = workspace.join("pleasant-ort/runtime/libonnxruntime.dylib");
-    let runtime_licenses = workspace.join("dereverb/licenses");
+    let runtime_licenses = workspace.join("pleasant-ort/licenses");
     post_bundle(
         workspace,
         bundle_name,

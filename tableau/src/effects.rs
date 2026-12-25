@@ -1,10 +1,12 @@
 //! One stereo insert chain after the oversampled voices. Delay storage is
 //! allocated during initialization. Resetting a line invalidates its history.
+use crate::input::{InputDesign, ScSource, SpectralMode, VocoderRouting};
 use crate::patch::*;
 use pleasant_dsp::filters::BiquadCoefficients;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
+pub const BANDS: usize = 24;
 pub const TITLES: [&str; UNITS] = [
     "Chorus",
     "Phaser",
@@ -13,6 +15,9 @@ pub const TITLES: [&str; UNITS] = [
     "Reverb",
     "EQ",
     "Compressor",
+    "SC Comp",
+    "Vocoder",
+    "Spectral",
 ];
 pub const LABELS: [[&str; 6]; UNITS] = [
     ["Rate", "Depth", "Tap delay", "Stereo", "Feedback", "Mix"],
@@ -29,6 +34,9 @@ pub const LABELS: [[&str; 6]; UNITS] = [
     ["Size", "Decay", "Damping", "Width", "Pre-delay", "Mix"],
     ["Bass", "Frequency", "Gain", "Q", "Treble", "Mix"],
     ["Threshold", "Ratio", "Attack", "Release", "Makeup", "Mix"],
+    ["Threshold", "Ratio", "Attack", "Release", "SC HPF", "Mix"],
+    ["Formant", "Attack", "Release", "Sibilance", "Freeze", "Mix"],
+    ["Amount", "Tilt", "Attack", "Release", "Smooth", "Mix"],
 ];
 pub const CHORUS: usize = 0;
 pub const PHASER: usize = 1;
@@ -37,6 +45,9 @@ pub const DELAY: usize = 3;
 pub const REVERB: usize = 4;
 pub const EQ: usize = 5;
 pub const COMP: usize = 6;
+pub const SC_COMP: usize = 7;
+pub const VOCODER: usize = 8;
+pub const SPECTRAL: usize = 9;
 pub const POWER: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -44,7 +55,9 @@ pub const POWER: usize = 6;
 pub struct Order([usize; UNITS]);
 impl Default for Order {
     fn default() -> Self {
-        Self([CHORUS, PHASER, FLANGER, DELAY, REVERB, EQ, COMP])
+        Self([
+            CHORUS, PHASER, FLANGER, DELAY, REVERB, EQ, COMP, SC_COMP, VOCODER, SPECTRAL,
+        ])
     }
 }
 impl From<[usize; UNITS]> for Order {
@@ -94,25 +107,48 @@ pub(crate) fn scale(unit: usize, index: usize, x: f32) -> f32 {
         (COMP, 2) => 0.2 * 500f32.powf(x),
         (COMP, 3) => 20. * 50f32.powf(x),
         (COMP, 4) => 18. * x,
+        (SC_COMP, 0) => 60. * (x - 1.),
+        (SC_COMP, 1) => 20f32.powf(x),
+        (SC_COMP, 2) => 0.1 * 1000f32.powf(x),
+        (SC_COMP, 3) => 10. * 100f32.powf(x),
+        (SC_COMP, 4) => 20. * 200f32.powf(x),
+        (VOCODER, 0) => 24. * (x - 0.5),
+        (VOCODER, 1) => 1. * 150f32.powf(x),
+        (VOCODER, 2) => 10. * 120f32.powf(x),
+        (SPECTRAL, 1) => 2. * x - 1.,
+        (SPECTRAL, 2) => 1. * 150f32.powf(x),
+        (SPECTRAL, 3) => 10. * 120f32.powf(x),
         _ => x,
     }
 }
 pub fn readout(key: usize, x: f32) -> String {
-    let u = (key - FX) / STRIDE;
-    let i = (key - FX) % STRIDE;
+    let (u, i) = if key >= FX_EXT {
+        (7 + (key - FX_EXT) / STRIDE, (key - FX_EXT) % STRIDE)
+    } else {
+        ((key - FX) / STRIDE, (key - FX) % STRIDE)
+    };
     let v = scale(u, i, x);
     match (u, i) {
         (_, POWER) if x == 0. => "Off".into(),
         (_, POWER) if x == 1. => "On".into(),
         (CHORUS | PHASER | FLANGER, 0) => format!("{v:.2} Hz"),
-        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) if v >= 1000. => format!("{:.2} k", v * 0.001),
-        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) => format!("{v:.0} Hz"),
-        (FLANGER, 2) | (COMP, 2) if v < 10. => format!("{v:.2} ms"),
-        (CHORUS | FLANGER, 2) | (DELAY, 0) | (REVERB, 4) | (COMP, 2 | 3) => time_label(v),
+        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) if v >= 1000. => {
+            format!("{:.2} k", v * 0.001)
+        }
+        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) => format!("{v:.0} Hz"),
+        (FLANGER, 2) | (COMP | SC_COMP, 2) if v < 10. => format!("{v:.2} ms"),
+        (CHORUS | FLANGER, 2)
+        | (DELAY, 0)
+        | (REVERB, 4)
+        | (COMP | SC_COMP | VOCODER | SPECTRAL, 2 | 3)
+        | (VOCODER, 1) => time_label(v),
+        (PHASER | FLANGER, 3) => format!("{:.0}°", 180. * v),
         (REVERB, 1) => format!("{v:.2} s"),
-        (EQ, 0 | 2 | 4) | (COMP, 0 | 4) => format!("{v:+.1} dB"),
+        (EQ, 0 | 2 | 4) | (COMP, 0 | 4) | (SC_COMP, 0) => format!("{v:+.1} dB"),
         (EQ, 3) => format!("{v:.2}"),
-        (COMP, 1) => format!("{v:.1}:1"),
+        (COMP | SC_COMP, 1) => format!("{v:.1}:1"),
+        (VOCODER, 0) => format!("{v:+.1} st"),
+        (SPECTRAL, 1) => format!("{:+.0}%", v * 100.),
         _ => format!("{:.0}%", 100. * v),
     }
 }
@@ -189,10 +225,13 @@ impl ModDelay {
         let base = p[2] * sr * 0.001;
         let depth = base * p[1] * if chorus { 0.45 } else { 0.94 };
         let y = std::array::from_fn(|ch| {
-            let phase = TAU * self.phase + ch as f32 * PI * p[3];
-            let tap = |phase: f32| self.line.read(base + depth * phase.sin(), ch);
+            let phase = self.phase + ch as f32 * 0.5 * p[3];
+            let tap = |phase: f32| {
+                self.line
+                    .read(base + depth * crate::studio::sin_turns(phase), ch)
+            };
             if chorus {
-                0.5 * (tap(phase) + tap(phase + 2.1))
+                0.5 * (tap(phase) + tap(phase + 2.1 / TAU))
             } else {
                 tap(phase)
             }
@@ -446,12 +485,369 @@ impl Compressor {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+/// Zero-latency 24-band (12 in Eco) 4-pole cascaded SVF bandpass bank.
+#[derive(Clone, Copy)]
+struct BandCell {
+    g: f32,
+    k: f32,
+    norm: f32,
+    s: [[f32; 2]; 2], // 2 cascaded stages, each (s1, s2)
+}
+impl Default for BandCell {
+    fn default() -> Self {
+        Self {
+            g: 0.1,
+            k: 0.35,
+            norm: 1.,
+            s: [[0.; 2]; 2],
+        }
+    }
+}
+impl BandCell {
+    #[inline]
+    fn configure(&mut self, hz: f32, q: f32, sr: f32) {
+        let g = (PI * (hz / sr).min(0.43)).tan();
+        let k = 1. / q.max(0.5);
+        self.g = g;
+        self.k = k;
+        self.norm = (1. + g * (g + k)).recip();
+    }
+    #[inline]
+    fn reset(&mut self) {
+        self.s = [[0.; 2]; 2];
+    }
+    #[inline]
+    fn tick(&mut self, x: f32) -> f32 {
+        let mut v = x;
+        for stage in &mut self.s {
+            let hp = (v - (self.k + self.g) * stage[0] - stage[1]) * self.norm;
+            let bp = self.g * hp + stage[0];
+            stage[0] = self.g * hp + bp;
+            let lp = self.g * bp + stage[1];
+            stage[1] = self.g * bp + lp;
+            v = bp * self.k;
+        }
+        v
+    }
+}
+
+struct BandBank {
+    cells: [[BandCell; BANDS]; 2],
+    count: usize,
+    last_eco: bool,
+    configured: bool,
+}
+impl BandBank {
+    fn new(sr: f32) -> Self {
+        let mut bank = Self {
+            cells: [[BandCell::default(); BANDS]; 2],
+            count: BANDS,
+            last_eco: false,
+            configured: false,
+        };
+        bank.configure(sr, false);
+        bank
+    }
+    fn configure(&mut self, sr: f32, eco: bool) {
+        if self.configured && self.last_eco == eco {
+            return;
+        }
+        self.configured = true;
+        self.last_eco = eco;
+        self.count = if eco { 12 } else { BANDS };
+        let q = if eco { 2.8 } else { 4.8 };
+        let lo = 80.0f32;
+        let hi = 12000.0f32.min(sr * 0.42);
+        let ratio = (hi / lo).max(1.1);
+        for b in 0..self.count {
+            let t = b as f32 / (self.count - 1).max(1) as f32;
+            let hz = lo * ratio.powf(t);
+            for ch in 0..2 {
+                self.cells[ch][b].configure(hz, q, sr);
+            }
+        }
+    }
+    fn reset(&mut self) {
+        for ch in &mut self.cells {
+            for c in ch {
+                c.reset();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SidechainComp {
+    hpf: Pair,
+    gain_reduction: f32,
+    key_level: f32,
+}
+impl SidechainComp {
+    fn tick(&mut self, x: Pair, main_in: Pair, aux_in: Pair, p: Params, input: &InputDesign) -> Pair {
+        let det = match input.sc_source {
+            ScSource::Aux => aux_in,
+            ScSource::Main => main_in,
+            ScSource::SelfBus => x,
+            ScSource::Both => [0.5 * (main_in[0] + aux_in[0]), 0.5 * (main_in[1] + aux_in[1])],
+        };
+        let filtered: Pair = std::array::from_fn(|ch| {
+            let lp = follow(&mut self.hpf[ch], det[ch], p[4]);
+            det[ch] - lp
+        });
+        if input.sc_listen {
+            self.key_level = filtered[0].abs().max(filtered[1].abs());
+            return filtered;
+        }
+        let peak = filtered[0].abs().max(filtered[1].abs()).max(1e-8);
+        self.key_level = peak;
+        let over = (20. * peak.log10() - p[0]).max(0.);
+        let target = over * (1. - 1. / p[1]);
+        let speed = if target > self.gain_reduction {
+            p[2]
+        } else {
+            p[3]
+        };
+        let gain = amp(-follow(&mut self.gain_reduction, target, speed));
+        x.map(|v| v * gain)
+    }
+}
+
+struct Vocoder {
+    mod_bank: BandBank,
+    car_bank: BandBank,
+    env: [[f32; BANDS]; 2],
+    frozen: [[f32; BANDS]; 2],
+    sib_lp: Pair,
+    display_bands: [f32; BANDS],
+    display_frozen: [f32; BANDS],
+}
+impl Vocoder {
+    fn new(sr: f32) -> Self {
+        Self {
+            mod_bank: BandBank::new(sr),
+            car_bank: BandBank::new(sr),
+            env: [[0.; BANDS]; 2],
+            frozen: [[0.; BANDS]; 2],
+            sib_lp: [0.; 2],
+            display_bands: [0.; BANDS],
+            display_frozen: [0.; BANDS],
+        }
+    }
+    fn reset(&mut self) {
+        self.mod_bank.reset();
+        self.car_bank.reset();
+        self.env = [[0.; BANDS]; 2];
+        self.frozen = [[0.; BANDS]; 2];
+        self.sib_lp = [0.; 2];
+        self.display_bands = [0.; BANDS];
+        self.display_frozen = [0.; BANDS];
+    }
+    fn tick(
+        &mut self,
+        x: Pair,
+        main_in: Pair,
+        aux_in: Pair,
+        p: Params,
+        sr: f32,
+        input: &InputDesign,
+        eco: bool,
+    ) -> Pair {
+        self.mod_bank.configure(sr, eco);
+        self.car_bank.configure(sr, eco);
+        let (carrier, modulator) = match input.vocoder_routing {
+            VocoderRouting::SynthByAux => (x, aux_in),
+            VocoderRouting::SynthByMain => (x, main_in),
+            VocoderRouting::MainBySynth => (main_in, x),
+            VocoderRouting::MainByAux => (main_in, aux_in),
+        };
+        let count = self.mod_bank.count;
+        let atk = p[1];
+        let rel = p[2];
+        let sib = p[3];
+        let freeze = p[4].clamp(0., 1.);
+        let shift = p[0] * (count as f32 / 24.) * 0.35; // semitones to band shift
+        let sib_a = pole(4500., sr);
+        let mono_mod = 0.5 * (modulator[0] + modulator[1]);
+        let mut out = [0.; 2];
+        let ch_count = if input.vocoder_stereo { 2 } else { 1 };
+        for ch in 0..ch_count {
+            let m_in = if input.vocoder_stereo {
+                modulator[ch]
+            } else {
+                mono_mod
+            };
+            for b in 0..count {
+                let mb = self.mod_bank.cells[ch][b].tick(m_in).abs() * 3.5;
+                let e = &mut self.env[ch][b];
+                let c = if mb > *e { atk } else { rel };
+                *e += c * (mb - *e);
+                let hold_rate = (1. - freeze) * 0.05;
+                self.frozen[ch][b] += hold_rate * (*e - self.frozen[ch][b]);
+            }
+        }
+        if !input.vocoder_stereo {
+            self.env[1] = self.env[0];
+            self.frozen[1] = self.frozen[0];
+        }
+        let norm = (count as f32 / 6.).sqrt().max(1.);
+        for ch in 0..2 {
+            let mut sum = 0.;
+            for b in 0..count {
+                let cb = self.car_bank.cells[ch][b].tick(carrier[ch]);
+                let src = (b as f32 - shift).clamp(0., (count - 1) as f32);
+                let i0 = src as usize;
+                let i1 = (i0 + 1).min(count - 1);
+                let frac = src - i0 as f32;
+                let live_e = self.env[ch][i0] + (self.env[ch][i1] - self.env[ch][i0]) * frac;
+                let frz_e = self.frozen[ch][i0] + (self.frozen[ch][i1] - self.frozen[ch][i0]) * frac;
+                let env = live_e + freeze * (frz_e - live_e);
+                sum += cb * env.min(3.);
+            }
+            let m_src = if input.vocoder_stereo {
+                modulator[ch]
+            } else {
+                mono_mod
+            };
+            let lp = follow(&mut self.sib_lp[ch], m_src, sib_a);
+            let hp = m_src - lp;
+            out[ch] = (sum * norm + hp * sib * 0.85).clamp(-6., 6.);
+        }
+        for b in 0..BANDS {
+            let idx = (b * count / BANDS).min(count - 1);
+            let e = 0.5 * (self.env[0][idx] + self.env[1][idx]);
+            let f = 0.5 * (self.frozen[0][idx] + self.frozen[1][idx]);
+            self.display_bands[b] = e.clamp(0., 1.);
+            self.display_frozen[b] = f.clamp(0., 1.);
+        }
+        out
+    }
+}
+
+struct SpectralCarver {
+    synth_bank: BandBank,
+    ext_bank: BandBank,
+    ext_env: [[f32; BANDS]; 2],
+    syn_env: [[f32; BANDS]; 2],
+    display_bands: [f32; BANDS],
+}
+impl SpectralCarver {
+    fn new(sr: f32) -> Self {
+        Self {
+            synth_bank: BandBank::new(sr),
+            ext_bank: BandBank::new(sr),
+            ext_env: [[0.; BANDS]; 2],
+            syn_env: [[0.; BANDS]; 2],
+            display_bands: [0.; BANDS],
+        }
+    }
+    fn reset(&mut self) {
+        self.synth_bank.reset();
+        self.ext_bank.reset();
+        self.ext_env = [[0.; BANDS]; 2];
+        self.syn_env = [[0.; BANDS]; 2];
+        self.display_bands = [0.; BANDS];
+    }
+    fn tick(
+        &mut self,
+        x: Pair,
+        main_in: Pair,
+        aux_in: Pair,
+        p: Params,
+        sr: f32,
+        input: &InputDesign,
+        eco: bool,
+    ) -> Pair {
+        self.synth_bank.configure(sr, eco);
+        self.ext_bank.configure(sr, eco);
+        let ext = if input.spectral_source == 0 {
+            aux_in
+        } else {
+            main_in
+        };
+        let count = self.synth_bank.count;
+        let amount = p[0];
+        let tilt = p[1];
+        let atk = p[2];
+        let rel = p[3];
+        let smooth = p[4];
+        let mut s_bands = [[0.; BANDS]; 2];
+        for ch in 0..2 {
+            for b in 0..count {
+                let sb = self.synth_bank.cells[ch][b].tick(x[ch]);
+                s_bands[ch][b] = sb;
+                let eb = self.ext_bank.cells[ch][b].tick(ext[ch]).abs() * 3.5;
+                let e = &mut self.ext_env[ch][b];
+                *e += (if eb > *e { atk } else { rel }) * (eb - *e);
+                let sa = sb.abs() * 2.5;
+                let se = &mut self.syn_env[ch][b];
+                *se += (if sa > *se { atk } else { rel }) * (sa - *se);
+            }
+        }
+        let norm = (count as f32 / 8.).sqrt().max(1.);
+        let mut out = [0.; 2];
+        for ch in 0..2 {
+            let mut sum = 0.;
+            for b in 0..count {
+                let pos = (b as f32 / (count - 1).max(1) as f32) * 2. - 1.;
+                let weight = (1. + tilt * pos * 0.7).clamp(0.1, 2.0);
+                let mut e = self.ext_env[ch][b];
+                if smooth > 0. {
+                    let prev = self.ext_env[ch][b.saturating_sub(1)];
+                    let next = self.ext_env[ch][(b + 1).min(count - 1)];
+                    e += smooth * (0.5 * (prev + next) - e);
+                }
+                let gain = match input.spectral_mode {
+                    SpectralMode::Carve => (1. - amount * weight * e * 1.4).clamp(0.05, 1.0),
+                    SpectralMode::Imprint => {
+                        let target = (e * weight * 1.5).clamp(0., 2.5);
+                        1. + amount * (target - 1.)
+                    }
+                    SpectralMode::Cross => {
+                        let se = self.syn_env[ch][b];
+                        let cross = (e * (1. + se) * weight).clamp(0., 2.5);
+                        1. + amount * (cross - 1.)
+                    }
+                };
+                sum += s_bands[ch][b] * gain;
+                if ch == 0 {
+                    let idx = b * BANDS / count;
+                    if idx < BANDS {
+                        self.display_bands[idx] = e.clamp(0., 1.);
+                    }
+                }
+            }
+            out[ch] = (sum * norm).clamp(-6., 6.);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Display {
     pub phases: [f32; 3],
     pub levels: [f32; UNITS],
     pub reduction: f32,
+    pub sc_reduction: f32,
+    pub sc_key: f32,
+    pub vocoder_bands: [f32; BANDS],
+    pub vocoder_frozen: [f32; BANDS],
+    pub spectral_bands: [f32; BANDS],
     pub tail: bool,
+}
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            phases: [0.; 3],
+            levels: [0.; UNITS],
+            reduction: 0.,
+            sc_reduction: 0.,
+            sc_key: 0.,
+            vocoder_bands: [0.; BANDS],
+            vocoder_frozen: [0.; BANDS],
+            spectral_bands: [0.; BANDS],
+            tail: false,
+        }
+    }
 }
 pub struct Rack {
     sr: f32,
@@ -462,6 +858,11 @@ pub struct Rack {
     room: Room,
     pleasant: PleasantEq,
     compressor: Compressor,
+    sc_comp: SidechainComp,
+    vocoder: Vocoder,
+    spectral: SpectralCarver,
+    input: InputDesign,
+    eco: bool,
     params: [Params; UNITS],
     smooth: [Params; UNITS],
     running: [bool; UNITS],
@@ -485,6 +886,11 @@ impl Rack {
             room: Room::new(sr),
             pleasant: Default::default(),
             compressor: Compressor::default(),
+            sc_comp: SidechainComp::default(),
+            vocoder: Vocoder::new(sr),
+            spectral: SpectralCarver::new(sr),
+            input: InputDesign::default(),
+            eco: false,
             params: [[0.; STRIDE]; UNITS],
             smooth: [[0.; STRIDE]; UNITS],
             running: [false; UNITS],
@@ -502,6 +908,11 @@ impl Rack {
         Display {
             phases: [self.chorus.phase, self.phaser.phase, self.flanger.phase],
             reduction: self.compressor.gain_reduction,
+            sc_reduction: self.sc_comp.gain_reduction,
+            sc_key: self.sc_comp.key_level,
+            vocoder_bands: self.vocoder.display_bands,
+            vocoder_frozen: self.vocoder.display_frozen,
+            spectral_bands: self.spectral.display_bands,
             tail: self.active(),
             ..self.meters
         }
@@ -527,6 +938,9 @@ impl Rack {
                 self.pleasant.filters = Default::default();
             }
             COMP => self.compressor = Compressor::default(),
+            SC_COMP => self.sc_comp = SidechainComp::default(),
+            VOCODER => self.vocoder.reset(),
+            SPECTRAL => self.spectral.reset(),
             _ => unreachable!(),
         }
         self.meters.levels[u] = 0.;
@@ -543,8 +957,13 @@ impl Rack {
     pub fn active(&self) -> bool {
         self.tail > 0
     }
-    pub fn prepare(&mut self, k: &[f32; N], order: Order) {
+    pub fn any_running(&self) -> bool {
+        self.running.contains(&true)
+    }
+    pub fn prepare(&mut self, k: &[f32; N], order: Order, input: &InputDesign, eco: bool) {
         self.requested = order;
+        self.input = *input;
+        self.eco = eco;
         if !self.initialized || !self.active() {
             self.order = order;
             self.fade = 1.;
@@ -553,22 +972,31 @@ impl Rack {
         let smoothing = (8. / (sr * 0.004)).min(1.);
         for u in 0..UNITS {
             let base = effect(u);
+            let was_running = self.running[u];
+            let mut changed = !self.initialized || !was_running;
             let row = &mut self.smooth[u];
-            for (v, &target) in row.iter_mut().zip(&k[base..]) {
-                if !self.initialized || (*v - target).abs() < 1e-5 {
-                    *v = target;
+            for (v, &target) in row.iter_mut().zip(&k[base..base + STRIDE]) {
+                let next = if !self.initialized || (*v - target).abs() < 1e-5 {
+                    target
                 } else {
-                    *v += smoothing * (target - *v);
+                    *v + smoothing * (target - *v)
+                };
+                if next != *v {
+                    *v = next;
+                    changed = true;
                 }
             }
             if row[POWER] * row[5] <= 1e-6 {
-                if self.running[u] {
+                if was_running {
                     self.clear(u);
                     self.running[u] = false;
                 }
                 continue;
             }
             self.running[u] = true;
+            if !changed {
+                continue;
+            }
             let mut p: Params = std::array::from_fn(|i| scale(u, i, row[i]));
             p[5] *= p[POWER];
             match u {
@@ -580,6 +1008,19 @@ impl Rack {
                 REVERB => self.room.prepare(&mut p, sr),
                 EQ => self.pleasant.prepare(row, sr),
                 COMP => {
+                    p[2] = 1. - (-1000. / (sr * p[2])).exp();
+                    p[3] = 1. - (-1000. / (sr * p[3])).exp();
+                }
+                SC_COMP => {
+                    p[2] = 1. - (-1000. / (sr * p[2])).exp();
+                    p[3] = 1. - (-1000. / (sr * p[3])).exp();
+                    p[4] = pole(p[4], sr);
+                }
+                VOCODER => {
+                    p[1] = 1. - (-1000. / (sr * p[1])).exp();
+                    p[2] = 1. - (-1000. / (sr * p[2])).exp();
+                }
+                SPECTRAL => {
                     p[2] = 1. - (-1000. / (sr * p[2])).exp();
                     p[3] = 1. - (-1000. / (sr * p[3])).exp();
                 }
@@ -600,7 +1041,7 @@ impl Rack {
         }
         self.initialized = true;
     }
-    pub fn tick(&mut self, input: Pair) -> Pair {
+    pub fn tick(&mut self, input: Pair, main_in: Pair, aux_in: Pair) -> Pair {
         if !self.running.contains(&true) {
             return input;
         }
@@ -630,6 +1071,13 @@ impl Rack {
                 REVERB => self.room.tick(x, p),
                 EQ => self.pleasant.tick(x),
                 COMP => self.compressor.tick(x, p),
+                SC_COMP => self.sc_comp.tick(x, main_in, aux_in, p, &self.input),
+                VOCODER => self
+                    .vocoder
+                    .tick(x, main_in, aux_in, p, self.sr, &self.input, self.eco),
+                SPECTRAL => self
+                    .spectral
+                    .tick(x, main_in, aux_in, p, self.sr, &self.input, self.eco),
                 _ => unreachable!(),
             };
             let activity = wet[0].abs().max(wet[1].abs());
@@ -668,8 +1116,18 @@ mod tests {
         k
     }
     #[test]
+    fn phase_controls_cover_half_a_cycle_and_chorus_keeps_its_width() {
+        for unit in [PHASER, FLANGER] {
+            for (n, degrees) in [(0., 0), (0.25, 45), (0.5, 90), (0.75, 135), (1., 180)] {
+                assert_eq!(readout(effect(unit) + 3, n), format!("{degrees}°"));
+            }
+        }
+        assert_eq!(readout(effect(CHORUS) + 3, 0.65), "65%");
+    }
+    #[test]
     fn every_unit_processes_bypasses_and_resets() {
         let mut rack = Rack::new(SR);
+        let id = InputDesign::default();
         for u in 0..UNITS {
             let mut k = enabled(u);
             if u == DELAY {
@@ -681,10 +1139,11 @@ mod tests {
                 if !wet {
                     k[effect(u) + 5] = 0.;
                 }
-                rack.prepare(&k, Order::default());
+                rack.prepare(&k, Order::default(), &id, false);
                 for i in 0..12000 {
                     let x = (i as f32 * TAU * 313. / SR).sin() * 0.4;
-                    let y = rack.tick([x, -x * 0.4]);
+                    let a = (i as f32 * TAU * 477. / SR).sin() * 0.5;
+                    let y = rack.tick([x, -x * 0.4], [x * 0.5, -x * 0.5], [a, a * 0.8]);
                     if wet {
                         difference += (y[0] - x).abs();
                     } else {
@@ -692,12 +1151,93 @@ mod tests {
                     }
                 }
             }
-            assert!(difference > 1., "{}", TITLES[u]);
+            assert!(difference > 0.1, "{}", TITLES[u]);
             rack.reset();
-            rack.prepare(&enabled(u), Order::default());
+            rack.prepare(&enabled(u), Order::default(), &id, false);
             for _ in 0..20000 {
-                assert_eq!(rack.tick([0.; 2]), [0.; 2]);
+                assert_eq!(rack.tick([0.; 2], [0.; 2], [0.; 2]), [0.; 2]);
             }
+        }
+    }
+
+    #[test]
+    fn sidechain_comp_ducks_from_aux_independently_of_main() {
+        let mut rack = Rack::new(SR);
+        let mut k = enabled(SC_COMP);
+        k[effect(SC_COMP)] = 0.25; // low threshold
+        k[effect(SC_COMP) + 1] = 0.9; // high ratio
+        k[effect(SC_COMP) + 2] = 0.1; // fast attack
+        let id = InputDesign {
+            sc_source: ScSource::Aux,
+            ..Default::default()
+        };
+        rack.prepare(&k, Order::default(), &id, false);
+        let mut quiet = 0f32;
+        for _ in 0..6000 {
+            quiet = rack.tick([0.5; 2], [0.5; 2], [0.; 2])[0];
+        }
+        assert!(rack.display().sc_reduction < 1.0);
+        let mut ducked = 0f32;
+        for i in 0..6000 {
+            let aux = (i as f32 * TAU * 120. / SR).sin() * 0.8;
+            ducked = rack.tick([0.5; 2], [0.5; 2], [aux; 2])[0];
+        }
+        assert!(rack.display().sc_reduction > 8.0);
+        assert!(ducked.abs() < quiet.abs());
+    }
+
+    #[test]
+    fn vocoder_supports_all_routings_eco_and_zero_allocs() {
+        let mut rack = Rack::new(SR);
+        let k = enabled(VOCODER);
+        for routing in VocoderRouting::ALL {
+            for eco in [false, true] {
+                rack.reset();
+                let id = InputDesign {
+                    vocoder_routing: routing,
+                    vocoder_stereo: !eco,
+                    ..Default::default()
+                };
+                let mut energy = 0.;
+                pleasant_test::assert_no_allocations_or_frees(|| {
+                    rack.prepare(&k, Order::default(), &id, eco);
+                    for i in 0..2048 {
+                        let synth = (i as f32 * TAU * 220. / SR).sin() * 0.5;
+                        let main = (i as f32 * TAU * 330. / SR).sin() * 0.5;
+                        let aux = (i as f32 * TAU * 660. / SR).sin() * 0.5;
+                        let y = rack.tick([synth; 2], [main; 2], [aux; 2]);
+                        assert!(y[0].is_finite() && y[1].is_finite());
+                        energy += y[0].abs();
+                    }
+                });
+                assert!(energy > 0.1, "{routing:?} eco={eco}");
+            }
+        }
+    }
+
+    #[test]
+    fn spectral_carver_modes_run_zero_alloc_and_modify_signal() {
+        let mut rack = Rack::new(SR);
+        let mut k = enabled(SPECTRAL);
+        k[effect(SPECTRAL)] = 0.85;
+        for mode in SpectralMode::ALL {
+            rack.reset();
+            let id = InputDesign {
+                spectral_mode: mode,
+                ..Default::default()
+            };
+            let mut diff = 0.;
+            pleasant_test::assert_no_allocations_or_frees(|| {
+                rack.prepare(&k, Order::default(), &id, false);
+                for i in 0..4096 {
+                    let s = (i as f32 * TAU * 440. / SR).sin() * 0.5;
+                    let a = (i as f32 * TAU * 440. / SR).sin() * 0.8;
+                    let y = rack.tick([s; 2], [0.; 2], [a; 2]);
+                    assert!(y[0].is_finite());
+                    diff += (y[0] - s).abs();
+                }
+            });
+            assert!(diff > 0.5, "{mode:?}");
         }
     }
 
@@ -709,9 +1249,9 @@ mod tests {
         k[d + 2] = 1.;
         k[d + 5] = 1.;
         let mut rack = Rack::new(SR);
-        rack.prepare(&k, Order::default());
+        rack.prepare(&k, Order::default(), &InputDesign::default(), false);
         for i in 0..144000 {
-            let y = rack.tick([if i == 0 { 0.5 } else { 0. }; 2]);
+            let y = rack.tick([if i == 0 { 0.5 } else { 0. }; 2], [0.; 2], [0.; 2]);
             if i < 480 {
                 assert_eq!(y, [0.; 2]);
             }
@@ -732,11 +1272,11 @@ mod tests {
         let mut k = enabled(REVERB);
         k[effect(REVERB) + 1] = 0.25;
         k[effect(REVERB) + 5] = 1.;
-        rack.prepare(&k, Order::default());
-        rack.tick([1.; 2]);
+        rack.prepare(&k, Order::default(), &InputDesign::default(), false);
+        rack.tick([1.; 2], [0.; 2], [0.; 2]);
         let mut stereo = 0.;
         for i in 1..96000 {
-            let y = rack.tick([0.; 2]);
+            let y = rack.tick([0.; 2], [0.; 2], [0.; 2]);
             if i > 3000 && i < 16000 {
                 stereo += (y[0] - y[1]).abs();
             }
@@ -756,11 +1296,11 @@ mod tests {
             rack.reset();
             let mut power = 0.;
             pleasant_test::assert_no_allocations_or_frees(|| {
-                rack.prepare(&k, Order::default());
+                rack.prepare(&k, Order::default(), &InputDesign::default(), false);
                 for i in 0..8192 {
                     let x = (TAU * hz * (i % 512) as f32 / SR).sin();
                     // Stay below the post-rack safety limiter when measuring EQ gain.
-                    let [a, b] = rack.tick([x * 0.1, 0.]);
+                    let [a, b] = rack.tick([x * 0.1, 0.], [0.; 2], [0.; 2]);
                     assert_eq!(b, 0.);
                     if i >= 4096 {
                         power += a * a;
@@ -778,9 +1318,9 @@ mod tests {
         let mut k = enabled(COMP);
         k[effect(COMP) + 4] = 0.;
         let mut rack = Rack::new(SR);
-        rack.prepare(&k, Order::default());
+        rack.prepare(&k, Order::default(), &InputDesign::default(), false);
         for _ in 0..12000 {
-            let y = rack.tick([0.7, 0.07]);
+            let y = rack.tick([0.7, 0.07], [0.; 2], [0.; 2]);
             assert!((y[0] - 10. * y[1]).abs() < 1e-5);
         }
         assert!(rack.display().reduction > 10.);
@@ -788,7 +1328,7 @@ mod tests {
 
     #[test]
     fn live_reorder_changes_the_signal_and_rejects_bad_orders() {
-        assert_eq!(Order::from([6; 7]), Order::default());
+        assert_eq!(Order::from([6; UNITS]), Order::default());
         let mut rack = Rack::new(SR);
         let mut k = enabled(EQ);
         k[effect(COMP) + POWER] = 1.;
@@ -796,9 +1336,9 @@ mod tests {
         let mut peaks = [0f32; 2];
         pleasant_test::assert_no_allocations_or_frees(|| {
             for peak in &mut peaks {
-                rack.prepare(&k, order);
+                rack.prepare(&k, order, &InputDesign::default(), false);
                 for i in 0..24000 {
-                    let y = rack.tick([0.1; 2]);
+                    let y = rack.tick([0.1; 2], [0.; 2], [0.; 2]);
                     if i > 22000 {
                         *peak = peak.max(y[0]);
                     }

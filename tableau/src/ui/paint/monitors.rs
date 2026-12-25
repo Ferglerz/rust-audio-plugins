@@ -76,32 +76,50 @@ impl Surface {
             d.reset_scissor();
         }
         let hovered = d.hover.and_then(|(x, y)| PIANO.note_at(x, y));
+        let mut white_rects = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 52];
+        let mut white_count = 0usize;
+        let mut black_rects = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 36];
+        let mut black_count = 0usize;
+        let mut outline_segs = [((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32)); 88 * 4];
+        let mut outline_count = 0usize;
         for n in PIANO.keys() {
             let r = PIANO.key_rect(n);
-            let black = is_black(n);
-            // The spectrum is always underneath. Paint key outlines and
-            // held-note accents last, preserving the normal hit geometry.
-            let fill = match (black, d.light) {
-                (false, true) => tint(BG, 0.32),
-                (false, false) => tint(TEXT, 0.48),
-                (true, true) => tint(TEXT, 0.76),
-                (true, false) => tint(BG, 0.78),
-            };
-            d.rect(r.0, r.1, r.2, r.3, fill);
+            if is_black(n) {
+                if black_count < black_rects.len() {
+                    black_rects[black_count] = r;
+                    black_count += 1;
+                }
+            } else if white_count < white_rects.len() {
+                white_rects[white_count] = r;
+                white_count += 1;
+            }
+            let (rx, ry, rw, rh) = r;
+            outline_segs[outline_count] = ((rx, ry), (rx + rw, ry));
+            outline_segs[outline_count + 1] = ((rx + rw, ry), (rx + rw, ry + rh));
+            outline_segs[outline_count + 2] = ((rx + rw, ry + rh), (rx, ry + rh));
+            outline_segs[outline_count + 3] = ((rx, ry + rh), (rx, ry));
+            outline_count += 4;
+        }
+        let white_fill = if d.light { tint(BG, 0.32) } else { tint(TEXT, 0.48) };
+        let black_fill = if d.light { tint(TEXT, 0.76) } else { tint(BG, 0.78) };
+        d.fill_rects(&white_rects[..white_count], white_fill);
+        d.fill_rects(&black_rects[..black_count], black_fill);
+        for n in PIANO.keys() {
             if self.keyboard.is_down(n) || hovered == Some(n) {
                 Piano::highlight(
                     d,
-                    r,
+                    PIANO.key_rect(n),
                     tint(GOLD, if self.keyboard.is_down(n) { 0.72 } else { 0.28 }),
                 );
             }
-            d.outline(r, if d.light { LINE } else { BG });
         }
-        for n in (24..=108).step_by(12) {
+        d.stroke_segments(&outline_segs[..outline_count], if d.light { LINE } else { BG }, 1.0);
+        const OCTAVE_LABELS: [&str; 8] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"];
+        for (idx, n) in (24..=108).step_by(12).enumerate() {
             d.text_centered(
                 centre(n),
                 y + h - 4.,
-                &format!("C{}", n / 12 - 1),
+                OCTAVE_LABELS[idx],
                 10.,
                 if d.light { TEXT } else { BG },
             );

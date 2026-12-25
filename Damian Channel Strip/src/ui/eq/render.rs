@@ -122,15 +122,13 @@ impl StripView {
             );
         }
 
-        let spectrum: Vec<_> = (0..128)
-            .map(|i| {
-                let db = self.shared.spectrum[i].load(Ordering::Relaxed);
-                (
-                    gx + i as f32 / 127.0 * gw,
-                    GY + GH - (db + 90.0).clamp(0.0, 90.0) / 90.0 * GH * 0.86,
-                )
-            })
-            .collect();
+        let spectrum: [(f32, f32); 128] = std::array::from_fn(|i| {
+            let db = self.shared.spectrum[i].load(Ordering::Relaxed);
+            (
+                gx + i as f32 / 127.0 * gw,
+                GY + GH - (db + 90.0).clamp(0.0, 90.0) / 90.0 * GH * 0.86,
+            )
+        });
         let sr = self.shared.sample_rate.load(Ordering::Relaxed) as f64;
         let config = self.params.processing_config();
         let eq_sr = config.mode.rate(sr);
@@ -166,13 +164,17 @@ impl StripView {
                     );
                 }
             }
-            for (freq, label) in FREQ_AXIS {
-                let x = freq_x_at(freq, gx, gw);
-                d.line(x, GY, x, GRAPH_BOTTOM, LINE, 1.0);
-                if !self.hud_visible() {
-                    d.text_centered(x, EQ_AXIS_LABEL_Y, label, 12.0, MUTED);
-                }
-            }
+            d.log_freq_grid(
+                (gx, GY, gw, GRAPH_BOTTOM - GY),
+                pleasant_ui::graph::LogFrequencyAxis {
+                    minimum_hz: 20.0,
+                    maximum_hz: 20_000.0,
+                },
+                (!self.hud_visible()).then_some(EQ_AXIS_LABEL_Y),
+                LINE,
+                MUTED,
+                12.0,
+            );
             d.area(
                 &spectrum,
                 GY + GH,

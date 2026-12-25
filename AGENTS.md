@@ -12,6 +12,10 @@ Do not use computer-use or UI automation to inspect or control REAPER for this p
 
 Put usage instructions and explanations in the existing bottom tooltip area. Keep controls and containers free of inline helper text. Keep functional labels, current values, and actionable status visible in the UI.
 
+## Triangle pads
+
+Any 3-way triangle blend pad or triangular UI control must always be strictly equilateral (`height = width * sqrt(3) / 2`), fitted and centered inside its padded container bounds rather than stretched to a non-equilateral rectangle.
+
 ## Plugin installation
 
 After changing a plugin, run that plugin's `scripts/install.sh`. The installation wrappers use `scripts/install-plugin.sh`, which clears the plugin's release artifact, builds from the current checkout, verifies the bundled executable, installs it, and verifies the installed bundle. `cargo xtask bundle` alone does not update the DAW installation.

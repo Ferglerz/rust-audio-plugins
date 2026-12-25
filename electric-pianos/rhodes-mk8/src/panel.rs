@@ -133,6 +133,7 @@ impl Panel {
                 })
                 .collect()
         });
+        let _ = sine_table();
         let mut p = Self {
             c: Controls::default(),
             target: Controls::default(),
@@ -286,7 +287,7 @@ impl Panel {
                 }
                 Wave::Triangle => 1. - 4. * (u - 0.5).abs(),
                 Wave::Ramp => 2. * u - 1.,
-                Wave::Sine => (TAU * u).sin(),
+                Wave::Sine => sine_turns(u),
             }) * c.pan_depth
         } else {
             0.
@@ -306,4 +307,22 @@ impl Panel {
             right_v,
         }
     }
+}
+
+const SINE_LUT_SIZE: usize = 1024;
+
+fn sine_table() -> &'static [f64; SINE_LUT_SIZE + 1] {
+    static TABLE: std::sync::OnceLock<[f64; SINE_LUT_SIZE + 1]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| (TAU * i as f64 / SINE_LUT_SIZE as f64).sin())
+    })
+}
+
+#[inline]
+fn sine_turns(u: f64) -> f64 {
+    let table = sine_table();
+    let x = u * SINE_LUT_SIZE as f64;
+    let i = (x as usize).min(SINE_LUT_SIZE - 1);
+    let frac = x - i as f64;
+    table[i] + frac * (table[i + 1] - table[i])
 }

@@ -229,6 +229,23 @@ impl Draw<'_> {
         self.button_aligned(r, label, on, color, true);
     }
 
+    pub fn vertical_meter(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        normalized: f32,
+        from_top: bool,
+        track_color: Color,
+        fill_color: Color,
+    ) {
+        let (x, y, w, h) = rect;
+        self.rect(x, y, w, h, track_color);
+        let fill_h = h * normalized.clamp(0.0, 1.0);
+        if fill_h > 0.5 {
+            let fy = if from_top { y } else { y + h - fill_h };
+            self.rect(x, fy, w, fill_h, fill_color);
+        }
+    }
+
     pub fn bypass_button(
         &mut self,
         r: (f32, f32, f32, f32),

@@ -11,16 +11,17 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 pleasant-rt = { path = "../pleasant-rt" }
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
-nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+pleasant-plugin = { path = "../pleasant-plugin" }
+nih_plug = { workspace = true }
+nih_plug_vizia = { workspace = true }
 pleasant-ui = { path = "../pleasant-ui" }
 pleasant-dsp = { path = "../pleasant-dsp" }
-rustfft = "6"
-crossbeam-queue = "0.3"
+rustfft = { workspace = true }
+crossbeam-queue = { workspace = true }
 
 [dev-dependencies]
 pleasant-test = { path = "../pleasant-test" }
-hound = "3.5"
+hound = { workspace = true }
 
 [features]
 debug-alloc = ["nih_plug/assert_process_allocs"]

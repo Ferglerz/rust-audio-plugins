@@ -50,3 +50,23 @@ pub fn load_font_once(
     slot.set(font);
     font
 }
+
+/// Cached mono + sans font pair shared by plugin editors.
+#[derive(Default)]
+pub struct UiFonts {
+    mono: Cell<Option<FontId>>,
+    sans: Cell<Option<FontId>>,
+}
+
+impl UiFonts {
+    /// Load JetBrains Mono (data/values) and Noto Sans Regular (labels) on first draw.
+    pub fn load(&self, canvas: &mut Canvas) -> (Option<FontId>, Option<FontId>) {
+        let mono = load_font_once(canvas, &self.mono, crate::FONT_JETBRAINS_MONO);
+        let sans = load_font_once(
+            canvas,
+            &self.sans,
+            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
+        );
+        (mono, sans)
+    }
+}

@@ -9,6 +9,7 @@ macro_rules! summary_is_toggle {
 macro_rules! nested_control_catalog {
     ($params:ty, $count:literal, $($builder:ident($id:literal, $field:ident, $group:literal)),* $(,)?) => {
         impl $params {
+            #[allow(dead_code)]
             pub(super) fn values(&self) -> [f32; $count] {
                 [$(self.$field.unmodulated_normalized_value()),*]
             }

@@ -251,13 +251,32 @@ impl Grain {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct BloomVoice {
     hz: f32,
     target_hz: f32,
-    phase: f32,
+    re: f32,
+    im: f32,
+    step_cos: f32,
+    step_sin: f32,
+    step_hz: f32,
     amp: f32,
     target_amp: f32,
+}
+impl Default for BloomVoice {
+    fn default() -> Self {
+        Self {
+            hz: 0.,
+            target_hz: 0.,
+            re: 1.,
+            im: 0.,
+            step_cos: 1.,
+            step_sin: 0.,
+            step_hz: -1.,
+            amp: 0.,
+            target_amp: 0.,
+        }
+    }
 }
 
 pub struct Engine {
@@ -604,11 +623,27 @@ impl Engine {
             if voice.amp < 1e-6 {
                 voice.amp = 0.;
                 voice.hz = voice.target_hz;
+                voice.re = 1.;
+                voice.im = 0.;
+                voice.step_hz = -1.;
                 continue;
             }
             voice.hz += self.bloom_mix * (voice.target_hz - voice.hz);
-            voice.phase = (voice.phase + voice.hz / self.rate).fract();
-            let sample = (voice.phase * std::f32::consts::TAU).sin() * voice.amp;
+            if (voice.hz - voice.step_hz).abs() > 1e-2 {
+                let (s, c) = (std::f32::consts::TAU * voice.hz / self.rate).sin_cos();
+                voice.step_sin = s;
+                voice.step_cos = c;
+                voice.step_hz = voice.hz;
+            }
+            let (mut re, mut im) = (voice.re, voice.im);
+            let next_re = re * voice.step_cos - im * voice.step_sin;
+            let next_im = re * voice.step_sin + im * voice.step_cos;
+            re = next_re;
+            im = next_im;
+            let inv = 1.5 - 0.5 * (re * re + im * im);
+            voice.re = re * inv;
+            voice.im = im * inv;
+            let sample = voice.im * voice.amp;
             bus[0] += sample;
             bus[1] += sample;
         }

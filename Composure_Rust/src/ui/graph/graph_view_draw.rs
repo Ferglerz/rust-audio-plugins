@@ -15,6 +15,8 @@ pub fn draw_input_trail_dots(
     opacity: f32,
 ) {
     display.read_dot_trails(|dots| {
+        const ALPHA_BUCKETS: usize = 8;
+        let mut buckets: [Option<Path>; ALPHA_BUCKETS] = std::array::from_fn(|_| None);
         for dot in dots {
             let alpha = display::fade_by_age(
                 dot.age_secs,
@@ -28,10 +30,17 @@ pub fn draw_input_trail_dots(
             let db = dot.input_db as f64;
             let x = graph_display::db_to_local_x(db, bounds, min_db, range_db);
             let y = graph_display::db_to_local_y(db, bounds, min_db, range_db);
-            let mut path = Path::new();
-            path.circle(x, y, 2.0);
-            let paint = Paint::color(VgColor::rgbaf(0.5, 0.9, 0.5, alpha));
-            canvas.fill_path(&path, &paint);
+            let bucket = ((alpha * ALPHA_BUCKETS as f32) as usize).min(ALPHA_BUCKETS - 1);
+            buckets[bucket]
+                .get_or_insert_with(Path::new)
+                .circle(x, y, 2.0);
+        }
+        for (i, path) in buckets.iter().enumerate() {
+            if let Some(p) = path {
+                let alpha = (i as f32 + 0.5) / ALPHA_BUCKETS as f32;
+                let paint = Paint::color(VgColor::rgbaf(0.5, 0.9, 0.5, alpha));
+                canvas.fill_path(p, &paint);
+            }
         }
     });
 }
@@ -133,20 +142,18 @@ pub fn draw_grid(
         p.set_line_width(1.0);
         p
     };
+    let mut path = Path::new();
     for i in 0..=divisions {
         let db = -(i as f64 * graph_display::grid_step_db(range_db));
         let norm = graph_display::db_to_norm(db, min_db, range_db);
         let x = bounds.x + norm as f32 * bounds.w;
         let y = graph_display::db_to_local_y(db, bounds, min_db, range_db);
-        let mut v = Path::new();
-        v.move_to(x, bounds.y);
-        v.line_to(x, bounds.y + bounds.h);
-        canvas.stroke_path(&v, &grid_paint);
-        let mut h = Path::new();
-        h.move_to(bounds.x, y);
-        h.line_to(bounds.x + bounds.w, y);
-        canvas.stroke_path(&h, &grid_paint);
+        path.move_to(x, bounds.y);
+        path.line_to(x, bounds.y + bounds.h);
+        path.move_to(bounds.x, y);
+        path.line_to(bounds.x + bounds.w, y);
     }
+    canvas.stroke_path(&path, &grid_paint);
 }
 
 /// Fade the out-of-scope margin around the operational square (uniform on all sides).

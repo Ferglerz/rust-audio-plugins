@@ -53,34 +53,134 @@ struct Mode {
     bridge: f64,
     acceleration: f64,
 }
-impl Mode {
-    #[inline(always)]
-    fn accelerate(&mut self, force: f64, damping: f64, choked: bool) -> f64 {
-        let loss = self.decay + if choked { self.choke_loss } else { damping };
-        self.acceleration = force * self.hammer_over_mass - self.omega2 * self.x - loss * self.v;
-        self.bridge * self.acceleration
-    }
-
-    #[inline(always)]
-    fn advance(&mut self, dt: f64, acc: f64) -> f64 {
-        self.v += dt * (self.acceleration - self.bridge_over_mass * acc);
-        self.x += dt * self.v;
-        self.sensor * self.x
-    }
+struct ModeBank {
+    strand_len: usize,
+    count: usize,
+    x: Vec<f64>,
+    v: Vec<f64>,
+    mass: Vec<f64>,
+    omega2: Vec<f64>,
+    choke_loss: Vec<f64>,
+    decay: Vec<f64>,
+    hammer: Vec<f64>,
+    hammer_over_mass: Vec<f64>,
+    bridge_over_mass: Vec<f64>,
+    sensor: Vec<f64>,
+    bridge: Vec<f64>,
+    acceleration: Vec<f64>,
 }
 
-// Compute independent modes in pairs, reducing in the original physical order.
-#[inline(always)]
-fn modal_sum(modes: &mut [Mode], mut sum: f64, mut update: impl FnMut(&mut Mode) -> f64) -> f64 {
-    let (pairs, remainder) = modes.as_chunks_mut::<2>();
-    for [a, b] in pairs {
-        let x = update(a);
-        let y = update(b);
-        sum += x;
-        sum += y;
+impl ModeBank {
+    fn from_modes(modes: Vec<Mode>, count: usize) -> Self {
+        let len = modes.len();
+        let strand_len = len / count;
+        let mut bank = Self {
+            strand_len,
+            count,
+            x: Vec::with_capacity(len),
+            v: Vec::with_capacity(len),
+            mass: Vec::with_capacity(len),
+            omega2: Vec::with_capacity(len),
+            choke_loss: Vec::with_capacity(len),
+            decay: Vec::with_capacity(len),
+            hammer: Vec::with_capacity(len),
+            hammer_over_mass: Vec::with_capacity(len),
+            bridge_over_mass: Vec::with_capacity(len),
+            sensor: Vec::with_capacity(len),
+            bridge: Vec::with_capacity(len),
+            acceleration: Vec::with_capacity(len),
+        };
+        for m in modes {
+            bank.x.push(m.x);
+            bank.v.push(m.v);
+            bank.mass.push(m.mass);
+            bank.omega2.push(m.omega2);
+            bank.choke_loss.push(m.choke_loss);
+            bank.decay.push(m.decay);
+            bank.hammer.push(m.hammer);
+            bank.hammer_over_mass.push(m.hammer_over_mass);
+            bank.bridge_over_mass.push(m.bridge_over_mass);
+            bank.sensor.push(m.sensor);
+            bank.bridge.push(m.bridge);
+            bank.acceleration.push(m.acceleration);
+        }
+        bank
     }
-    if let [last] = remainder { sum += update(last); }
-    sum
+
+    #[inline(always)]
+    fn hit_displacement_strand(&self, strand: usize, limit: usize) -> f64 {
+        let start = strand * self.strand_len;
+        let end = start + limit;
+        let mut sum = 0.;
+        for i in start..end {
+            sum += self.hammer[i] * self.x[i];
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn accelerate_strand(
+        &mut self,
+        strand: usize,
+        limit: usize,
+        force: f64,
+        damping: f64,
+        choked: bool,
+    ) -> f64 {
+        let start = strand * self.strand_len;
+        let end = start + limit;
+        let mut sum = 0.;
+        if choked {
+            for i in start..end {
+                let loss = self.decay[i] + self.choke_loss[i];
+                let a = force * self.hammer_over_mass[i] - self.omega2[i] * self.x[i] - loss * self.v[i];
+                self.acceleration[i] = a;
+                sum -= self.bridge[i] * a;
+            }
+        } else {
+            for i in start..end {
+                let loss = self.decay[i] + damping;
+                let a = force * self.hammer_over_mass[i] - self.omega2[i] * self.x[i] - loss * self.v[i];
+                self.acceleration[i] = a;
+                sum -= self.bridge[i] * a;
+            }
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn advance_strand(&mut self, strand: usize, limit: usize, dt: f64, acc: f64) -> f64 {
+        let start = strand * self.strand_len;
+        let end = start + limit;
+        let mut sum = 0.;
+        for i in start..end {
+            let v = self.v[i] + dt * (self.acceleration[i] - self.bridge_over_mass[i] * acc);
+            let x = self.x[i] + dt * v;
+            self.v[i] = v;
+            self.x[i] = x;
+            sum += self.sensor[i] * x;
+        }
+        sum
+    }
+
+    fn zero_tail(&mut self, keep: usize) {
+        for strand in 0..self.count {
+            let start = strand * self.strand_len;
+            self.x[start + keep..start + self.strand_len].fill(0.);
+            self.v[start + keep..start + self.strand_len].fill(0.);
+        }
+    }
+
+    fn set_sensor_position(&mut self, length: f64, fraction: f64) {
+        for strand in 0..self.count {
+            let start = strand * self.strand_len;
+            for i in 0..self.strand_len {
+                let n = (i + 1) as f64;
+                let w = PI * n * 0.0127 / (2. * length);
+                self.sensor[start + i] = (PI * n * fraction).sin() * w.sin() / w;
+            }
+        }
+    }
 }
 
 struct Course {
@@ -91,7 +191,7 @@ struct Course {
     returning: u32,
     damped_modes: usize,
     residual_mass: [f64; 2],
-    modes: Vec<Mode>,
+    modes: ModeBank,
     attach: Three,
     count: usize,
     support_stiffness: f64,
@@ -200,7 +300,7 @@ impl Course {
             returning: 0,
             damped_modes,
             residual_mass,
-            modes,
+            modes: ModeBank::from_modes(modes, count),
             attach,
             count,
             support_stiffness: -(count as f64) * tension / length,
@@ -336,14 +436,7 @@ impl Probe {
         assert!(band < 3 && fraction.is_finite() && (0.025..0.98).contains(&fraction));
         for key in self.keys.iter_mut().filter(|key| key.band == band) {
             key.listen_at = fraction;
-            let len = key.modes.len() / key.count;
-            for strand in key.modes.chunks_mut(len) {
-                for (i, mode) in strand.iter_mut().enumerate() {
-                    let n = (i + 1) as f64;
-                    let w = PI * n * 0.0127 / (2. * key.length);
-                    mode.sensor = (PI * n * fraction).sin() * w.sin() / w;
-                }
-            }
+            key.modes.set_sensor_position(key.length, fraction);
         }
     }
     pub fn set_gap_mm(&mut self, offset: f64) {
@@ -361,18 +454,17 @@ impl Probe {
             mask &= mask - 1;
             let support = dot(key.attach, self.board_x);
             let middle = key.count;
-            let strand_len = key.modes.len() / middle;
             let mut support_force = key.support_stiffness * support;
             let mut hammer_force = 0.;
             let limit = if key.sounding {
-                strand_len
+                key.modes.strand_len
             } else {
                 key.damped_modes
             };
-            for group in key.modes.chunks_mut(strand_len) {
-                let modes = &mut group[..limit];
+            let damping = if key.held || self.sustain { 0. } else { 100. };
+            for strand in 0..middle {
                 let y = if key.striking {
-                    key.strike_at * support + modes.iter().map(|m| m.hammer * m.x).sum::<f64>()
+                    key.strike_at * support + key.modes.hit_displacement_strand(strand, limit)
                 } else {
                     0.
                 };
@@ -384,10 +476,9 @@ impl Probe {
                 };
                 hammer_force += force;
                 support_force += key.strike_at * force;
-                let damping = if key.held || self.sustain { 0. } else { 100. };
-                support_force = modal_sum(modes, support_force, |m| {
-                    -m.accelerate(force, damping, key.choked)
-                });
+                support_force +=
+                    key.modes
+                        .accelerate_strand(strand, limit, force, damping, key.choked);
             }
             if key.striking {
                 key.hammer_v -= self.dt * hammer_force / key.hammer_mass;
@@ -423,17 +514,14 @@ impl Probe {
             let acc = dot(key.attach, acceleration);
             let support = dot(key.attach, self.board_x);
             let mut linkage = 0.;
-            let strand_len = key.modes.len() / key.count;
             let limit = if key.sounding {
-                strand_len
+                key.modes.strand_len
             } else {
                 key.damped_modes
             };
-            for group in key.modes.chunks_mut(strand_len) {
-                let modes = &mut group[..limit];
-                let displacement = modal_sum(modes, key.listen_at * support, |m| {
-                    m.advance(self.dt, acc)
-                });
+            for strand in 0..key.count {
+                let displacement = key.listen_at * support
+                    + key.modes.advance_strand(strand, limit, self.dt, acc);
                 // Differentiate a change of flux from rest. The common pickup
                 // offset changes sensitivity without moving the string equilibrium.
                 let field = 0.0035;
@@ -477,14 +565,8 @@ impl Probe {
                         key.choked = false;
                         key.striking = false;
                         key.returning = 0;
-                        let strand_len = key.modes.len() / key.count;
                         let keep = if key.native { key.damped_modes } else { 0 };
-                        for group in key.modes.chunks_mut(strand_len) {
-                            for m in &mut group[keep..] {
-                                m.x = 0.;
-                                m.v = 0.;
-                            }
-                        }
+                        key.modes.zero_tail(keep);
                     }
                 }
             }
@@ -522,13 +604,15 @@ mod tests {
         for k in &p.keys {
             let displacement = dot(k.attach, p.board_x);
             let velocity = dot(k.attach, p.board_v);
-            let mass = 2. * k.modes[0].mass;
+            let mass = 2. * k.modes.mass[0];
             e += 0.5
                 * k.count as f64
                 * (mass / 3. * velocity * velocity
                     + k.tension / k.length * displacement * displacement);
-            for m in &k.modes {
-                e += m.mass * (m.v * m.v + m.omega2 * m.x * m.x) / 2. + m.bridge * m.v * velocity;
+            for i in 0..k.modes.x.len() {
+                let (x, v) = (k.modes.x[i], k.modes.v[i]);
+                e += k.modes.mass[i] * (v * v + k.modes.omega2[i] * x * x) / 2.
+                    + k.modes.bridge[i] * v * velocity;
             }
         }
         e
@@ -555,7 +639,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| *j != i)
-                .all(|(_, k)| k.modes.iter().any(|m| m.v.abs() > 1e-7)));
+                .all(|(_, k)| k.modes.v.iter().any(|&v| v.abs() > 1e-7)));
         }
     }
     #[test]

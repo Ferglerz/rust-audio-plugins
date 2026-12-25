@@ -1,6 +1,9 @@
 use std::{
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -33,19 +36,19 @@ macro_rules! appearance_store {
 /// UI-only appearance preference, separate from host/preset state.
 pub struct AppearanceStore {
     app_name: &'static str,
-    appearance: Mutex<Appearance>,
+    appearance: AtomicU8,
 }
 
 impl AppearanceStore {
     pub fn new(app_name: &'static str) -> Self {
         Self {
             app_name,
-            appearance: Mutex::new(Appearance::read(app_name)),
+            appearance: AtomicU8::new(Appearance::read(app_name).to_u8()),
         }
     }
 
     pub fn mode(&self) -> Appearance {
-        *self.appearance.lock().unwrap_or_else(|e| e.into_inner())
+        Appearance::from_u8(self.appearance.load(Ordering::Acquire))
     }
 
     pub fn label(&self) -> &'static str {
@@ -58,10 +61,15 @@ impl AppearanceStore {
     }
 
     pub fn toggle(&self) -> bool {
-        let mut mode = self.appearance.lock().unwrap_or_else(|e| e.into_inner());
-        *mode = mode.next();
-        mode.write(self.app_name);
-        mode.resolved() == Appearance::Light
+        let prev = self
+            .appearance
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+                Some(Appearance::from_u8(raw).next().to_u8())
+            })
+            .unwrap_or_else(|raw| raw);
+        let next = Appearance::from_u8(prev).next();
+        next.write(self.app_name);
+        next.resolved() == Appearance::Light
     }
 }
 
@@ -92,6 +100,22 @@ pub enum Appearance {
 }
 
 impl Appearance {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Dark => 0,
+            Self::Light => 1,
+            Self::Auto => 2,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Light,
+            2 => Self::Auto,
+            _ => Self::Dark,
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::Dark => Self::Light,

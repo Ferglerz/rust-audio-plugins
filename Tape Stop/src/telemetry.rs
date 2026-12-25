@@ -1,5 +1,6 @@
 use atomic_float::AtomicF32;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering, Ordering::SeqCst};
+use pleasant_rt::AtomicSeqLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,10 +39,8 @@ pub struct TapeStopTelemetry {
     pub tempo: AtomicF32,
     pub effective_drop: AtomicF32,
     pub effective_return: AtomicF32,
-    transport_sequence: AtomicU64,
+    transport: AtomicSeqLock<5>,
     stage: AtomicU8,
-    speed: [AtomicF32; 2],
-    brake_progress: [AtomicF32; 2],
     pub input_peak: AtomicF32,
     pub output_peak: AtomicF32,
     pub live_envelope: AtomicF32,
@@ -55,10 +54,8 @@ impl TapeStopTelemetry {
             tempo: AtomicF32::new(120.0),
             effective_drop: AtomicF32::new(0.5),
             effective_return: AtomicF32::new(0.5),
-            transport_sequence: AtomicU64::new(0),
+            transport: AtomicSeqLock::new(),
             stage: AtomicU8::new(TransportStage::Idle as u8),
-            speed: std::array::from_fn(|_| AtomicF32::new(0.0)),
-            brake_progress: std::array::from_fn(|_| AtomicF32::new(0.0)),
             input_peak: AtomicF32::new(0.0),
             output_peak: AtomicF32::new(0.0),
             live_envelope: AtomicF32::new(0.0),
@@ -68,29 +65,26 @@ impl TapeStopTelemetry {
     }
 
     pub(crate) fn publish_transport(&self, frame: TransportFrame) {
-        self.transport_sequence.fetch_add(1, SeqCst);
-        for channel in 0..2 {
-            self.speed[channel].store(frame.speed[channel], SeqCst);
-            self.brake_progress[channel].store(frame.brake_progress[channel], SeqCst);
-        }
-        self.stage.store(frame.stage as u8, SeqCst);
-        self.transport_sequence.fetch_add(1, SeqCst);
+        self.stage.store(frame.stage as u8, Ordering::Relaxed);
+        self.transport.write(&[
+            frame.stage as u32,
+            frame.speed[0].to_bits(),
+            frame.speed[1].to_bits(),
+            frame.brake_progress[0].to_bits(),
+            frame.brake_progress[1].to_bits(),
+        ]);
     }
 
     pub(crate) fn transport(&self) -> Option<(u64, TransportFrame)> {
-        let sequence = self.transport_sequence.load(SeqCst);
-        if sequence & 1 != 0 {
-            return None;
-        }
-        let frame = TransportFrame {
-            stage: TransportStage::from_byte(self.stage.load(SeqCst)),
-            speed: self.speed.each_ref().map(|speed| speed.load(SeqCst)),
-            brake_progress: self
-                .brake_progress
-                .each_ref()
-                .map(|progress| progress.load(SeqCst)),
-        };
-        (self.transport_sequence.load(SeqCst) == sequence).then_some((sequence, frame))
+        let (sequence, words) = self.transport.try_read()?;
+        Some((
+            sequence,
+            TransportFrame {
+                stage: TransportStage::from_byte(words[0] as u8),
+                speed: [f32::from_bits(words[1]), f32::from_bits(words[2])],
+                brake_progress: [f32::from_bits(words[3]), f32::from_bits(words[4])],
+            },
+        ))
     }
 
     pub(crate) fn is_braking(&self) -> bool {

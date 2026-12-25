@@ -67,8 +67,12 @@ impl DetectorEqView {
         .build(cx, |cx| {
             // Reuse this timer: the pinned Vizia can spin when starting a second
             // timer during construction. Auto's system reads are cached for a second.
-            pleasant_ui::start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, |cx| {
-                cx.emit(super::appearance::RefreshAppearance);
+            let last_light = Cell::new(super::appearance::store().light());
+            pleasant_ui::start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, move |cx| {
+                let light = super::appearance::store().light();
+                if last_light.replace(light) != light {
+                    cx.emit(super::appearance::RefreshAppearance);
+                }
                 if cx.get_view::<DetectorEqView>().is_some_and(DetectorEqView::needs_frame) {
                     cx.needs_redraw();
                 }

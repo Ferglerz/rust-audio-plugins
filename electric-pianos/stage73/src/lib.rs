@@ -186,6 +186,7 @@ impl Plugin for Stage73 {
         _: &mut AuxiliaryBuffers,
         ctx: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         self.engine.set_controls(self.params.controls());
         let Some((left, others)) = buffer.as_slice().split_first_mut() else {
             return ProcessStatus::Normal;

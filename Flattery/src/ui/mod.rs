@@ -11,12 +11,16 @@ mod render;
 
 use crate::{
     dsp::Shared,
-    params::{FlatteryParams, ProcessDomain},
+    params::FlatteryParams,
+    presets::PRESETS,
     strength::{
-        next_node_id, norm_to_q, q_to_norm, BandShape, StrengthNode, CONTRAST_RANGE_DB,
+        next_node_id, norm_to_q, q_to_norm, BandShape, StrengthNode, AMOUNT_RANGE_PCT,
         DEFAULT_NODE_Q,
     },
-    ui::graph::{GraphLayout, EDGE_PAD, GRAPH_W, GRAPH_X, GRAPH_Y, SIDE_X, WINDOW_H, WINDOW_W},
+    ui::graph::{
+        GraphLayout, EDGE_PAD, GRAPH_H, GRAPH_W, GRAPH_X, GRAPH_Y, METER_W, METER_X, SIDE_X,
+        WINDOW_H, WINDOW_W,
+    },
 };
 use nih_plug::prelude::*;
 use nih_plug_vizia::widgets::util::ModifiersExt;
@@ -30,11 +34,11 @@ use nih_plug_vizia::{
 };
 use pleasant_ui::graph::AxisMapping;
 use pleasant_ui::{
-    draw::{Draw, KnobLayout, READABLE_LABEL_SIZE},
-    load_font_once, start_frame_timer,
+    draw::{dropdown_menu_hit, Draw, KnobLayout, READABLE_LABEL_SIZE},
+    load_font_once, start_frame_timer, UiFonts,
     theme::{COLORS, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
     value_edit::{parse_number_with_units, slider_value_rect, ValueEdit},
-    FONT_JETBRAINS_MONO, FRAME_INTERVAL,
+    FRAME_INTERVAL,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -44,42 +48,42 @@ use std::{
 pleasant_ui::appearance_store!("Flattery");
 
 const HEADER_HEIGHT: f32 = 70.0;
+const PRESET_BUTTON: (f32, f32, f32, f32) = (196.0, 22.0, 176.0, 26.0);
 const THEME_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 72.0, 22.0, 72.0, 26.0);
 const BYPASS_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 154.0, 22.0, 72.0, 26.0);
-const KNOB_SIZE: f32 = 100.0;
+const DELTA_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 228.0, 22.0, 64.0, 26.0);
+const AUTO_GAIN_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 324.0, 22.0, 86.0, 26.0);
+const QUALITY_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 418.0, 22.0, 84.0, 26.0);
+const KNOB_SIZE: f32 = 104.0;
 const SIDE_BTN_H: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliderId {
-    Overall,
-    MaxChange,
-    OutputGain,
-    StereoLink,
-    Attack,
-    Release,
-    InputRms,
+    Amount,
+    Drive,
+    Color,
+    Space,
+    Speed,
+    Tilt,
+    Ceiling,
+    Mix,
     NodeFreq,
-    NodeGain,
+    NodeAmount,
     NodeQ,
-    NodeRadius,
 }
 
 const KNOBS: &[SliderId] = &[
-    SliderId::Overall,
-    SliderId::MaxChange,
-    SliderId::Attack,
-    SliderId::Release,
-    SliderId::InputRms,
-    SliderId::StereoLink,
-    SliderId::OutputGain,
+    SliderId::Amount,
+    SliderId::Drive,
+    SliderId::Color,
+    SliderId::Space,
+    SliderId::Speed,
+    SliderId::Tilt,
+    SliderId::Ceiling,
+    SliderId::Mix,
 ];
 
-const NODE_SLIDERS: &[SliderId] = &[
-    SliderId::NodeFreq,
-    SliderId::NodeGain,
-    SliderId::NodeQ,
-    SliderId::NodeRadius,
-];
+const NODE_SLIDERS: &[SliderId] = &[SliderId::NodeFreq, SliderId::NodeAmount, SliderId::NodeQ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum DragState {
@@ -88,14 +92,6 @@ enum DragState {
         start_x: f32,
         start_y: f32,
         start_norm: f32,
-    },
-    OpMin {
-        start_y: f32,
-        start_val: f32,
-    },
-    OpMax {
-        start_y: f32,
-        start_val: f32,
     },
     Create {
         x: f32,
@@ -121,36 +117,18 @@ pub struct FlatteryView {
     params: Arc<FlatteryParams>,
     shared: Arc<Shared>,
     layout: GraphLayout,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     bold_font: Cell<Option<FontId>>,
     display: RefCell<probe::DisplayFrame>,
     drag: Option<DragState>,
-    stripes: RefCell<graph::BinStripes>,
     responses: RefCell<graph::CurveCache>,
     selected: Option<u64>,
     last_graph_press: Option<u64>,
     hover: Option<(f32, f32)>,
     edit: Option<ValueEdit<SliderId>>,
     value_press: Option<pleasant_ui::pointer::ValuePress<SliderId>>,
-}
-
-pub fn quantize_time_ms(val: f32) -> f32 {
-    if val <= 10.0 {
-        (val * 10.0).round() / 10.0
-    } else if val <= 25.0 {
-        val.round()
-    } else if val <= 50.0 {
-        (val / 5.0).round() * 5.0
-    } else if val <= 100.0 {
-        (val / 10.0).round() * 10.0
-    } else if val <= 200.0 {
-        (val / 25.0).round() * 25.0
-    } else if val <= 500.0 {
-        (val / 50.0).round() * 50.0
-    } else {
-        (val / 100.0).round() * 100.0
-    }
+    preset_menu_open: bool,
+    active_preset: Option<usize>,
 }
 
 impl View for FlatteryView {

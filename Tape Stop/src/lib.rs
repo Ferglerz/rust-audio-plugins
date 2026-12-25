@@ -162,21 +162,20 @@ impl Plugin for TapeStop {
         use pleasant_dsp::tempo::QUARTER_NOTE;
 
         // An older preset may be loaded into an instance with these controls set.
-        for (id, default) in [
-            ("position_cc", ParamValue::I32(-1)),
-            ("affect_midi", ParamValue::Bool(true)),
-            ("time_sync", ParamValue::Bool(false)),
-            ("tempo_sync", ParamValue::Bool(true)),
-            ("tempo", ParamValue::F32(120.0)),
-            ("drop_division", ParamValue::I32(QUARTER_NOTE)),
-            ("return_division", ParamValue::I32(QUARTER_NOTE)),
-            ("xy_x_axis", ParamValue::I32(0)),
-            ("xy_mode", ParamValue::I32(0)),
-        ] {
-            if !state.params.contains_key(id) {
-                state.params.insert(id.to_owned(), default);
-            }
-        }
+        pleasant_plugin::backfill_state(
+            state,
+            &[
+                ("position_cc", ParamValue::I32(-1)),
+                ("affect_midi", ParamValue::Bool(true)),
+                ("time_sync", ParamValue::Bool(false)),
+                ("tempo_sync", ParamValue::Bool(true)),
+                ("tempo", ParamValue::F32(120.0)),
+                ("drop_division", ParamValue::I32(QUARTER_NOTE)),
+                ("return_division", ParamValue::I32(QUARTER_NOTE)),
+                ("xy_x_axis", ParamValue::I32(0)),
+                ("xy_mode", ParamValue::I32(0)),
+            ],
+        );
     }
 
     fn initialize(
@@ -208,6 +207,7 @@ impl Plugin for TapeStop {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         // 1. Sync manual trigger from UI telemetry
         self.engine
             .set_manual_trigger(self.telemetry.get_manual_trigger());
@@ -311,6 +311,17 @@ impl Plugin for TapeStop {
             if num_channels > 1 {
                 channels[1][sample_idx] = out_r;
             }
+        }
+
+        // Drain any events scheduled at or beyond `num_samples` (and 0-sample blocks).
+        while let Some(event) = next_event {
+            let position_event =
+                self.handle_midi_event(event, midi_assign, override_note, override_cc);
+            if !position_event || !affect_midi {
+                self.midi
+                    .push(event, &mut |event| context.send_event(event));
+            }
+            next_event = context.next_event();
         }
 
         // 4. Update UI telemetry

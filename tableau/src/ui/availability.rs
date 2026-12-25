@@ -193,9 +193,11 @@ impl Availability {
         }
         for (j, &kind) in self.engines.iter().enumerate() {
             let u = stack(j);
-            if i == POSITIONS[j] && !matches!(kind, Kind::Table | Kind::Pulse | Kind::Fm) {
+            if i == POSITIONS[j]
+                && !matches!(kind, Kind::Table | Kind::Pulse | Kind::Fm | Kind::Dsf)
+            {
                 return Blocked(
-                    "Choose Table for Position, Pulse for pulse width or FM for FM index.",
+                    "Choose Table for Position, Pulse for pulse width, FM for FM index or DSF for brightness.",
                 );
             }
             if (i == u || i == VARIATION[j][3]) && !kind.cyclic() {
@@ -204,18 +206,14 @@ impl Availability {
             if i == u + 1 || i == u + 2 || i == DRIFT_MIX + j {
                 return self.stack(j);
             }
-            if (i == u + 3 || i == u + 4) && kind != Kind::Table {
-                return Blocked("Select Table for this oscillator to edit the wavetable.");
+            if (i == u + 3 || i == u + 4) && !matches!(kind, Kind::Table | Kind::Dsf) {
+                return Blocked("Select Table or DSF for this oscillator.");
             }
             if i == cross(j) + 3 && self.design.eco {
                 return Blocked("Turn Eco off to use the saved lanes above four.");
             }
             if i == cross(j) + 2 && !self.changes[175 + j] {
-                let src = match pick(k[175 + j], 5) {
-                    0 => (j + 1) % 3,
-                    4 => j,
-                    n => n - 1,
-                };
+                let src = crate::studio::modulator(j, k[175 + j]);
                 if !self.engines[src].cyclic() {
                     return Blocked("Choose a cyclic modulator to provide Sync resets.");
                 }
@@ -443,7 +441,8 @@ impl Surface {
             Hit::Import
             | Hit::Restore
             | Hit::Period
-            | Hit::AddFrames
+            | Hit::DuplicateFrame
+            | Hit::DeleteFrame
             | Hit::Frame(_)
             | Hit::Pencil
             | Hit::Wavetable(_) => {
@@ -460,13 +459,22 @@ impl Surface {
                             return Blocked("The factory wavetable is already in use.");
                         }
                     }
-                    if h == Hit::AddFrames && self.frame_count(j) >= 60 {
+                    if h == Hit::DeleteFrame && self.frame_count(j) <= 2 {
+                        return Blocked("Keep at least two frames for interpolation.");
+                    }
+                    if h == Hit::Wavetable(TableTool::Tween) && self.frame_count(j) <= 2 {
+                        return Blocked(
+                            "Duplicate a frame to create an interior frame for interpolation.",
+                        );
+                    }
+                    if h == Hit::DuplicateFrame && self.frame_count(j) >= 60 {
                         return Blocked("This table has reached its 60-frame limit.");
                     }
                 }
                 Active
             }
-            Hit::Delete(Value::SceneDepth(..))
+            Hit::OscRate(_)
+            | Hit::Delete(Value::SceneDepth(..))
             | Hit::EqPoint(_)
             | Hit::Wave(_)
             | Hit::Value(_)

@@ -40,6 +40,21 @@ members = [
 exclude = ["scd-rust", "electric-pianos/openwurli-ui/vendor/openwurli-dsp"]
 resolver = "2"
 
+[workspace.dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+atomic_float = "1"
+crossbeam-queue = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustfft = "6"
+realfft = "3.5"
+arc-swap = "1"
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-23"] }
+wide = "0.7"
+hound = "3.5"
+
 [patch."https://github.com/RustAudio/baseview.git"]
 baseview = { path = "Damian Channel Strip/vendor/baseview" }
 

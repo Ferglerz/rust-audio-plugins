@@ -178,9 +178,8 @@ fn lerp(a: f32, b: f32, frac: f32) -> f32 {
 
 /// Equal-power pan for kit-piece pan knobs in the -100..+100 range.
 pub fn equal_power_pan(pan: f32) -> (f32, f32) {
-    let pan_norm = (pan.clamp(-100.0, 100.0) + 100.0) / 200.0;
-    let angle = pan_norm * std::f32::consts::FRAC_PI_2;
-    (angle.cos(), angle.sin())
+    let [l, r] = pleasant_dsp::units::equal_power_pan(pan * 0.01);
+    (l, r)
 }
 
 #[cfg(test)]

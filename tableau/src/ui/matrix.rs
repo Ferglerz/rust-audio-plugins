@@ -183,7 +183,13 @@ impl Surface {
         scroll::List::Matrix.draw(d, first, MATRIX_TOTAL, MATRIX_ROWS);
         self.title(d, 29., 125., "Destination", 13., TEXT);
         for (s, name) in SHORT.iter().enumerate() {
-            d.text_centered(matrix(0, s).0 + 15.5, 125., name, 11., SOURCE[s]);
+            d.text_centered(
+                matrix(0, s).0 + matrix(0, s).2 * 0.5,
+                125.,
+                name,
+                9.5,
+                SOURCE[s],
+            );
         }
         let bank = self.controls.bank.read();
         let design = self.controls.design.read();
@@ -284,10 +290,10 @@ impl Surface {
                     );
                     let value = format!("{:+.0}", 100. * depth);
                     if let Some(label) = mode {
-                        d.text_centered(mid, y + 11., &value, 10.5, c);
-                        d.text_centered(mid, y + 22., label, 9., c);
+                        d.text_centered(mid, y + 11., &value, 9.5, c);
+                        d.text_centered(mid, y + 22., label, 8.5, c);
                     } else {
-                        d.text_centered(mid, y + 18., &value, 11., c);
+                        d.text_centered(mid, y + 18., &value, 9.5, c);
                     }
                 }
                 if !blocked

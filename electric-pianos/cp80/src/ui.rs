@@ -7,20 +7,19 @@ use crate::{
 use nih_plug::prelude::*;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{prelude::*, vg::FontId},
+    vizia::prelude::*,
     ViziaTheming,
 };
 use pleasant_ui::{
     draw::{Draw, EditorViewport, TOOLTIP_HEIGHT},
     instrument_action::StrikePreview,
-    load_font_once, param,
+    param,
     piano::Piano,
     playable_keyboard::{self, PlayableKeyboard},
     point_in_rect,
     preferences::Appearance,
-    start_frame_timer,
+    start_frame_timer, UiFonts,
     theme::{GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
-    FONT_JETBRAINS_MONO,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
@@ -57,8 +56,7 @@ struct PanelView {
     params: Arc<Parameters>,
     keyboard: Rc<PlayableKeyboard>,
     strike: Rc<StrikePreview>,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     hover: Option<(f32, f32)>,
     drag: Option<(usize, f32, f32)>,
 }
@@ -81,11 +79,7 @@ impl PanelView {
         }
     }
     fn paint(&self, d: &mut Draw, appearance: Appearance) {
-        let label_font = load_font_once(
-            d.c,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (_, label_font) = self.fonts.load(d.c);
         d.with_readable_style(label_font, |d| self.paint_content(d, appearance));
     }
 
@@ -233,14 +227,14 @@ impl View for PanelView {
     }
     fn draw(&self, cx: &mut DrawContext, c: &mut Canvas) {
         let b = cx.bounds();
-        load_font_once(c, &self.font, FONT_JETBRAINS_MONO);
+        let (font, _) = self.fonts.load(c);
         let appearance = prefs().mode();
         if let Some(mut d) = Draw::new_fitted(
             c,
             appearance.resolved() == Appearance::Light,
             (b.x, b.y, b.w, b.h),
             SIZE,
-            self.font.get(),
+            font,
         ) {
             self.paint(&mut d, appearance);
         }
@@ -261,8 +255,7 @@ pub fn create(params: Arc<Parameters>) -> Option<Box<dyn Editor>> {
                 params: params.clone(),
                 keyboard: keyboard.clone(),
                 strike: strike.clone(),
-                font: Cell::new(None),
-                label_font: Cell::new(None),
+                fonts: UiFonts::default(),
                 hover: None,
                 drag: None,
             }
@@ -292,12 +285,11 @@ fn render_panel_preview() {
         keyboard: Rc::new(PlayableKeyboard::new(params.keyboard.clone(), || {})),
         strike: Rc::default(),
         params,
-        font: Cell::new(None),
-        label_font: Cell::new(None),
+        fonts: UiFonts::default(),
         hover: None,
         drag: None,
     };
-    load_font_once(gl.canvas_mut(), &view.font, FONT_JETBRAINS_MONO);
+    let (mono_font, _) = view.fonts.load(gl.canvas_mut());
     let (w, h) = (SIZE.0 * 2., SIZE.1 * 2.);
     for (appearance, name) in [
         (Appearance::Dark, "cp80-panel.ppm"),
@@ -309,7 +301,7 @@ fn render_panel_preview() {
                 appearance == Appearance::Light,
                 (0., 0., w, h),
                 SIZE,
-                view.font.get(),
+                mono_font,
             )
             .unwrap();
             view.paint(&mut d, appearance);

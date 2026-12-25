@@ -1,0 +1,8 @@
+---
+description: Keep all 3-way triangle blend pads strictly equilateral
+alwaysApply: true
+---
+
+# Triangle pads
+
+Follow the Triangle pads guidance in `AGENTS.md`. Any 3-way triangle blend pad or triangular UI control must always be strictly equilateral (`height = width * sqrt(3) / 2`), fitted and centered inside its padded container bounds rather than stretched to a non-equilateral rectangle.

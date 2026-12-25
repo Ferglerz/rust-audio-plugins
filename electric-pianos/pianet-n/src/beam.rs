@@ -17,11 +17,7 @@ pub(crate) const ROOTS: [f64; 8] = [
 
 pub(crate) use pleasant_dsp::instrument::midi_hz;
 
-pub(crate) fn shape(beta: f64, x: f64) -> f64 {
-    let s = (beta.cosh() + beta.cos()) / (beta.sinh() + beta.sin());
-    let y = |u: f64| u.cosh() - u.cos() - s * (u.sinh() - u.sin());
-    y(beta * x) / y(beta)
-}
+pub(crate) use pleasant_dsp::beam::beam_shape as shape;
 
 #[derive(Clone)]
 pub(crate) struct Mode {

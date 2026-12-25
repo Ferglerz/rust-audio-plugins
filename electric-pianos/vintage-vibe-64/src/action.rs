@@ -1,5 +1,5 @@
 //! An asymmetric tuning fork driven by a graduated neoprene hammer.
-use pleasant_dsp::beam::{beam_shape, step_hammer_contact, BeamMode};
+use pleasant_dsp::beam::{beam_shape, step_hammer_contact, BeamBank, BeamMode};
 use std::f64::consts::{PI, TAU};
 pub const LOW: u8 = 33;
 pub const HIGH: u8 = 96;
@@ -19,7 +19,7 @@ pub fn length_mm(note: u8) -> f64 {
 }
 
 pub struct Action {
-    modes: [BeamMode; 4],
+    modes: BeamBank<4>,
     hammer: Option<(f64, f64)>,
     hammer_mass: f64,
     stiffness: f64,
@@ -118,7 +118,7 @@ impl Action {
             high_mode(7.854757, 0.029),
         ];
         Self {
-            modes,
+            modes: BeamBank::from_modes(modes),
             hammer: None,
             hammer_mass: 0.0058 * 0.50_f64.powf(reg),
             stiffness: 3.2e6 * 7_f64.powf(reg),
@@ -139,10 +139,7 @@ impl Action {
         }
         self.held = true;
         self.damper = 0.;
-        self.hammer = Some((
-            self.modes.iter().map(BeamMode::hit_displacement).sum(),
-            speed.min(4.),
-        ));
+        self.hammer = Some((self.modes.hit_displacement(), speed.min(4.)));
     }
     pub fn release(&mut self) {
         self.held = false;
@@ -151,9 +148,7 @@ impl Action {
         self.sustain = down;
     }
     pub fn clear(&mut self) {
-        for m in &mut self.modes {
-            m.clear();
-        }
+        self.modes.clear();
         self.held = false;
         self.sustain = false;
         self.damper = 1.;
@@ -161,7 +156,7 @@ impl Action {
         self.last_flux = 0.;
     }
     pub fn quiet(&self) -> bool {
-        self.hammer.is_none() && self.modes.iter().all(|m| m.speed_bound() < 1e-8)
+        self.hammer.is_none() && self.modes.all_speed_below(1e-8)
     }
     fn linkage(&self, tip: f64, gap: f64) -> f64 {
         // Finite-width end-pole approximation; radial offset and longitudinal
@@ -173,13 +168,13 @@ impl Action {
         3.2e-4 * pole * pole * ((s + r * r).recip() - (s + self.height * self.height).recip())
     }
     pub(crate) fn reposition(&mut self, gap: f64) {
-        let tip = self.modes.iter().map(BeamMode::sensed_displacement).sum();
+        let tip = self.modes.sensed_displacement();
         self.last_flux = self.linkage(tip, gap);
     }
     pub fn step(&mut self, gap_m: f64) -> Motion {
         let (hammer, force) = step_hammer_contact(
             self.hammer,
-            || self.modes.iter().map(BeamMode::hit_displacement).sum(),
+            || self.modes.hit_displacement(),
             self.stiffness,
             self.hammer_mass,
             self.dt,
@@ -190,16 +185,14 @@ impl Action {
         } else {
             (self.damper + self.damper_step).min(1.)
         };
-        for m in &mut self.modes {
-            m.step(force * self.dt, 1. - self.damper * self.damper_loss);
-        }
-        let tip = self.modes.iter().map(BeamMode::sensed_displacement).sum();
+        self.modes.step(force * self.dt, 1. - self.damper * self.damper_loss);
+        let tip = self.modes.sensed_displacement();
         let flux = self.linkage(tip, gap_m);
         let emf = -(flux - self.last_flux) / self.dt;
         self.last_flux = flux;
         Motion {
             tine_m: tip,
-            tonebar_m: self.modes.iter().map(BeamMode::return_displacement).sum(),
+            tonebar_m: self.modes.return_displacement(),
             contact_n: force,
             pickup_v: emf,
         }

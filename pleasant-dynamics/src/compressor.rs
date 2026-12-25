@@ -222,7 +222,11 @@ impl VocalComp {
             };
             self.envelope[index] = envelope_coefficient * self.envelope[index]
                 + (1.0 - envelope_coefficient) * peaks[index];
-            let level = linear_to_db_with_floor(self.envelope[index], 1.0e-12);
+            let level = if self.envelope[index] <= 1.0e-12 {
+                -240.0
+            } else {
+                linear_to_db_with_floor(self.envelope[index], 1.0e-12)
+            };
             linked_level = level;
             let unlimited = Self::target_reduction(level, settings);
             let target = unlimited.min(settings.depth);
@@ -240,7 +244,12 @@ impl VocalComp {
             };
             self.uncapped_reduction[index] = uncapped_coefficient * self.uncapped_reduction[index]
                 + (1.0 - uncapped_coefficient) * unlimited;
-            gains[index] = db_to_linear(self.makeup - self.reduction[index]);
+            let gain_db = self.makeup - self.reduction[index];
+            gains[index] = if gain_db == 0.0 {
+                1.0
+            } else {
+                db_to_linear(gain_db)
+            };
         }
         let mut output = [0.0; 2];
         let mut reduction = 0.0_f64;

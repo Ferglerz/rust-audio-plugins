@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[ignore = "Manual offscreen UI check; writes tape-stop preview images to the temporary directory"]
 fn render_reels_preview() {
     let mut gl = OffscreenGl::new();
-    let font = gl.canvas_mut().add_font_mem(FONT_JETBRAINS_MONO).unwrap();
+    let font = gl.canvas_mut().add_font_mem(pleasant_ui::FONT_JETBRAINS_MONO).unwrap();
     for (light, theme, scale) in [(false, "dark", 1.0), (true, "light", 0.75)] {
         let width = (UI_W * scale).round() as u32;
         let height = (UI_H * scale).round() as u32;

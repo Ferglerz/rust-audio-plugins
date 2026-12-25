@@ -2,7 +2,18 @@ use super::*;
 use crate::effects::*;
 use std::f32::consts::TAU;
 
-const COLORS: [Ink; UNITS] = [AQUA, IRIS, ROSE, SKY, APRICOT, LIME, GOLD];
+const COLORS: [Ink; UNITS] = [
+    AQUA,
+    IRIS,
+    ROSE,
+    SKY,
+    APRICOT,
+    LIME,
+    GOLD,
+    rgb(255, 130, 96),
+    rgb(92, 232, 188),
+    rgb(164, 148, 255),
+];
 
 #[derive(Clone, Copy)]
 pub(in crate::ui) struct RackMotion {
@@ -21,13 +32,21 @@ impl Surface {
         button(
             d,
             EQ_TOGGLE,
-            if self.eq_expanded {
-                "Collapse EQ"
-            } else {
-                "Expand EQ"
-            },
+            if self.eq_expanded { "Close EQ" } else { "EQ" },
             COLORS[EQ],
             self.eq_expanded,
+        );
+        d.dimmed = bypassed(VOCODER);
+        button(
+            d,
+            VOC_TOGGLE,
+            if self.vocoder_expanded {
+                "Close Voc"
+            } else {
+                "Vocoder"
+            },
+            COLORS[VOCODER],
+            self.vocoder_expanded,
         );
         d.dimmed = dimmed;
         let mut dragged = None;
@@ -74,18 +93,28 @@ impl Surface {
             } else {
                 MUTED
             };
-            if dragged == Some(u) || self.eq_expanded && u == EQ {
+            if dragged == Some(u)
+                || (self.eq_expanded && u == EQ)
+                || (self.vocoder_expanded && u == VOCODER)
+            {
                 d.panel_fill(chip, tint(c, 0.18));
             } else if dragged.is_none() && d.is_hovered(chip) {
                 d.panel_fill(chip, PANEL);
                 d.outline(chip, c);
             }
-            d.with_label_font(|d| d.text_centered(x + 42., 83., TITLES[u], 11., c));
+            let short = match u {
+                COMP => "Comp",
+                SC_COMP => "SC",
+                VOCODER => "Voc",
+                SPECTRAL => "Spec",
+                _ => TITLES[u],
+            };
+            d.with_label_font(|d| d.text_centered(x + chip.2 * 0.5, 83., short, 10.5, c));
             if slot + 1 < UNITS {
                 d.poly(
-                    &[(x + 86., 76.), (x + 89., 79.), (x + 86., 82.)],
+                    &[(x + 61., 76.), (x + 64., 79.), (x + 61., 82.)],
                     MUTED,
-                    1.2,
+                    1.1,
                 );
             }
         }
@@ -116,24 +145,40 @@ impl Surface {
             } else {
                 self.knob_state(effect(EQ)).draw(d, |d| self.eq_graph(d, f));
             }
+        } else if self.vocoder_expanded {
+            d.dimmed = bypassed(VOCODER);
+            self.vocoder_graph(d, f, &design.input);
+        } else {
+            scroll::List::Rack.draw(d, self.rack_first, UNITS, RACK_VISIBLE);
         }
         // Paint the lifted card last. Its grab point stays under the cursor
         // while the other modules ease into the available slots.
         let ids = order.ids();
-        for slot in (0..UNITS)
+        let first = self.rack_first.min(UNITS.saturating_sub(RACK_VISIBLE));
+        let expanded = self.eq_expanded || self.vocoder_expanded;
+        let visible_range = if expanded {
+            0..UNITS
+        } else {
+            first..(first + RACK_VISIBLE).min(UNITS)
+        };
+        for slot in visible_range
+            .clone()
             .filter(|&i| Some(ids[i]) != dragged)
-            .chain((0..UNITS).filter(|&i| Some(ids[i]) == dragged))
+            .chain(visible_range.filter(|&i| Some(ids[i]) == dragged))
         {
             let u = ids[slot];
             if self.eq_expanded && u != EQ {
                 continue;
             }
-            // The graph replaces the other cards. The original EQ controls
+            if self.vocoder_expanded && u != VOCODER {
+                continue;
+            }
+            // The graph replaces the other cards. The original controls
             // sit directly below it, independent of processing order.
-            let slot = if self.eq_expanded { EQ_ROW } else { slot };
-            let row = insert_row(slot);
+            let vis_slot = if expanded { EQ_ROW } else { slot - first };
+            let row = insert_row(vis_slot);
             let lifted = dragged == Some(u);
-            if !self.eq_expanded {
+            if !expanded {
                 d.oy = origin + (motion.y[u] - row.1) * d.s;
             }
             let (_, top, _, h) = row;
@@ -184,6 +229,7 @@ impl Surface {
                     },
                 );
             }
+            let slot = vis_slot;
             let r = insert_control(slot, POWER);
             let key = base + POWER;
             let source = self.source();
@@ -237,11 +283,28 @@ impl Surface {
                         tint(c, 0.54)
                     },
                 );
-                if u == EQ {
+                if u == EQ || u == VOCODER {
                     chevron(d, (140., y + 8., 28., 42.), ink);
                     if d.is_hovered(eq_link(slot)) {
                         d.outline(preview, c);
                     }
+                }
+                if u == SC_COMP {
+                    choices::select(
+                        d,
+                        rack_mode_chip(slot),
+                        design.input.sc_source.label(),
+                        c,
+                        false,
+                    );
+                } else if u == SPECTRAL {
+                    choices::select(
+                        d,
+                        rack_mode_chip(slot),
+                        design.input.spectral_mode.label(),
+                        c,
+                        false,
+                    );
                 }
             }
             for (i, name) in LABELS[u].iter().enumerate() {
@@ -290,9 +353,17 @@ impl Surface {
                 };
                 let end = left + span * pos;
                 let cy = y + 26.;
-                track(d, TRACKS[u][i], (left, cy, span), start, end, col);
+                let style = TRACKS[u][i];
+                let animated = matches!(style, Track::Stereo | Track::Phase);
+                let live = source.is_none() && (f.values[key] - n).abs() > 0.002;
+                let position = if animated && live && f.voices > 0 && !d.is_hovered(r) {
+                    left + span * f.values[key]
+                } else {
+                    end
+                };
+                track(d, style, (left, cy, span), start, position, col);
                 if source.is_none() {
-                    if (f.values[key] - n).abs() > 0.002 {
+                    if live && !animated {
                         let px = left + span * f.values[key];
                         d.line(px, cy - 5., px, cy + 5., TEXT, 1.7);
                     }
@@ -321,6 +392,8 @@ enum Track {
     Depth,
     Time,
     Stereo,
+    Phase,
+    PingPong,
     Feedback,
     Mix,
     Frequency,
@@ -336,12 +409,15 @@ const TRACKS: [[Track; 6]; UNITS] = {
     use Track::*;
     [
         [Rate, Depth, Time, Stereo, Feedback, Mix],
-        [Rate, Depth, Frequency, Stereo, Feedback, Mix],
-        [Rate, Depth, Time, Stereo, Feedback, Mix],
-        [Time, Feedback, Stereo, CutLow, CutHigh, Mix],
+        [Rate, Depth, Frequency, Phase, Feedback, Mix],
+        [Rate, Depth, Time, Phase, Feedback, Mix],
+        [Time, Feedback, PingPong, CutLow, CutHigh, Mix],
         [Depth, Decay, CutHigh, Stereo, Time, Mix],
         [Level, Frequency, Level, Q, Level, Mix],
         [Level, Ratio, Attack, Decay, Level, Mix],
+        [Level, Ratio, Attack, Decay, Frequency, Mix],
+        [Frequency, Attack, Decay, Depth, Depth, Mix],
+        [Depth, Level, Attack, Decay, Depth, Mix],
     ]
 };
 
@@ -387,7 +463,7 @@ fn track(d: &mut Draw, style: Track, (x, y, w): (f32, f32, f32), start: f32, end
             }
             d.line(end, y - 6., end, y + 6., c, 2.6);
         }
-        Stereo => {
+        PingPong => {
             for sign in [-1., 1.] {
                 d.line(x, y, x + w, y + 5. * sign, LINE, 1.4);
                 d.line(
@@ -400,6 +476,25 @@ fn track(d: &mut Draw, style: Track, (x, y, w): (f32, f32, f32), start: f32, end
                 );
             }
             d.line(end, y - 6., end, y + 6., c, 2.4);
+        }
+        Stereo => {
+            let spread = 10. * ((end - x) / w).clamp(0., 1.);
+            for sign in [-1., 1.] {
+                let cx = at(0.5) + sign * spread;
+                d.circle(cx, y, 7., tint(c, 0.19), true);
+                d.circle(cx, y, 7., c, false);
+            }
+        }
+        Phase => {
+            let offset = 0.5 * (end - x) / w;
+            for (shift, ink) in [(0., LINE), (offset, c)] {
+                let wave: [_; 49] = std::array::from_fn(|i| {
+                    let t = i as f32 / 48.;
+                    (at(t), y - 5.5 * (TAU * (t + shift)).sin())
+                });
+                d.poly(&wave, ink, 1.5);
+            }
+            d.circle(at(1. - offset), y, 2.2, c, true);
         }
         Time | Frequency | Level | Mix => {
             if matches!(style, Time | Frequency) {
@@ -541,6 +636,80 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, c: Ink) {
                 ROSE,
             );
         }
+        SC_COMP => {
+            let reduction = f.effects.sc_reduction;
+            let key = f.effects.sc_key.clamp(0., 1.);
+            d.rect(x + 3., y + h - 6., (w - 6.) * key, 3., AQUA);
+            d.rect(
+                x + 3.,
+                y + 4.,
+                (w - 6.) * (reduction / 24.).min(1.),
+                5.,
+                ROSE,
+            );
+            let pts: [_; 25] = std::array::from_fn(|i| {
+                let t = i as f32 / 24.;
+                let th = k[0];
+                let lvl = t.min(th) + (t - th).max(0.) / 20f32.powf(k[1]);
+                (x + 3. + t * (w - 6.), y + h - 10. - lvl * (h - 18.))
+            });
+            d.poly(&pts, c, 1.4);
+        }
+        VOCODER => {
+            let bw = (w - 6.) / BANDS as f32;
+            for b in 0..BANDS {
+                let bh = (h - 6.) * f.effects.vocoder_bands[b].clamp(0., 1.);
+                d.rect(x + 3. + b as f32 * bw, y + h - 3. - bh, (bw - 1.).max(1.), bh, c);
+            }
+        }
+        SPECTRAL => {
+            let bw = (w - 6.) / BANDS as f32;
+            for b in 0..BANDS {
+                let bh = (h - 6.) * f.effects.spectral_bands[b].clamp(0., 1.);
+                d.rect(
+                    x + 3. + b as f32 * bw,
+                    y + 3.,
+                    (bw - 1.).max(1.),
+                    bh,
+                    tint(c, 0.8),
+                );
+            }
+        }
         _ => unreachable!(),
+    }
+}
+
+impl Surface {
+    fn vocoder_graph(&self, d: &mut Draw, f: &Frame, input: &crate::input::InputDesign) {
+        let g = EQ_GRAPH;
+        d.panel(g, PANEL, LINE);
+        plots::grid(d, g, 12);
+        let c = COLORS[VOCODER];
+        choices::select(
+            d,
+            VOC_ROUTING_BTN,
+            input.vocoder_routing.label(),
+            c,
+            true,
+        );
+        button(
+            d,
+            VOC_STEREO_BTN,
+            "Stereo mod",
+            c,
+            input.vocoder_stereo,
+        );
+        let (x, y, w, h) = (g.0 + 18., g.1 + 42., g.2 - 36., g.3 - 64.);
+        let bw = w / BANDS as f32;
+        for b in 0..BANDS {
+            let live = f.effects.vocoder_bands[b].clamp(0., 1.);
+            let frz = f.effects.vocoder_frozen[b].clamp(0., 1.);
+            let bx = x + b as f32 * bw + 2.;
+            let bar_w = (bw - 4.).max(2.);
+            let lh = h * live;
+            d.rect(bx, y + h - lh, bar_w, lh, tint(c, 0.72));
+            let fy = y + h - h * frz;
+            d.line(bx, fy, bx + bar_w, fy, GOLD, 2.);
+        }
     }
 }

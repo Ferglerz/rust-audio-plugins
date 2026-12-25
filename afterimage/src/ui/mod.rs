@@ -9,15 +9,15 @@ use crate::{
 use nih_plug::prelude::*;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{prelude::*, vg::FontId},
+    vizia::prelude::*,
     widgets::util::ModifiersExt,
     ViziaTheming,
 };
 use pleasant_ui::{
     draw::{EditorViewport, KnobLayout},
-    load_font_once, param, point_in_rect, start_frame_timer,
+    param, point_in_rect, start_frame_timer,
     theme::rgb,
-    with_alpha, Draw, FONT_JETBRAINS_MONO, GOLD, LINE, MUTED, PANEL,
+    with_alpha, Draw, UiFonts, GOLD, LINE, MUTED, PANEL,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -56,8 +56,7 @@ struct AfterimageView {
     shared: Arc<History>,
     history: RefCell<VecDeque<Frame>>,
     wash: RefCell<graph::Wash>,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     hover: Option<(f32, f32)>,
     drag: Option<(usize, f32, f32)>,
 }
@@ -68,8 +67,7 @@ impl AfterimageView {
             shared,
             wash: Default::default(),
             history: RefCell::new(VecDeque::with_capacity(ROWS)),
-            font: Cell::new(None),
-            label_font: Cell::new(None),
+            fonts: UiFonts::default(),
             hover: None,
             drag: None,
         }
@@ -97,12 +95,7 @@ impl AfterimageView {
     }
     fn paint(&self, canvas: &mut Canvas, bounds: Rect, light: bool, theme_label: &str) {
         let changed = self.gather();
-        let font = load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
-        let label = load_font_once(
-            canvas,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (font, label) = self.fonts.load(canvas);
         let Some(mut draw) = Draw::new_fitted(canvas, light, bounds, SIZE, font) else {
             return;
         };
@@ -266,9 +259,18 @@ impl View for AfterimageView {
 }
 pub fn create(params: Arc<AfterimageParams>, shared: Arc<History>) -> Option<Box<dyn Editor>> {
     create_vizia_editor(params.editor.clone(), ViziaTheming::Custom, move |cx, _| {
+        let watch = param::ParameterWatch::new(params.clone());
+        let shared_timer = shared.clone();
+        let last_light = Cell::new(prefs().light());
         AfterimageView::new(params.clone(), shared.clone())
             .build(cx, |cx| {
-                start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL * 2, |cx| cx.needs_redraw());
+                start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL * 2, move |cx| {
+                    let light = prefs().light();
+                    let theme_changed = last_light.replace(light) != light;
+                    if watch.changed() || !shared_timer.is_empty() || theme_changed {
+                        cx.needs_redraw();
+                    }
+                });
             })
             .width(Stretch(1.))
             .height(Stretch(1.));

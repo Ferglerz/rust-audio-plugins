@@ -124,6 +124,10 @@ pub struct LiftProcessor {
     buckets: Vec<Option<(usize, usize)>>,
     weight_keys: [Option<(Shape, f64, f64, u8, f64)>; 8],
     weights: [Vec<f64>; 8],
+    coeff_keys: [Option<(u64, u64, u64, u64)>; 8],
+    cached_att_ks: [f32; 8],
+    cached_rel_ks: [f32; 8],
+    cached_parallel_gains: [f64; 8],
     eq_delay: Delay,
     dry_delay: Delay,
     /// Per-band live gain reduction in dB (up to 8 lift bands), updated each hop with smooth ballistics.
@@ -177,6 +181,10 @@ impl LiftProcessor {
             buckets: vec![None; LIFT_FFT_SIZE / 2 + 1],
             weight_keys: [None; 8],
             weights: std::array::from_fn(|_| vec![0.; LIFT_FFT_SIZE / 2 + 1]),
+            coeff_keys: [None; 8],
+            cached_att_ks: [0.0; 8],
+            cached_rel_ks: [0.0; 8],
+            cached_parallel_gains: [0.0; 8],
             eq_delay: Delay::new(LIFT_LATENCY),
             dry_delay: Delay::new(LIFT_LATENCY),
             band_gr: [0.0; 8],
@@ -290,13 +298,25 @@ impl LiftProcessor {
                 self.weight_keys[active_count] = Some(key);
             }
             active_bands[active_count] = Some(b);
-            att_ks[active_count] = (-dt / (b.attack * 0.001)).exp() as f32;
-            rel_ks[active_count] = (-dt / (b.release * 0.001)).exp() as f32;
-            parallel_gains[active_count] = if b.gain <= -99.5 {
-                0.0
-            } else {
-                10.0_f64.powf(b.gain / 20.0)
-            };
+            let coeff_key = (
+                b.attack.to_bits(),
+                b.release.to_bits(),
+                b.gain.to_bits(),
+                sr.to_bits(),
+            );
+            if self.coeff_keys[active_count] != Some(coeff_key) {
+                self.cached_att_ks[active_count] = (-dt / (b.attack * 0.001)).exp() as f32;
+                self.cached_rel_ks[active_count] = (-dt / (b.release * 0.001)).exp() as f32;
+                self.cached_parallel_gains[active_count] = if b.gain <= -99.5 {
+                    0.0
+                } else {
+                    10.0_f64.powf(b.gain / 20.0)
+                };
+                self.coeff_keys[active_count] = Some(coeff_key);
+            }
+            att_ks[active_count] = self.cached_att_ks[active_count];
+            rel_ks[active_count] = self.cached_rel_ks[active_count];
+            parallel_gains[active_count] = self.cached_parallel_gains[active_count];
             active_count += 1;
         }
 

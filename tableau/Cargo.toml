@@ -1,6 +1,6 @@
 [package]
 name = "tableau"
-version = "0.32.0"
+version = "0.33.0"
 edition = "2021"
 authors = ["Fergler"]
 license = "GPL-3.0-or-later"
@@ -13,6 +13,7 @@ crate-type = ["cdylib", "lib"]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 pleasant-dsp = { path = "../pleasant-dsp" }
+pleasant-plugin = { path = "../pleasant-plugin" }
 pleasant-eq = { path = "../pleasant-eq", default-features = false }
 pleasant-ui = { path = "../pleasant-ui" }
 parking_lot = "0.12"

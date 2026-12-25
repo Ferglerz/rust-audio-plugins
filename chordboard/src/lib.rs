@@ -180,11 +180,11 @@ impl Chordboard {
         config
     }
     fn playback_tempo(&self, host_tempo: Option<f64>) -> f64 {
-        if self.params.tempo_sync.value() {
-            host_tempo.unwrap_or(120.0)
-        } else {
-            crate::midi_learn::float_value(&self.params, crate::midi_learn::TEMPO) as f64
-        }
+        pleasant_dsp::tempo::resolve_bpm(
+            self.params.tempo_sync.value(),
+            host_tempo,
+            crate::midi_learn::float_value(&self.params, crate::midi_learn::TEMPO) as f64,
+        )
     }
     fn detect_mpe_input(&self, event: &NoteEvent<()>) -> Option<bool> {
         match *event {

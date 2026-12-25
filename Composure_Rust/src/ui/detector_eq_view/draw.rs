@@ -42,34 +42,35 @@ impl DetectorEqView {
             self.params.use_sidechain.value(),
             pleasant_ui::TEAL,
         );
-        for (frequency, label) in [
-            (20.0, "20"),
-            (50.0, "50"),
-            (100.0, "100"),
-            (200.0, "200"),
-            (500.0, "500"),
-            (1000.0, "1k"),
-            (2000.0, "2k"),
-            (5000.0, "5k"),
-            (10000.0, "10k"),
-            (20000.0, "20k"),
-        ] {
-            let x = frequency_x(frequency);
-            d.line(x, GRAPH.1, x, GRAPH.1 + GRAPH.3, LINE, 0.7);
+        let vertical: [((f32, f32), (f32, f32)); 10] = pleasant_ui::graph::LOG_FREQ_TICKS.map(|(frequency, _)| {
+            let x = frequency_x(frequency as f32);
+            ((x, GRAPH.1), (x, GRAPH.1 + GRAPH.3))
+        });
+        d.stroke_segments(&vertical, LINE, 0.7);
+        for (frequency, label) in pleasant_ui::graph::LOG_FREQ_TICKS {
+            let x = frequency_x(frequency as f32);
             d.text_centered(x, GRAPH.1 + GRAPH.3 + 18.0, label, 13.0, MUTED);
         }
-        for gain in [-24.0, -12.0, 0.0, 12.0, 24.0] {
+        const GAIN_TICKS: [(f32, &str); 5] = [
+            (-24.0, "-24"),
+            (-12.0, "-12"),
+            (0.0, "0"),
+            (12.0, "12"),
+            (24.0, "24"),
+        ];
+        let mut non_zero = [((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32)); 4];
+        let mut count = 0;
+        for (gain, label) in GAIN_TICKS {
             let y = gain_y(gain);
-            d.text_right(GRAPH.0 - 8.0, y + 4.0, &format!("{gain:.0}"), 13.0, MUTED);
-            d.line(
-                GRAPH.0,
-                y,
-                GRAPH.0 + GRAPH.2,
-                y,
-                LINE,
-                if gain == 0.0 { 1.0 } else { 0.6 },
-            );
+            d.text_right(GRAPH.0 - 8.0, y + 4.0, label, 13.0, MUTED);
+            if gain == 0.0 {
+                d.line(GRAPH.0, y, GRAPH.0 + GRAPH.2, y, LINE, 1.0);
+            } else {
+                non_zero[count] = ((GRAPH.0, y), (GRAPH.0 + GRAPH.2, y));
+                count += 1;
+            }
         }
+        d.stroke_segments(&non_zero[..count], LINE, 0.6);
         let rate = (self.display.sample_rate.load(Ordering::Relaxed) as f64).max(1.0);
         let mut nodes = self.nodes();
         nodes.sort_by_key(|node| Some(*node) == self.selected);

@@ -37,6 +37,14 @@ impl Surface {
             IRIS,
             self.controls.view_design().filter_fm,
         );
+        let aux_src = self.controls.view_design().input.aux_send;
+        choices::select(
+            d,
+            FILTER_AUX_SRC,
+            &format!("Aux: {}", aux_src.label()),
+            IRIS,
+            aux_src != crate::input::AuxSendSource::Noise,
+        );
         if d.is_hovered(FILTER_RATES) {
             d.panel_fill(FILTER_RATES, tint(IRIS, 0.1));
         }
@@ -160,13 +168,15 @@ impl Surface {
             }
         }
         if edit.is_none() {
-            let mut dx = 0.;
-            for (s, source) in SOURCE.into_iter().enumerate() {
-                if p.depth[s][key].abs() > 1e-5 {
-                    d.circle(left + dx, y + 1., 1.5, source, true);
-                    dx += (span / (SOURCES.len() - 1) as f32).min(5.);
-                }
-            }
+            let (label, size, reserved) = if send {
+                (name, 11., d.text_width(&value, 10.5) + 4.)
+            } else if horizontal_filter(key) && key != CHAIN_ORDER {
+                (name, 11.5, d.text_width(&value, 11.))
+            } else {
+                // Centered labels and dropdowns only have space on the rim.
+                ("", 0., w)
+            };
+            super::oscillators::route_dots(d, p, key, r, label, size, reserved);
         }
     }
 }

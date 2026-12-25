@@ -52,8 +52,8 @@ const TARGETS: [usize; FILTER_ROUTES + 18] = [
 #[derive(Clone, Copy, Default)]
 struct Assignment {
     key: usize,
-    gain: [f32; 2],
-    map: [u8; 2],
+    gain: [f32; 4], // [LFO 1, LFO 2, Ext Main, Ext Aux]
+    map: [u8; 4],
     timing: [u8; 2],
     base: f32,
 }
@@ -64,6 +64,7 @@ pub struct Fast {
     dt: f32,
     filters: [crate::timing::Filter; crate::timing::LIMIT],
     step: [f32; 2],
+    ext_depth: [f32; 2],
     len: usize,
     pub filter: bool,
     routes: [Assignment; TARGETS.len()],
@@ -75,6 +76,7 @@ impl Default for Fast {
             dt: 0.,
             filters: Default::default(),
             step: [0.; 2],
+            ext_depth: [0.; 2],
             len: 0,
             filter: false,
             routes: [Assignment::default(); TARGETS.len()],
@@ -83,7 +85,10 @@ impl Default for Fast {
 }
 impl Fast {
     pub fn running(&self) -> bool {
-        self.step != [0.; 2]
+        self.step != [0.; 2] || self.ext_depth != [0.; 2]
+    }
+    pub fn has_ext(&self) -> bool {
+        self.ext_depth != [0.; 2]
     }
     pub fn active(&self) -> bool {
         self.len != 0
@@ -92,6 +97,7 @@ impl Fast {
         self.len = 0;
         self.filter = false;
         self.step = [0.; 2];
+        self.ext_depth = [0.; 2];
         self.phase = [0.; 2];
     }
     pub fn prepare(
@@ -112,6 +118,8 @@ impl Fast {
                 self.phase[j] = 0.;
             }
         }
+        self.ext_depth = [target[AUDIO_EXT_MAIN], target[AUDIO_EXT_AUX]];
+        let src_ids = [0usize, 1, MAIN_MOD, AUX_MOD];
         for &key in &TARGETS[if design.filter_fm { 0 } else { FILTER_ROUTES }..] {
             let mut route = Assignment {
                 key,
@@ -127,14 +135,26 @@ impl Fast {
                     }
                 }
             }
-            if route.gain == [0.; 2] {
+            for j in 0..2 {
+                let s = src_ids[2 + j];
+                if self.ext_depth[j] > 0.0001 {
+                    route.gain[2 + j] = patch.depth[s][key]
+                        * self.ext_depth[j]
+                        * via(design.modifiers.get(s, key), sources.raw);
+                    route.map[2 + j] = design.map(s, key);
+                }
+            }
+            if route.gain == [0.; 4] {
                 continue;
             }
             // Rebuild the unmodulated baseline before clamping. Subtracting
             // from an already clipped target would bias full-depth sweeps.
             let mut base = patch.knobs[key];
             for (s, row) in patch.depth.iter().enumerate() {
-                if (s >= 2 || self.step[s] == 0.) && row[key] != 0. {
+                let replaced = (s < 2 && self.step[s] > 0.)
+                    || (s == MAIN_MOD && self.ext_depth[0] > 0.0001)
+                    || (s == AUX_MOD && self.ext_depth[1] > 0.0001);
+                if !replaced && row[key] != 0. {
                     base += design.contribution(s, key, sources, row[key]);
                 }
             }
@@ -145,30 +165,46 @@ impl Fast {
         }
     }
     #[inline]
-    pub fn apply(&mut self, k: &mut [f32; N], settings: &Settings, right: bool) {
+    pub fn apply(
+        &mut self,
+        k: &mut [f32; N],
+        settings: &Settings,
+        right: bool,
+        ext_main: f32,
+        ext_aux: f32,
+    ) {
         if !self.running() {
             return;
         }
-        let mut sample = [0.; 2];
-        for (j, x) in sample.iter_mut().enumerate() {
+        let mut sample = [0.; 4];
+        for (j, x) in sample[..2].iter_mut().enumerate() {
             if self.step[j] > 0. {
                 *x = settings.design.lfos[j].value(self.phase[j], k[RATE_1 + 1 + 2 * j], right);
                 self.phase[j] = (self.phase[j] + self.step[j]).fract();
             }
         }
+        sample[2] = ext_main;
+        sample[3] = ext_aux;
         for route in &mut self.routes[..self.len] {
             route.base = k[route.key];
             let mut v = route.base;
-            for (j, x) in sample.iter().enumerate() {
-                let x = if let Some(idx) = route.timing[j].checked_sub(1) {
-                    self.filters[idx as usize].tick(
-                        settings.design.timing.0[idx as usize],
-                        *x,
-                        true,
-                        self.dt,
-                    )
+            for (j, &x) in sample.iter().enumerate() {
+                if route.gain[j] == 0. {
+                    continue;
+                }
+                let x = if j < 2 {
+                    if let Some(idx) = route.timing[j].checked_sub(1) {
+                        self.filters[idx as usize].tick(
+                            settings.design.timing.0[idx as usize],
+                            x,
+                            true,
+                            self.dt,
+                        )
+                    } else {
+                        x
+                    }
                 } else {
-                    *x
+                    x
                 };
                 v += settings.design.responses.map(route.map[j], x) * route.gain[j];
             }

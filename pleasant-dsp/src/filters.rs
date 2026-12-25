@@ -1,4 +1,4 @@
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BiquadKind {
@@ -254,7 +254,13 @@ impl TransposedDirectForm2 {
         self.z1 = coefficients.b[1] * input - coefficients.a[0] * output + self.z2;
         self.z2 = coefficients.b[2] * input - coefficients.a[1] * output;
         if output.is_finite() {
-            output
+            if self.z1.is_subnormal() {
+                self.z1 = 0.0;
+            }
+            if self.z2.is_subnormal() {
+                self.z2 = 0.0;
+            }
+            if output.is_subnormal() { 0.0 } else { output }
         } else {
             self.reset();
             0.0
@@ -324,6 +330,85 @@ impl DirectForm1 {
     }
 }
 
+/// First-order RC lowpass / highpass filter with subnormal flushing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OnePole {
+    state: f64,
+    coeff: f64,
+}
+
+impl OnePole {
+    pub fn from_cutoff(cutoff_hz: f64, sample_rate: f64) -> Self {
+        let mut filter = Self::default();
+        filter.set_cutoff(cutoff_hz, sample_rate);
+        filter
+    }
+
+    pub fn set_cutoff(&mut self, cutoff_hz: f64, sample_rate: f64) {
+        self.coeff = (-TAU * cutoff_hz.max(0.0) / sample_rate.max(1.0)).exp();
+    }
+
+    #[inline(always)]
+    pub fn process_lp(&mut self, input: f64) -> f64 {
+        let next = input + self.coeff * (self.state - input);
+        self.state = if next.is_finite() && !next.is_subnormal() {
+            next
+        } else {
+            0.0
+        };
+        self.state
+    }
+
+    #[inline(always)]
+    pub fn process_hp(&mut self, input: f64) -> f64 {
+        input - self.process_lp(input)
+    }
+
+    pub fn reset(&mut self) {
+        self.state = 0.0;
+    }
+}
+
+/// First-order DC-blocking highpass filter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcBlocker {
+    x1: f64,
+    y1: f64,
+    r: f64,
+}
+
+impl DcBlocker {
+    pub fn new(sample_rate: f64) -> Self {
+        Self::from_cutoff(5.0, sample_rate)
+    }
+
+    pub fn from_cutoff(cutoff_hz: f64, sample_rate: f64) -> Self {
+        Self {
+            x1: 0.0,
+            y1: 0.0,
+            r: (-TAU * cutoff_hz.max(0.0) / sample_rate.max(1.0)).exp(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn process(&mut self, input: f64) -> f64 {
+        let y = input - self.x1 + self.r * self.y1;
+        let y = if y.is_finite() && !y.is_subnormal() {
+            y
+        } else {
+            0.0
+        };
+        self.x1 = input;
+        self.y1 = y;
+        y
+    }
+
+    pub fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +453,60 @@ mod tests {
                 direct.process(input, coefficients) - transposed.process(input, coefficients);
             assert!(difference.abs() < 1.0e-12);
         }
+    }
+
+    #[test]
+    fn transposed_df2_flushes_subnormals() {
+        let coefficients =
+            BiquadCoefficients::design(BiquadKind::LowCut, 80.0, 0.0, 0.707, 48_000.0);
+        let mut filter = TransposedDirectForm2::default();
+        filter.z1 = f64::MIN_POSITIVE * 0.25;
+        filter.z2 = f64::MIN_POSITIVE * 0.25;
+        let out = filter.process(0.0, coefficients);
+        assert_eq!(out, 0.0);
+        assert_eq!(filter.z1, 0.0);
+        assert_eq!(filter.z2, 0.0);
+    }
+
+    #[test]
+    fn one_pole_attenuates_high_on_lp_and_dc_on_hp() {
+        let mut lp = OnePole::from_cutoff(500.0, 48_000.0);
+        let mut hp = OnePole::from_cutoff(200.0, 48_000.0);
+        let mut last_hp = 1.0;
+        for _ in 0..4_000 {
+            last_hp = hp.process_hp(1.0);
+        }
+        assert!(last_hp.abs() < 1.0e-6);
+
+        let mut peak = 0.0_f64;
+        for i in 0..2_000 {
+            let x = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let y = lp.process_lp(x);
+            if i > 1_000 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(peak < 0.05);
+    }
+
+    #[test]
+    fn dc_blocker_removes_dc_and_passes_ac() {
+        let mut dc = DcBlocker::new(48_000.0);
+        let mut last = 1.0;
+        for _ in 0..24_000 {
+            last = dc.process(1.0);
+        }
+        assert!(last.abs() < 1.0e-3);
+
+        dc.reset();
+        let mut peak = 0.0_f64;
+        for i in 0..4_000 {
+            let x = (TAU * 1_000.0 * i as f64 / 48_000.0).sin();
+            let y = dc.process(x);
+            if i > 2_000 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(peak > 0.99);
     }
 }

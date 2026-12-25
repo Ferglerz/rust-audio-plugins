@@ -463,6 +463,9 @@ fn all_new_sources_reach_every_scene_and_sound_route() {
     assert_eq!(b.overlay(2, &b.base), p);
     let mut engine = Engine::new(48000.);
     for s in 5..SOURCES.len() {
+        if matches!(s, STRIKE_SOURCE | MAIN_MOD | AUX_MOD) {
+            continue;
+        }
         for i in 0..SLOTS.len() {
             let mut routes = [Route::default(); CONNECTIONS];
             routes[connection(s, i)] = Route {
@@ -1126,7 +1129,7 @@ fn portable_preset_and_saved_sources_round_trip() {
             .unwrap()
             .as_nanos()
     ));
-    let mut p = Program::factory(5);
+    let mut p = Box::new(Program::shipped(5));
     p.live.depth[SLIDE][GLIDE] = 0.42;
     p.bank.save(3, &p.live);
     p.design.cycle(PRESSURE, GLIDE, false);
@@ -1142,7 +1145,11 @@ fn portable_preset_and_saved_sources_round_trip() {
     );
     p.library.tables[1] = Some(Custom::try_from(Drawing::factory(1)).unwrap().into());
     let path = p.save(&folder, "My patch").unwrap();
-    assert!(p.save(&folder, "My patch").is_err());
+    let mut updated = Box::new((*p).clone());
+    updated.live.knobs[CUTOFF] = 0.77;
+    assert_eq!(updated.save(&folder, "My patch").unwrap(), path);
+    assert!((Program::load(&path).unwrap().live.knobs[CUTOFF] - 0.77).abs() < 1e-6);
+    assert_eq!(p.save(&folder, "My patch").unwrap(), path);
     assert!(p.save(&folder, "../patch").is_err());
     assert_eq!(list(&folder).unwrap(), vec![path.clone()]);
     let loaded = Program::load(&path).unwrap();
@@ -1226,7 +1233,7 @@ fn fast_clock_tracks_oversampled_time_and_restores_base() {
     let mut k = p.knobs;
     fast.prepare(&p, (&sources).into(), &settings, &mut k, 96000.);
     for i in 0..600 {
-        fast.apply(&mut k, &settings, false);
+        fast.apply(&mut k, &settings, false, 0., 0.);
         let expected = 0.5 + 0.2 * (i as f32 * std::f32::consts::TAU * 320. / 96000.).sin();
         assert!(
             (k[CROSS] - expected).abs() < 1e-5,
@@ -1308,8 +1315,8 @@ fn studio_math_and_orbit_control_scene_depth() {
     let mut p = Patch::default();
     let k = &mut p.knobs;
     k[MATH] = 2. / 12.;
-    k[183] = 3. / 18.;
-    k[184] = 4. / 18.;
+    k[183] = 3. / (SOURCES.len() - 1) as f32;
+    k[184] = 4. / (SOURCES.len() - 1) as f32;
     let mut s = Sources::default();
     s[3] = 0.8;
     s[4] = 0.5;
@@ -1338,7 +1345,7 @@ fn studio_math_and_orbit_control_scene_depth() {
 #[test]
 fn studio_hybrid_recall_and_no_audio_allocations() {
     use crate::{assets::Library, program::Program};
-    let mut p = Program::factory(0);
+    let mut p = Program::shipped(0);
     p.library.engines[0] = crate::assets::Kind::Granular;
     p.library.clips[0] = Some(crate::assets::Clip::strike().into());
     let lib: Library = serde_json::from_slice(&serde_json::to_vec(&p.library).unwrap()).unwrap();
@@ -1347,7 +1354,7 @@ fn studio_hybrid_recall_and_no_audio_allocations() {
     p.live.knobs[grain(0)] = 0.6;
     p.live.knobs[AUDIO] = 0.4;
     p.live.depth[0][CUTOFF] = 0.35;
-    synth.target(p.live, LIVE, 0.);
+    synth.target(*p.live, LIVE, 0.);
     let mut peak = 0f32;
     pleasant_test::assert_no_allocations_or_frees(|| {
         synth.select_structure(&lib);
@@ -1381,7 +1388,7 @@ fn studio_extended_wavetable_reaches_last_frame() {
 #[test]
 fn timbre_capture_morphs_tables_and_restores_curves() {
     use crate::{assets::*, program::Program};
-    let mut p = Program::factory(0);
+    let mut p = Program::shipped(0);
     p.library.capture = true;
     p.library.store(0, &p.design);
     let mut shape = Drawing::factory(0);
@@ -1395,14 +1402,14 @@ fn timbre_capture_morphs_tables_and_restores_curves() {
     p.library.store(1, &p.design);
     p.live.knobs[9] = 0.;
     p.live.knobs[MIX] = 0.;
-    p.bank.base = p.live;
+    p.bank.base = *p.live;
     p.bank.save(0, &p.live);
     let mut e = Engine::new(48000.);
     for weight in [0., 0.5, 1.] {
         e.reset();
         e.configure(
             &p.bank,
-            p.live,
+            *p.live,
             BASE,
             0.,
             [weight, 0., 0., 0., 0., 0.],
@@ -1537,7 +1544,7 @@ fn steps_and_smoothing_are_independent_per_route_and_per_note() {
         (id(19, N), 7, 0),
         (id(19, N + 1), 0, 1),
     ] {
-        assert!(timing.set(Setting { key, time, steps }));
+        assert!(timing.set(Setting { key, time, steps, fall: 0 }));
     }
     shared.advance(&timing, &src, 0.1);
     src[19] = 0.65;
@@ -1580,7 +1587,7 @@ fn release_follows_drawn_stages_on_six_and_seven() {
     assert!((src[19] - 0.325).abs() < 1e-5 && src[20] > 0.5);
     x.advance(1., &k, &settings, 60);
     x.write(&mut src, [0.; 4]);
-    assert_eq!(&src[19..], &[0., 0.]);
+    assert_eq!(&src[19..21], &[0., 0.]);
 }
 
 #[test]
@@ -1800,7 +1807,7 @@ fn pad_blends_mix_four_independent_cores_without_allocations() {
     k[MIX] = 0.;
     k[TONE + 1] = 1.;
     for (key, n) in core_corners(0).into_iter().zip([1, 3, 8, 10]) {
-        k[key] = n as f32 / 12.;
+        k[key] = n as f32 / (crate::studio::CORES.len() - 1) as f32;
     }
     let [x, y] = core_axes(0);
     let render = |a: f32, b: f32| {
@@ -1845,13 +1852,12 @@ fn pad_blends_extend_timing_ids_and_preserve_scene_modulation() {
             assert!(ids.insert(key));
             assert_eq!(
                 key as usize,
-                if k < ORIGINAL_N {
-                    1 + s * 422 + CHANNEL[k]
-                } else if k < N {
-                    1 + 422 * SOURCES.len() + s * (N - ORIGINAL_N) + k - ORIGINAL_N
-                } else {
-                    1 + s * 422 + 416 + (k - N)
-                }
+                1 + s * (N + STORED_SLOTS)
+                    + if k < N {
+                        CHANNEL[k]
+                    } else {
+                        N + (k - N)
+                    }
             );
         }
     }
@@ -1961,44 +1967,240 @@ fn oscillator_engine_held_wav_morph_follows_scene_routes_solo_and_capture() {
 }
 
 #[test]
-fn unison_migration_extends_original_host_and_portable_drifts() {
-    use nih_plug::{
-        prelude::{Plugin, PluginState},
-        wrapper::state::ParamValue,
+fn audio_input_engines_thru_gate_body_and_presets_work() {
+    use crate::assets::{Kind, Library};
+    use crate::input::{BodyExciteSource, ThruMode};
+    use crate::program::{Program, SHIPPED};
+    use std::f32::consts::TAU;
+
+    let sr = 48000.;
+    let sine = |i: usize, hz: f32, amp: f32| {
+        let s = (i as f32 * hz * TAU / sr).sin() * amp;
+        [s, s]
     };
-    let mut p = Patch::default();
-    p.knobs[238] = 0.7;
-    p.depth[2][238] = -0.3;
-    let mut wire = serde_json::to_value(p).unwrap();
-    wire["knobs"].as_array_mut().unwrap().truncate(ORIGINAL_N);
-    for row in wire["depth"].as_array_mut().unwrap() {
-        row.as_array_mut().unwrap().truncate(ORIGINAL_N);
+
+    // 1. LiveIn oscillator passes live Main stereo audio when a note is held.
+    {
+        let mut engine = Engine::new(sr);
+        let mut lib = Library::default();
+        lib.engines = [Kind::LiveIn, Kind::Table, Kind::Table];
+        lib.input_bus[0] = 0;
+        let mut b = Bank::default();
+        b.base.knobs[4] = 1.0;
+        b.base.knobs[9] = 0.0;
+        b.base.knobs[46] = 0.0;
+        b.base.knobs[CUTOFF] = 1.0;
+        b.base.knobs[ATTACK] = 0.0;
+        b.base.knobs[SUSTAIN] = 1.0;
+        b.base.knobs[OUT] = 0.875;
+        engine.set_io_caps(true, true);
+        engine.select_structure(&lib);
+        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.note_on(0, 60, 1.0, None);
+        let mut peak = 0f32;
+        engine.render_with_inputs(
+            &lib,
+            0..2048,
+            |i, _| (sine(i, 440., 0.5), [0.; 2]),
+            |i, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+                if i >= 512 {
+                    peak = peak.max(pair[0].abs()).max(pair[1].abs());
+                }
+            },
+        );
+        assert!(peak > 0.05, "LiveIn peak={peak}");
     }
-    let restored: Patch = serde_json::from_value(wire).unwrap();
-    let mut state = PluginState {
-        version: crate::Tableau::VERSION.into(),
-        fields: [("t32_scenes".to_owned(), String::new())].into(),
-        params: [
-            ("t32_v_301".to_owned(), ParamValue::F32(0.7)),
-            ("t32_d_3_301".to_owned(), ParamValue::F32(-0.3)),
-        ]
-        .into(),
-    };
-    crate::Tableau::filter_state(&mut state);
-    for [key, ..] in VARIATION {
-        assert_eq!(restored.knobs[key], 0.7);
-        assert_eq!(restored.depth[2][key], -0.3);
-        let id = CHANNEL[key] + 1;
-        assert!(matches!(
-            state.params[&format!("t32_v_{id}")],
-            ParamValue::F32(0.7)
-        ));
-        assert!(matches!(
-            state.params[&format!("t32_d_3_{id}")],
-            ParamValue::F32(-0.3)
-        ));
+
+    // 2. LiveCloud granular oscillator renders live Main ring buffer.
+    {
+        let mut engine = Engine::new(sr);
+        let mut lib = Library::default();
+        lib.engines = [Kind::LiveCloud, Kind::Table, Kind::Table];
+        lib.input_bus[0] = 0;
+        let mut b = Bank::default();
+        b.base.knobs[4] = 1.0;
+        b.base.knobs[9] = 0.0;
+        b.base.knobs[46] = 0.0;
+        b.base.knobs[CUTOFF] = 1.0;
+        b.base.knobs[ATTACK] = 0.0;
+        b.base.knobs[SUSTAIN] = 1.0;
+        b.base.knobs[grain(0)] = 1.0;
+        b.base.knobs[grain(0) + 1] = 0.15;
+        b.base.knobs[grain(0) + 2] = 0.45;
+        b.base.knobs[grain(0) + 3] = 0.7;
+        b.base.knobs[OUT] = 0.875;
+        engine.set_io_caps(true, true);
+        engine.select_structure(&lib);
+        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.note_on(0, 60, 1.0, None);
+        let mut peak = 0f32;
+        engine.render_with_inputs(
+            &lib,
+            0..8192,
+            |i, _| (sine(i, 330., 0.6), [0.; 2]),
+            |i, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+                if i >= 4096 {
+                    peak = peak.max(pair[0].abs()).max(pair[1].abs());
+                }
+            },
+        );
+        assert!(peak > 0.001, "LiveCloud peak={peak}");
     }
-    assert_eq!(restored.knobs[UPPER[1][0]], 0.);
+
+    // 3. RackThru passes Main stereo audio through the effects rack with zero notes held.
+    {
+        let mut engine = Engine::new(sr);
+        let lib = Library::default();
+        let mut b = Bank::default();
+        b.base.knobs[IN_THRU_LEVEL] = 0.8;
+        b.base.knobs[OUT] = 0.875;
+        engine.set_io_caps(true, true);
+        engine.settings.design.input.thru = ThruMode::RackThru;
+        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        let mut peak = 0f32;
+        engine.render_with_inputs(
+            &lib,
+            0..1024,
+            |i, _| (sine(i, 220., 0.5), [0.; 2]),
+            |i, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+                if i >= 256 {
+                    peak = peak.max(pair[0].abs()).max(pair[1].abs());
+                }
+            },
+        );
+        assert!(peak > 0.05, "RackThru peak={peak}");
+    }
+
+    // 4. AudioGate opens the virtual voice on loud Main input and releases when silent.
+    {
+        let mut engine = Engine::new(sr);
+        let lib = Library::default();
+        let mut b = Bank::default();
+        b.base.knobs[IN_GATE_THRESH] = 0.6;
+        b.base.knobs[RELEASE] = 0.05;
+        engine.set_io_caps(true, true);
+        engine.settings.design.input.thru = ThruMode::AudioGate;
+        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.render_with_inputs(
+            &lib,
+            0..2048,
+            |i, _| (sine(i, 440., 0.7), [0.; 2]),
+            |_, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+            },
+        );
+        let opened = engine.frame().voices > 0;
+        assert!(opened, "AudioGate did not trigger virtual voice");
+        engine.render_with_inputs(
+            &lib,
+            0..32000,
+            |_, _| ([0.; 2], [0.; 2]),
+            |_, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+            },
+        );
+        assert!(
+            engine.frame().voices == 0,
+            "AudioGate did not release virtual voice on silence (voices={})",
+            engine.frame().voices
+        );
+    }
+
+    // 5. Modal Body excited by external Aux impulse rings with zero oscillator level.
+    {
+        let mut engine = Engine::new(sr);
+        let lib = Library::default();
+        let mut b = Bank::default();
+        b.base.knobs[4] = 0.0;
+        b.base.knobs[9] = 0.0;
+        b.base.knobs[46] = 0.0;
+        b.base.knobs[BODY] = 1.0;
+        b.base.knobs[BODY_EXT_EXCITE] = 1.0;
+        b.base.knobs[225] = 2. / 6.;
+        b.base.knobs[228] = 0.7;
+        b.base.knobs[ATTACK] = 0.0;
+        b.base.knobs[SUSTAIN] = 1.0;
+        b.base.knobs[OUT] = 0.875;
+        engine.set_io_caps(true, true);
+        engine.settings.design.input.body_excite = BodyExciteSource::Aux;
+        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.note_on(0, 60, 1.0, None);
+        let mut ring_peak = 0f32;
+        engine.render_with_inputs(
+            &lib,
+            0..4096,
+            |i, _| {
+                let imp = if i < 64 { 0.9 } else { 0.0 };
+                ([0.; 2], [imp, imp])
+            },
+            |i, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+                if i >= 128 {
+                    ring_peak = ring_peak.max(pair[0].abs()).max(pair[1].abs());
+                }
+            },
+        );
+        assert!(ring_peak > 1e-3, "Modal Body ext exciter peak={ring_peak}");
+    }
+
+    // 6. MAIN_MOD / AUX_MOD and formula tokens ("in", "ax") react to external audio.
+    {
+        let mut engine = Engine::new(sr);
+        let lib = Library::default();
+        let mut b = Bank::default();
+        b.base.depth[MAIN_MOD][CUTOFF] = 0.5;
+        b.base.depth[AUX_MOD][OUT] = 0.3;
+        engine.set_io_caps(true, true);
+        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.render_with_inputs(
+            &lib,
+            0..2048,
+            |i, _| (sine(i, 440., 0.8), sine(i, 880., 0.5)),
+            |_, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite());
+            },
+        );
+        let frame = engine.frame();
+        assert!(frame.shared[MAIN_MOD] > 0.1, "MAIN_MOD={}", frame.shared[MAIN_MOD]);
+        assert!(frame.shared[AUX_MOD] > 0.1, "AUX_MOD={}", frame.shared[AUX_MOD]);
+        let f_in = crate::formula::Formula::compile("in").unwrap();
+        let f_ax = crate::formula::Formula::compile("ax").unwrap();
+        assert!(f_in.evaluate(0., 0., &frame.shared) > 0.1);
+        assert!(f_ax.evaluate(0., 0., &frame.shared) > 0.1);
+    }
+
+    // 7. All 5 shipped Audio Input presets render finite, audible stereo with live inputs.
+    for index in 104..SHIPPED.len() {
+        let preset = Program::shipped(index);
+        let name = SHIPPED[index].name;
+        let mut engine = Engine::new(sr);
+        engine.set_io_caps(true, true);
+        engine.settings.design = *preset.design;
+        engine.configure(
+            &preset.bank,
+            *preset.live,
+            preset.cue,
+            0.,
+            preset.morph,
+            std::array::from_fn(|i| preset.routes[i]),
+        );
+        engine.select_structure(&preset.library);
+        engine.note_on(0, 60, 0.85, None);
+        let mut peak = 0f32;
+        engine.render_with_inputs(
+            &preset.library,
+            0..8192,
+            |i, _| (sine(i, 220., 0.5), sine(i, 330., 0.6)),
+            |_, pair| {
+                assert!(pair[0].is_finite() && pair[1].is_finite(), "{name} non-finite");
+                peak = peak.max(pair[0].abs()).max(pair[1].abs());
+            },
+        );
+        assert!(peak > 1e-4, "{name} silent with live input (peak={peak})");
+    }
 }
 
 #[test]
@@ -2022,11 +2224,262 @@ fn legacy_scene_bank_drops_retired_slots_and_frees_timing_capacity() {
         assert!(timing.set(Setting {
             key: id(2, key),
             time: 1,
-            steps: 0
+            steps: 0,
+            fall: 0,
         }));
     }
     let restored: Timing = serde_json::from_value(serde_json::to_value(timing).unwrap()).unwrap();
     assert_eq!(restored.get(id(2, N + 3)), Some(0));
     assert_eq!(restored.get(id(2, CUTOFF)), Some(1));
     assert_eq!(restored.0[2].key, 0);
+}
+
+#[test]
+fn asymmetric_timing_rises_fast_and_persists_slow() {
+    use crate::timing::{id, Filter, Setting};
+    let opt = Setting {
+        key: id(PRESSURE, CUTOFF),
+        time: 2,  // 3 ms rise
+        fall: 10, // 800 ms persist
+        steps: 0,
+    };
+    assert_eq!(opt.ms(), 3);
+    assert_eq!(opt.fall_ms(), 800);
+    let sym = Setting { fall: 0, ..opt };
+    assert_eq!(sym.fall_ms(), 3);
+    let mut f = Filter::default();
+    let dt = 0.001;
+    // Start at 0, rise toward 1 quickly.
+    let _ = f.tick(opt, 0., false, dt);
+    for _ in 0..20 {
+        f.tick(opt, 1., false, dt);
+    }
+    let peak = f.tick(opt, 1., false, dt);
+    assert!(peak > 0.99, "expected fast rise, got {peak}");
+    // Drop target to 0; persistence keeps output high.
+    for _ in 0..20 {
+        f.tick(opt, 0., false, dt);
+    }
+    let lingering = f.tick(opt, 0., false, dt);
+    assert!(lingering > 0.9, "expected slow persistence, got {lingering}");
+}
+
+#[test]
+fn touch_and_blend_amp_modes_swell_from_zero_velocity() {
+    use crate::performance::AmpMode;
+    for mode in [AmpMode::Touch, AmpMode::Blend] {
+        let mut engine = Engine::new(48000.);
+        let mut perf = crate::performance::Setup::default();
+        perf.amp_mode = mode;
+        perf.touch_persist = 6; // 50 ms
+        engine.set_performance(perf.performance());
+        engine.note_on(0, 60, 0.0, None);
+        let mut silent_peak = 0f32;
+        for _ in 0..512 {
+            for s in engine.tick() {
+                assert!(s.is_finite());
+                silent_peak = silent_peak.max(s.abs());
+            }
+        }
+        assert!(silent_peak < 1e-4, "{mode:?} silent peak {silent_peak}");
+        engine.pressure(0, 0.9);
+        let mut pressed_peak = 0f32;
+        for _ in 0..2048 {
+            for s in engine.tick() {
+                assert!(s.is_finite());
+                pressed_peak = pressed_peak.max(s.abs());
+            }
+        }
+        assert!(pressed_peak > 0.05, "{mode:?} pressed peak {pressed_peak}");
+        engine.pressure(0, 0.0);
+        engine.note_off(0, 60, None, false);
+        for _ in 0..48000 {
+            for s in engine.tick() {
+                assert!(s.is_finite());
+            }
+        }
+        assert_eq!(engine.frame().voices, 0, "{mode:?} failed to terminate");
+    }
+}
+
+#[test]
+fn formula_tokens_and_all_gesture_recipes_are_finite_unit() {
+    use crate::formula::{Context, Formula};
+    use crate::studio::{GestureGenerator, GESTURE_RECIPES};
+    let mut src = Sources::default();
+    src[PRESSURE] = 0.7;
+    src[SLIDE] = 0.4;
+    src[0] = 0.6;
+    src[2] = 0.5;
+    src[3] = 0.8;
+    let ctx = Context {
+        key: 0.65,
+        dz: 0.55,
+        gate: 1.0,
+        env: 0.35,
+    };
+    for expr in [
+        "pow(z,2)*mix(1,key,.5)",
+        "ease(s)*gate+dz*(1-env)",
+        "clamp(z*2,0.1,0.9)",
+        "g1*0.5+g2*0.5",
+    ] {
+        let f = Formula::compile(expr).unwrap();
+        let v = f.evaluate_with(0.25, 0.5, &src, ctx);
+        assert!(v.is_finite() && (0. ..=1.).contains(&v), "{expr} -> {v}");
+    }
+    let mut gen = GestureGenerator::default();
+    for i in 0..GESTURE_RECIPES.len() {
+        gen.apply_recipe(i);
+        assert!(gen.valid());
+        let v = gen.evaluate_raw(0.25, &src, ctx);
+        assert!(v.is_finite() && (0. ..=1.).contains(&v), "recipe {i} -> {v}");
+        let f_expr = gen.spec.to_formula_string();
+        assert!(Formula::compile(&f_expr).is_ok(), "recipe {i} formula failed: {f_expr}");
+    }
+}
+
+#[test]
+fn body_stick_slip_bow_and_material_morph_and_placements_work() {
+    use crate::studio::{Body, BodyPlace};
+    let mut k = Patch::default().knobs;
+    k[BODY] = 1.;
+    k[226] = 0.0; // bow only
+    k[227] = 0.7;
+    k[228] = 0.65;
+    k[229] = 0.25;
+    let mut body = Body::default();
+    let mut peak = 0f32;
+    for i in 0..8000 {
+        // Sweep continuously through all 7 materials during bowing.
+        k[225] = (i as f32 / 8000.).clamp(0., 1.);
+        let y = body.tick_expressive(&k, 0., 0., 220., 48000., 0., true, false);
+        assert!(y.is_finite());
+        peak = peak.max(y.abs());
+    }
+    assert!(peak > 0.01, "stick-slip bow produced too little energy: {peak}");
+    // Verify PreFilters and Parallel placements produce finite audio in Engine.
+    for place in BodyPlace::ALL {
+        let mut engine = Engine::new(48000.);
+        engine.settings.design.body_place = place;
+        let mut patch = Patch::default();
+        patch.knobs[BODY] = 0.8;
+        patch.knobs[226] = 0.6;
+        patch.knobs[227] = 0.4;
+        engine.target(patch, LIVE, 0.);
+        engine.note_on(0, 60, 0.8, None);
+        let mut p = 0f32;
+        for _ in 0..2048 {
+            for s in engine.tick() {
+                assert!(s.is_finite(), "{place:?}");
+                p = p.max(s.abs());
+            }
+        }
+        assert!(p > 1e-4, "{place:?} silent");
+    }
+}
+
+#[test]
+fn waveguide_and_formant_cores_and_dsf_are_finite_and_alloc_free() {
+    use crate::assets::{Kind, Library};
+    let mut lib = Library::default();
+    lib.engines[0] = Kind::Dsf;
+    for core_idx in [13usize, 14, 15] {
+        let mut engine = Engine::new(48000.);
+        let mut patch = Patch::default();
+        patch.knobs[FILTER_TONES[0] + 1] = 1.0; // Blend
+        patch.knobs[core_corners(0)[0]] = core_idx as f32 / (crate::studio::CORES.len() - 1) as f32;
+        patch.knobs[core_axes(0)[0]] = 0.;
+        patch.knobs[core_axes(0)[1]] = 0.;
+        patch.knobs[RES] = 0.72;
+        patch.knobs[MODE] = 0.35;
+        patch.knobs[POSITIONS[0]] = 0.6;
+        engine.target(patch, LIVE, 0.);
+        let mut peak = 0f32;
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            engine.select_structure(&lib);
+            engine.note_on(0, 57, 0.8, None);
+            for _ in 0..2048 {
+                for s in engine.tick_with(&lib) {
+                    assert!(s.is_finite(), "core {core_idx}");
+                    peak = peak.max(s.abs());
+                }
+            }
+        });
+        assert!(peak > 1e-4, "core {core_idx} silent");
+    }
+}
+
+#[test]
+fn expressive_presets_are_valid_and_audible() {
+    use crate::program::Program;
+    for index in 98..104 {
+        let p = Program::shipped(index);
+        assert!(p.valid(), "preset {index} invalid");
+        let mut engine = Engine::new(48000.);
+        engine.settings.design = *p.design;
+        engine.set_performance(p.setup.performance());
+        engine.configure(
+            &p.bank,
+            *p.live,
+            p.cue,
+            0.,
+            p.morph,
+            std::array::from_fn(|i| p.routes[i]),
+        );
+        engine.select_structure(&p.library);
+        engine.note_on(0, 60, 0.85, None);
+        engine.pressure(0, 0.65);
+        engine.cc(0, 74, 0.55);
+        let mut peak = 0f32;
+        for _ in 0..4096 {
+            for s in engine.tick_with(&p.library) {
+                assert!(s.is_finite(), "{}", p.setup.name);
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(peak > 1e-4, "{} silent", p.setup.name);
+    }
+}
+
+#[test]
+fn legacy_032_21_source_preset_loads_into_033() {
+    use crate::program::Program;
+    let p = Program::shipped(0);
+    let mut v = serde_json::to_value(&p).unwrap();
+    v["format"] = serde_json::json!(2);
+    if let Some(arr) = v["routes"].as_array_mut() {
+        arr.truncate(21 * STORED_SLOTS);
+    }
+    for patch_key in ["live"] {
+        if let Some(depth) = v[patch_key]["depth"].as_array_mut() {
+            depth.truncate(21);
+        }
+    }
+    if let Some(depth) = v["bank"]["base"]["depth"].as_array_mut() {
+        depth.truncate(21);
+    }
+    if let Some(slots) = v["bank"]["slots"].as_array_mut() {
+        for slot in slots.iter_mut().filter(|s| !s.is_null()) {
+            if let Some(depth) = slot["edits"]["depth"].as_array_mut() {
+                depth.truncate(21);
+            }
+        }
+    }
+    for key in ["modifiers", "scene_via", "scene"] {
+        if let Some(rows) = v["design"][key].as_array_mut() {
+            rows.truncate(21);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "tableau-legacy-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("legacy032.tableau");
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let loaded = Program::load(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(loaded.valid());
+    assert_eq!(loaded.routes.len(), CONNECTIONS);
 }

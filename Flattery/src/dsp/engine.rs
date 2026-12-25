@@ -1,471 +1,364 @@
 use crate::{
     dsp::{
-        constants::MAX_FFT_SIZE,
-        fft_analyzer::FftAnalyzer,
-        filter_bank::FilterBank,
-        leveling::LevelingProcessor,
-        ring_buffer::{AnalysisRing, DelayLine},
+        constants::MAX_BINS,
+        drive::DriveLimiter,
+        leveling::SpectralLeveler,
+        ring_buffer::DelayLine,
+        stft::{StftProcessor, DEFAULT_FFT_SIZE},
         telemetry::Shared,
     },
     strength::PreparedStrengthCurve,
 };
 use pleasant_dsp::{
     spectrum::{peak_hold, spectrum_fall_db},
-    units::{db_to_linear, linear_to_db},
+    units::linear_to_db,
 };
 use std::sync::{atomic::Ordering, Arc};
-
-const FFT_SIZES: [usize; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineSettings {
     pub fft_size: usize,
+    pub amount: f64,
+    pub drive: f64,
+    pub color: f64,
+    pub space: f64,
+    pub speed: f64,
+    pub tilt_db: f64,
+    pub ceiling_db: f64,
+    pub mix: f64,
+    pub auto_gain: bool,
+    pub delta: bool,
     pub bypassed: bool,
-    pub contrast_db: f64,
-    pub max_change_db: f64,
-    pub output_gain_db: f64,
-    pub mid_side: bool,
-    pub input_rms_ms: f64,
-    pub minimum_operating_db: f64,
-    pub maximum_operating_db: f64,
-    pub stereo_link: f64,
-    pub neighbor_radius: usize,
-    pub attack_ms: f64,
-    pub release_ms: f64,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            fft_size: DEFAULT_FFT_SIZE,
+            amount: -0.25,
+            drive: 0.0,
+            color: 0.0,
+            space: 0.0,
+            speed: 0.5,
+            tilt_db: -3.0,
+            ceiling_db: -0.3,
+            mix: 1.0,
+            auto_gain: true,
+            delta: false,
+            bypassed: false,
+        }
+    }
 }
 
 pub struct Engine {
     pub shared: Arc<Shared>,
     pub sample_rate: f64,
-    pub fft_size: usize,
-    pub hop_size: usize,
-    pub hop_counter: usize,
-    pub analysis_delay: usize,
-    delay_l: DelayLine,
-    delay_r: DelayLine,
-    ring_l: AnalysisRing,
-    ring_r: AnalysisRing,
-    analyzer: FftAnalyzer,
-    prepared_analyzers: Vec<FftAnalyzer>,
-    leveler: LevelingProcessor,
-    filter_bank: FilterBank,
-    filter_bank_r: FilterBank,
-    window_samples_l: Vec<f64>,
-    window_samples_r: Vec<f64>,
-    target_gains: Vec<f64>,
-    target_gains_r: Vec<f64>,
-    contrast_ratios: Vec<f64>,
-    radii: Vec<usize>,
+    stft: StftProcessor,
+    leveler: SpectralLeveler,
+    drive: DriveLimiter,
+    dry_delay_l: DelayLine,
+    dry_delay_r: DelayLine,
+    curve_offsets: Vec<f64>,
     nodes: Arc<PreparedStrengthCurve>,
     curve_grid: Option<(usize, u64)>,
-    curve_default_radius: Option<usize>,
     display_enabled: bool,
     display_fresh_samples_remaining: usize,
     spectrum_reset_pending: bool,
-    last_analysis_settings: Option<EngineSettings>,
-    last_output_gain_db: f64,
-    output_gain_linear: f64,
-    mid_side: bool,
+    bypass_mix: f64,
+    delta_mix: f64,
+    mix_initialized: bool,
+    toggle_coeff: f64,
 }
 
 impl Engine {
     pub fn new(shared: Arc<Shared>, sample_rate: f64) -> Self {
-        let fft_size = 512;
-        let hop_size = fft_size / 2;
-        let analysis_delay = hop_size;
+        let srate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            44_100.0
+        };
+        let stft = StftProcessor::new(DEFAULT_FFT_SIZE);
+        let mut leveler = SpectralLeveler::new();
+        leveler.prepare_grid(stft.fft_size(), srate);
+        let drive = DriveLimiter::new(srate);
 
-        let mut filter_bank = FilterBank::new();
-        filter_bank.init_frequencies(fft_size, sample_rate);
-        let mut filter_bank_r = FilterBank::new();
-        filter_bank_r.init_frequencies(fft_size, sample_rate);
-        let prepared_analyzers = FFT_SIZES
-            .into_iter()
-            .filter(|size| *size != fft_size)
-            .map(FftAnalyzer::new)
-            .collect();
-        shared
-            .sample_rate
-            .store(sample_rate as f32, Ordering::Relaxed);
-        shared.fft_size.store(fft_size, Ordering::Relaxed);
+        shared.sample_rate.store(srate as f32, Ordering::Relaxed);
+        shared.fft_size.store(stft.fft_size(), Ordering::Relaxed);
         let nodes = shared.node_snapshot().unwrap_or_default();
 
         Self {
             shared,
-            sample_rate,
-            fft_size,
-            hop_size,
-            hop_counter: 0,
-            analysis_delay,
-            delay_l: DelayLine::new(),
-            delay_r: DelayLine::new(),
-            ring_l: AnalysisRing::new(),
-            ring_r: AnalysisRing::new(),
-            analyzer: FftAnalyzer::new(fft_size),
-            prepared_analyzers,
-            leveler: LevelingProcessor::new(),
-            filter_bank,
-            filter_bank_r,
-            window_samples_l: vec![0.0; MAX_FFT_SIZE],
-            window_samples_r: vec![0.0; MAX_FFT_SIZE],
-            target_gains: vec![1.0; MAX_FFT_SIZE / 2],
-            target_gains_r: vec![1.0; MAX_FFT_SIZE / 2],
-            contrast_ratios: vec![1.0; MAX_FFT_SIZE / 2],
-            radii: vec![1; MAX_FFT_SIZE / 2],
+            sample_rate: srate,
+            stft,
+            leveler,
+            drive,
+            dry_delay_l: DelayLine::new(),
+            dry_delay_r: DelayLine::new(),
+            curve_offsets: vec![0.0; MAX_BINS],
             nodes,
             curve_grid: None,
-            curve_default_radius: None,
             display_enabled: true,
             display_fresh_samples_remaining: 0,
             spectrum_reset_pending: true,
-            last_analysis_settings: None,
-            last_output_gain_db: 0.0,
-            output_gain_linear: 1.0,
-            mid_side: false,
+            bypass_mix: 0.0,
+            delta_mix: 0.0,
+            mix_initialized: false,
+            toggle_coeff: (-1.0 / (0.005 * srate)).exp(),
         }
     }
 
     pub fn reset(&mut self) {
-        self.delay_l.reset();
-        self.delay_r.reset();
-        self.ring_l.reset();
-        self.ring_r.reset();
-        self.analyzer.reset();
+        self.stft.reset();
         self.leveler.reset();
-        self.last_analysis_settings = None;
-        self.filter_bank.reset();
-        self.filter_bank_r.reset();
-        self.hop_counter = 0;
+        self.drive.reset();
+        self.dry_delay_l.reset();
+        self.dry_delay_r.reset();
+        self.bypass_mix = 0.0;
+        self.delta_mix = 0.0;
+        self.mix_initialized = false;
         self.spectrum_reset_pending = true;
-        self.display_fresh_samples_remaining = self.fft_size;
-        if let Ok(mut lock) = self.shared.spectrum_mags_db.try_write() {
+        self.display_fresh_samples_remaining = self.stft.fft_size();
+        self.shared.gr_db.store(0.0, Ordering::Relaxed);
+        self.shared.out_peak_db.store(-120.0, Ordering::Relaxed);
+        if let Ok(mut lock) = self.shared.spectrum_in_db.try_write() {
             lock.fill(-120.0);
+        }
+        if let Ok(mut lock) = self.shared.spectrum_out_db.try_write() {
+            lock.fill(-120.0);
+        }
+        if let Ok(mut lock) = self.shared.spectral_gain_db.try_write() {
+            lock.fill(0.0);
         }
     }
 
+    #[inline]
     pub fn latency(&self) -> u32 {
-        self.analysis_delay as u32
+        (self.stft.latency() + self.drive.latency()) as u32
+    }
+
+    #[inline]
+    pub fn fft_size(&self) -> usize {
+        self.stft.fft_size()
     }
 
     /// Called once per host block; spectral processing continues with the editor closed.
     pub fn set_display_enabled(&mut self, enabled: bool) {
         if enabled && !self.display_enabled {
             self.spectrum_reset_pending = true;
-            self.display_fresh_samples_remaining = self.fft_size;
-            if let Ok(mut spectrum) = self.shared.spectrum_mags_db.try_write() {
-                spectrum.fill(-120.0);
+            self.display_fresh_samples_remaining = self.stft.fft_size();
+            if let Ok(mut lock) = self.shared.spectrum_in_db.try_write() {
+                lock.fill(-120.0);
                 self.spectrum_reset_pending = false;
+            }
+            if let Ok(mut lock) = self.shared.spectrum_out_db.try_write() {
+                lock.fill(-120.0);
+            }
+            if let Ok(mut lock) = self.shared.spectral_gain_db.try_write() {
+                lock.fill(0.0);
             }
         }
         self.display_enabled = enabled;
     }
 
-    fn update_strength_curves(&mut self, default_radius: usize) -> bool {
-        let changed = self.shared.refresh_node_snapshot(&mut self.nodes);
-        let grid = (self.fft_size, self.sample_rate.to_bits());
-        let grid_changed = self.curve_grid != Some(grid);
-        let radius_changed = self.curve_default_radius != Some(default_radius);
-        let half = self.fft_size / 2;
-        let bin_hz = self.sample_rate / self.fft_size as f64;
-        if changed || grid_changed {
-            self.nodes
-                .fill_bin_weights(half, bin_hz, &mut self.contrast_ratios);
-        }
-        if changed || grid_changed || radius_changed {
-            self.nodes
-                .fill_bin_radii(half, bin_hz, default_radius, &mut self.radii);
-        }
-        self.curve_grid = Some(grid);
-        self.curve_default_radius = Some(default_radius);
-        changed
-    }
-
     pub fn set_fft_size(&mut self, new_size: usize) {
-        if self.fft_size == new_size {
-            return;
+        if self.stft.set_fft_size(new_size) {
+            self.leveler.reset();
+            self.leveler.prepare_grid(new_size, self.sample_rate);
+            self.curve_grid = None;
+            self.spectrum_reset_pending = true;
+            self.display_fresh_samples_remaining = new_size;
+            self.shared.fft_size.store(new_size, Ordering::Relaxed);
         }
-        let Some(index) = self
-            .prepared_analyzers
-            .iter()
-            .position(|analyzer| analyzer.fft_size == new_size)
-        else {
-            return;
-        };
-        std::mem::swap(&mut self.analyzer, &mut self.prepared_analyzers[index]);
-        self.analyzer.reset();
-        self.leveler.reset();
-        self.last_analysis_settings = None;
-        self.fft_size = new_size;
-        self.spectrum_reset_pending = true;
-        self.display_fresh_samples_remaining = new_size;
-        self.hop_size = new_size / 2;
-        self.analysis_delay = self.hop_size;
-        self.hop_counter = 0;
-        self.filter_bank
-            .init_frequencies(new_size, self.sample_rate);
-        self.filter_bank_r
-            .init_frequencies(new_size, self.sample_rate);
-        self.shared.fft_size.store(new_size, Ordering::Relaxed);
     }
 
     pub fn set_sample_rate(&mut self, srate: f64) {
-        if self.sample_rate == srate || !srate.is_finite() || srate <= 0.0 {
+        if self.sample_rate.to_bits() == srate.to_bits() || !srate.is_finite() || srate <= 0.0 {
             return;
         }
-        self.analyzer.reset();
-        self.leveler.reset();
-        self.last_analysis_settings = None;
-        self.spectrum_reset_pending = true;
-        self.display_fresh_samples_remaining = self.fft_size;
         self.sample_rate = srate;
-        self.filter_bank.init_frequencies(self.fft_size, srate);
-        self.filter_bank_r.init_frequencies(self.fft_size, srate);
+        self.stft.reset();
+        self.leveler.reset();
+        self.leveler.prepare_grid(self.stft.fft_size(), srate);
+        self.drive.set_sample_rate(srate);
+        self.toggle_coeff = (-1.0 / (0.005 * srate)).exp();
+        self.curve_grid = None;
+        self.spectrum_reset_pending = true;
+        self.display_fresh_samples_remaining = self.stft.fft_size();
         self.shared
             .sample_rate
             .store(srate as f32, Ordering::Relaxed);
     }
 
+    fn update_strength_curve(&mut self) {
+        let changed = self.shared.refresh_node_snapshot(&mut self.nodes);
+        let fft_size = self.stft.fft_size();
+        let grid = (fft_size, self.sample_rate.to_bits());
+        let grid_changed = self.curve_grid != Some(grid);
+        if changed || grid_changed {
+            let bin_count = self.stft.bin_count();
+            let bin_hz = self.sample_rate / fft_size as f64;
+            self.nodes
+                .fill_bin_offsets(bin_count, bin_hz, &mut self.curve_offsets);
+            self.curve_grid = Some(grid);
+        }
+    }
+
+    #[inline]
     pub fn tick(&mut self, in_l: f64, in_r: f64, settings: &EngineSettings) -> (f64, f64) {
-        if settings.fft_size != self.fft_size {
+        if settings.fft_size != self.stft.fft_size() {
             self.set_fft_size(settings.fft_size);
         }
-        if settings.mid_side != self.mid_side {
-            self.mid_side = settings.mid_side;
-            self.analyzer.reset();
-            self.leveler.reset();
-            self.last_analysis_settings = None;
-            self.filter_bank.reset();
-            self.filter_bank_r.reset();
-        }
-
-        let bypassed = settings.bypassed;
 
         let in_l = if in_l.is_finite() { in_l } else { 0.0 };
         let in_r = if in_r.is_finite() { in_r } else { 0.0 };
-        let output_gain_db = settings.output_gain_db;
 
-        // Push to analysis rings
-        self.ring_l.push(in_l);
-        self.ring_r.push(in_r);
+        let total_lat = self.stft.latency() + self.drive.latency();
+        let dry_out_l = self.dry_delay_l.write_and_read(in_l, total_lat);
+        let dry_out_r = self.dry_delay_r.write_and_read(in_r, total_lat);
+
         if self.display_enabled {
             self.display_fresh_samples_remaining =
                 self.display_fresh_samples_remaining.saturating_sub(1);
         }
 
-        // Delayed dry audio aligned to analysis window
-        let delayed_l = self.delay_l.write_and_read(in_l, self.analysis_delay);
-        let delayed_r = self.delay_r.write_and_read(in_r, self.analysis_delay);
+        let (stft_l, stft_r, trigger) = self.stft.tick_io(in_l, in_r);
+        if trigger {
+            let n = self.stft.fft_size();
+            let bin_count = self.stft.bin_count();
+            let display_bins = n / 2;
+            let frame_dt = self.stft.hop_size() as f64 / self.sample_rate;
 
-        self.hop_counter += 1;
-        if self.hop_counter >= self.hop_size {
-            self.hop_counter = 0;
-            let n = self.fft_size;
-            let half = n / 2;
-            let bin_hz = self.sample_rate / n as f64;
-            let frame_dt = self.hop_size as f64 / self.sample_rate;
-
-            self.ring_l.read_window(n, &mut self.window_samples_l[..n]);
-            self.ring_r.read_window(n, &mut self.window_samples_r[..n]);
-
-            let is_ms = settings.mid_side;
-            let input_rms_ms = settings.input_rms_ms;
-
-            self.analyzer.analyze(
-                &self.window_samples_l[..n],
-                &self.window_samples_r[..n],
-                is_ms,
-                input_rms_ms,
-                frame_dt,
-            );
-
-            let min_operate_lin = db_to_linear(settings.minimum_operating_db);
-            let max_operate_lin = db_to_linear(settings.maximum_operating_db);
-
-            let stereo_link = settings.stereo_link;
-            let default_radius = settings.neighbor_radius;
-            let att_ms = settings.attack_ms;
-            let rel_ms = settings.release_ms;
-
-            let nodes_changed = self.update_strength_curves(default_radius);
-            // The analyzer produces one filter design per hop. Interpolate its
-            // audible response when a control moves, keeping the fixed-control
-            // attack and release behavior of the leveler.
-            let analysis_settings = EngineSettings {
-                output_gain_db: 0.0,
-                ..*settings
-            };
-            let moved = self
-                .last_analysis_settings
-                .replace(analysis_settings)
-                .is_some_and(|old| old != analysis_settings || nodes_changed);
-            let ramp_samples = if moved { self.hop_size } else { 0 };
+            self.stft.analyze_frame();
+            self.update_strength_curve();
 
             self.leveler.process(
-                &self.analyzer.mag_l,
-                &self.analyzer.mag_r,
-                half,
-                &self.radii[..half],
-                &self.contrast_ratios[..half],
-                db_to_linear(settings.contrast_db),
-                stereo_link,
-                settings.max_change_db,
-                min_operate_lin,
-                max_operate_lin,
-                att_ms,
-                rel_ms,
+                &self.stft.mag_in,
+                &self.stft.mag_m,
+                &self.stft.mag_s,
+                bin_count,
+                &self.curve_offsets,
+                self.nodes.is_all_zero,
+                settings.amount,
+                settings.space,
+                settings.speed,
+                settings.tilt_db,
                 frame_dt,
             );
 
-            // Map leveler gains to filter bank
-            let filter_count = self.filter_bank.filters.len();
+            self.stft
+                .synthesize_frame(&self.leveler.gain_m_lin, &self.leveler.gain_s_lin);
 
-            for (i, filter) in self.filter_bank.filters.iter().enumerate() {
-                let bin_idx =
-                    ((filter.center_hz / bin_hz.max(1e-6)).floor() as usize).min(half - 1);
-                self.target_gains[i] = self.leveler.smoothed_gain_db_l[bin_idx];
-                self.target_gains_r[i] = self.leveler.smoothed_gain_db_r[bin_idx];
-            }
-            self.filter_bank.set_filter_gains_ramped(
-                &self.target_gains[..filter_count],
-                self.sample_rate,
-                settings.max_change_db,
-                ramp_samples,
-            );
-            self.filter_bank_r.set_filter_gains_ramped(
-                &self.target_gains_r[..filter_count],
-                self.sample_rate,
-                settings.max_change_db,
-                ramp_samples,
-            );
-
-            // Only display publication is optional: the FFT above drives the audio.
             if self.display_enabled {
-                if let Ok(mut lock) = self.shared.spectrum_mags_db.try_write() {
-                    if self.spectrum_reset_pending {
-                        lock.fill(-120.0);
-                        self.spectrum_reset_pending = false;
-                    }
-                    if self.display_fresh_samples_remaining == 0 {
-                        if lock.len() != half {
-                            lock.clear();
-                            lock.resize(half, -120.0);
-                        }
-                        let fall = spectrum_fall_db(self.hop_size as f32);
-                        for k in 0..half {
-                            let avg = 0.5 * (self.analyzer.mag_l[k] + self.analyzer.mag_r[k]);
-                            let db = linear_to_db(avg) as f32;
-                            lock[k] = peak_hold(lock[k], db, fall);
-                        }
-                    }
-                }
-                if let Ok(mut lock) = self.shared.filter_display.try_write() {
-                    lock.clear();
-                    for (l, r) in self
-                        .filter_bank
-                        .filters
-                        .iter()
-                        .zip(&self.filter_bank_r.filters)
-                    {
-                        let db = 0.5 * (l.prev_gain_db + r.prev_gain_db);
-                        lock.push((l.center_hz as f32, db as f32));
-                    }
-                }
-                self.shared.display_revision.publish();
+                self.stft.analyze_display_output();
+                self.publish_display(display_bins, settings.bypassed);
             }
         }
 
-        let (domain_l, domain_r) = if self.mid_side {
-            (0.5 * (delayed_l + delayed_r), 0.5 * (delayed_l - delayed_r))
+        let wet = self.drive.process(
+            [stft_l, stft_r],
+            [dry_out_l, dry_out_r],
+            settings.drive,
+            settings.color,
+            settings.ceiling_db,
+            settings.auto_gain,
+        );
+
+        let mix = settings.mix.clamp(0.0, 1.0);
+        let mixed = if mix >= 1.0 {
+            wet
+        } else if mix <= 0.0 {
+            [dry_out_l, dry_out_r]
         } else {
-            (delayed_l, delayed_r)
+            [
+                dry_out_l + (wet[0] - dry_out_l) * mix,
+                dry_out_r + (wet[1] - dry_out_r) * mix,
+            ]
         };
-        let filtered_l = self.filter_bank.process_mono(domain_l);
-        let filtered_r = self.filter_bank_r.process_mono(domain_r);
-        if bypassed {
-            return (delayed_l, delayed_r);
-        }
-        let (wet_l, wet_r) = if self.mid_side {
-            (filtered_l + filtered_r, filtered_l - filtered_r)
+
+        let bypass_target = if settings.bypassed { 1.0 } else { 0.0 };
+        let delta_target = if settings.delta { 1.0 } else { 0.0 };
+        if !self.mix_initialized {
+            self.bypass_mix = bypass_target;
+            self.delta_mix = delta_target;
+            self.mix_initialized = true;
         } else {
-            (filtered_l, filtered_r)
-        };
-        if output_gain_db != self.last_output_gain_db {
-            self.output_gain_linear = db_to_linear(output_gain_db);
-            self.last_output_gain_db = output_gain_db;
+            let tc = self.toggle_coeff;
+            self.bypass_mix = tc * self.bypass_mix + (1.0 - tc) * bypass_target;
+            self.delta_mix = tc * self.delta_mix + (1.0 - tc) * delta_target;
+            if (self.bypass_mix - bypass_target).abs() < 1e-6 {
+                self.bypass_mix = bypass_target;
+            }
+            if (self.delta_mix - delta_target).abs() < 1e-6 {
+                self.delta_mix = delta_target;
+            }
         }
-        (
-            wet_l * self.output_gain_linear,
-            wet_r * self.output_gain_linear,
-        )
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::strength::{radius_at, response_db, StrengthNode};
+        let delta_l = mixed[0] - dry_out_l;
+        let delta_r = mixed[1] - dry_out_r;
+        let active_l = mixed[0] + (delta_l - mixed[0]) * self.delta_mix;
+        let active_r = mixed[1] + (delta_r - mixed[1]) * self.delta_mix;
+        let out_l = active_l + (dry_out_l - active_l) * self.bypass_mix;
+        let out_r = active_r + (dry_out_r - active_r) * self.bypass_mix;
 
-    fn assert_cached_curves(engine: &Engine, default_radius: usize) {
-        let bin_hz = engine.sample_rate / engine.fft_size as f64;
-        let nodes = engine.nodes.nodes();
-        let coefficients: Vec<_> = nodes.iter().map(StrengthNode::coefficients).collect();
-        for k in 0..engine.fft_size / 2 {
-            let freq = (k as f64 + 0.5) * bin_hz;
-            assert_eq!(
-                engine.contrast_ratios[k],
-                db_to_linear(response_db(&coefficients, freq))
-            );
-            assert_eq!(
-                engine.radii[k],
-                radius_at(nodes, freq, default_radius).round() as usize
-            );
+        if self.display_enabled {
+            self.stft.push_display_output(out_l, out_r);
         }
+        (out_l, out_r)
     }
 
-    #[test]
-    fn grid_changes_clear_the_previous_bin_levels() {
-        let mut engine = Engine::new(Arc::new(Shared::new()), 48_000.0);
-        engine.leveler.smoothed_gain_db_l[15] = 6.0;
-        engine.leveler.smoothed_gain_db_r[15] = -3.0;
-        engine.set_fft_size(1024);
-        assert_eq!(engine.leveler.smoothed_gain_db_l[15], 0.0);
-        assert_eq!(engine.leveler.smoothed_gain_db_r[15], 0.0);
-        engine.leveler.smoothed_gain_db_l[15] = 6.0;
-        engine.analyzer.mag_l[15] = 0.7;
-        engine.set_sample_rate(96_000.0);
-        assert_eq!(engine.leveler.smoothed_gain_db_l[15], 0.0);
-        assert_eq!(engine.analyzer.mag_l[15], 0.0);
-    }
+    fn publish_display(&mut self, display_bins: usize, bypassed: bool) {
+        self.shared
+            .gr_db
+            .store(self.drive.reduction_db() as f32, Ordering::Relaxed);
+        let peak_db = self.drive.take_out_peak_db() as f32;
+        self.shared.out_peak_db.store(peak_db, Ordering::Relaxed);
 
-    #[test]
-    fn cached_curves_follow_nodes_fft_sample_rate_and_default_radius() {
-        let shared = Arc::new(Shared::new());
-        let mut engine = Engine::new(Arc::clone(&shared), 44100.0);
-        engine.update_strength_curves(3);
-        assert_cached_curves(&engine, 3);
-        let mut high = StrengthNode::new(1, 6000.0, 2.0);
-        high.radius = 11;
-        let mut low = StrengthNode::new(2, 500.0, 0.5);
-        low.radius = 2;
-        shared.publish_nodes(Arc::from([high.clone(), low.clone()]));
-        for fft_size in FFT_SIZES {
-            engine.set_fft_size(fft_size);
-            for sample_rate in [44100.0, 96000.0] {
-                engine.set_sample_rate(sample_rate);
-                for default_radius in [1, 7, 12] {
-                    engine.update_strength_curves(default_radius);
-                    assert_cached_curves(&engine, default_radius);
-                    engine.update_strength_curves(default_radius);
-                    assert_cached_curves(&engine, default_radius);
+        let fall = spectrum_fall_db(self.stft.hop_size() as f32);
+        if let Ok(mut lock) = self.shared.spectrum_in_db.try_write() {
+            if self.spectrum_reset_pending || lock.len() != display_bins {
+                lock.clear();
+                lock.resize(display_bins, -120.0);
+                self.spectrum_reset_pending = false;
+            }
+            if self.display_fresh_samples_remaining == 0 {
+                for (k, slot) in lock.iter_mut().enumerate() {
+                    let db = linear_to_db(self.stft.mag_in[k + 1]) as f32;
+                    *slot = peak_hold(*slot, db, fall);
                 }
             }
         }
-        low.gain_db = 0.0;
-        low.radius = 9;
-        shared.publish_nodes(Arc::from([high, low]));
-        engine.update_strength_curves(4);
-        assert_cached_curves(&engine, 4);
-        shared.publish_nodes(Arc::from([]));
-        engine.update_strength_curves(4);
-        assert_cached_curves(&engine, 4);
+        if let Ok(mut lock) = self.shared.spectrum_out_db.try_write() {
+            if lock.len() != display_bins {
+                lock.clear();
+                lock.resize(display_bins, -120.0);
+            }
+            if self.display_fresh_samples_remaining == 0 {
+                for (k, slot) in lock.iter_mut().enumerate() {
+                    let src = if bypassed {
+                        self.stft.mag_in[k + 1]
+                    } else {
+                        self.stft.mag_post[k + 1]
+                    };
+                    let db = linear_to_db(src) as f32;
+                    *slot = peak_hold(*slot, db, fall);
+                }
+            }
+        }
+        if let Ok(mut lock) = self.shared.spectral_gain_db.try_write() {
+            if lock.len() != display_bins {
+                lock.clear();
+                lock.resize(display_bins, 0.0);
+            }
+            if self.display_fresh_samples_remaining == 0 {
+                for (k, slot) in lock.iter_mut().enumerate() {
+                    *slot = if bypassed {
+                        0.0
+                    } else {
+                        self.leveler.final_avg_db[k + 1] as f32
+                    };
+                }
+            }
+        }
+        self.shared.display_revision.publish();
     }
 }

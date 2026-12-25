@@ -188,6 +188,7 @@ pub struct Rack {
     note: f32,
     rate: f32,
     filters: [Section; FILTERS],
+    section_keys: [[u32; 9]; FILTERS],
     tones: [Tone; FILTERS],
     states: [[[State; 2]; 2]; FILTERS],
     pub split: bool,
@@ -219,14 +220,30 @@ impl Rack {
             if (j == 1 && !self.second_active) || (j == 2 && !self.third_active) {
                 continue;
             }
-            let section = Section::new(k, j, note, rate);
-            // Clear dormant cascade state once on the control clock.
-            if section.model == 0. || section.model >= 2. {
-                for channel in &mut self.states[j] {
-                    channel[1] = State::default();
+            let cut = FILTER_KEYS[j];
+            let drive = FILTER_DRIVES[j];
+            let section_key = [
+                tracked(k, j, note).to_bits(),
+                rate.to_bits(),
+                k[cut + 1].to_bits(),
+                k[cut + 2].to_bits(),
+                k[FILTER_MODELS[j]].to_bits(),
+                k[FILTER_MIX[j]].to_bits(),
+                k[drive].to_bits(),
+                k[drive + 1].to_bits(),
+                k[curve_y(drive)].to_bits(),
+            ];
+            if self.section_keys[j] != section_key {
+                self.section_keys[j] = section_key;
+                let section = Section::new(k, j, note, rate);
+                // Clear dormant cascade state once on the control clock.
+                if section.model == 0. || section.model >= 2. {
+                    for channel in &mut self.states[j] {
+                        channel[1] = State::default();
+                    }
                 }
+                self.filters[j] = section;
             }
-            self.filters[j] = section;
             if self.extra {
                 // Voice drift affects Section's cutoff. As in earlier patches
                 // the core and feedback delay follow the undrifted control.
@@ -274,7 +291,7 @@ impl Rack {
             // into this block the recurrence must run sample by sample.
             if self.tones[..if self.third_active { FILTERS } else { 2 }]
                 .iter()
-                .all(|tone| tone.lag >= LEN as f32)
+                .all(|tone| tone.lag >= LEN as f32 && !tone.waveguide)
             {
                 self.extended_block(k, a, b, c, ch, mem);
             } else {
@@ -538,6 +555,14 @@ impl Line {
         self.index = (self.index + 1) & 16383;
         self.valid = (self.valid + 1).min(16384);
     }
+    #[inline]
+    fn tap_int(&self, delay: usize) -> f32 {
+        let a = delay.clamp(1, 16382);
+        if self.valid <= a {
+            return 0.;
+        }
+        self.data[(self.index + 16384 - a) & 16383]
+    }
 }
 impl Memory {
     pub fn reset(&mut self) {
@@ -561,6 +586,11 @@ struct Core {
     poles: [f32; 4],
     bands: [State; 6],
     kind: usize,
+    ap_x: f32,
+    ap_y: f32,
+    disp_x: f32,
+    disp_y: f32,
+    damp: f32,
 }
 // Delay, corner selection and all input-independent coefficients follow
 // the control clock. Audio-rate modulation refreshes them per sample.
@@ -572,7 +602,9 @@ struct Tone {
     kinds: [usize; 4],
     weights: [f32; 4],
     bands: [[Coeff; 6]; 3],
+    formants: [Coeff; 5],
     scale: f32,
+    waveguide: bool,
 }
 
 impl Tone {
@@ -580,6 +612,7 @@ impl Tone {
         let t = FILTER_TONES[index];
         let freq = cutoff(tracked(k, index, note)).min(rate * 0.225);
         self.lag = rate / freq + k[t + 6].powi(2) * rate * 0.06;
+        self.waveguide = false;
         if k[t + 1] == 0. {
             return;
         }
@@ -595,7 +628,36 @@ impl Tone {
         for (n, id) in core_corners(index).into_iter().enumerate() {
             let kind = crate::studio::pick(k[id], crate::studio::CORES.len());
             self.kinds[n] = kind;
-            if self.weights[n] == 0. || !(8..=10).contains(&kind) {
+            if self.weights[n] == 0. {
+                continue;
+            }
+            if matches!(kind, 13 | 14) {
+                self.waveguide = true;
+                continue;
+            }
+            if kind == 15 {
+                // 5-band vocal & acoustic body formant bank (BiqMouth-style).
+                const PROFILES: [[f32; 5]; 5] = [
+                    [730., 1090., 2440., 3400., 4500.],  // /a/ open
+                    [530., 1840., 2480., 3500., 4600.],  // /e/ bright
+                    [270., 2290., 3010., 3700., 4700.],  // /i/ high
+                    [570., 840., 2410., 3300., 4400.],   // /o/ warm
+                    [300., 870., 2240., 3100., 4200.],   // /u/ wood body
+                ];
+                let pos = mode * 4.;
+                let idx = (pos as usize).min(3);
+                let frac = pos - idx as f32;
+                let tract = (freq / 650.).clamp(0.45, 2.2);
+                let q = (0.28 + 0.68 * (1. - k[FILTER_KEYS[index] + 1])).max(0.08);
+                for (j, coeff) in self.formants.iter_mut().enumerate() {
+                    let f0 = PROFILES[idx][j];
+                    let f1 = PROFILES[idx + 1][j];
+                    let f = ((f0 + (f1 - f0) * frac) * tract / rate).min(0.42);
+                    *coeff = Coeff::new((PI * f).tan(), q, 0.5);
+                }
+                continue;
+            }
+            if !(8..=10).contains(&kind) {
                 continue;
             }
             for (j, coeff) in self.bands[kind - 8].iter_mut().enumerate() {
@@ -678,6 +740,52 @@ impl Core {
                         sum += band(5);
                     }
                     sum
+                })
+            }
+            13 => {
+                // Allpass-tuned waveguide string with bridge damping and subtle dispersion.
+                let frac = tone.lag.fract().clamp(0.01, 0.99);
+                let ap_c = (1. - frac) / (1. + frac);
+                let fb_gain = 0.55 + 0.44 * res;
+                let damp_c = 1. - 0.92 * mode;
+                std::array::from_fn(|i| {
+                    let raw_ret = ret[i];
+                    let ap = ap_c * (raw_ret - self.ap_y) + self.ap_x;
+                    self.ap_x = raw_ret;
+                    self.ap_y = ap;
+                    let disp_c = 0.18 * (1. - mode);
+                    let disp = disp_c * (ap - self.disp_y) + self.disp_x;
+                    self.disp_x = ap;
+                    self.disp_y = disp;
+                    self.damp += damp_c * (disp - self.damp);
+                    (input[i] + self.damp * fb_gain).tanh()
+                })
+            }
+            14 => {
+                // Inverting cylindrical pipe waveguide with nonlinear reed/jet overblowing.
+                let frac = tone.lag.fract().clamp(0.01, 0.99);
+                let ap_c = (1. - frac) / (1. + frac);
+                let fb_gain = 0.45 + 0.52 * res;
+                let damp_c = 1. - 0.88 * (0.2 + 0.8 * mode);
+                std::array::from_fn(|i| {
+                    let raw_ret = -ret[i];
+                    let ap = ap_c * (raw_ret - self.ap_y) + self.ap_x;
+                    self.ap_x = raw_ret;
+                    self.ap_y = ap;
+                    self.damp += damp_c * (ap - self.damp);
+                    let emb = (input[i] * (0.7 + 1.1 * mode) + self.damp * fb_gain).clamp(-2., 2.);
+                    (emb - 0.33 * emb * emb * emb).tanh()
+                })
+            }
+            15 => {
+                // 5-band formant bank (F1..F5).
+                std::array::from_fn(|i| {
+                    let mut sum = 0.;
+                    for (j, coeff) in tone.formants.iter().enumerate() {
+                        let w = [1.0, 0.72, 0.48, 0.30, 0.18][j];
+                        sum += coeff.tick(&mut self.bands[j], input[i]).1 * w;
+                    }
+                    (sum * tone.scale.max(0.35)).tanh()
                 })
             }
             kind => std::array::from_fn(|i| {
@@ -802,7 +910,15 @@ impl Rack {
                             ..Core::default()
                         };
                     }
-                    let special = state.process(tone, &input, &ret, k[key + 1], k[key + 2]);
+                    let wg_ret;
+                    let core_ret = if matches!(kind, 13 | 14) {
+                        let d = tone.lag.floor().max(1.) as usize;
+                        wg_ret = [mem.rings[j].tap_int(d); LEN];
+                        &wg_ret
+                    } else {
+                        &ret
+                    };
+                    let special = state.process(tone, &input, core_ret, k[key + 1], k[key + 2]);
                     for i in 0..LEN {
                         let shaped =
                             shape(special[i], section.drive, section.curve, section.bridge);

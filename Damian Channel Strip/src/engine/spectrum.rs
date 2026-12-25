@@ -4,7 +4,9 @@ use rustfft::num_complex::Complex;
 use std::sync::atomic::Ordering;
 
 pub(super) fn hann_window() -> [f32; 2048] {
-    std::array::from_fn(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 2048.0).cos())
+    let mut window = [0.0_f32; 2048];
+    pleasant_dsp::spectrum::fill_hann_window_f32(&mut window);
+    window
 }
 
 pub(super) fn bin_ranges(sr: f64) -> [(usize, usize); 128] {

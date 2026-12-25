@@ -156,6 +156,12 @@ pub struct Design {
     maps: Modifiers,
     pub timing: crate::timing::Timing,
     pub generators: [crate::studio::Generator; 2],
+    #[serde(default)]
+    pub gestures: [crate::studio::GestureGenerator; 2],
+    #[serde(default)]
+    pub body_place: crate::studio::BodyPlace,
+    #[serde(default)]
+    pub input: crate::input::InputDesign,
     pub eco: bool,
     pub filter_fm: bool,
     pub midi: [u8; 10],
@@ -164,8 +170,10 @@ pub struct Design {
     pub lfos: [Lfo; 2],
     pub curves: Curves,
     pub modifiers: Modifiers,
+    #[serde(deserialize_with = "load_scene_table")]
     pub scene_via: [[u8; 6]; SOURCES.len()],
     pub order: crate::effects::Order,
+    #[serde(deserialize_with = "load_scene_table")]
     pub scene: [[u8; STORED_SLOTS]; SOURCES.len()],
 }
 impl Design {
@@ -249,6 +257,8 @@ pub struct Settings {
     pub design: Design,
     pub bpm: f32,
     pub macros: [f32; 4],
+    pub amp_mode: crate::performance::AmpMode,
+    pub touch_persist: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -257,6 +267,8 @@ impl Default for Settings {
             design: Design::default(),
             bpm: 120.,
             macros: [0.; 4],
+            amp_mode: crate::performance::AmpMode::Envelope,
+            touch_persist: 6,
         }
     }
 }
@@ -329,7 +341,7 @@ impl Extra {
         }
     }
     pub fn write(&self, out: &mut [f32; SOURCES.len()], macros: [f32; 4]) {
-        out[15..].copy_from_slice(&self.levels);
+        out[15..21].copy_from_slice(&self.levels);
         out[5] = self.env[0].level;
         out[6] = self.env[1].level;
         out[7] = self.random[0].from;
@@ -439,9 +451,20 @@ impl Default for Curves {
     }
 }
 
-// One byte per assignment. Zero means full depth, 1..=21 selects a
+// One byte per assignment. Zero means full depth, 1..=27 selects a
 // secondary source. The upper bit mutes a sound assignment.
 pub const MUTE: u8 = 128;
+fn load_scene_table<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<[[u8; STORED_SLOTS]; SOURCES.len()], D::Error> {
+    let rows = Vec::<[u8; STORED_SLOTS]>::deserialize(d)?;
+    if !matches!(rows.len(), 21 | 25 | 27) {
+        return Err(serde::de::Error::custom("Invalid scene table"));
+    }
+    let mut out = [[0; STORED_SLOTS]; SOURCES.len()];
+    out[..rows.len()].copy_from_slice(&rows);
+    Ok(out)
+}
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Modifiers(
     #[serde(serialize_with = "save_modifiers", deserialize_with = "load_modifiers")]
@@ -462,22 +485,12 @@ fn load_modifiers<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<[[u8; N]; SOURCES.len()], D::Error> {
     let rows = Vec::<Vec<u8>>::deserialize(d)?;
-    if rows.len() != SOURCES.len()
-        || !matches!(rows[0].len(), ORIGINAL_N | N)
-        || rows.iter().any(|r| r.len() != rows[0].len())
-    {
+    if !matches!(rows.len(), 21 | 25 | 27) || rows.iter().any(|r| r.len() != N) {
         return Err(serde::de::Error::custom("Invalid assignment matrix"));
     }
     let mut out = [[0; N]; SOURCES.len()];
     for (r, x) in out.iter_mut().zip(rows) {
-        r[..x.len()].copy_from_slice(&x);
-        if x.len() == ORIGINAL_N {
-            for keys in &VARIATION[1..] {
-                for (&dst, src) in keys.iter().zip(VARIATION[0]) {
-                    r[CHANNEL[dst]] = r[CHANNEL[src]];
-                }
-            }
-        }
+        r.copy_from_slice(&x);
     }
     Ok(out)
 }

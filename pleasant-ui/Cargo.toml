@@ -7,8 +7,8 @@ license = "GPL-3.0-or-later"
 description = "Pleasant UI theme, canvas drawing, and interactive components for nih-plug"
 
 [dependencies]
-crossbeam-queue = "0.3"
+crossbeam-queue = { workspace = true }
 pleasant-dsp = { path = "../pleasant-dsp" }
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
-nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug = { workspace = true }
+nih_plug_vizia = { workspace = true }
 dark-light = "3"

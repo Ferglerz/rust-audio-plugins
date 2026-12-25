@@ -56,30 +56,25 @@ impl BiquadFilter {
 
 /// Filter type: 0 = highpass, 1 = lowpass (matches JSFX `calc_biquad`).
 pub fn calc_biquad(filter_type: u8, freq: f64, srate: f64) -> BiquadCoeffs {
-    // Leave room below Nyquist so the poles stay inside the unit circle.
-    let freq = freq.min(0.49 * srate);
-    let w = 2.0 * std::f64::consts::PI * freq / srate;
-    let cosw = w.cos();
-    let alpha = w.sin() / std::f64::consts::SQRT_2;
-    let a0 = 1.0 + alpha;
-    let a0_inv = 1.0 / a0;
-
-    let (b0, b1, b2) = if filter_type == 1 {
-        let b0 = (1.0 - cosw) * 0.5 * a0_inv;
-        let b1 = (1.0 - cosw) * a0_inv;
-        (b0, b1, b0)
+    use pleasant_dsp::filters::{BiquadCoefficients, BiquadKind};
+    let kind = if filter_type == 1 {
+        BiquadKind::HighCut
     } else {
-        let b0 = (1.0 + cosw) * 0.5 * a0_inv;
-        let b1 = -(1.0 + cosw) * a0_inv;
-        (b0, b1, b0)
+        BiquadKind::LowCut
     };
-
+    let c = BiquadCoefficients::design(
+        kind,
+        freq.min(0.49 * srate),
+        0.0,
+        std::f64::consts::FRAC_1_SQRT_2,
+        srate,
+    );
     BiquadCoeffs {
-        b0,
-        b1,
-        b2,
-        a1: -2.0 * cosw * a0_inv,
-        a2: (1.0 - alpha) * a0_inv,
+        b0: c.b[0],
+        b1: c.b[1],
+        b2: c.b[2],
+        a1: c.a[0],
+        a2: c.a[1],
     }
 }
 

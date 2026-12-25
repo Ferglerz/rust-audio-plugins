@@ -7,7 +7,8 @@ pub(super) const GRAPH_W: f32 = 852.0 * 0.8 * 0.75;
 pub(super) const GRAPH_H: f32 = 252.0;
 
 const CURVE_NODE_HIT: f32 = 16.0;
-const CURVE_SAMPLES: usize = 1840;
+const CURVE_SAMPLES: usize = 256;
+const SPEED_LABELS: [&str; 5] = ["100%", "75%", "50%", "25%", "0%"];
 
 #[derive(Clone, Copy, PartialEq)]
 struct CurveGeometryKey {
@@ -106,30 +107,24 @@ impl TapeStopView {
         d.panel_fill((gx, gy, gw, gh), rgb(23, 27, 33));
 
         // Draw Speed grid as percentages
-        for i in 0..=4 {
+        let grid_segments = [
+            ((gx, gy + gh * 0.25), (gx + gw, gy + gh * 0.25)),
+            ((gx, gy + gh * 0.75), (gx + gw, gy + gh * 0.75)),
+            ((gx + gw * 0.2, gy), (gx + gw * 0.2, gy + gh)),
+            ((gx + gw * 0.4, gy), (gx + gw * 0.4, gy + gh)),
+            ((gx + gw * 0.6, gy), (gx + gw * 0.6, gy + gh)),
+            ((gx + gw * 0.8, gy), (gx + gw * 0.8, gy + gh)),
+        ];
+        d.stroke_segments(&grid_segments, LINE, 1.0);
+        d.line(gx, gy + gh * 0.5, gx + gw, gy + gh * 0.5, rgb(75, 82, 92), 1.0);
+        for (i, label) in SPEED_LABELS.iter().enumerate() {
             let y = gy + gh * (i as f32 / 4.0);
-            if i > 0 && i < 4 {
-                d.line(
-                    gx,
-                    y,
-                    gx + gw,
-                    y,
-                    if i == 2 { rgb(75, 82, 92) } else { LINE },
-                    1.0,
-                );
-            }
-            let pct = ((1.0 - i as f32 / 4.0) * 100.0).round() as i32;
-            d.text(gx - 40.0, y + 4.0, &format!("{pct}%"), 10.5, MUTED);
+            d.text(gx - 40.0, y + 4.0, label, 10.5, MUTED);
         }
-        for i in 0..=5 {
+        for i in 0..5 {
             let x = gx + gw * (i as f32 / 5.0);
-            if i > 0 && i < 5 {
-                d.line(x, gy, x, gy + gh, LINE, 1.0);
-            }
-            if i < 5 {
-                let t = drop_time * i as f32 / 5.0;
-                d.text_centered(x, AXIS_LABEL_Y, &format_ms(t), 10.5, MUTED);
-            }
+            let t = drop_time * i as f32 / 5.0;
+            d.text_centered(x, AXIS_LABEL_Y, &format_ms(t), 10.5, MUTED);
         }
 
         // Grey line when bypassing

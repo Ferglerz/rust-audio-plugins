@@ -8,14 +8,18 @@ impl Surface {
         let source = self.source();
         for (j, pos) in POSITIONS.into_iter().enumerate() {
             let ink = color(pos);
-            let r = voice_row(j);
+            let r = osc_column(j);
             let y = r.1;
             d.panel_fill(r, PANEL);
-            for x in [272., 725.] {
-                d.line(x, y + 10., x, y + r.3 - 10., LINE, 1.);
-            }
-            d.rect(28., y + 13., 3., 13., ink);
-            self.title(d, 37., y + 24., ["Osc A", "Osc B", "Osc C"][j], 14., TEXT);
+            d.rect(r.0 + 9., y + 13., 3., 13., ink);
+            self.title(
+                d,
+                r.0 + 16.,
+                y + 24.,
+                ["Osc A", "Osc B", "Osc C"][j],
+                13.,
+                ink,
+            );
 
             let kind = library.engines[j];
             choices::engine_button(d, osc_engine(j), kind, ink);
@@ -54,9 +58,6 @@ impl Surface {
             }
             let (x, y, w, h) = r;
             plots::grid(d, r, 8);
-            if kind.cyclic() {
-                self.stack_summary(d, f, j, false);
-            }
             if !kind.cyclic() {
                 self.generator_plot(d, f, &library, j, kind, r, ink)
             } else {
@@ -89,6 +90,19 @@ impl Surface {
                 d.area(&points, y + h * 0.5, tint(ink, 0.10));
                 plots::glow(d, &points, ink);
             }
+            if kind.live() {
+                let bus = library.input_bus[j];
+                choices::select(
+                    d,
+                    osc_bus_btn(j),
+                    if bus == 0 { "Main in" } else { "Aux in" },
+                    ink,
+                    true,
+                );
+                button(d, osc_capture_sample(j), "→ Sample", ink, false);
+                button(d, osc_capture_table(j), "→ Table", ink, false);
+                continue;
+            }
             let Some((pos, name)) = primary(j, kind) else {
                 continue;
             };
@@ -110,7 +124,7 @@ impl Surface {
                 }
                 bar(d, r, name, &label, v, c);
                 if source.is_none() {
-                    route_dots(d, p, pos, r);
+                    route_dots(d, p, pos, r, name, 12., d.text_width(&label, 12.));
                     if (v - k[pos]).abs() > 0.002 {
                         d.circle(
                             r.0 + 3. + k[pos] * (r.2 - 6.),
@@ -129,7 +143,6 @@ impl Surface {
             .draw(d, |d| self.transfer_curve(d, p, f));
     }
 
-    // Numerical tuning fields retain semitone wheel edits and vertical drag.
     pub(super) fn osc_field(
         &self,
         d: &mut Draw,
@@ -156,7 +169,7 @@ impl Surface {
         d.line(at(0.), y + h - 2., at(1.), y + h - 2., LINE, 1.);
         d.line(at(start), y + h - 2., at(n), y + h - 2., c, 2.);
         if self.source().is_none() {
-            route_dots(d, p, key, r);
+            route_dots(d, p, key, r, label, 11.5, 0.);
             if (live - n).abs() > 0.002 {
                 d.circle(at(live), y + h - 2., 2., TEXT, true);
             }
@@ -198,7 +211,7 @@ impl Surface {
         d.line(x, y + h - 1., x + w, y + h - 1., LINE, 2.);
         d.line(x + w * start, y + h - 1., x + w * n, y + h - 1., ink, 2.);
         if self.source().is_none() {
-            route_dots(d, p, key, r);
+            route_dots(d, p, key, r, label, 11.5, d.text_width(&text, 11.));
             if (n - f.values[key]).abs() > 0.002 {
                 d.circle(x + w * f.values[key], y + h - 1., 2.5, TEXT, true);
             }
@@ -206,11 +219,30 @@ impl Surface {
     }
 }
 
-fn route_dots(d: &mut Draw, p: &Patch, key: usize, (x, y, w, _): Rect) {
+pub(super) fn route_dots(
+    d: &mut Draw,
+    p: &Patch,
+    key: usize,
+    (x, y, w, _): Rect,
+    label: &str,
+    size: f32,
+    reserved: f32,
+) {
+    let start = if label.is_empty() {
+        w
+    } else {
+        d.with_label_font(|d| d.text_width(label, size)) + 11.
+    };
+    let count = p.depth.iter().filter(|row| row[key].abs() > 1e-5).count();
+    let (x, y) = if start + 5. * count as f32 + reserved + 4. <= w {
+        (x + start, y + 10.)
+    } else {
+        (x + 3., y)
+    };
     let mut dx = 0.;
     for (s, c) in SOURCE.into_iter().enumerate() {
         if p.depth[s][key].abs() > 1e-5 {
-            d.circle(x + 3. + dx, y, 1.5, c, true);
+            d.circle(x + dx, y, 1.5, c, true);
             dx += ((w - 6.) / SOURCES.len() as f32).min(5.);
         }
     }

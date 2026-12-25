@@ -316,6 +316,8 @@ pub struct Spectral {
     peak_cut: f32,
     input_energy: f64,
     output_energy: f64,
+    smooth_cache_key: Option<(u32, u32, u32)>,
+    smooth_coeffs: [f32; 8],
 }
 impl Spectral {
     pub fn new(rate: f32, max_buffer: u32) -> Self {
@@ -368,6 +370,8 @@ impl Spectral {
             peak_cut: 0.0,
             input_energy: 0.0,
             output_energy: 0.0,
+            smooth_cache_key: None,
+            smooth_coeffs: [0.0; 8],
         }
     }
     pub fn reset(&mut self) {
@@ -439,14 +443,15 @@ impl Spectral {
             let input_db = slot.map_or(-120.0, |_| db(self.input_energy));
             self.frame(network, slot, mic, bypass, settings, input_db);
             if let Some(slot) = slot {
-                slot.input_db.store(input_db, SeqCst);
-                slot.output_db.store(db(self.output_energy), SeqCst);
+                use std::sync::atomic::Ordering::Relaxed;
+                slot.input_db.store(input_db, Relaxed);
+                slot.output_db.store(db(self.output_energy), Relaxed);
                 let broadband_reduction = if self.minimum_gain < 1.0 {
                     -20.0 * self.minimum_gain.log10()
                 } else {
                     0.0
                 };
-                slot.reduction_db.store(broadband_reduction, SeqCst);
+                slot.reduction_db.store(broadband_reduction, Relaxed);
             }
             self.minimum_gain = 1.0;
             self.input_energy = 0.0;
@@ -572,15 +577,27 @@ impl Spectral {
             }
         });
         let dt = HOP as f32 / self.rate * 1000.0;
-        let smooth = |ms: f32| 1.0 - (-dt / ms.max(1.)).exp();
-        let attack = smooth(settings.attack);
-        let release = smooth(settings.release);
-        let disabled = smooth(20.);
-        let drum_attack = smooth(settings.attack.min(5.));
-        let drum_release = smooth(settings.release.min(40.));
-        let eq_attack = smooth(5.);
-        let eq_release = smooth(40.);
-        let slow_release = smooth(settings.release.max(100.));
+        let cache_key = (
+            self.rate.to_bits(),
+            settings.attack.to_bits(),
+            settings.release.to_bits(),
+        );
+        if self.smooth_cache_key != Some(cache_key) {
+            let smooth = |ms: f32| 1.0 - (-dt / ms.max(1.)).exp();
+            self.smooth_coeffs = [
+                smooth(settings.attack),
+                smooth(settings.release),
+                smooth(20.),
+                smooth(settings.attack.min(5.)),
+                smooth(settings.release.min(40.)),
+                smooth(5.),
+                smooth(40.),
+                smooth(settings.release.max(100.)),
+            ];
+            self.smooth_cache_key = Some(cache_key);
+        }
+        let [attack, release, disabled, drum_attack, drum_release, eq_attack, eq_release, slow_release] =
+            self.smooth_coeffs;
         let drum_eq_band = band_position(3000.0);
         for band in 0..BANDS {
             let low = band.saturating_sub(1);

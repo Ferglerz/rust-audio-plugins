@@ -95,6 +95,7 @@ dependencies = [
  "nih_plug",
  "nih_plug_vizia",
  "pleasant-dsp",
+ "pleasant-plugin",
  "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
@@ -569,6 +570,7 @@ dependencies = [
  "pleasant-dsp",
  "pleasant-dynamics",
  "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "pleasant-voice",
@@ -986,6 +988,7 @@ dependencies = [
  "pleasant-dsp",
  "pleasant-eq",
  "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "serde",
@@ -1137,6 +1140,7 @@ dependencies = [
  "nih_plug",
  "nih_plug_vizia",
  "pleasant-dsp",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "wide",
@@ -1287,6 +1291,8 @@ dependencies = [
  "pleasant-dsp",
  "pleasant-dynamics",
  "pleasant-eq",
+ "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "pleasant-voice",
@@ -1337,6 +1343,8 @@ dependencies = [
  "ort",
  "pleasant-dsp",
  "pleasant-ort",
+ "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "rustfft",
@@ -1566,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "flattery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atomic_float 1.1.0",
  "crossbeam-queue",
@@ -1574,6 +1582,7 @@ dependencies = [
  "nih_plug_vizia",
  "pleasant-dsp",
  "pleasant-eq",
+ "pleasant-plugin",
  "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
@@ -2938,6 +2947,8 @@ dependencies = [
  "openwurli-dsp",
  "pianet-n",
  "pleasant-dsp",
+ "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "rhodes-mk8",
@@ -3970,6 +3981,7 @@ dependencies = [
  "nih_plug",
  "nih_plug_vizia",
  "pleasant-dsp",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
 ]
@@ -4055,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "tableau"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "hound",
  "nih_plug",
@@ -4063,6 +4075,7 @@ dependencies = [
  "parking_lot",
  "pleasant-dsp",
  "pleasant-eq",
+ "pleasant-plugin",
  "pleasant-test",
  "pleasant-ui",
  "rustfft",
@@ -4081,6 +4094,7 @@ dependencies = [
  "pleasant-curves",
  "pleasant-dsp",
  "pleasant-plugin",
+ "pleasant-rt",
  "pleasant-test",
  "pleasant-ui",
  "serde",

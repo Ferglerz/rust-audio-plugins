@@ -13,19 +13,19 @@ use layout::*;
 use nih_plug::prelude::*;
 use nih_plug_vizia::{
     create_vizia_editor,
-    vizia::{prelude::*, vg::FontId},
+    vizia::prelude::*,
     widgets::util::ModifiersExt,
     ViziaTheming,
 };
 use pleasant_ui::{
     draw::{Draw, EditorViewport, READABLE_AXIS_SIZE, READABLE_LABEL_SIZE},
     graph::Viewport,
-    load_font_once, param, point_in_rect,
+    param, point_in_rect,
     pointer::ValuePress,
     readout::{self, EditAction, PressAction},
-    start_frame_timer,
+    start_frame_timer, UiFonts,
     value_edit::ValueEdit,
-    FONT_JETBRAINS_MONO, GOLD, LINE, MUTED, PANEL, TEAL, TEXT,
+    GOLD, LINE, MUTED, PANEL, TEAL, TEXT,
 };
 use std::{
     cell::Cell,
@@ -38,8 +38,7 @@ pleasant_ui::appearance_store!("Dereverb");
 struct DereverbView {
     params: Arc<DereverbParams>,
     shared: Arc<Telemetry>,
-    font: Cell<Option<FontId>>,
-    label_font: Cell<Option<FontId>>,
+    fonts: UiFonts,
     hover: Option<(f32, f32)>,
     drag: Option<(f32, f32, f32)>,
     curve_drag: Option<(usize, f32, f32)>,
@@ -50,7 +49,7 @@ struct DereverbView {
 
 impl DereverbView {
     fn render(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
-        let font = load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
+        let (font, _) = self.fonts.load(canvas);
         let b = cx.bounds();
         let Some(mut d) =
             Draw::new_fitted(canvas, prefs().light(), (b.x, b.y, b.w, b.h), SIZE, font)
@@ -61,11 +60,7 @@ impl DereverbView {
     }
 
     fn paint(&self, d: &mut Draw) {
-        let label_font = load_font_once(
-            d.c,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (_, label_font) = self.fonts.load(d.c);
         d.with_readable_style(label_font, |d| self.paint_content(d));
     }
 
@@ -209,8 +204,7 @@ pub fn create(params: Arc<DereverbParams>, shared: Arc<Telemetry>) -> Option<Box
             DereverbView {
                 params: params.clone(),
                 shared: shared.clone(),
-                font: Cell::new(None),
-                label_font: Cell::new(None),
+                fonts: UiFonts::default(),
                 hover: None,
                 drag: None,
                 curve_drag: None,

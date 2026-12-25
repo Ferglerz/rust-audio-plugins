@@ -11,8 +11,8 @@ fn isolated_shared() -> Arc<Shared> {
     if let Some(worker) = shared.worker.lock().unwrap().take() {
         worker.join().unwrap();
     }
-    while shared.pending.pop().is_some() {}
-    while shared.pending_aux.pop().is_some() {}
+    while shared.bank_slot.pop_pending().is_some() {}
+    while shared.aux_slot.pop_pending().is_some() {}
     shared
 }
 
@@ -270,8 +270,8 @@ fn linear_bank_bypass_ramps_keep_declared_latency() {
     for i in 0..25000 {
         if i == 8000 {
             assert!(shared
-                .pending
-                .push(Box::new(Bank::new(
+                .bank_slot
+                .try_publish(Box::new(Bank::new(
                     &[Band {
                         id: 1,
                         ..Band::default()
@@ -340,12 +340,12 @@ fn recycled_callback_buffers_keep_reserved_capacity() {
             })
             .collect();
         // isolated_shared stops the worker. Simulate its prepare and reclaim phases.
-        while shared.retired_aux.pop().is_some() {}
+        shared.aux_slot.reclaim();
         let prepared = AuxBuffers::new(
             &shared.lift_bands.lock().unwrap(), &shared.sc_eq_bands.lock().unwrap(),
             48000.0, 0,
         );
-        assert!(shared.pending_aux.push(Box::new(prepared)).is_ok());
+        assert!(shared.aux_slot.try_publish(Box::new(prepared)).is_ok());
         engine.sync();
         assert_eq!(engine.lift_bands.len(), count);
         assert_eq!(engine.sc_eq_bands.len(), count);
@@ -356,7 +356,7 @@ fn recycled_callback_buffers_keep_reserved_capacity() {
             assert!(capacity >= AUX_BAND_RESERVE);
         }
     }
-    while shared.retired_aux.pop().is_some() {}
+    shared.aux_slot.reclaim();
     let count = AUX_BAND_RESERVE + 1;
     let lift: Vec<_> = (0..count)
         .map(|i| LiftBand {
@@ -376,8 +376,8 @@ fn recycled_callback_buffers_keep_reserved_capacity() {
     assert!(engine.lift_bands.is_empty());
     assert!(engine.sc_eq_bands.is_empty());
     assert!(shared
-        .pending_aux
-        .push(Box::new(AuxBuffers::new(&lift, &sc, 48000.0, 0)))
+        .aux_slot
+        .try_publish(Box::new(AuxBuffers::new(&lift, &sc, 48000.0, 0)))
         .is_ok());
     engine.sync();
     assert_eq!(engine.lift_bands.len(), count);
@@ -432,8 +432,8 @@ fn recycled_callback_buffers_keep_reserved_capacity() {
         DYNAMIC_BAND_METER_RESERVE
     );
     assert!(shared
-        .pending_aux
-        .push(Box::new(AuxBuffers::new(&lift, &sc, 48000.0, 300)))
+        .aux_slot
+        .try_publish(Box::new(AuxBuffers::new(&lift, &sc, 48000.0, 300)))
         .is_ok());
     let locked_meter = shared.dyn_gr_uncapped.lock().unwrap();
     engine.sync();
@@ -510,7 +510,7 @@ fn bypass_paths_stay_latency_aligned_during_band_updates() {
                         44100.0,
                         config,
                     ));
-                    assert!(shared.pending.push(next).is_ok());
+                    assert!(shared.bank_slot.try_publish(next).is_ok());
                     engine.sync();
                 }
                 let x = (i as f64 * 0.1).sin() * 0.3;
@@ -553,15 +553,15 @@ fn mode_switch_publishes_actual_latency_and_rejects_stale_banks() {
         .requested_config
         .store(config.encode(), Ordering::Relaxed);
     assert!(shared
-        .pending
-        .push(Box::new(Bank::new(&[], &[], 48000.0, Config::default())))
+        .bank_slot
+        .try_publish(Box::new(Bank::new(&[], &[], 48000.0, Config::default())))
         .is_ok());
     engine.sync();
     assert_eq!(engine.latency(), 0);
-    while shared.retired.pop().is_some() {}
+    shared.bank_slot.reclaim();
     assert!(shared
-        .pending
-        .push(Box::new(Bank::new(&[], &[], 48000.0, config)))
+        .bank_slot
+        .try_publish(Box::new(Bank::new(&[], &[], 48000.0, config)))
         .is_ok());
     engine.sync();
     assert_eq!(engine.latency() as usize, config.latency(48000.0));
@@ -1197,16 +1197,16 @@ fn worker_rebuilds_latest_edit_after_a_full_pending_queue_is_consumed() {
     );
     let mut engine = Engine::new(shared.clone(), 44100.);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while shared.pending.is_empty() {
+    while shared.bank_slot.is_pending_empty() {
         assert!(std::time::Instant::now() < deadline, "initial bank was never prepared");
         std::thread::yield_now();
     }
     bands.lock().unwrap()[0].gain = 9.;
     shared.wake_worker();
     engine.sync();
-    while shared.pending.is_empty() {
+    while shared.bank_slot.is_pending_empty() {
         assert!(std::time::Instant::now() < deadline, "edited bank was never prepared");
         std::thread::yield_now();
     }
-    assert_eq!(shared.pending.pop().unwrap().bands[0].band.gain, 9.);
+    assert_eq!(shared.bank_slot.pop_pending().unwrap().bands[0].band.gain, 9.);
 }

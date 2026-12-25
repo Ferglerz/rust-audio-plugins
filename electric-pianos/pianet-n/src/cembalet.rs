@@ -282,7 +282,10 @@ pub(crate) struct Panel {
     receiver: Receiver,
     audio: pleasant_dsp::circuit::CrossfadingFilter<4>,
     rate: f64,
-    phase: f64,
+    lfo_sin: f64,
+    lfo_cos: f64,
+    lfo_step_sin: f64,
+    lfo_step_cos: f64,
     swell: f64,
     target: f64,
     modulation: f64,
@@ -321,11 +324,15 @@ impl Panel {
         let mut audio =
             pleasant_dsp::circuit::CrossfadingFilter::with_length((rate / 960.).round() as u32);
         tune(audio.prepare(), rate, 1., load);
+        let (lfo_step_sin, lfo_step_cos) = (TAU * 7. / rate).sin_cos();
         Self {
             receiver: Receiver::new(rate),
             audio,
             rate,
-            phase: 0.,
+            lfo_sin: 0.,
+            lfo_cos: 1.,
+            lfo_step_sin,
+            lfo_step_cos,
             swell: 1.,
             target: 1.,
             modulation: 0.,
@@ -343,7 +350,8 @@ impl Panel {
     pub fn reset(&mut self) {
         self.receiver = Receiver::new(self.rate);
         self.audio.reset();
-        self.phase = 0.;
+        self.lfo_sin = 0.;
+        self.lfo_cos = 1.;
         self.modulation = 0.;
         self.swell = self.target;
         tune(self.audio.prepare(), self.rate, self.swell, self.load);
@@ -351,6 +359,10 @@ impl Panel {
     }
     pub(crate) fn advance_controls(&mut self) {
         if self.count == 0 {
+            let r2 = self.lfo_sin * self.lfo_sin + self.lfo_cos * self.lfo_cos;
+            let corr = 0.5 * (3.0 - r2);
+            self.lfo_sin *= corr;
+            self.lfo_cos *= corr;
             if self.swell != self.target {
                 self.swell += (self.target - self.swell)
                     * (-(-f64::from(self.interval) / (self.rate * 0.008)).exp_m1());
@@ -363,13 +375,17 @@ impl Panel {
         }
         self.count -= 1;
         self.modulation += (f64::from(self.enable) - self.modulation) * self.smoothing;
-        self.phase = (self.phase + 7. / self.rate).fract();
+        (self.lfo_sin, self.lfo_cos) = pleasant_dsp::instrument::rotate(
+            self.lfo_sin,
+            self.lfo_cos,
+            self.lfo_step_sin,
+            self.lfo_step_cos,
+        );
     }
     pub fn tick(&mut self, change: f64) -> f64 {
         self.advance_controls();
-        self.audio.tick(
-            self.receiver.tick(change) * (1. + 0.30 * self.modulation * (TAU * self.phase).sin()),
-        )
+        self.audio
+            .tick(self.receiver.tick(change) * (1. + 0.30 * self.modulation * self.lfo_sin))
     }
 }
 

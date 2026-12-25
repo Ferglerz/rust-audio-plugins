@@ -12,8 +12,7 @@ fn view(model: PianoType, era: Era) -> PianoView {
         params: Arc::new(p),
         keyboard,
         strikes: Rc::default(),
-        font: Cell::default(),
-        labels: Cell::default(),
+        fonts: pleasant_ui::UiFonts::default(),
         hover: None,
         drag: None,
         era_open: false,
@@ -146,12 +145,7 @@ fn render_piano_previews() {
         let params = Arc::get_mut(&mut v.params).unwrap();
         params.stage.peterson = BoolParam::new("Peterson Suitcase", peterson);
         params.grand_model = EnumParam::new("Grand Model", grand);
-        load_font_once(gl.canvas_mut(), &v.font, FONT_JETBRAINS_MONO);
-        let labels = load_font_once(
-            gl.canvas_mut(),
-            &v.labels,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (font, labels) = v.fonts.load(gl.canvas_mut());
         for light in [false, true] {
             let path = std::env::temp_dir().join(format!(
                 "electric-pianos-{model:?}-{era:?}{}{}-{light}.ppm",
@@ -160,7 +154,7 @@ fn render_piano_previews() {
             ));
             gl.render_ppm(WIDTH as u32, HEIGHT as u32, path, |c| {
                 let mut d =
-                    Draw::new_fitted(c, light, (0., 0., WIDTH, HEIGHT), SIZE, v.font.get())
+                    Draw::new_fitted(c, light, (0., 0., WIDTH, HEIGHT), SIZE, font)
                         .unwrap();
                 d.with_readable_style(labels, |d| v.paint(d));
             });
@@ -222,12 +216,7 @@ fn render_tab_animation() {
     use std::time::Duration;
     let mut gl = pleasant_ui::preview::OffscreenGl::new();
     let mut v = view(PianoType::Wurli, Era::LateI);
-    load_font_once(gl.canvas_mut(), &v.font, FONT_JETBRAINS_MONO);
-    let labels = load_font_once(
-        gl.canvas_mut(),
-        &v.labels,
-        nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-    );
+    let (font, labels) = v.fonts.load(gl.canvas_mut());
     let dir = std::env::temp_dir().join("electric-pianos-tab-animation");
     std::fs::create_dir_all(&dir).unwrap();
     let start = Instant::now();
@@ -247,7 +236,7 @@ fn render_tab_animation() {
                 dir.join(format!("{leg}-{frame:02}.ppm")),
                 |c| {
                     let mut d =
-                        Draw::new_fitted(c, false, (0., 0., WIDTH, HEIGHT), SIZE, v.font.get())
+                        Draw::new_fitted(c, false, (0., 0., WIDTH, HEIGHT), SIZE, font)
                             .unwrap();
                     d.with_readable_style(labels, |d| v.paint(d));
                 },
@@ -519,12 +508,7 @@ fn render_hohner_previews() {
         let mut v = view(PianoType::Wurli, Era::LateI);
         Arc::get_mut(&mut v.params).unwrap().select_model(page);
         v.slide = Slide::new(page);
-        load_font_once(gl.canvas_mut(), &v.font, FONT_JETBRAINS_MONO);
-        let labels = load_font_once(
-            gl.canvas_mut(),
-            &v.labels,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (font, labels) = v.fonts.load(gl.canvas_mut());
         let previews: &[(bool, bool, &str)] = if page == Instrument::Duo {
             &[
                 (false, false, ""),
@@ -567,7 +551,7 @@ fn render_hohner_previews() {
             }
             let path = std::env::temp_dir().join(format!("electric-pianos-{page:?}{suffix}.ppm"));
             gl.render_ppm(WIDTH as u32, HEIGHT as u32, path, |c| {
-                let mut d = Draw::new_fitted(c, light, (0., 0., WIDTH, HEIGHT), SIZE, v.font.get())
+                let mut d = Draw::new_fitted(c, light, (0., 0., WIDTH, HEIGHT), SIZE, font)
                     .unwrap();
                 d.with_readable_style(labels, |d| v.paint(d));
             });

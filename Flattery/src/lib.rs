@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 pub mod dsp;
 pub mod params;
+pub mod presets;
 pub mod strength;
 pub mod ui;
 
@@ -21,7 +22,7 @@ impl Default for Flattery {
         let shared = Arc::new(Shared::new());
         let plugin = Self {
             params,
-            engine: Engine::new(shared.clone(), 44100.0),
+            engine: Engine::new(shared.clone(), 44_100.0),
             shared,
         };
         plugin.publish_node_snapshots();
@@ -68,10 +69,6 @@ impl Plugin for Flattery {
         self.params.clone()
     }
 
-    fn filter_state(state: &mut PluginState) {
-        params::migrate_state(state);
-    }
-
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         ui::create(self.params.clone(), self.shared.clone())
     }
@@ -84,7 +81,7 @@ impl Plugin for Flattery {
     ) -> bool {
         self.engine = Engine::new(self.shared.clone(), c.sample_rate as f64);
         self.engine
-            .set_fft_size(self.params.fft_size.value().size());
+            .set_fft_size(self.params.quality.value().fft_size());
         self.publish_node_snapshots();
         context.set_latency_samples(self.engine.latency());
         true
@@ -100,12 +97,13 @@ impl Plugin for Flattery {
         _: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         self.engine
             .set_display_enabled(self.params.editor_state.is_open());
-        // NIH-plug splits processing at sample-accurate automation changes.
         let mut settings = self.params.process_settings();
         self.engine.set_fft_size(settings.fft_size);
         context.set_latency_samples(self.engine.latency());
+
         for mut frame in buffer.iter_samples() {
             let mut x = [0.0; 2];
             for (i, s) in frame.iter_mut().enumerate() {
@@ -115,7 +113,7 @@ impl Plugin for Flattery {
                 x[1] = x[0];
             }
 
-            settings.output_gain_db = self.params.output_gain_db.smoothed.next() as f64;
+            settings.mix = f64::from(self.params.mix.smoothed.next()) * 0.01;
             let out = self.engine.tick(x[0], x[1], &settings);
 
             for (i, s) in frame.iter_mut().enumerate() {
@@ -123,25 +121,21 @@ impl Plugin for Flattery {
             }
         }
 
-        if self.engine.latency() > 0 {
-            ProcessStatus::Tail(self.engine.latency() * 2)
-        } else {
-            ProcessStatus::Normal
-        }
+        pleasant_plugin::output_status(false, self.engine.latency().saturating_mul(2))
     }
 }
 
 impl ClapPlugin for Flattery {
     const CLAP_ID: &'static str = "com.fergler.flattery";
     const CLAP_DESCRIPTION: Option<&'static str> =
-        Some("Frequency-domain leveling and spectral shaping plugin");
+        Some("Spectral limiter, space enhancer, and ADAA harmonic drive");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[
         ClapFeature::AudioEffect,
         ClapFeature::Stereo,
-        ClapFeature::Filter,
-        ClapFeature::Utility,
+        ClapFeature::Limiter,
+        ClapFeature::Distortion,
         ClapFeature::Equalizer,
     ];
 }
@@ -150,8 +144,9 @@ impl Vst3Plugin for Flattery {
     const VST3_CLASS_ID: [u8; 16] = *b"FerglerFlattery_";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
         Vst3SubCategory::Fx,
+        Vst3SubCategory::Dynamics,
+        Vst3SubCategory::Distortion,
         Vst3SubCategory::Eq,
-        Vst3SubCategory::Restoration,
     ];
 }
 

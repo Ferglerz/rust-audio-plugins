@@ -9,12 +9,7 @@ impl StripView {
         if view_viewport(bounds).is_none() {
             return;
         }
-        pleasant_ui::load_font_once(canvas, &self.font, FONT_JETBRAINS_MONO);
-        let label_font = pleasant_ui::load_font_once(
-            canvas,
-            &self.label_font,
-            nih_plug_vizia::assets::fonts::NOTO_SANS_REGULAR,
-        );
+        let (font, label_font) = self.fonts.load(canvas);
         pleasant_ui::load_font_once(
             canvas,
             &self.signature,
@@ -25,7 +20,7 @@ impl StripView {
             light,
             (bounds.x, bounds.y, bounds.w, bounds.h),
             (UI_W, UI_H),
-            self.font.get(),
+            font,
         ) else {
             return;
         };

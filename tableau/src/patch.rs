@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::array;
 
 pub const FX: usize = 90;
-pub const UNITS: usize = 7;
+pub const UNITS: usize = 10;
 pub const STRIDE: usize = 7;
-pub const GLIDE: usize = FX + UNITS * STRIDE;
+pub const GLIDE: usize = FX + 7 * STRIDE;
 pub const CROSS: usize = GLIDE + 1;
 pub const AUDIO: usize = CROSS + 12;
 pub const TONE: usize = 154;
@@ -43,7 +43,18 @@ pub const BLEND_Y: usize = CHAIN_ORDER + 1;
 const EXT: usize = BLEND_Y + 1;
 // Append destinations so older host automation keeps its channel numbers.
 pub const ORIGINAL_N: usize = EXT + 2 * 25;
-pub const N: usize = ORIGINAL_N + 33;
+pub const INPUT_BASE: usize = ORIGINAL_N + 33;
+pub const IN_MAIN_GAIN: usize = INPUT_BASE;
+pub const IN_MAIN_WIDTH: usize = INPUT_BASE + 1;
+pub const IN_AUX_GAIN: usize = INPUT_BASE + 2;
+pub const IN_AUX_WIDTH: usize = INPUT_BASE + 3;
+pub const IN_THRU_LEVEL: usize = INPUT_BASE + 4;
+pub const IN_GATE_THRESH: usize = INPUT_BASE + 5;
+pub const BODY_EXT_EXCITE: usize = INPUT_BASE + 6;
+pub const AUDIO_EXT_MAIN: usize = INPUT_BASE + 7;
+pub const AUDIO_EXT_AUX: usize = INPUT_BASE + 8;
+pub const FX_EXT: usize = INPUT_BASE + 9;
+pub const N: usize = FX_EXT + 3 * STRIDE;
 pub const DRIFT_MIX: usize = 446;
 pub const LOWER: [[usize; 3]; 3] = [[222, 223, 416], [420, 421, 422], [426, 427, 428]];
 pub const UPPER: [[usize; 3]; 3] = [[417, 418, 419], [423, 424, 425], [429, 430, 431]];
@@ -183,13 +194,23 @@ pub fn voice_count(osc: usize, k: &[f32; N]) -> usize {
 }
 pub const PRESSURE: usize = 13;
 pub const SLIDE: usize = 14;
+pub const KEY_SOURCE: usize = 21;
+pub const STRIKE_SOURCE: usize = 22;
+pub const GESTURE_1: usize = 23;
+pub const GESTURE_2: usize = 24;
+pub const MAIN_MOD: usize = 25;
+pub const AUX_MOD: usize = 26;
 pub fn glide_time(n: f32) -> f32 {
     2. * n * n
 }
 pub const fn effect(unit: usize) -> usize {
-    FX + STRIDE * unit
+    if unit < 7 {
+        FX + STRIDE * unit
+    } else {
+        FX_EXT + STRIDE * (unit - 7)
+    }
 }
-pub const SOURCES: [&str; 21] = [
+pub const SOURCES: [&str; 27] = [
     "LFO 1",
     "LFO 2",
     "Amp env",
@@ -211,6 +232,12 @@ pub const SOURCES: [&str; 21] = [
     "Env 5",
     "Env 6",
     "Env 7",
+    "Key",
+    "Strike",
+    "Gesture 1",
+    "Gesture 2",
+    "Main mod",
+    "Aux mod",
 ];
 pub const ENV2: usize = 32;
 pub const RANDOM: usize = 40;
@@ -264,7 +291,7 @@ pub fn lanes(value: f32) -> usize {
     1 + (value.clamp(0., 1.) * 3.).round() as usize
 }
 
-pub const GROUPS: [(usize, &str); 38] = [
+pub const GROUPS: [(usize, &str); 42] = [
     (0, "Osc A"),
     (19, "A · Sample / grains"),
     (33, "A · Additive / scan"),
@@ -303,6 +330,10 @@ pub const GROUPS: [(usize, &str); 38] = [
     (416, "B · Drift"),
     (423, "C · Drift"),
     (430, "Drift balance"),
+    (433, "Audio input"),
+    (442, "Sidechain comp"),
+    (449, "Vocoder"),
+    (456, "Spectral"),
 ];
 pub const DESTINATIONS: [usize; N] = [
     // Osc A
@@ -350,6 +381,14 @@ pub const DESTINATIONS: [usize; N] = [
     132, 133, 134, 135, 136, 137, 138, // Oscillator intervals and drift
     416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434,
     435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448,
+    // Audio input
+    449, 450, 451, 452, 453, 454, 455, 456, 457,
+    // Sidechain comp
+    458, 459, 460, 461, 462, 463, 464,
+    // Vocoder
+    465, 466, 467, 468, 469, 470, 471,
+    // Spectral
+    472, 473, 474, 475, 476, 477, 478,
 ];
 pub const CHANNEL: [usize; N] = {
     let mut slots = [0; N];
@@ -810,6 +849,36 @@ pub const NAMES: [&str; N] = [
     "A drift balance",
     "B drift balance",
     "C drift balance",
+    "Main input gain",
+    "Main input width",
+    "Aux input gain",
+    "Aux input width",
+    "Thru level",
+    "Gate threshold",
+    "Body ext excite",
+    "Ext Main FM",
+    "Ext Aux FM",
+    "SC threshold",
+    "SC ratio",
+    "SC attack",
+    "SC release",
+    "SC HPF",
+    "SC mix",
+    "SC power",
+    "Vocoder formant",
+    "Vocoder attack",
+    "Vocoder release",
+    "Vocoder sibilance",
+    "Vocoder freeze",
+    "Vocoder mix",
+    "Vocoder power",
+    "Spectral amount",
+    "Spectral tilt",
+    "Spectral attack",
+    "Spectral release",
+    "Spectral smooth",
+    "Spectral mix",
+    "Spectral power",
 ];
 
 pub fn bipolar(i: usize) -> bool {
@@ -858,6 +927,14 @@ pub fn readout(i: usize, n: f32) -> String {
     }
 
     match variation_key(i) {
+        FX_EXT.. => crate::effects::readout(i, n),
+        IN_MAIN_GAIN | IN_AUX_GAIN if n <= 0.001 => "Mute".into(),
+        IN_MAIN_GAIN | IN_AUX_GAIN => format!("{:+.1} dB", (n - 0.5) * 48.),
+        IN_MAIN_WIDTH | IN_AUX_WIDTH => format!("{:.0}%", n * 200.),
+        IN_GATE_THRESH => format!("{:+.1} dB", 60. * (n - 1.)),
+        IN_THRU_LEVEL | BODY_EXT_EXCITE | AUDIO_EXT_MAIN | AUDIO_EXT_AUX => {
+            format!("{:.0}%", 100. * n)
+        }
         DRIFT_MIX.. => format!("{:.0} / {:.0}", 100. * (1. - n), 100. * n),
         416 | 422 | 428 => format!("−{:.0} st", interval(n)),
         419 | 425 | 431 => format!("+{:.0} st", interval(n)),
@@ -940,27 +1017,16 @@ where
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let wire = Wire::<T>::deserialize(d)?;
         let mut p = Self::default();
-        let width = wire.knobs.len();
-        if !matches!(width, ORIGINAL_N | N)
-            || wire.depth.len() != SOURCES.len()
-            || wire.depth.iter().any(|r| r.len() != width)
+        if wire.knobs.len() != N
+            || !matches!(wire.depth.len(), 21 | 25 | 27)
+            || wire.depth.iter().any(|r| r.len() != N)
         {
             return Err(serde::de::Error::custom("Invalid Tableau patch dimensions"));
         }
-        for (slot, i) in DESTINATIONS.into_iter().take(width).enumerate() {
+        for (slot, i) in DESTINATIONS.into_iter().enumerate() {
             p.knobs[i] = wire.knobs[slot];
             for (row, src) in p.depth.iter_mut().zip(&wire.depth) {
                 row[i] = src[slot];
-            }
-        }
-        if width == ORIGINAL_N {
-            for keys in &VARIATION[1..] {
-                for (&dst, src) in keys.iter().zip(VARIATION[0]) {
-                    p.knobs[dst] = p.knobs[src];
-                    for row in &mut p.depth {
-                        row[dst] = row[src];
-                    }
-                }
             }
         }
         Ok(p)
@@ -1446,6 +1512,36 @@ impl Default for Patch {
                 0.5,
                 0.5,
                 0.5, // Poly / unison
+                0.5,  // Main input gain (0 dB)
+                0.5,  // Main input width (100%)
+                0.5,  // Aux input gain (0 dB)
+                0.5,  // Aux input width (100%)
+                0.0,  // Thru level
+                0.5,  // Gate threshold (-30 dB)
+                0.0,  // Body ext excite
+                0.0,  // Ext Main FM
+                0.0,  // Ext Aux FM
+                0.6,  // SC threshold
+                0.55, // SC ratio
+                0.25, // SC attack
+                0.45, // SC release
+                0.15, // SC HPF
+                1.0,  // SC mix
+                0.0,  // SC power
+                0.5,  // Vocoder formant
+                0.25, // Vocoder attack
+                0.4,  // Vocoder release
+                0.25, // Vocoder sibilance
+                0.0,  // Vocoder freeze
+                1.0,  // Vocoder mix
+                0.0,  // Vocoder power
+                0.5,  // Spectral amount
+                0.5,  // Spectral tilt
+                0.25, // Spectral attack
+                0.45, // Spectral release
+                0.25, // Spectral smooth
+                1.0,  // Spectral mix
+                0.0,  // Spectral power
             ],
             depth: [[0.; N]; SOURCES.len()],
         };
@@ -1463,16 +1559,20 @@ impl Patch {
         self.zip(base, |a, b| ((a - b).abs() > 1e-5).then_some(a))
     }
 
-    pub fn lerp(&self, end: &Self, t: f32) -> Self {
-        let mut mix = *self;
-        for (v, x) in mix.knobs.iter_mut().zip(&end.knobs) {
+    pub fn lerp_in_place(&mut self, end: &Self, t: f32) {
+        for (v, x) in self.knobs.iter_mut().zip(&end.knobs) {
             *v += t * (*x - *v);
         }
-        for (row, dest) in mix.depth.iter_mut().zip(&end.depth) {
+        for (row, dest) in self.depth.iter_mut().zip(&end.depth) {
             for (v, x) in row.iter_mut().zip(dest) {
                 *v += t * (*x - *v);
             }
         }
+    }
+
+    pub fn lerp(&self, end: &Self, t: f32) -> Self {
+        let mut mix = *self;
+        mix.lerp_in_place(end, t);
         mix
     }
 
@@ -1485,6 +1585,24 @@ impl Patch {
 impl Patch<Option<f32>> {
     pub fn apply(&self, onto: &Patch) -> Patch {
         self.zip(onto, |new, old| new.unwrap_or(old))
+    }
+    pub fn apply_into(&self, onto: &Patch, out: &mut Patch) {
+        out.knobs.copy_from_slice(&onto.knobs);
+        for (dst, src) in out.knobs.iter_mut().zip(&self.knobs) {
+            if let Some(v) = *src {
+                *dst = v;
+            }
+        }
+        for (dst_row, onto_row) in out.depth.iter_mut().zip(&onto.depth) {
+            dst_row.copy_from_slice(onto_row);
+        }
+        for (dst_row, src_row) in out.depth.iter_mut().zip(&self.depth) {
+            for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                if let Some(v) = *src {
+                    *dst = v;
+                }
+            }
+        }
     }
     pub fn count(&self) -> usize {
         self.cells().filter(|x| x.is_some()).count()
@@ -1540,6 +1658,68 @@ impl Bank {
             .get(slot)
             .and_then(Option::as_ref)
             .map_or(*onto, |s| s.edits.apply(onto))
+    }
+
+    pub fn overlay_into(&self, slot: usize, onto: &Patch, out: &mut Patch) {
+        if let Some(s) = self.slots.get(slot).and_then(Option::as_ref) {
+            s.edits.apply_into(onto, out);
+        } else {
+            out.knobs.copy_from_slice(&onto.knobs);
+            for (dst_row, src_row) in out.depth.iter_mut().zip(&onto.depth) {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+    }
+
+    pub fn resolve_into(
+        &self,
+        live: &Patch,
+        cue: usize,
+        weights: [f32; STORED_SLOTS],
+        out: &mut Patch,
+        scratch: &mut Patch,
+    ) {
+        match cue {
+            LIVE => {
+                out.knobs.copy_from_slice(&live.knobs);
+                for (dst_row, src_row) in out.depth.iter_mut().zip(&live.depth) {
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+            BASE => {
+                out.knobs.copy_from_slice(&self.base.knobs);
+                for (dst_row, src_row) in out.depth.iter_mut().zip(&self.base.depth) {
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+            _ => self.overlay_into(cue - FIRST, &self.base, out),
+        }
+        let weights: [_; STORED_SLOTS] = array::from_fn(|i| {
+            if i < SLOTS.len() && self.slots[i].is_some() {
+                weights[i].clamp(0., 1.)
+            } else {
+                0.
+            }
+        });
+        blend_steps(weights, |i, ratio| {
+            self.overlay_into(i, &self.base, scratch);
+            if let Some(t) = ratio {
+                out.lerp_in_place(scratch, t);
+            } else {
+                out.knobs.copy_from_slice(&scratch.knobs);
+                for (dst_row, src_row) in out.depth.iter_mut().zip(&scratch.depth) {
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+        });
+        for v in &mut out.knobs {
+            *v = v.clamp(0., 1.);
+        }
+        for row in &mut out.depth {
+            for v in row {
+                *v = v.clamp(-1., 1.);
+            }
+        }
     }
 
     pub fn resolve(&self, live: &Patch, cue: usize, weights: [f32; STORED_SLOTS]) -> Patch {

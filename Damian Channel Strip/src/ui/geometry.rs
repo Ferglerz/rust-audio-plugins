@@ -53,9 +53,6 @@ impl StripView {
     pub(super) fn hud_value_rect(&self, b: &Band, i: usize) -> (f32, f32, f32, f32) {
         hud_value_rect_at(b, self.graph_db, i, self.gx(), self.gw())
     }
-    pub(super) fn hud_value_rect_lift(&self, b: &LiftBand, i: usize) -> (f32, f32, f32, f32) {
-        hud_value_rect_lift_at(b, self.graph_db, i, self.gx(), self.gw())
-    }
     pub(super) fn highlighted_dyn_field(&self, b: &Band) -> Option<usize> {
         if !self.band_dyn_page.get() {
             return None;

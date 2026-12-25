@@ -11,4 +11,4 @@ default = []
 struck-string = ["dep:wide"]
 
 [dependencies]
-wide = { version = "0.7", optional = true }
+wide = { workspace = true, optional = true }

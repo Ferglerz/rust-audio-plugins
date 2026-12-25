@@ -4,11 +4,11 @@ use pleasant_ui::{LINE, MUTED, TEXT};
 
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum List {
-    Factory,
-    User,
+    Presets,
     Active,
     Matrix,
     Inspector,
+    Rack,
 }
 
 #[derive(Default)]
@@ -20,11 +20,11 @@ pub(super) struct State {
 impl List {
     fn track(self) -> Rect {
         match self {
-            Self::Factory => (308., 122., 17., 407.),
-            Self::User => (850., 122., 17., 407.),
+            Self::Presets => (850., 152., 16., 448.),
             Self::Active => (854., 142., 16., 492.),
             Self::Matrix => (856., 135., 15., 444.),
             Self::Inspector => inspector::TRACK,
+            Self::Rack => RACK_TRACK,
         }
     }
     pub fn draw(self, d: &mut Draw, first: usize, total: usize, visible: usize) {
@@ -60,21 +60,22 @@ impl Surface {
             return Some(List::Inspector);
         }
         match self.page {
-            Page::Library if point_in_rect(x, y, (16., 116., 314., 418.)) => Some(List::Factory),
-            Page::Library if point_in_rect(x, y, (346., 116., 528., 418.)) => Some(List::User),
+            Page::Library if point_in_rect(x, y, (332., 148., 542., 460.)) => Some(List::Presets),
             Page::Active if point_in_rect(x, y, (16., 102., 858., 550.)) => Some(List::Active),
             Page::Matrix if point_in_rect(x, y, (16., 102., 858., 486.)) => Some(List::Matrix),
+            Page::Effects
+                if !self.eq_expanded
+                    && !self.vocoder_expanded
+                    && point_in_rect(x, y, (16., 102., 860., 550.)) =>
+            {
+                Some(List::Rack)
+            }
             _ => None,
         }
     }
     fn metrics(&self, list: List) -> (usize, usize, usize) {
         match list {
-            List::Factory => (
-                self.browser.factory,
-                crate::program::FACTORY.len(),
-                PRESET_ROWS,
-            ),
-            List::User => (self.browser.first, self.browser.paths.len(), PRESET_ROWS),
+            List::Presets => (self.browser.first, self.browser.entries.len(), PRESET_ROWS),
             List::Active => (
                 self.active_first,
                 self.active_keys(&self.sound()).len(),
@@ -86,15 +87,16 @@ impl Surface {
                 self.inspector_keys().len(),
                 inspector::ROWS,
             ),
+            List::Rack => (self.rack_first, UNITS, RACK_VISIBLE),
         }
     }
     fn set_first(&mut self, list: List, first: usize) {
         match list {
-            List::Factory => self.browser.factory = first,
-            List::User => self.browser.first = first,
+            List::Presets => self.browser.first = first,
             List::Active => self.active_first = first,
             List::Matrix => self.matrix.scroll(first),
             List::Inspector => self.inspector.first = first,
+            List::Rack => self.rack_first = first.min(UNITS.saturating_sub(RACK_VISIBLE)),
         }
     }
     pub(super) fn scroll_event(

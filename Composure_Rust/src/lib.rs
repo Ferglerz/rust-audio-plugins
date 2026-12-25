@@ -72,14 +72,13 @@ impl Plugin for Composure {
     fn filter_state(state: &mut PluginState) {
         use nih_plug::wrapper::state::ParamValue;
         // A partial state restore leaves absent parameters at their current values.
-        state
-            .params
-            .entry("transient_preservation".into())
-            .or_insert(ParamValue::Bool(false));
-        state
-            .params
-            .entry("harmonic_quality".into())
-            .or_insert_with(|| ParamValue::String("low_latency".into()));
+        pleasant_plugin::backfill_state(
+            state,
+            &[
+                ("transient_preservation", ParamValue::Bool(false)),
+                ("harmonic_quality", ParamValue::String("low_latency".into())),
+            ],
+        );
     }
 
     fn params(&self) -> Arc<dyn Params> {
@@ -124,6 +123,7 @@ impl Plugin for Composure {
         aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         let editor_open = self.params.editor_state.is_open();
         let graph_range_mode = self.params.graph_range_mode.value();
         let cur_generation = self.params.graph_store.generation();

@@ -195,6 +195,12 @@ impl Plugin for ScdPlugin {
             }
         }
 
+        // Drain any events scheduled at or beyond `num_samples` (and 0-sample blocks).
+        while let Some(event) = next_event {
+            self.handle_midi(event);
+            next_event = context.next_event();
+        }
+
         for (i, pair) in mic_peaks.iter().enumerate() {
             self.params.vu.update_mic(i, pair[0], pair[1]);
         }

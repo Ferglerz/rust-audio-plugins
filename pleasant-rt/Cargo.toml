@@ -5,4 +5,4 @@ edition = "2021"
 publish = false
 
 [dependencies]
-crossbeam-queue = "0.3"
+crossbeam-queue = { workspace = true }

@@ -48,6 +48,20 @@ pub trait AxisMapping {
     fn position_to_value(&self, position: f64) -> f64;
 }
 
+/// Standard 10-tick logarithmic frequency grid used by EQ and analyzer graphs.
+pub const LOG_FREQ_TICKS: [(f64, &str); 10] = [
+    (20.0, "20"),
+    (50.0, "50"),
+    (100.0, "100"),
+    (200.0, "200"),
+    (500.0, "500"),
+    (1_000.0, "1k"),
+    (2_000.0, "2k"),
+    (5_000.0, "5k"),
+    (10_000.0, "10k"),
+    (20_000.0, "20k"),
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct LogFrequencyAxis {
     pub minimum_hz: f64,

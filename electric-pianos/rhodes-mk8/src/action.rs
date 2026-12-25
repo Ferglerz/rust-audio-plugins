@@ -1,6 +1,6 @@
 //! ABS hammer and four tip zones striking a spring-loaded, tapered steel tine.
 use crate::{field::FlatPole, modes::MODES};
-use pleasant_dsp::beam::{step_hammer_contact, BeamMode};
+use pleasant_dsp::beam::{step_hammer_contact, BeamBank, BeamMode};
 pub const LOW: u8 = 28;
 pub const HIGH: u8 = 100;
 
@@ -20,7 +20,7 @@ pub struct Motion {
     pub emf_v: f64,
 }
 pub struct Action {
-    vertical: [BeamMode; 5],
+    vertical: BeamBank<5>,
     side: BeamMode,
     pole: &'static FlatPole,
     dt: f64,
@@ -74,7 +74,7 @@ impl Action {
         ];
         let side = make(f0 * 1.0007, t60 * 0.70, h * 0.06, v, 0.);
         Self {
-            vertical,
+            vertical: BeamBank::from_modes(vertical),
             side,
             pole: FlatPole::shared(),
             dt: 1. / rate,
@@ -93,20 +93,11 @@ impl Action {
         }
     }
     fn at_hammer(&self) -> f64 {
-        self.vertical
-            .iter()
-            .map(BeamMode::hit_displacement)
-            .sum::<f64>()
-            + self.side.hit_displacement()
+        self.vertical.hit_displacement() + self.side.hit_displacement()
     }
     fn motion(&self) -> (f64, f64) {
         (
-            1000.
-                * self
-                    .vertical
-                    .iter()
-                    .map(BeamMode::sensed_displacement)
-                    .sum::<f64>(),
+            1000. * self.vertical.sensed_displacement(),
             1000. * self.side.sensed_displacement(),
         )
     }
@@ -140,9 +131,7 @@ impl Action {
         self.pedal = down;
     }
     pub fn clear(&mut self) {
-        for m in &mut self.vertical {
-            m.clear();
-        }
+        self.vertical.clear();
         self.side.clear();
         self.held = false;
         self.pedal = false;
@@ -152,7 +141,7 @@ impl Action {
     }
     pub fn quiet(&self) -> bool {
         self.hammer.is_none()
-            && self.vertical.iter().all(|m| m.speed_bound() < 1e-8)
+            && self.vertical.all_speed_below(1e-8)
             && self.side.speed_bound() < 1e-8
     }
     pub fn step(&mut self) -> Motion {
@@ -170,9 +159,7 @@ impl Action {
             (self.damper + self.damper_step).min(1.)
         };
         let damping = 1. - self.damper_loss * self.damper;
-        for m in &mut self.vertical {
-            m.step(force * self.dt, damping);
-        }
+        self.vertical.step(force * self.dt, damping);
         self.side.step(force * self.dt, damping);
         let (x, y) = self.motion();
         let flux = self.flux(x, y);

@@ -2,7 +2,7 @@
 //! the shared clock), never to the editable patch or a destination knob.
 use crate::{morph::Sources, patch::*};
 use serde::{Deserialize, Serialize};
-pub const TIMES: [u16; 12] = [0, 1, 3, 6, 12, 25, 50, 100, 200, 400, 800, 1600];
+pub const TIMES: [u16; 13] = [0, 1, 3, 6, 12, 25, 50, 100, 200, 400, 800, 1600, 3200];
 pub const LEVELS: [u8; 10] = [0, 2, 3, 4, 5, 7, 8, 12, 16, 32];
 pub const LIMIT: usize = 32;
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -10,24 +10,24 @@ pub struct Setting {
     pub key: u16,
     pub time: u8,
     pub steps: u8,
+    #[serde(default)]
+    pub fall: u8,
 }
-// Keep saved timing keys stable across scene count changes.
-const TIMING_WIDTH: usize = ORIGINAL_N + STORED_SLOTS;
-const EXTENDED: usize = TIMING_WIDTH * SOURCES.len();
+const TIMING_WIDTH: usize = N + STORED_SLOTS;
 pub fn id(s: usize, i: usize) -> u16 {
-    if (ORIGINAL_N..N).contains(&i) {
-        return (1 + EXTENDED + s * (N - ORIGINAL_N) + CHANNEL[i] - ORIGINAL_N) as u16;
-    }
-    (1 + s * TIMING_WIDTH
-        + if i < N {
-            CHANNEL[i]
-        } else {
-            ORIGINAL_N + (i - N)
-        }) as u16
+    (1 + s * TIMING_WIDTH + if i < N { CHANNEL[i] } else { N + (i - N) }) as u16
 }
 impl Setting {
     pub fn ms(self) -> u16 {
         TIMES[self.time as usize % TIMES.len()]
+    }
+    /// Asymmetric fall/persistence time in ms. `fall == 0` matches `time` (symmetric).
+    pub fn fall_ms(self) -> u16 {
+        if self.fall == 0 {
+            self.ms()
+        } else {
+            TIMES[self.fall as usize % TIMES.len()]
+        }
     }
     pub fn levels(self) -> u8 {
         LEVELS[self.steps as usize % LEVELS.len()]
@@ -42,12 +42,9 @@ fn read_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Setting; LIM
     let mut settings = [Setting::default(); LIMIT];
     let keep = stored.into_iter().take_while(|s| s.key != 0).filter(|s| {
         let index = (s.key - 1) as usize;
-        if index >= EXTENDED {
-            return true;
-        }
         let channel = index % TIMING_WIDTH;
-        if channel >= ORIGINAL_N {
-            channel - ORIGINAL_N < SLOTS.len()
+        if channel >= N {
+            channel - N < SLOTS.len()
         } else {
             !retired(DESTINATIONS[channel])
         }
@@ -65,7 +62,7 @@ impl Timing {
             .position(|v| v.key == key)
     }
     pub fn set(&mut self, v: Setting) -> bool {
-        let clear = v.ms() == 0 && v.levels() == 0;
+        let clear = v.ms() == 0 && v.fall == 0 && v.levels() == 0;
         if let Some(i) = self.get(v.key) {
             if clear {
                 self.0.copy_within(i + 1.., i);
@@ -99,11 +96,16 @@ impl Filter {
                 x = x * 2. - 1.;
             }
         }
-        if self.key != opt.key || opt.ms() == 0 {
+        let ms = if x < self.y && opt.fall != 0 {
+            opt.fall_ms()
+        } else {
+            opt.ms()
+        };
+        if self.key != opt.key || ms == 0 {
             self.y = x;
             self.key = opt.key;
         } else {
-            self.y += (x - self.y) * (dt / (dt + 0.001 * opt.ms() as f32));
+            self.y += (x - self.y) * (dt / (dt + 0.001 * ms as f32));
         }
         self.y
     }
@@ -121,11 +123,7 @@ impl State {
                 break;
             }
             let index = opt.key as usize - 1;
-            let s = if index < EXTENDED {
-                index / TIMING_WIDTH
-            } else {
-                (index - EXTENDED) / (N - ORIGINAL_N)
-            };
+            let s = index / TIMING_WIDTH;
             if let Some(&x) = src.get(s) {
                 self.slots[n].tick(opt, x, is_lfo(s), dt);
                 n += 1;

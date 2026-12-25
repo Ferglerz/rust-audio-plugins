@@ -43,6 +43,157 @@ pub use layout::SIZE;
 pleasant_ui::appearance_store!("Tableau");
 const PIANO: Piano = Piano::new(KEYS, 21, 108);
 
+pub(super) const MAX_SCENE_NAME: usize = 10;
+
+pub(super) struct SceneRename {
+    pub slot: usize,
+    pub text: String,
+    pub cursor: usize,
+    pub anchor: usize,
+    pub blink_start: std::time::Instant,
+}
+
+impl SceneRename {
+    pub fn new(slot: usize, text: String) -> Self {
+        let len = text.len();
+        Self {
+            slot,
+            text,
+            cursor: len,
+            anchor: 0,
+            blink_start: std::time::Instant::now(),
+        }
+    }
+
+    pub fn selection(&self) -> std::ops::Range<usize> {
+        self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+
+    fn reset_blink(&mut self) {
+        self.blink_start = std::time::Instant::now();
+    }
+
+    fn is_word_char(ch: char) -> bool {
+        ch.is_ascii_alphanumeric() || ch == '_'
+    }
+
+    fn prev_char(&self, pos: usize) -> usize {
+        self.text[..pos]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next_char(&self, pos: usize) -> usize {
+        pos + self.text[pos..].chars().next().map_or(0, char::len_utf8)
+    }
+
+    pub fn prev_word(&self, mut pos: usize) -> usize {
+        while pos > 0 {
+            let prev = self.prev_char(pos);
+            if self.text[prev..pos].chars().any(Self::is_word_char) {
+                break;
+            }
+            pos = prev;
+        }
+        while pos > 0 {
+            let prev = self.prev_char(pos);
+            if !self.text[prev..pos].chars().any(Self::is_word_char) {
+                break;
+            }
+            pos = prev;
+        }
+        pos
+    }
+
+    pub fn next_word(&self, mut pos: usize) -> usize {
+        let len = self.text.len();
+        while pos < len {
+            let next = self.next_char(pos);
+            if self.text[pos..next].chars().any(Self::is_word_char) {
+                break;
+            }
+            pos = next;
+        }
+        while pos < len {
+            let next = self.next_char(pos);
+            if !self.text[pos..next].chars().any(Self::is_word_char) {
+                break;
+            }
+            pos = next;
+        }
+        pos
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+        self.reset_blink();
+    }
+
+    pub fn replace_selection(&mut self, insert: &str) {
+        let sel = self.selection();
+        let remaining = MAX_SCENE_NAME.saturating_sub(self.text.len() - sel.len());
+        let filtered: String = insert
+            .chars()
+            .filter(|&ch| ch.is_ascii_graphic() || ch == ' ')
+            .take(remaining)
+            .collect();
+        self.text.replace_range(sel.clone(), &filtered);
+        self.cursor = sel.start + filtered.len();
+        self.anchor = self.cursor;
+        self.reset_blink();
+    }
+
+    pub fn erase_char(&mut self, backwards: bool) {
+        if self.cursor == self.anchor {
+            self.anchor = if backwards {
+                self.prev_char(self.cursor)
+            } else {
+                self.next_char(self.cursor)
+            };
+        }
+        self.replace_selection("");
+    }
+
+    pub fn erase_word(&mut self, backwards: bool) {
+        if self.cursor == self.anchor {
+            self.anchor = if backwards {
+                self.prev_word(self.cursor)
+            } else {
+                self.next_word(self.cursor)
+            };
+        }
+        self.replace_selection("");
+    }
+
+    pub fn erase_to_edge(&mut self, backwards: bool) {
+        if self.cursor == self.anchor {
+            self.anchor = if backwards { 0 } else { self.text.len() };
+        }
+        self.replace_selection("");
+    }
+
+    pub fn move_to(&mut self, pos: usize, selecting: bool) {
+        self.cursor = pos.min(self.text.len());
+        if !selecting {
+            self.anchor = self.cursor;
+        }
+        self.reset_blink();
+    }
+
+    pub fn place_cursor_at_x(&mut self, rel_x: f32) {
+        let col = (rel_x / 7.8).round().max(0.) as usize;
+        self.cursor = self
+            .text
+            .char_indices()
+            .nth(col)
+            .map_or(self.text.len(), |(i, _)| i);
+        self.anchor = self.cursor;
+        self.reset_blink();
+    }
+}
+
 struct Surface {
     controls: Arc<Controls>,
     monitor: Arc<Monitor>,
@@ -53,7 +204,7 @@ struct Surface {
     page: Page,
     assets: sources::AssetEditor,
     last_editor: [Page; TABS.len()],
-    last_unison: usize,
+    last_osc: usize,
     highlight: Option<(Rect, std::time::Instant)>,
     response: Option<response::Editor>,
     network: usize,
@@ -77,7 +228,9 @@ struct Surface {
     slide: Option<(Page, std::time::Instant)>,
     animating: Rc<Cell<bool>>,
     rack_motion: Cell<Option<paint::RackMotion>>,
+    rack_first: usize,
     eq_expanded: bool,
+    vocoder_expanded: bool,
     eq_transition: Option<std::time::Instant>,
     filtered: bool,
     orbit_menu: bool,
@@ -85,7 +238,7 @@ struct Surface {
     tab_down: bool,
     matrix: matrix::State,
     confirm_clear: bool,
-    rename: Option<(usize, String)>,
+    rename: Option<SceneRename>,
     hover: Option<(f32, f32)>,
     drag: Option<events::Drag>,
 }
@@ -102,7 +255,7 @@ impl Surface {
             page: Page::default(),
             assets: Default::default(),
             last_editor: TABS.map(|t| t.0),
-            last_unison: 0,
+            last_osc: 0,
             highlight: None,
             response: None,
             network: 0,
@@ -126,7 +279,9 @@ impl Surface {
             slide: None,
             animating: Default::default(),
             rack_motion: Default::default(),
+            rack_first: 0,
             eq_expanded: false,
+            vocoder_expanded: false,
             eq_transition: None,
             filtered: false,
             orbit_menu: false,
@@ -199,6 +354,9 @@ impl Surface {
                 if home == Page::Effects && self.page == home && self.eq_expanded {
                     return Some(Hit::EqToggle);
                 }
+                if home == Page::Effects && self.page == home && self.vocoder_expanded {
+                    return Some(Hit::VocToggle);
+                }
                 if matches!(home, Page::Motion(_)) {
                     return Some(Hit::Page(if self.page.section() == home {
                         self.page
@@ -225,6 +383,9 @@ impl Surface {
             if point_in_rect(x, y, EQ_TOGGLE) {
                 return Some(Hit::EqToggle);
             }
+            if point_in_rect(x, y, VOC_TOGGLE) {
+                return Some(Hit::VocToggle);
+            }
             if let Some(slot) = (0..UNITS).find(|&i| point_in_rect(x, y, chain_item(i))) {
                 return Some(Hit::RackSlot(slot));
             }
@@ -234,7 +395,98 @@ impl Surface {
                     .map(Hit::EqPoint)
                     .or_else(|| insert_parameter(crate::effects::EQ, EQ_ROW, x, y));
             }
-            return insert_hit(self.controls.view_design().order, x, y);
+            if self.vocoder_expanded {
+                if point_in_rect(x, y, VOC_ROUTING_BTN) {
+                    return Some(Hit::InputAction(InputControl::VocRouting));
+                }
+                if point_in_rect(x, y, VOC_STEREO_BTN) {
+                    return Some(Hit::InputAction(InputControl::VocStereo));
+                }
+                return insert_parameter(crate::effects::VOCODER, EQ_ROW, x, y);
+            }
+            return insert_hit(self.controls.view_design().order, self.rack_first, x, y);
+        }
+        if let Page::Motion(s @ (MAIN_MOD | AUX_MOD)) = self.page {
+            for bus in 0..2 {
+                if point_in_rect(x, y, audio_bus_gain(bus)) {
+                    return Some(Hit::Value(Value::Knob(if bus == 0 {
+                        IN_MAIN_GAIN
+                    } else {
+                        IN_AUX_GAIN
+                    })));
+                }
+                if point_in_rect(x, y, audio_bus_width(bus)) {
+                    return Some(Hit::Value(Value::Knob(if bus == 0 {
+                        IN_MAIN_WIDTH
+                    } else {
+                        IN_AUX_WIDTH
+                    })));
+                }
+                if point_in_rect(x, y, audio_bus_channel(bus)) {
+                    return Some(Hit::InputAction(InputControl::Channel(bus)));
+                }
+                if point_in_rect(x, y, audio_bus_feature(bus)) {
+                    return Some(Hit::InputAction(InputControl::Feature(bus)));
+                }
+                if point_in_rect(x, y, audio_bus_stereo(bus)) {
+                    return Some(Hit::InputAction(InputControl::StereoEnv(bus)));
+                }
+                if point_in_rect(x, y, audio_bus_freeze(bus)) {
+                    return Some(Hit::InputAction(InputControl::FreezeRing(bus)));
+                }
+            }
+            if point_in_rect(x, y, AUDIO_THRU_BTN) {
+                return Some(Hit::InputAction(InputControl::Thru));
+            }
+            if point_in_rect(x, y, AUDIO_GATE_SRC_BTN) {
+                return Some(Hit::InputAction(InputControl::GateSource));
+            }
+            if point_in_rect(x, y, AUDIO_GATE_PITCH_BTN) {
+                return Some(Hit::InputAction(InputControl::GatePitch));
+            }
+            if point_in_rect(x, y, AUDIO_THRU_BAR) {
+                return Some(Hit::Value(Value::Knob(IN_THRU_LEVEL)));
+            }
+            if point_in_rect(x, y, AUDIO_GATE_BAR) {
+                return Some(Hit::Value(Value::Knob(IN_GATE_THRESH)));
+            }
+            if point_in_rect(x, y, AUDIO_AUX_SEND_BTN) {
+                return Some(Hit::InputAction(InputControl::AuxSend));
+            }
+            if point_in_rect(x, y, AUDIO_BODY_EXCITE_BTN) {
+                return Some(Hit::InputAction(InputControl::BodyExcite));
+            }
+            if point_in_rect(x, y, AUDIO_BODY_EXCITE_BAR) {
+                return Some(Hit::Value(Value::Knob(BODY_EXT_EXCITE)));
+            }
+            let _ = s;
+        }
+        if self.page == Page::Oscillators {
+            let engines = self.engines();
+            for j in 0..3 {
+                if engines[j].live() {
+                    if point_in_rect(x, y, osc_bus_btn(j)) {
+                        return Some(Hit::OscInputBus(j));
+                    }
+                    if point_in_rect(x, y, osc_capture_sample(j)) {
+                        return Some(Hit::CaptureLive(j, false));
+                    }
+                    if point_in_rect(x, y, osc_capture_table(j)) {
+                        return Some(Hit::CaptureLive(j, true));
+                    }
+                }
+            }
+        }
+        if self.page == Page::Filters && point_in_rect(x, y, FILTER_AUX_SRC) {
+            return Some(Hit::InputAction(InputControl::AuxSend));
+        }
+        if self.page == Page::Paths {
+            if point_in_rect(x, y, PATH_EXT_MAIN) {
+                return Some(Hit::Value(Value::Knob(AUDIO_EXT_MAIN)));
+            }
+            if point_in_rect(x, y, PATH_EXT_AUX) {
+                return Some(Hit::Value(Value::Knob(AUDIO_EXT_AUX)));
+            }
         }
         if self.page == Page::Paths && point_in_rect(x, y, PATH_MATRIX) {
             let start = NETWORK + 9 * self.network;
@@ -262,21 +514,25 @@ impl Surface {
             {
                 return None
             }
-            Some(Hit::User(i) | Hit::Tag(i, _))
-                if self.browser.first + i >= self.browser.paths.len() =>
+            Some(Hit::Preset(i) | Hit::Fav(i))
+                if self.browser.first + i >= self.browser.entries.len() =>
             {
                 return None
             }
+            Some(Hit::ClearSearch) if self.browser.query.is_empty() => return None,
+            Some(Hit::SaveDirect) if self.browser.naming.is_some() => return None,
             _ => (),
         }
-        if hit == Some(Hit::Page(Page::Unison(0))) && point_in_rect(x, y, editor_tab(self.page, 1))
-        {
-            let j = if let Page::Sources(j) = self.page {
-                j
-            } else {
-                self.last_unison
-            };
-            return Some(Hit::Page(Page::Unison(j)));
+        if self.page.section() == Page::Oscillators {
+            for (i, &(page, _)) in self.page.editors().iter().enumerate() {
+                if hit == Some(Hit::Page(page)) && point_in_rect(x, y, editor_tab(self.page, i)) {
+                    return Some(Hit::Page(match page {
+                        Page::Sources(_) => Page::Sources(self.last_osc),
+                        Page::Unison(_) => Page::Unison(self.last_osc),
+                        _ => page,
+                    }));
+                }
+            }
         }
         if let Some(h @ Hit::Offset(j, row, _)) = hit {
             if self.source().is_some() && !self.state(h).blocked() {
@@ -353,6 +609,12 @@ impl Surface {
         match self.page {
             Page::Motion(s @ 11..=12) => s - 11,
             _ => 0,
+        }
+    }
+    fn page_gesture(&self) -> Option<usize> {
+        match self.page {
+            Page::Motion(s @ 23..=24) => Some(s - 23),
+            _ => None,
         }
     }
     fn hovered(&self) -> Option<Hit> {

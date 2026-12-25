@@ -20,7 +20,7 @@ impl Field {
     pub fn find(page: Page, engines: [Kind; 3], key: usize) -> Option<Self> {
         let mut found = None;
         knobs_for(page, engines, |i, r, _| {
-            if key == i {
+            if key == i && r.3 > 36. {
                 found = Self::new(key, r)
             }
         });

@@ -5,46 +5,243 @@ use crate::{
 };
 use nih_plug::prelude::FloatParam;
 use pleasant_ui::param;
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use serde::{Deserialize, Serialize};
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct PresetMeta {
+    pub tags: Vec<String>,
+    pub fav: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum PresetSource {
+    File(PathBuf),
+    Shipped(usize),
+}
+
+#[derive(Clone)]
+pub(super) struct PresetEntry {
+    pub name: String,
+    pub source: PresetSource,
+    pub tags: u16,
+    pub fav: bool,
+}
+
 pub(super) struct Browser {
-    pub component: usize,
-    pub filter: usize,
+    pub load_parts: u8,
+    pub filter_tags: u16,
+    pub fav_only: bool,
+    pub match_all: bool,
+    pub query: String,
+    pub searching: bool,
     pub target: usize,
-    pub catalog: std::collections::BTreeMap<PathBuf, (usize, bool)>,
-    pub paths: Vec<PathBuf>,
-    pub factory: usize,
+    pub catalog: BTreeMap<String, PresetMeta>,
+    pub entries: Vec<PresetEntry>,
+    pub total: usize,
     pub first: usize,
+    pub tag_target: Option<String>,
     pub naming: Option<String>,
     pub status: Option<&'static str>,
 }
-impl Browser {
-    pub fn refresh(&mut self) {
-        match program::directory()
-            .ok_or("No home folder")
-            .and_then(|p| program::list(&p))
-        {
-            Ok(mut paths) => {
-                self.catalog = program::directory()
-                    .and_then(|p| fs::read(p.join(".tableau-index.json")).ok())
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default();
-                paths.retain(|p| {
-                    let (tag, fav) = self.tags(p);
-                    self.filter == 0
-                        || if self.filter == 1 {
-                            fav
-                        } else {
-                            self.filter == tag
-                        }
-                });
-                self.paths = paths;
-                self.first = self.first.min(self.paths.len().saturating_sub(PRESET_ROWS));
-                self.status = None;
-            }
-            Err(message) => self.status = Some(message),
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            load_parts: LOAD_ALL,
+            filter_tags: 0,
+            fav_only: false,
+            match_all: false,
+            query: String::new(),
+            searching: false,
+            target: 0,
+            catalog: BTreeMap::new(),
+            entries: Vec::new(),
+            total: 0,
+            first: 0,
+            tag_target: None,
+            naming: None,
+            status: None,
         }
+    }
+}
+
+impl Browser {
+    pub fn meta_for(&self, name: &str) -> (u16, bool) {
+        if let Some(meta) = self.catalog.get(name) {
+            let refs: Vec<&str> = meta.tags.iter().map(String::as_str).collect();
+            (program::tag_mask(&refs), meta.fav)
+        } else {
+            (program::shipped_tags(name), false)
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        let dir = program::directory();
+        self.refresh_in(dir.as_deref());
+    }
+
+    pub(super) fn refresh_in(&mut self, dir: Option<&Path>) {
+        if let Some(path) = dir {
+            if let Ok(bytes) = fs::read(path.join(".tableau-index.json")) {
+                if let Ok(cat) = serde_json::from_slice::<BTreeMap<String, PresetMeta>>(&bytes) {
+                    self.catalog = cat;
+                } else if let Ok(legacy) =
+                    serde_json::from_slice::<BTreeMap<PathBuf, (usize, bool)>>(&bytes)
+                {
+                    let mut migrated = BTreeMap::new();
+                    for (p, (cat, fav)) in legacy {
+                        let stem = p
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        if stem.is_empty() {
+                            continue;
+                        }
+                        let mut tags = Vec::new();
+                        if (2..=7).contains(&cat) {
+                            tags.push(program::TAGS[cat - 2].to_owned());
+                        }
+                        migrated.insert(stem, PresetMeta { tags, fav });
+                    }
+                    self.catalog = migrated;
+                }
+            }
+        }
+        let disk_paths = match dir {
+            Some(p) => match program::list(p) {
+                Ok(list) => list,
+                Err(message) => {
+                    self.status = Some(message);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        let mut disk_stems = HashSet::new();
+        let mut all = Vec::with_capacity(disk_paths.len() + program::SHIPPED.len());
+        for path in disk_paths {
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            disk_stems.insert(name.to_lowercase());
+            let (tags, fav) = self.meta_for(&name);
+            all.push(PresetEntry {
+                name,
+                source: PresetSource::File(path),
+                tags,
+                fav,
+            });
+        }
+        for (idx, shipped) in program::SHIPPED.iter().enumerate() {
+            if !disk_stems.contains(&shipped.name.to_lowercase()) {
+                let (tags, fav) = self.meta_for(shipped.name);
+                all.push(PresetEntry {
+                    name: shipped.name.to_owned(),
+                    source: PresetSource::Shipped(idx),
+                    tags,
+                    fav,
+                });
+            }
+        }
+        all.sort_by_cached_key(|e| e.name.to_lowercase());
+        self.total = all.len();
+        let q = self.query.trim().to_lowercase();
+        let filter = self.filter_tags;
+        let fav_only = self.fav_only;
+        let match_all = self.match_all;
+        all.retain(|e| {
+            if fav_only && !e.fav {
+                return false;
+            }
+            if filter != 0 {
+                let tag_ok = if match_all {
+                    (e.tags & filter) == filter
+                } else {
+                    (e.tags & filter) != 0
+                };
+                if !tag_ok {
+                    return false;
+                }
+            }
+            if !q.is_empty() {
+                let name_hit = e.name.to_lowercase().contains(&q);
+                let tag_hit = program::TAGS
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| (e.tags & (1 << i)) != 0 && t.to_lowercase().contains(&q));
+                if !name_hit && !tag_hit {
+                    return false;
+                }
+            }
+            true
+        });
+        self.entries = all;
+        self.first = self
+            .first
+            .min(self.entries.len().saturating_sub(PRESET_ROWS));
+    }
+
+    fn persist_index(&mut self, dir: &Path) -> bool {
+        let save = || -> std::io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let tmp = dir.join(".tableau-index.tmp");
+            fs::write(&tmp, serde_json::to_vec(&self.catalog)?)?;
+            fs::rename(tmp, dir.join(".tableau-index.json"))
+        };
+        if save().is_err() {
+            self.status = Some("Index unavailable");
+            false
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn toggle_fav_in(&mut self, dir: Option<&Path>, index: usize) {
+        let Some(name) = self.entries.get(self.first + index).map(|e| e.name.clone()) else {
+            return;
+        };
+        let (tags, fav) = self.meta_for(&name);
+        let entry = self.catalog.entry(name).or_insert_with(|| PresetMeta {
+            tags: program::tags_from_mask(tags),
+            fav,
+        });
+        entry.fav = !entry.fav;
+        if let Some(d) = dir {
+            if !self.persist_index(d) {
+                return;
+            }
+        }
+        self.refresh_in(dir);
+    }
+
+    pub(super) fn toggle_tag_in(&mut self, dir: Option<&Path>, name: &str, bit: usize) {
+        if bit >= program::TAGS.len() {
+            return;
+        }
+        let (tags, fav) = self.meta_for(name);
+        let next_mask = tags ^ (1 << bit);
+        let entry = self
+            .catalog
+            .entry(name.to_owned())
+            .or_insert_with(|| PresetMeta {
+                tags: program::tags_from_mask(tags),
+                fav,
+            });
+        entry.tags = program::tags_from_mask(next_mask);
+        if let Some(d) = dir {
+            if !self.persist_index(d) {
+                return;
+            }
+        }
+        self.refresh_in(dir);
     }
 }
 
@@ -87,7 +284,7 @@ impl Surface {
         // Quality belongs to this instance, including across preset loads and undo.
         let mut design = c.design.write();
         let eco = design.eco;
-        *design = p.design;
+        *design = *p.design;
         design.eco = eco;
         self.assets.inspect = None;
         drop(design);
@@ -106,52 +303,163 @@ impl Surface {
     }
     pub(super) fn library_action(&mut self, cx: &mut EventContext, h: Hit) {
         match h {
-            Hit::Tag(i, true) => self.browser.mark(i, None),
+            Hit::Fav(i) => {
+                let dir = program::directory();
+                self.browser.toggle_fav_in(dir.as_deref(), i);
+            }
+            Hit::FilterTag(bit) => {
+                self.browser.filter_tags ^= 1 << bit;
+                self.browser.first = 0;
+                self.browser.refresh();
+            }
+            Hit::FilterFav => {
+                self.browser.fav_only = !self.browser.fav_only;
+                self.browser.first = 0;
+                self.browser.refresh();
+            }
+            Hit::FilterAll => {
+                self.browser.filter_tags = 0;
+                self.browser.fav_only = false;
+                self.browser.first = 0;
+                self.browser.refresh();
+            }
+            Hit::FilterMode => {
+                self.browser.match_all = !self.browser.match_all;
+                self.browser.first = 0;
+                self.browser.refresh();
+            }
+            Hit::PresetTag(bit) => {
+                let target = self
+                    .browser
+                    .tag_target
+                    .clone()
+                    .unwrap_or_else(|| self.controls.setup.read().name.clone());
+                let dir = program::directory();
+                self.browser.toggle_tag_in(dir.as_deref(), &target, bit);
+            }
+            Hit::LoadPart(bit) => {
+                self.browser.load_parts ^= 1 << bit;
+            }
+            Hit::LoadAll => {
+                self.browser.load_parts = if self.browser.load_parts == LOAD_ALL {
+                    0
+                } else {
+                    LOAD_ALL
+                };
+            }
+            Hit::Search => {
+                self.browser.naming = None;
+                self.browser.searching = true;
+            }
+            Hit::ClearSearch => {
+                self.browser.query.clear();
+                self.browser.first = 0;
+                self.browser.refresh();
+            }
             Hit::LibraryOption(i) => self.library_option(cx, i),
-            Hit::Factory(i) => self.load_component(cx, Program::factory(self.browser.factory + i)),
-            Hit::User(i) => {
-                if let Some(path) = self.browser.paths.get(self.browser.first + i) {
-                    match Program::load(path) {
-                        Ok(p) => self.load_component(cx, p),
-                        Err(error) => self.browser.status = Some(error),
+            Hit::Preset(i) => {
+                let Some(entry) = self.browser.entries.get(self.browser.first + i).cloned() else {
+                    return;
+                };
+                let loaded = match entry.source {
+                    PresetSource::Shipped(idx) => Ok(Program::shipped(idx)),
+                    PresetSource::File(path) => Program::load(&path),
+                };
+                match loaded {
+                    Ok(p) => {
+                        if self.browser.load_parts == LOAD_ALL {
+                            self.browser.tag_target = None;
+                        }
+                        self.load_component(cx, p);
                     }
+                    Err(error) => self.browser.status = Some(error),
                 }
             }
-            Hit::Refresh => self.browser.refresh(),
+            Hit::Refresh => {
+                self.browser.status = None;
+                self.browser.refresh();
+            }
+            Hit::SaveDirect => {
+                let name = self.controls.setup.read().name.clone();
+                self.save_named(cx, &name);
+            }
             Hit::Save => {
                 if self.browser.naming.is_some() {
                     self.finish_save(cx);
                 } else {
+                    self.browser.searching = false;
                     self.browser.status = None;
                     self.browser.naming = Some(String::new());
                 }
             }
+            Hit::ImportPreset => self.import_preset(cx),
             _ => (),
         }
     }
-    fn finish_save(&mut self, cx: &mut EventContext) {
-        let Some(name) = &self.browser.naming else {
-            return;
-        };
+    fn save_named(&mut self, cx: &mut EventContext, name: &str) {
+        let trimmed = name.trim();
         let program = Program::capture(&self.controls);
         match program::directory()
             .ok_or("No home folder")
-            .and_then(|p| program.save(&p, name))
+            .and_then(|p| program.save(&p, trimmed))
         {
-            Ok(path) => {
-                self.controls.setup.write().name = name.trim().into();
+            Ok(_path) => {
+                self.controls.setup.write().name = trimmed.into();
                 self.browser.naming = None;
+                self.browser.tag_target = None;
                 self.browser.refresh();
                 self.browser.first = self
                     .browser
-                    .paths
+                    .entries
                     .iter()
-                    .position(|p| p == &path)
+                    .position(|e| e.name.eq_ignore_ascii_case(trimmed))
                     .unwrap_or(0)
-                    .min(self.browser.paths.len().saturating_sub(PRESET_ROWS));
+                    .min(self.browser.entries.len().saturating_sub(PRESET_ROWS));
                 self.browser.status = Some("Saved");
                 self.bank_edited(cx);
             }
+            Err(e) => self.browser.status = Some(e),
+        }
+    }
+    fn finish_save(&mut self, cx: &mut EventContext) {
+        let Some(name) = self.browser.naming.clone() else {
+            return;
+        };
+        self.save_named(cx, &name);
+    }
+    fn import_preset(&mut self, cx: &mut EventContext) {
+        let result = sources::choose_file(sources::FileKind::Preset).and_then(|file| {
+            let Some(path) = file else {
+                return Ok(None);
+            };
+            let program = Program::load(&path)?;
+            let name = if program.setup.name.trim().is_empty() {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                program.setup.name.trim().to_owned()
+            };
+            let dir = program::directory().ok_or("No home folder")?;
+            program.save(&dir, &name)?;
+            Ok(Some((name, program)))
+        });
+        match result {
+            Ok(Some((name, program))) => {
+                self.browser.tag_target = None;
+                self.browser.refresh();
+                self.browser.first = self
+                    .browser
+                    .entries
+                    .iter()
+                    .position(|e| e.name.eq_ignore_ascii_case(&name))
+                    .unwrap_or(0)
+                    .min(self.browser.entries.len().saturating_sub(PRESET_ROWS));
+                self.load_component(cx, program);
+                self.browser.status = Some("Imported");
+            }
+            Ok(None) => (),
             Err(e) => self.browser.status = Some(e),
         }
     }
@@ -159,7 +467,7 @@ impl Surface {
         self.assets.error = None;
         match h {
             Hit::Scale(true) => {
-                let result = sources::choose_file(true).and_then(|file| {
+                let result = sources::choose_file(sources::FileKind::Scale).and_then(|file| {
                     let Some(path) = file else {
                         return Ok(None);
                     };
@@ -190,6 +498,16 @@ impl Surface {
     // Host parameter changes arrive after the Vizia event. Keep a single
     // before-image per gesture and commit only when an edit actually occurs.
     pub(super) fn input(&mut self, cx: &mut EventContext, e: &WindowEvent, x: f32, y: f32) -> bool {
+        let was_editing =
+            self.rename.is_some() || self.expression.is_some() || self.browser.naming.is_some();
+        let handled = self.input_inner(cx, e, x, y);
+        let is_editing =
+            self.rename.is_some() || self.expression.is_some() || self.browser.naming.is_some();
+        pleasant_ui::value_edit::sync_text_input(cx, was_editing, is_editing);
+        handled
+    }
+
+    fn input_inner(&mut self, cx: &mut EventContext, e: &WindowEvent, x: f32, y: f32) -> bool {
         // A menu may open while Tab is held. Modal input also consumes key-up.
         if matches!(e, WindowEvent::FocusOut | WindowEvent::KeyUp(Code::Tab, _))
             && (self.menu.is_some() || self.response.is_some())
@@ -273,6 +591,7 @@ impl Surface {
                 self.tab_down = true;
                 if self.expression.is_none()
                     && self.browser.naming.is_none()
+                    && !self.browser.searching
                     && self.rename.is_none()
                     && self.drag.is_none()
                 {
@@ -291,12 +610,40 @@ impl Surface {
         if self.rename.is_none()
             && self.expression.is_none()
             && self.browser.naming.is_none()
+            && !self.browser.searching
             && !(self.orbit_menu && point_in_rect(x, y, ORBIT_MENU))
             && self.scroll_event(cx, e, x, y)
         {
             return true;
         }
         let hit = self.hit_at(x, y);
+        if self.browser.searching {
+            match *e {
+                WindowEvent::KeyDown(Code::Enter | Code::NumpadEnter | Code::Escape, _)
+                | WindowEvent::FocusOut => {
+                    self.browser.searching = false;
+                }
+                WindowEvent::KeyDown(Code::Backspace, _) => {
+                    self.browser.query.pop();
+                    self.browser.first = 0;
+                    self.browser.refresh();
+                }
+                WindowEvent::CharInput(ch)
+                    if !ch.is_control() && self.browser.query.chars().count() < 36 =>
+                {
+                    self.browser.query.push(ch);
+                    self.browser.first = 0;
+                    self.browser.refresh();
+                }
+                WindowEvent::MouseDown(_) if !point_in_rect(x, y, SEARCH_BOX) => {
+                    self.browser.searching = false;
+                    return self.handle(cx, e, x, y);
+                }
+                WindowEvent::KeyDown(..) | WindowEvent::KeyUp(..) | WindowEvent::CharInput(_) => (),
+                _ => return self.handle(cx, e, x, y),
+            }
+            return true;
+        }
         if let Some(name) = &mut self.browser.naming {
             match *e {
                 WindowEvent::KeyDown(Code::Enter | Code::NumpadEnter, _) => self.finish_save(cx),
@@ -374,6 +721,17 @@ impl Surface {
                         | Hit::FinishRouting
                         | Hit::Refresh
                         | Hit::Save
+                        | Hit::SaveDirect
+                        | Hit::FilterTag(_)
+                        | Hit::FilterFav
+                        | Hit::FilterAll
+                        | Hit::FilterMode
+                        | Hit::PresetTag(_)
+                        | Hit::LoadPart(_)
+                        | Hit::LoadAll
+                        | Hit::Search
+                        | Hit::ClearSearch
+                        | Hit::Fav(_)
                 )
             ) && self.rename.is_none()
                 && self.expression.is_none();
@@ -391,62 +749,35 @@ impl Surface {
     }
 }
 
-impl Browser {
-    pub fn tags(&self, path: &std::path::Path) -> (usize, bool) {
-        self.catalog.get(path).copied().unwrap_or_default()
-    }
-    pub(super) fn mark(&mut self, i: usize, category: Option<usize>) {
-        let Some(path) = self.paths.get(self.first + i) else {
-            return;
-        };
-        let Some(dir) = program::directory() else {
-            return;
-        };
-        let entry = self.catalog.entry(path.clone()).or_default();
-        if let Some(tag) = category {
-            entry.0 = tag;
-        } else {
-            entry.1 = !entry.1;
-        }
-        let save = || -> std::io::Result<()> {
-            let tmp = dir.join(".tableau-index.tmp");
-            fs::write(&tmp, serde_json::to_vec(&self.catalog)?)?;
-            fs::rename(tmp, dir.join(".tableau-index.json"))
-        };
-        if save().is_err() {
-            self.status = Some("Index unavailable");
-        } else {
-            self.refresh();
-        }
-    }
-}
 impl Surface {
     fn load_component(&mut self, cx: &mut EventContext, source: Program) {
+        let mask = self.browser.load_parts;
+        if mask == 0 {
+            self.browser.status = Some("Enable a load part");
+            return;
+        }
         self.controls.set_solo(None);
-        if self.browser.component == 0 {
+        if mask == LOAD_ALL {
             self.restore_program(cx, source);
             return;
         }
         let mut p = Program::capture(&self.controls);
-        let part = self.browser.component;
+        let has = |bit: usize| (mask & (1 << bit)) != 0;
         for (i, channel) in CHANNEL.into_iter().enumerate() {
-            let take = match part {
-                1 => {
-                    channel < 147
-                        || i >= ORIGINAL_N
-                        || (DRIFT..PLAYBACK).contains(&i)
-                        || (NETWORK..=MATRIX_MIX).contains(&i)
-                }
-                2 => (147..234).contains(&channel),
-                3 => matches!(i,13..=20|32..=41|182..=195),
-                4 => (FX..GLIDE).contains(&i),
-                6 => {
-                    (SHAPE..NETWORK).contains(&i)
+            let take = (has(0)
+                && (channel < 147
+                    || i >= ORIGINAL_N
+                    || (DRIFT..PLAYBACK).contains(&i)
+                    || (NETWORK..=MATRIX_MIX).contains(&i)))
+                || (has(1) && (147..234).contains(&channel))
+                || (has(2) && matches!(i, 13..=20 | 32..=41 | 182..=195))
+                || (has(3) && (FX..GLIDE).contains(&i))
+                || (has(4) && (ORBIT..GRAIN).contains(&i))
+                || (has(5)
+                    && ((SHAPE..NETWORK).contains(&i)
                         || (CURVE_Y..CORE_PAD).contains(&i)
-                        || matches!(i,21..=30|47..=48|79..=80|DRIVE3..=CURVE3_Y)
-                }
-                _ => false,
-            };
+                        || (BODY..DRIFT).contains(&i)
+                        || matches!(i, 21..=30 | 47..=48 | 79..=80 | 181 | DRIVE3..=CURVE3_Y)));
             if take {
                 p.live.knobs[i] = source.live.knobs[i];
                 for s in 0..SOURCES.len() {
@@ -454,35 +785,39 @@ impl Surface {
                 }
             }
         }
-        match part {
-            1 => {
-                p.design.offsets = source.design.offsets;
-                p.library.tables = source.library.tables;
-                p.library.clips = source.library.clips;
-                p.library.engines = source.library.engines;
-            }
-            2 => p.design.filter_fm = source.design.filter_fm,
-            3 => {
-                p.design.lfos = source.design.lfos;
-                p.design.curves = source.design.curves;
-                p.design.generators = source.design.generators;
-                p.macros = source.macros;
-            }
-            4 => {
-                p.design.order = source.design.order;
-            }
-            5 => {
-                p.bank = source.bank;
-                p.library.capture = source.library.capture;
-                p.library.snapshots = source.library.snapshots;
-                p.routes = source.routes;
-                p.design.pad = source.design.pad;
-                p.design.scene_via = source.design.scene_via;
-            }
-            _ => (),
+        if has(0) {
+            p.design.offsets = source.design.offsets;
+            p.library.tables = source.library.tables;
+            p.library.clips = source.library.clips;
+            p.library.engines = source.library.engines;
+            p.library.rates = source.library.rates;
         }
-        p.cue = LIVE;
-        p.morph = [0.; 6];
+        if has(1) {
+            p.design.filter_fm = source.design.filter_fm;
+        }
+        if has(2) {
+            p.design.lfos = source.design.lfos;
+            p.design.curves = source.design.curves;
+            p.design.generators = source.design.generators;
+            p.macros = source.macros;
+        }
+        if has(3) {
+            p.design.order = source.design.order;
+        }
+        if has(4) {
+            p.bank = source.bank;
+            p.library.capture = source.library.capture;
+            p.library.snapshots = source.library.snapshots;
+            p.routes = source.routes;
+            p.design.pad = source.design.pad;
+            p.design.scene_via = source.design.scene_via;
+            p.cue = source.cue;
+            p.morph = source.morph;
+            p.fade = source.fade;
+        } else {
+            p.cue = LIVE;
+            p.morph = [0.; 6];
+        }
         self.restore_program(cx, p);
         self.browser.status = Some("Loaded");
     }

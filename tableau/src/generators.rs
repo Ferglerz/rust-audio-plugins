@@ -21,6 +21,7 @@ struct Stream {
 pub struct Generator {
     streams: [Stream; 8],
     partials: Partials,
+    live_cloud: Cloud,
     indices: [usize; 8],
     len: usize,
     refresh: bool,
@@ -72,12 +73,30 @@ impl Generator {
                 s.active = false;
                 continue;
             }
-            s.step = (w - s.gain) / (crate::engine::CONTROL * crate::engine::OVERSAMPLE) as f32;
+            s.step = (w - s.gain) * lib.rates[j].scale()
+                / (crate::engine::CONTROL * crate::engine::OVERSAMPLE) as f32;
             self.indices[self.len] = i;
             self.len += 1;
         }
         self.started = true;
         self.refresh = false;
+    }
+    #[inline]
+    pub fn tick_live<const SIDE: usize>(
+        &mut self,
+        j: usize,
+        k: &[f32; N],
+        ring: &crate::input::RingBuffer,
+        hz: f32,
+        rate: f32,
+        eco: bool,
+    ) -> [f32; 2] {
+        let ratio = hz / 261.6256;
+        let out = self
+            .live_cloud
+            .tick_live::<SIDE>(&k[grain(j)..], ring, rate, ratio, eco);
+        self.position = k[grain(j) + 1];
+        out
     }
     #[inline]
     pub fn tick<const SIDE: usize>(

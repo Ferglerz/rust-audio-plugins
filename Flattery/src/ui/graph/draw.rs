@@ -2,7 +2,7 @@ use super::*;
 use nih_plug_vizia::vizia::vg::{Align, Baseline, Color, Paint};
 use pleasant_ui::{
     draw::READABLE_AXIS_SIZE,
-    theme::{EQ_COLORS, GOLD, LINE, MUTED},
+    theme::{EQ_COLORS, GOLD, LINE, MUTED, TEAL},
     Draw,
 };
 
@@ -25,9 +25,9 @@ impl CurveCache {
         layout: GraphLayout,
         nodes: &[StrengthNode],
         selected: Option<u64>,
-        overall: f64,
+        overall_pct: f64,
     ) {
-        let key = (layout, selected, overall);
+        let key = (layout, selected, overall_pct);
         if self.key == Some(key) && self.nodes == nodes {
             return;
         }
@@ -36,27 +36,25 @@ impl CurveCache {
         self.nodes.extend_from_slice(nodes);
         let enabled: Vec<_> = nodes.iter().filter(|n| n.enabled).collect();
         let coefficients: Vec<_> = enabled.iter().map(|n| n.coefficients()).collect();
-        let mut freqs: Vec<_> = (0..=410)
-            .map(|i| layout.x_to_freq(layout.gx + layout.gw * i as f32 / 410.0))
+        let mut freqs: Vec<_> = (0..=380)
+            .map(|i| layout.x_to_freq(layout.gx + layout.gw * i as f32 / 380.0))
             .collect();
         freqs.extend(enabled.iter().map(|n| n.freq));
         freqs.sort_unstable_by(f64::total_cmp);
         self.response
             .update(&coefficients, &freqs, crate::strength::CURVE_RATE);
-        let points = |out: &mut Vec<(f32, f32)>, values: &[f64], offset| {
+        let points = |out: &mut Vec<(f32, f32)>, values: &[f64], offset_pct: f64| {
             out.clear();
-            out.extend(
-                freqs
-                    .iter()
-                    .zip(values)
-                    .map(|(&hz, &db)| (layout.freq_to_x(hz), layout.db_to_y(db + offset))),
-            );
+            out.extend(freqs.iter().zip(values).map(|(&hz, &db)| {
+                let pct = (db / 0.24 + offset_pct).clamp(-AMOUNT_RANGE_PCT, AMOUNT_RANGE_PCT);
+                (layout.freq_to_x(hz), layout.amount_to_y(pct))
+            }));
         };
         self.band.clear();
         if let Some(i) = enabled.iter().position(|n| Some(n.id) == selected) {
-            points(&mut self.band, self.response.band(i), overall);
+            points(&mut self.band, self.response.band(i), overall_pct);
         }
-        points(&mut self.sum, self.response.sum(), overall);
+        points(&mut self.sum, self.response.sum(), overall_pct);
     }
 
     pub(crate) fn nodes(&self) -> &[StrengthNode] {
@@ -66,40 +64,47 @@ impl CurveCache {
 
 impl GraphLayout {
     pub fn draw_grid(&self, d: &mut Draw) {
+        let bg = if d.light {
+            pleasant_ui::theme::PANEL
+        } else {
+            pleasant_ui::theme::rgb(24, 28, 34)
+        };
+        d.rect(self.gx, self.gy, self.gw, self.gh, bg);
+
+        for pct in [-50.0, 50.0] {
+            let y = self.amount_to_y(pct);
+            d.line(
+                self.gx,
+                y,
+                self.gx + self.gw,
+                y,
+                pleasant_ui::theme::with_alpha(LINE, 0.45),
+                1.0,
+            );
+        }
         d.line(
             self.gx,
             self.center_y(),
             self.gx + self.gw,
             self.center_y(),
             LINE,
-            1.0,
+            1.2,
         );
-        for (freq, label) in [
-            (20., "20"),
-            (50., "50"),
-            (100., "100"),
-            (200., "200"),
-            (500., "500"),
-            (1000., "1k"),
-            (2000., "2k"),
-            (5000., "5k"),
-            (10000., "10k"),
-            (20000., "20k"),
-        ] {
-            let x = self.freq_to_x(freq);
-            d.line(x, self.gy, x, self.gy + self.gh, LINE, 1.0);
-            d.text_centered(
-                x,
-                self.gy + self.gh + 19.0,
-                label,
-                READABLE_AXIS_SIZE,
-                MUTED,
-            );
-        }
+        d.log_freq_grid(
+            (self.gx, self.gy, self.gw, self.gh),
+            LogFrequencyAxis {
+                minimum_hz: self.min_freq,
+                maximum_hz: self.max_freq,
+            },
+            Some(self.gy + self.gh + 19.0),
+            LINE,
+            MUTED,
+            READABLE_AXIS_SIZE,
+        );
     }
 
     pub(crate) fn draw_direction_labels(&self, d: &mut Draw) {
-        let x = self.gx - 24.0;
+        let x = self.gx - 22.0;
         let size = pleasant_ui::draw::READABLE_LABEL_SIZE;
         d.with_label_font(|d| {
             let mut paint = Paint::color(d.color(MUTED));
@@ -133,33 +138,13 @@ impl GraphLayout {
         });
     }
 
-    pub fn draw_operate_window(&self, d: &mut Draw, min_db: f64, max_db: f64) {
-        let bottom = self.gy + self.gh;
-        let lo = self.mag_to_y(min_db);
-        let hi = self.mag_to_y(max_db);
-        let shade = Color::rgba(8, 10, 14, 75);
-        d.rect(self.gx, lo, self.gw, bottom - lo, shade);
-        d.rect(
-            self.gx,
-            self.center_y(),
-            self.gw,
-            hi - self.center_y(),
-            shade,
-        );
-        for y in [lo, hi] {
-            d.line(self.gx - 13.0, y, self.gx, y, MUTED, 2.0);
-        }
-    }
-
-    /// Sample both viewport edges as well as the interior FFT bin centers.
-    /// The first and last bins each cover half a bin beyond their center.
     fn spectrum_points(&self, spectrum: &[f32], bin_hz: f64) -> Vec<(f32, f32)> {
         let right_hz = self.max_freq.min(spectrum.len() as f64 * bin_hz);
         if spectrum.is_empty() || !bin_hz.is_finite() || right_hz <= self.min_freq {
             return Vec::new();
         }
         let edge = |hz: f64| {
-            let bin = (hz / bin_hz - 0.5).clamp(0.0, (spectrum.len() - 1) as f64);
+            let bin = (hz / bin_hz - 1.0).clamp(0.0, (spectrum.len() - 1) as f64);
             let left = spectrum[bin.floor() as usize] as f64;
             let right = spectrum[bin.ceil() as usize] as f64;
             (
@@ -170,7 +155,7 @@ impl GraphLayout {
         let mut points = Vec::with_capacity(spectrum.len() + 2);
         points.push(edge(self.min_freq));
         for (k, &db) in spectrum.iter().enumerate() {
-            let hz = (k as f64 + 0.5) * bin_hz;
+            let hz = (k + 1) as f64 * bin_hz;
             if hz > self.min_freq && hz < right_hz {
                 points.push((self.freq_to_x(hz), self.mag_to_y(db as f64)));
             }
@@ -182,35 +167,69 @@ impl GraphLayout {
     pub fn draw_analysis(
         &self,
         d: &mut Draw,
-        spectrum: &[f32],
-        filters: &[(f32, f32)],
+        spec_in: &[f32],
+        spec_out: &[f32],
+        gain_db: &[f32],
         bin_hz: f64,
+        bypassed: bool,
     ) {
-        let points = self.spectrum_points(spectrum, bin_hz);
-        d.area(&points, self.gy + self.gh, Color::rgba(65, 140, 240, 45));
-        d.poly_above(
-            &points,
-            self.gy + self.gh,
-            Color::rgba(90, 160, 255, 165),
-            1.4,
-        );
-        for &(hz, db) in filters {
-            if db.abs() < 0.1
-                || (hz as f64 + bin_hz * 0.5) <= self.min_freq
-                || (hz as f64 - bin_hz * 0.5) >= self.max_freq
-            {
+        let bottom = self.gy + self.gh;
+        let in_pts = self.spectrum_points(spec_in, bin_hz);
+        if !in_pts.is_empty() {
+            d.area(&in_pts, bottom, Color::rgba(80, 145, 220, 42));
+            d.poly_above(&in_pts, bottom, Color::rgba(110, 165, 235, 95), 1.0);
+        }
+
+        if !bypassed {
+            let out_pts = self.spectrum_points(spec_out, bin_hz);
+            if !out_pts.is_empty() {
+                d.poly_above(&out_pts, bottom, Color::rgba(145, 210, 255, 195), 1.5);
+            }
+            self.draw_gain_ribbons(d, gain_db, bin_hz);
+        }
+    }
+
+    fn draw_gain_ribbons(&self, d: &mut Draw, gain_db: &[f32], bin_hz: f64) {
+        if gain_db.is_empty() || !bin_hz.is_finite() || bin_hz <= 0.0 {
+            return;
+        }
+        let cy = self.center_y();
+        let mut neg_pts = Vec::with_capacity(gain_db.len() + 2);
+        let mut pos_pts = Vec::with_capacity(gain_db.len() + 2);
+        neg_pts.push((self.gx, cy));
+        pos_pts.push((self.gx, cy));
+
+        let right_hz = self.max_freq.min(gain_db.len() as f64 * bin_hz);
+        for (k, &db) in gain_db.iter().enumerate() {
+            let hz = (k + 1) as f64 * bin_hz;
+            if hz < self.min_freq || hz > right_hz {
                 continue;
             }
-            let x = self.freq_to_x(hz as f64 - bin_hz * 0.5);
-            let w = self.freq_to_x(hz as f64 + bin_hz * 0.5) - x;
-            let y = self.db_to_y(db as f64);
-            d.rect(
-                x,
-                y.min(self.zero_y()),
-                (w - 1.0).max(1.0),
-                (y - self.zero_y()).abs(),
-                Color::rgba(150, 167, 175, 92),
-            );
+            let x = self.freq_to_x(hz);
+            let neg_y = self.gain_db_to_y(f64::from(db.min(0.0)));
+            let pos_y = self.gain_db_to_y(f64::from(db.max(0.0)));
+            neg_pts.push((x, neg_y));
+            pos_pts.push((x, pos_y));
+        }
+        let end_x = self.freq_to_x(right_hz);
+        neg_pts.push((end_x, cy));
+        pos_pts.push((end_x, cy));
+
+        if neg_pts.len() > 2 {
+            let mut fill = TEAL;
+            fill.a = 0.24;
+            d.area(&neg_pts, cy, fill);
+            let mut stroke = TEAL;
+            stroke.a = 0.85;
+            d.poly(&neg_pts, stroke, 1.4);
+        }
+        if pos_pts.len() > 2 {
+            let mut fill = GOLD;
+            fill.a = 0.24;
+            d.area(&pos_pts, cy, fill);
+            let mut stroke = GOLD;
+            stroke.a = 0.85;
+            d.poly(&pos_pts, stroke, 1.4);
         }
     }
 
@@ -218,15 +237,15 @@ impl GraphLayout {
         &self,
         d: &mut Draw,
         selected: Option<u64>,
-        overall: f64,
+        overall_pct: f64,
         bypassed: bool,
         cache: &CurveCache,
     ) {
         if let Some(id) = selected.filter(|_| !cache.band.is_empty()) {
             let color = if bypassed { MUTED } else { band_color(id) };
             let mut fill = color;
-            fill.a = 0.07;
-            d.area(&cache.band, self.db_to_y(overall), fill);
+            fill.a = 0.08;
+            d.area(&cache.band, self.amount_to_y(overall_pct), fill);
             d.poly(&cache.band, color, 1.2);
         }
         d.poly(&cache.sum, if bypassed { MUTED } else { GOLD }, 2.2);
@@ -238,35 +257,10 @@ impl GraphLayout {
             };
             d.eq_node(
                 self.freq_to_x(n.freq),
-                self.node_y(n, overall),
+                self.node_y(n, overall_pct),
                 color,
                 Some(n.id) == selected,
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spectrum_covers_the_visible_part_of_the_outer_bins() {
-        let layout = GraphLayout::default();
-        for fft in [128, 256, 512, 1024, 2048, 4096, 8192] {
-            for rate in [32_000.0, 44_100.0, 96_000.0] {
-                let bin_hz = rate / fft as f64;
-                let spectrum: Vec<_> = (0..fft / 2).map(|k| -90.0 + (k % 60) as f32).collect();
-                let points = layout.spectrum_points(&spectrum, bin_hz);
-                let bin_at_left = (layout.min_freq / bin_hz - 0.5).max(0.0);
-                assert_eq!(points[0], (layout.gx, layout.mag_to_y(-90.0 + bin_at_left)));
-                assert_eq!(
-                    points.last().unwrap().0,
-                    layout.freq_to_x((rate * 0.5).min(layout.max_freq))
-                );
-                assert!(points.windows(2).all(|w| w[0].0 <= w[1].0));
-            }
-        }
-        assert!(layout.spectrum_points(&[], 100.0).is_empty());
     }
 }

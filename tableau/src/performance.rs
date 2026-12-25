@@ -18,6 +18,23 @@ pub enum Zone {
 }
 /// Handling of MPE member channels shared by a new note and older tails.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmpMode {
+    #[default]
+    Envelope,
+    Touch,
+    Blend,
+}
+impl AmpMode {
+    pub const ALL: [Self; 3] = [Self::Envelope, Self::Touch, Self::Blend];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Envelope => "Envelope",
+            Self::Touch => "Touch (Z)",
+            Self::Blend => "Blend",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Takeover {
     #[default]
     Follow,
@@ -120,6 +137,10 @@ pub struct Setup {
     pub takeover: Takeover,
     pub range: u8,
     pub scale: Option<Scale>,
+    #[serde(default)]
+    pub amp_mode: AmpMode,
+    #[serde(default)]
+    pub touch_persist: u8,
 }
 impl Default for Setup {
     fn default() -> Self {
@@ -130,6 +151,8 @@ impl Default for Setup {
             takeover: Takeover::Follow,
             range: 48,
             scale: None,
+            amp_mode: AmpMode::Envelope,
+            touch_persist: 6,
         }
     }
 }
@@ -141,6 +164,8 @@ impl Setup {
             takeover: self.takeover,
             range: self.range.clamp(1, 96) as f32,
             offsets: [0.; 128],
+            amp_mode: self.amp_mode,
+            touch_persist: self.touch_persist.min((crate::timing::TIMES.len() - 1) as u8),
         };
         if let Some(scale) = self.scale.as_ref().filter(|s| s.valid()) {
             p.offsets = std::array::from_fn(|i| scale.offset(i as i32));
@@ -155,6 +180,8 @@ pub struct Performance {
     pub takeover: Takeover,
     pub range: f32,
     pub offsets: [f32; 128],
+    pub amp_mode: AmpMode,
+    pub touch_persist: u8,
 }
 impl Performance {
     pub fn channel(&self, channels: &[Channel; 17], ch: u8) -> Channel {

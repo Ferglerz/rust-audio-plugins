@@ -111,7 +111,7 @@ fn image(canvas: &mut Canvas, id: ImageId, x: f32, y: f32, w: f32, h: f32) {
 }
 
 impl ChordboardView {
-    pub(super) fn draw_row_modules(&self, d: &mut Draw) {
+    pub(super) fn draw_row_modules(&self, d: &mut Draw, base_controls: &[(Control, Rect)]) {
         self.draw_modules(d);
         self.draw_sliding_region(
             d,
@@ -125,7 +125,7 @@ impl ChordboardView {
             &self.top_slide,
             &self.top_frames,
             TRACKER_SURFACE,
-            Self::draw_top_page,
+            |view, d| view.draw_top_page(d, base_controls),
         );
         self.draw_module_overlays(d);
     }
@@ -136,7 +136,7 @@ impl ChordboardView {
         slide: &RowSlide,
         cache: &std::cell::RefCell<Option<RowFrames>>,
         region: Rect,
-        draw: fn(&Self, &mut Draw),
+        draw: impl Fn(&Self, &mut Draw),
     ) {
         let width = region.2 * d.s;
         let height = region.3 * d.s;

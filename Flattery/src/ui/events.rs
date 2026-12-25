@@ -35,23 +35,11 @@ impl FlatteryView {
 
             if let WindowEvent::MouseScroll(_, dy) = window_event {
                 if *dy != 0.0 {
-                    if Self::inside(mouse_x, mouse_y, Self::radius_button_rect()) {
-                        let p = &self.params.neighbor_radius;
-                        let value = (p.value() + dy.signum() as i32).clamp(1, 12);
-                        self.emit_param_norm(cx, p.as_ptr(), p.preview_normalized(value));
-                        nih_plug_vizia::consume_window_event(cx, window_event, meta);
-                        cx.needs_redraw();
-                        return;
-                    }
                     if let Some(id) = self.readout_at(mouse_x, mouse_y) {
                         if self.edit.is_some() {
                             self.commit_edit(cx);
                         }
-                        let step = if id == SliderId::NodeRadius {
-                            dy.signum() / 11.0
-                        } else {
-                            *dy * if cx.modifiers().shift() { 0.001 } else { 0.01 }
-                        };
+                        let step = *dy * if cx.modifiers().shift() { 0.001 } else { 0.01 };
                         self.set_slider_norm(
                             cx,
                             id,
@@ -115,6 +103,10 @@ impl FlatteryView {
             }
 
             match window_event {
+                WindowEvent::KeyDown(Code::Escape, _) if self.preset_menu_open => {
+                    self.preset_menu_open = false;
+                    nih_plug_vizia::consume_window_event(cx, window_event, meta);
+                }
                 WindowEvent::KeyDown(Code::Delete | Code::Backspace, _) => {
                     if self.selected.is_some() {
                         self.delete_selected();
@@ -122,10 +114,8 @@ impl FlatteryView {
                         cx.needs_redraw();
                     }
                 }
-
                 WindowEvent::MouseDown(MouseButton::Right) => {
-                    let hit = self.hit_node(mouse_x, mouse_y);
-                    if let Some(id) = hit {
+                    if let Some(id) = self.hit_node(mouse_x, mouse_y) {
                         self.selected = Some(id);
                         self.delete_selected();
                         nih_plug_vizia::consume_window_event(cx, window_event, meta);
@@ -133,32 +123,46 @@ impl FlatteryView {
                 }
                 WindowEvent::MouseDown(MouseButton::Left) => {
                     cx.focus();
-                    if Self::inside(mouse_x, mouse_y, THEME_BUTTON) {
+                    if self.preset_menu_open {
+                        if let Some(idx) = dropdown_menu_hit(
+                            Self::preset_menu_rect(),
+                            PRESETS.len(),
+                            mouse_x,
+                            mouse_y,
+                        ) {
+                            self.apply_preset(cx, idx);
+                            nih_plug_vizia::consume_window_event(cx, window_event, meta);
+                            cx.needs_redraw();
+                            return;
+                        }
+                        self.preset_menu_open = false;
+                        if Self::inside(mouse_x, mouse_y, PRESET_BUTTON) {
+                            cx.needs_redraw();
+                            return;
+                        }
+                    }
+
+                    if Self::inside(mouse_x, mouse_y, PRESET_BUTTON) {
+                        self.preset_menu_open = true;
+                    } else if Self::inside(mouse_x, mouse_y, THEME_BUTTON) {
                         prefs().toggle();
                     } else if Self::inside(mouse_x, mouse_y, BYPASS_BUTTON) {
                         let p = &self.params.bypass;
                         self.emit_param_norm(cx, p.as_ptr(), f32::from(!p.value()));
-                    } else if Self::inside(mouse_x, mouse_y, Self::fft_button_rect()) {
-                        let next = (self.params.fft_size.value().size().ilog2() - 7 + 1) % 7;
-                        self.emit_param_norm(cx, self.params.fft_size.as_ptr(), next as f32 / 6.0);
-                    } else if Self::inside(mouse_x, mouse_y, Self::radius_button_rect()) {
-                        let p = &self.params.neighbor_radius;
-                        self.emit_param_norm(
-                            cx,
-                            p.as_ptr(),
-                            p.preview_normalized(1 + p.value() % 12),
-                        );
-                    } else if Self::inside(mouse_x, mouse_y, Self::domain_button_rect()) {
-                        let norm = if self.params.ms_mode.value() == ProcessDomain::LR {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        self.emit_param_norm(cx, self.params.ms_mode.as_ptr(), norm);
+                    } else if Self::inside(mouse_x, mouse_y, AUTO_GAIN_BUTTON) {
+                        let p = &self.params.auto_gain;
+                        self.emit_param_norm(cx, p.as_ptr(), f32::from(!p.value()));
+                    } else if Self::inside(mouse_x, mouse_y, DELTA_BUTTON) {
+                        let p = &self.params.delta;
+                        self.emit_param_norm(cx, p.as_ptr(), f32::from(!p.value()));
+                    } else if Self::inside(mouse_x, mouse_y, QUALITY_BUTTON) {
+                        let next = self.params.quality.value().next();
+                        self.emit_param_norm(cx, self.params.quality.as_ptr(), next.as_norm());
                     } else if self.selected.is_some()
                         && Self::inside(mouse_x, mouse_y, Self::shape_rect())
                     {
                         self.change_selected(|n| n.shape = n.shape.next());
+                        self.active_preset = None;
                     } else if let Some(id) = self.readout_at(mouse_x, mouse_y) {
                         let rect = if self.knob_param(id).is_some() {
                             Self::knob_value_rect(id)
@@ -183,26 +187,6 @@ impl FlatteryView {
                     {
                         self.drag = Some(DragState::Slider { id });
                         self.set_slider_from_x(cx, id, mouse_x);
-                        cx.capture();
-                    } else if self.layout.hit_op_min(
-                        mouse_x,
-                        mouse_y,
-                        self.params.min_operate_db.value(),
-                    ) {
-                        self.drag = Some(DragState::OpMin {
-                            start_y: mouse_y,
-                            start_val: self.params.min_operate_db.value(),
-                        });
-                        cx.capture();
-                    } else if self.layout.hit_op_max(
-                        mouse_x,
-                        mouse_y,
-                        self.params.max_operate_db.value(),
-                    ) {
-                        self.drag = Some(DragState::OpMax {
-                            start_y: mouse_y,
-                            start_val: self.params.max_operate_db.value(),
-                        });
                         cx.capture();
                     } else if self.layout.in_graph(mouse_x, mouse_y) {
                         let hit = self.hit_node(mouse_x, mouse_y);
@@ -234,6 +218,7 @@ impl FlatteryView {
                             self.selected = Some(id);
                             if self.last_graph_press == Some(id) {
                                 self.change_selected(|n| n.enabled = !n.enabled);
+                                self.active_preset = None;
                             }
                             self.drag = None;
                         } else {
@@ -247,6 +232,7 @@ impl FlatteryView {
                         {
                             let p = self.knob_param(id).unwrap();
                             self.emit_param_norm(cx, p.as_ptr(), p.default_normalized_value());
+                            self.active_preset = None;
                         } else if let Some(&id) = NODE_SLIDERS
                             .iter()
                             .filter(|_| self.selected.is_some())
@@ -254,13 +240,11 @@ impl FlatteryView {
                         {
                             self.change_selected(|n| match id {
                                 SliderId::NodeFreq => n.freq = 1000.0,
-                                SliderId::NodeGain => n.gain_db = 0.0,
+                                SliderId::NodeAmount => n.amount_pct = 0.0,
                                 SliderId::NodeQ => n.q = DEFAULT_NODE_Q,
-                                SliderId::NodeRadius => {
-                                    n.radius = self.params.neighbor_radius.value() as usize
-                                }
                                 _ => unreachable!(),
                             });
+                            self.active_preset = None;
                         }
                         self.drag = None;
                     }
@@ -279,20 +263,9 @@ impl FlatteryView {
                     if let Some(id) = self.selected.or(hit) {
                         self.selected = Some(id);
                         self.change_selected(|n| {
-                            if cx.modifiers().alt() {
-                                n.radius =
-                                    (n.radius as i32 + dy.signum() as i32).clamp(1, 12) as usize;
-                            } else {
-                                n.q *= 1.0 + f64::from(*dy) * 0.08;
-                            }
+                            n.q *= 1.0 + f64::from(*dy) * 0.08;
                         });
-                    } else if cx.modifiers().alt() {
-                        let p = &self.params.neighbor_radius;
-                        self.emit_param_norm(
-                            cx,
-                            p.as_ptr(),
-                            p.preview_normalized((p.value() + dy.signum() as i32).clamp(1, 12)),
-                        );
+                        self.active_preset = None;
                     } else {
                         return;
                     }
@@ -308,38 +281,21 @@ impl FlatteryView {
                     match self.drag {
                         Some(DragState::StrengthNode { id, last_y }) => {
                             let freq = self.layout.x_to_freq(mouse_x);
-                            let gain_delta =
-                                self.layout.y_to_db(mouse_y) - self.layout.y_to_db(last_y);
+                            let amount_delta =
+                                self.layout.y_to_amount(mouse_y) - self.layout.y_to_amount(last_y);
                             self.change_selected(|n| {
                                 if cx.modifiers().shift() {
                                     n.q *= 1.0 + f64::from(mouse_y - last_y) * 0.025;
                                 } else {
                                     n.freq = freq;
-                                    n.gain_db += gain_delta;
+                                    n.amount_pct += amount_delta;
                                 }
                             });
+                            self.active_preset = None;
                             self.drag = Some(DragState::StrengthNode {
                                 id,
                                 last_y: mouse_y,
                             });
-                        }
-                        Some(DragState::OpMin { start_y, start_val })
-                        | Some(DragState::OpMax { start_y, start_val }) => {
-                            let db = self.layout.y_to_mag(
-                                self.layout.mag_to_y(start_val as f64) + mouse_y - start_y,
-                            ) as f32;
-                            let (p, value) = if matches!(self.drag, Some(DragState::OpMin { .. })) {
-                                (
-                                    &self.params.min_operate_db,
-                                    db.min(self.params.max_operate_db.value()),
-                                )
-                            } else {
-                                (
-                                    &self.params.max_operate_db,
-                                    db.max(self.params.min_operate_db.value()),
-                                )
-                            };
-                            self.emit_param_norm(cx, p.as_ptr(), p.preview_normalized(value));
                         }
                         Some(DragState::Value {
                             id,
@@ -390,7 +346,7 @@ mod tests {
             WindowEvent::FocusOut,
         ] {
             let params = Arc::new(FlatteryParams::default());
-            let ptr = params.contrast_db.as_ptr();
+            let ptr = params.amount.as_ptr();
             let mut view = FlatteryView::new(params, Arc::new(Shared::new()));
             let mut cx = Context::default();
             let target = Element::new(&mut cx).entity();
@@ -412,7 +368,7 @@ mod tests {
                     _ => (),
                 });
             });
-            let (x, y, _, _) = FlatteryView::slider_rect(SliderId::Overall);
+            let (x, y, _, _) = FlatteryView::slider_rect(SliderId::Amount);
             for (dy, event) in [
                 (0.0, WindowEvent::MouseDown(MouseButton::Left)),
                 (3.0, WindowEvent::MouseMove(x, y)),

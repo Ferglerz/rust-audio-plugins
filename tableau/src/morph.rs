@@ -171,7 +171,7 @@ impl Mixer {
         }
         if self.active {
             for (i, target) in self.destinations.iter_mut().enumerate() {
-                *target = bank.overlay(i, &bank.base);
+                bank.overlay_into(i, &bank.base, target);
             }
         }
     }
@@ -216,6 +216,52 @@ impl Mixer {
             return *cue;
         }
         cue.blend(weights, |i| self.destinations[i])
+    }
+
+    pub fn blend_into(
+        &self,
+        cue: &Patch,
+        weights: Weights,
+        out_knobs: &mut [f32; N],
+        out_depth: &mut [[f32; N]; SOURCES.len()],
+    ) {
+        out_knobs.copy_from_slice(&cue.knobs);
+        for (dst, src) in out_depth.iter_mut().zip(&cue.depth) {
+            dst.copy_from_slice(src);
+        }
+        if !self.active {
+            return;
+        }
+        blend_steps(weights, |i, ratio| {
+            let target = &self.destinations[i];
+            if let Some(t) = ratio {
+                for (v, x) in out_knobs.iter_mut().zip(&target.knobs) {
+                    *v += t * (*x - *v);
+                }
+                for (row, dest) in out_depth.iter_mut().zip(&target.depth) {
+                    for (v, x) in row.iter_mut().zip(dest) {
+                        *v += t * (*x - *v);
+                    }
+                }
+            } else {
+                out_knobs.copy_from_slice(&target.knobs);
+                for (dst, src) in out_depth.iter_mut().zip(&target.depth) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        });
+        for v in out_knobs.iter_mut() {
+            *v = v.clamp(0., 1.);
+        }
+        for row in out_depth.iter_mut() {
+            for v in row.iter_mut() {
+                *v = v.clamp(-1., 1.);
+            }
+        }
+    }
+
+    pub fn mix_into_patch(&self, cue: &Patch, weights: Weights, out: &mut Patch) {
+        self.blend_into(cue, weights, &mut out.knobs, &mut out.depth);
     }
 }
 
@@ -262,6 +308,27 @@ impl Default for Shared {
     }
 }
 impl Shared {
+    pub fn clear(&mut self) {
+        self.processor = Default::default();
+        self.timing = Default::default();
+        self.orbit = 0.;
+        self.phase = [0.; 2];
+        self.envelope = Envelope::default();
+        self.velocity = 0.;
+        self.wheel = 0.;
+        self.sources = Sources::default();
+        self.weights = Weights::default();
+        self.sound.knobs.fill(0.);
+        for row in &mut self.sound.depth {
+            row.fill(0.);
+        }
+        self.drivers.fill(0.);
+        self.gate = false;
+        self.note = 60;
+        self.seed = 0;
+        self.extra = Extra::default();
+    }
+
     pub fn prepare(
         &mut self,
         cue: &Patch,
@@ -270,6 +337,7 @@ impl Shared {
         dt: f32,
         settings: &Settings,
         right: bool,
+        input_mod: [f32; 2],
     ) {
         let (mixer, routes) = routing;
         if gate && !self.gate {
@@ -297,9 +365,20 @@ impl Shared {
             self.wheel,
         ]);
         self.extra.write(&mut self.sources, settings.macros);
+        self.sources[KEY_SOURCE] = ((self.note as f32 - 21.) / 87.).clamp(0., 1.);
+        self.sources[STRIKE_SOURCE] = if gate { self.velocity } else { 0. };
+        self.sources[MAIN_MOD..=AUX_MOD].copy_from_slice(&input_mod);
         self.processor.process(k, &mut self.sources, dt, right);
+        let ctx = crate::formula::Context {
+            key: self.sources[KEY_SOURCE],
+            dz: self.sources[STRIKE_SOURCE],
+            gate: if gate { 1. } else { 0. },
+            env: self.envelope.level,
+        };
         self.processor
-            .generate(settings, &mut self.sources, dt, gate);
+            .generate_with(settings, &mut self.sources, ctx, dt, gate);
+        self.processor
+            .evaluate_gestures(settings, &mut self.sources, ctx, dt);
         self.timing
             .advance(&settings.design.timing, &self.sources, dt);
         let feed = self.timing.feed(&self.sources);

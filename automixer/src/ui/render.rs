@@ -258,17 +258,8 @@ impl AutomixerView {
                 (2, "GR", gr, gr_norm, GOLD),
             ] {
                 let x = r.0 + 22.0 + column as f32 * 40.0;
-                let height = normalized * bar_h;
                 d.text_centered(x, meters.1 + 10.0, label, 9.0, MUTED);
-                d.rect(x - 6.0, bar_top, 12.0, bar_h, LINE);
-                if height > 0.0 {
-                    let top = if column == 2 {
-                        bar_top
-                    } else {
-                        bar_top + bar_h - height
-                    };
-                    d.rect(x - 6.0, top, 12.0, height, color);
-                }
+                d.vertical_meter((x - 6.0, bar_top, 12.0, bar_h), normalized, column == 2, LINE, color);
                 let readout = if has_meter {
                     format!("{:.0}", value.max(-99.0))
                 } else {

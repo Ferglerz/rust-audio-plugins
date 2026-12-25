@@ -1179,23 +1179,19 @@ impl View for ChordboardView {
                 return;
             }
             let bounds = cx.bounds();
-            if let Some((x, y)) = pleasant_ui::local_xy(
-                bounds.x,
-                bounds.y,
-                editor_scale(bounds.w, bounds.h) * EDITOR_W,
-                EDITOR_W,
-                cx.mouse().cursorx,
-                cx.mouse().cursory,
-            ) {
-                self.tracker_skip_line_scroll = self.scroll_tracker(
-                    x - CONTENT_X,
-                    y,
-                    tracker::scroll_delta(scroll.x, scroll.y) / editor_scale(bounds.w, bounds.h),
-                    true,
-                );
-                if self.tracker_skip_line_scroll {
-                    meta.consume();
-                    cx.needs_redraw();
+            if let Some(viewport) = editor_viewport(bounds) {
+                let (x, y) = viewport.to_local(cx.mouse().cursorx, cx.mouse().cursory);
+                if (0.0..=EDITOR_W).contains(&x) && (0.0..=H).contains(&y) {
+                    self.tracker_skip_line_scroll = self.scroll_tracker(
+                        x - CONTENT_X,
+                        y,
+                        tracker::scroll_delta(scroll.x, scroll.y) / viewport.scale,
+                        true,
+                    );
+                    if self.tracker_skip_line_scroll {
+                        meta.consume();
+                        cx.needs_redraw();
+                    }
                 }
             }
         });

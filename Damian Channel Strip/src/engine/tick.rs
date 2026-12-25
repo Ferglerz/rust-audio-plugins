@@ -2,9 +2,9 @@ use super::*;
 
 impl Engine {
     pub fn sync(&mut self) {
-        if !self.shared.retired_aux.is_full() {
+        if !self.shared.aux_slot.is_retired_full() {
             if self.pending_aux.is_none() {
-                self.pending_aux = self.shared.pending_aux.pop();
+                self.pending_aux = self.shared.aux_slot.pop_pending();
             }
             if let Some(mut aux) = self.pending_aux.take() {
                 let grow_meters = aux.sr == self.sr
@@ -40,20 +40,20 @@ impl Engine {
                     std::mem::swap(&mut self.sc_eq_bands, &mut aux.sc_eq_bands);
                     self.shared.latency.store(self.latency(), Ordering::Relaxed);
                 }
-                let result = self.shared.retired_aux.push(aux);
+                let result = self.shared.aux_slot.try_retire(aux);
                 debug_assert!(result.is_ok());
                 self.shared.wake_worker();
             }
         }
-        if self.transition == 0 && !self.shared.retired.is_full() {
+        if self.transition == 0 && !self.shared.bank_slot.is_retired_full() {
             if let Some(old) = self.previous.take() {
-                let result = self.shared.retired.push(old);
+                let result = self.shared.bank_slot.try_retire(old);
                 debug_assert!(result.is_ok());
                 self.shared.wake_worker();
             }
         }
-        if self.previous.is_none() && !self.shared.retired.is_full() {
-            if let Some(mut next) = self.shared.pending.pop() {
+        if self.previous.is_none() && !self.shared.bank_slot.is_retired_full() {
+            if let Some(mut next) = self.shared.bank_slot.pop_pending() {
                 self.shared.wake_worker();
                 if next.sr == self.sr
                     && next.config.encode() == self.shared.requested_config.load(Ordering::Relaxed)
@@ -92,7 +92,7 @@ impl Engine {
                         .store(self.bank.config.encode(), Ordering::Relaxed);
                     self.shared.latency.store(self.latency(), Ordering::Relaxed);
                 } else {
-                    let result = self.shared.retired.push(next);
+                    let result = self.shared.bank_slot.try_retire(next);
                     debug_assert!(result.is_ok());
                     self.shared.wake_worker();
                 }

@@ -45,7 +45,6 @@ impl StripView {
                 let (sx, sy, sw, sh) = self.pse_main_thresh_slider_rect();
                 let (gx_m, gy_m, gw_m, gh_m) = self.pse_main_gr_meter_rect();
                 d.rect(sx, sy, sw, sh, LINE);
-                d.rect(gx_m, gy_m, gw_m, gh_m, LINE);
 
                 let sc_level = if pse_bypassed {
                     -90.0
@@ -85,10 +84,13 @@ impl StripView {
                 };
                 let depth_norm = self.param(GlobalControl::PseDepth).unmodulated_normalized_value();
                 let pse_gr = catch_gr_to_depth(pse_gr, depth_norm * 20.0);
-                let gr_bar_h = gh_m * (pse_gr / 20.0).clamp(0.0, 1.0);
-                if !pse_bypassed && gr_bar_h > 0.5 {
-                    d.rect(gx_m, gy_m, gw_m, gr_bar_h, PSE_BLUE);
-                }
+                d.vertical_meter(
+                    (gx_m, gy_m, gw_m, gh_m),
+                    if pse_bypassed { 0.0 } else { pse_gr / 20.0 },
+                    true,
+                    LINE,
+                    PSE_BLUE,
+                );
 
                 let depth_y = gy_m + gh_m * depth_norm;
                 let depth_handle = self.pse_main_depth_handle_rect(depth_y);

@@ -8,4 +8,4 @@ publish = false
 pleasant-dsp = { path = "../../pleasant-dsp", features = ["struck-string"] }
 
 [dev-dependencies]
-hound = "3.5"
+hound = { workspace = true }

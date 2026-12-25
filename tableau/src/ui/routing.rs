@@ -135,8 +135,9 @@ impl Surface {
             for (r, h) in columns(row, k) {
                 if point_in_rect(x, y, r) {
                     return Some(match h {
-                        Hit::Value(k) if self.timing => Hit::TimingValue(k, false),
-                        Hit::Via(k) if self.timing => Hit::TimingValue(k, true),
+                        Hit::Value(k) if self.timing => Hit::TimingValue(k, 0),
+                        Hit::Via(k) if self.timing => Hit::TimingValue(k, 1),
+                        Hit::Response(k) if self.timing => Hit::TimingValue(k, 2),
                         _ => h,
                     });
                 }
@@ -157,7 +158,7 @@ impl Surface {
         drop(design);
         self.bank_edited(cx);
     }
-    pub(super) fn set_timing(&self, cx: &mut EventContext, k: Value, steps: bool, value: usize) {
+    pub(super) fn set_timing(&self, cx: &mut EventContext, k: Value, field: u8, value: usize) {
         let (s, i, scene) = parts(k);
         let key = timing::id(s, if scene { N + i } else { i });
         let mut d = self.controls.design.write();
@@ -169,10 +170,10 @@ impl Surface {
             },
             |n| opts.0[n],
         );
-        if steps {
-            opt.steps = value as u8;
-        } else {
-            opt.time = value as u8;
+        match field {
+            0 => opt.time = value as u8,
+            1 => opt.fall = value as u8,
+            _ => opt.steps = value as u8,
         }
         let ok = opts.set(opt);
         drop(d);
@@ -303,26 +304,33 @@ impl Surface {
                 .get(key)
                 .map_or(Setting::default(), |a| design.timing.0[a]);
             let timing = if self.timing {
-                self.state(Hit::TimingValue(k, false))
+                self.state(Hit::TimingValue(k, 0))
             } else {
                 state
             };
             timing.draw(d, |d| {
                 if self.timing {
                     let ms = opt.ms();
+                    let fall = opt.fall;
                     let steps = opt.levels();
                     let time = if ms == 0 {
-                        "Off".to_string()
+                        "Rise Off".to_string()
                     } else {
-                        format!("{ms} ms")
+                        format!("Rise {ms}ms")
+                    };
+                    let persist = if fall == 0 {
+                        "Match".to_string()
+                    } else {
+                        format!("{} ms", opt.fall_ms())
                     };
                     let levels = if steps == 0 {
                         "Continuous".to_string()
                     } else {
-                        steps.to_string()
+                        format!("{steps} levels")
                     };
                     choices::select(d, depth, &time, c, ms > 0);
-                    choices::select(d, via, &levels, c, steps > 0);
+                    choices::select(d, via, &persist, c, fall > 0);
+                    choices::select(d, response, &levels, c, steps > 0);
                 } else {
                     let mid = depth.0 + depth.2 * 0.5;
                     d.text_centered(mid, y + 15., &format!("{:+.1}%", 100. * n), 12., c);
@@ -349,13 +357,15 @@ impl Surface {
                 design.map(s, i)
             };
             state.draw(d, |d| {
-                choices::select(
-                    d,
-                    response,
-                    MAPS.get(mode as usize).copied().unwrap_or("Custom"),
-                    c,
-                    mode != 0,
-                );
+                if !self.timing {
+                    choices::select(
+                        d,
+                        response,
+                        MAPS.get(mode as usize).copied().unwrap_or("Custom"),
+                        c,
+                        mode != 0,
+                    );
+                }
                 quiet(
                     d,
                     mute,

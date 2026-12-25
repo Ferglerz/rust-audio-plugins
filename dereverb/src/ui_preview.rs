@@ -49,8 +49,7 @@ fn render_editor_preview() {
     let mut view = DereverbView {
         params: Arc::new(params),
         shared,
-        font: Cell::new(Some(font)),
-        label_font: Cell::new(None),
+        fonts: UiFonts::default(),
         hover: None,
         drag: None,
         curve_drag: None,

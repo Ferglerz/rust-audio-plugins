@@ -6,25 +6,36 @@ Tableau is a 16-voice, three-oscillator instrument for CLAP and VST3. Each plugi
 
 When opening an older six-slot 0.32 preset, Tableau keeps the first four scenes and the primary instrument. Keep the original file to preserve removed scenes and Layer B.
 
+**0.33 adds EaganMatrix-inspired continuous expression, visual gesture shapers, and physical modeling.** Presets use `format: 3` and `t33_*` host parameters; existing 0.32 (21-source) `.tableau` files load automatically and pad new sources to zero.
+
+## 0.33 expressive & physical modeling
+
+- **27 modulation sources:** Adds per-voice **Key (X)**, **Strike (dZ)**, **Gesture 1**, and **Gesture 2** (plus external audio mod inputs **In** / **Aux**) directly on the Modulators rail and Matrix.
+- **Amp mode & Touch persistence:** Switch **Amp** between `Envelope` (classic ADSR × velocity), `Touch (Z)` (continuous pressure swell from zero velocity with configurable persistence decay), and `Blend` (strike transient plus continuous touch sustain). Available in **Voice → Paths** and **Settings → Expression**, alongside a one-click undoable **Expressive setup** button.
+- **Asymmetric Timing:** Per-route **Timing** in **Routes → Assignments** and **Inspector** now exposes **Rise**, **Persist** (independent fall decay up to 3200 ms, or `Match rise`), and **Levels**.
+- **Visual Gesture Shapers & upgraded Formula VM:** Open **Gesture 1** or **Gesture 2** in **Motion** for a zero-math shaper with Driver, Combine, Curve, Key (X) tilt, Slide (Y), Rise, Persist, and six recipes (**Bow Swell**, **Strike vs Bow**, **Keyboard Tilt**, **Pressure × Slide**, **Touch Vibrato**, **Resonance Duck**). Switch to **Formula** for a 128-character expression engine adding `z`, `dz`, `key`, `gate`, `env`, `g1`, `g2`, `pow(a,b)`, `mix(a,b,t)`, `ease(a)`, and `clamp(a,lo,hi)` with clickable variable chips.
+- **Physical modeling:** **Body** now features continuous material morphing, nonlinear stick-slip bowing, mallet hardness filtering, `dZ` re-strike in Touch/Blend modes, and **Post-filters / Pre-filters / Parallel** placement. Filter Core Pads add **String** and **Pipe** Thiran-allpass waveguides plus a 5-band **Formant** core. Oscillators add the alias-free **DSF** harmonic engine.
+- **Expressive presets:** Added **Touch cello**, **Strike and bow**, **Bamboo breath**, **Pluck to glass**, **DSF brass swell**, and **Continuum choir**.
+
 ## 0.32 editor
 
 The 1348 × 764 editor has five sections. Voice and Routes have a second row of tabs. Motion shows the selected modulator. The Scenes panel stays visible on the right, with Orbit below the four scene rows.
 
 | Section | Editors |
 | --- | --- |
-| Voice | Oscillators, Unison, Filters, Paths |
+| Voice | Oscillators, Sources, Unison, Filters, Paths |
 | Effects | Rack with expandable stereo EQ |
 | Motion | One editor for the selected source in Modulators |
 | Routes | Assignments, Matrix |
 | Settings | Voicing, expression, tuning, MIDI assignments and channel takeover |
 
-Voice opens on **Oscillators**. The three rows keep waveform, tuning, engine controls, pan, level and output drive together. Click a waveform in **Paths** to highlight its row. **Filters** pairs each filter with its four cores and output drive. The amp envelope and its shaper sit below the signal diagram in **Paths**. The Amp shortcut in Modulators opens the same envelope in Motion.
+Voice opens on **Oscillators**. The three columns keep waveform, tuning, engine controls, pan, level and output drive together. Click a waveform in **Paths** to highlight its column. **Filters** pairs each filter with its four cores and output drive. The amp envelope and its shaper sit below the signal diagram in **Paths**. The Amp shortcut in Modulators opens the same envelope in Motion.
 
 Click an editor chevron in Modulators to open the matching LFO, envelope bank or macro. The source name still supports click, drag and Tab routing. In Assignments or Matrix, click a destination name to reveal its control. Use **Back** in Inspector to retrace a scene input to the previous parameter.
 
 ### Choose an engine
 
-Use the engine menu in **Voice → Oscillators** for A, B or C. Click the name beside the menu to open the detail editor. The three oscillators have independent controls and WAV slots. Layer B has its own three oscillators.
+Use the engine menu in **Voice → Oscillators** for A, B or C. Click the name beside the menu to open **Sources**. Sources and Unison remember the same selected oscillator. The three oscillators have independent controls and WAV slots. Layer B has its own three oscillators.
 
 | Engine | What it plays | What to try |
 | --- | --- | --- |
@@ -50,8 +61,8 @@ Click the table name beside an oscillator’s engine selector to open the waveta
 - Click the Tableau logo to open Presets. Click again to return to the previous page. The factory bank has 48 sounds. Scroll either bank with the wheel or drag its scrollbar. **Full patch** opens a list of eight load options that apply to both banks. Use the arrow keys and Enter to select, or Escape to cancel.
 - The header **Eco** setting applies to this instance. Preset loads, partial imports and Tableau undo leave the setting in place. The host saves it with the instance. Eco limits unison to four lanes, grain overlap to four and the resonator to 12 modes.
 - Select **Inspector** at the top left to slide the Parameter Inspector over **Modulators**. Hover a destination to compare its manual and sounding values. Click to pin the destination, even while Modulators is visible. Click **Pin** again to resume following the pointer. A scene number opens the inputs to that morph without cueing it. The white marker on an input shows its contribution on the newest voice or the global modulation signal. A depth supplied entirely by a scene is marked **Scene**. Solo that scene to edit the depth.
-- Drag a depth vertically. Use **On** to mute, **×** to remove, **Direct** to choose a Via source and **Linear** to choose the response. **Timing** opens smoothing and quantization. Longer input lists scroll. To route from the same column, drag a modulator over the **Inspector** tab. Keep holding and drop on the parameter, a pad axis or a Via selector.
-- Drag a **Drive** plot vertically to set the amount. Use the triangle next to it to blend Soft, Clip and Fold. The bottom edge mixes Soft and Fold directly. In **Voice → Filters**, choose four cores per filter and drag the square to mix their outputs. Each corner carries its own filter state. The feedback loop belongs to the filter. Selecting a core, moving a pad or routing to an axis raises an idle Blend to 100%. A Blend with its own modulation keeps its value.
+- Drag a depth right or up to increase it, left or down to decrease it. Use **On** to mute, **×** to remove, **Direct** to choose a Via source and **Linear** to choose the response. **Timing** opens smoothing and quantization. Longer input lists scroll. To route from the same column, drag a modulator over the **Inspector** tab. Keep holding and drop on the parameter, a pad axis or a Via selector.
+- Drag a **Drive** plot horizontally or vertically to set the amount. Use the triangle next to it to blend Soft, Clip and Fold. The bottom edge mixes Soft and Fold directly. In **Voice → Filters**, choose four cores per filter and drag the square to mix their outputs. Each corner carries its own filter state. The feedback loop belongs to the filter. Selecting a core, moving a pad or routing to an axis raises an idle Blend to 100%. A Blend with its own modulation keeps its value.
 - Drop a source on either half of a pad or press Tab to edit X and Y depths separately. A new drop starts at −20% if the axis is above 80%, so it can move inward. Select **X** or **Y** in the inspector to trace each axis. The pad positions, corner choices and modulation depths are scene parameters. Both axes share one undo gesture.
 - In **Effects**, click the EQ preview to expand its graph in the rack. The signal chain above the graph shows where the EQ processes the sound. Press Escape to collapse it or click another insert in the chain to reveal that row. Drag the bass and treble handles vertically. Drag the middle handle for frequency and gain, and scroll over it for Q. The graph and rack both edit the same Pleasant EQ parameters.
 - Switching editors within a section leaves the tab row in place. Sliding the Inspector in or out leaves the sound controls, scenes and keyboard in place. An open menu owns pointer input and highlighting until you select a row or dismiss it.
@@ -68,7 +79,7 @@ See the [interface review and next experiments](UI-PLAN.md) for the proposed fol
 
 ## Stereo performance
 
-Stereo modulation renders independent wavetable oscillators one unison lane at a time across a full eight-frame control interval. Each side keeps its own phase, stereo modulation, filter states and sample cursor. The engine runs at 2× oversampling. Filter core blends can run in blocks when both delay taps refer to earlier blocks. Shorter delays, spans around events, oscillator feedback, audio-rate modulation and captured timbres retain sample-by-sample processing where needed.
+Stereo modulation renders independent wavetable oscillators one unison lane at a time across a full eight-frame control interval. Each side keeps its own phase, stereo modulation, filter states and sample cursor. In **Voice → Paths**, choose 1×, 2× (default) or 4× independently for each oscillator. Each rate stays fixed across scenes. The shared filter buses run at 2×. Filter core blends can run in blocks when both delay taps refer to earlier blocks. Shorter delays, spans around events, oscillator feedback, audio-rate modulation and captured timbres retain sample-by-sample processing where needed.
 
 Run `python3 -B tableau/scripts/check-installed.py --stress` from the workspace root to measure the installed CLAP. It plays 16 notes with stereo LFO modulation, per-note scene routing, unison, filters and effects. It automates Morph 3 in every block and changes cues during playback. The deadline is 2.667 ms at 48 kHz and 128 frames. The report separates 32 startup calls from 288 steady-state calls. Its audio fingerprint includes every frame, including startup. Compare builds on the same machine with the same preset.
 
@@ -233,11 +244,11 @@ User sounds live in `~/Music/Tableau/Presets`. Copy a shared preset there and pr
 
 ## Build a sound with oscillators and a sample
 
-1. Open **Voice → Oscillators** and raise **Level** in row C. Oscillator C starts muted so existing sounds play as before. The three oscillators each start with five frames, tuning, pan, gain and a dedicated shaper.
-2. Click the table name in row C. Click, drag or scroll across the frame thumbnails, then draw on the large waveform. Release to hear the edit or press Escape to discard the stroke. The small output graph shows the blend at the current Position after spectral warp, phase warp and shaping. Drag across it to change Position. The selected thumbnail determines which frame you edit. Drag the marker below the thumbnails to change the sounding Position independently.
+1. Open **Voice → Oscillators** and raise **Level** in column C. Oscillator C starts muted so existing sounds play as before. The three oscillators each start with five frames, tuning, pan, gain and a dedicated shaper.
+2. Click the table name in column C. Click, drag or scroll across the frame thumbnails, then draw on the large waveform. Release to hear the edit or press Escape to discard the stroke. The small output graph shows the blend at the current Position after spectral warp, phase warp and shaping. Drag across it to change Position. The selected thumbnail determines which frame you edit. Drag the marker below the thumbnails to change the sounding Position independently.
 3. Open **Voice → Unison**, select **Osc C** and set **Voices** to two, three or four. **Detune** sets the pitch spread on either side of the center, up to 50 cents. **Spread** sets the stereo width. Back on **Oscillators**, **Spectral** blends toward the selected transform, initially Stretch. **Phase warp** bends the playback phase within each cycle.
-4. To import a table, select the WAV's cycle width before pressing **Load WAV**. Choose 256, 512, 1024 or 2048 samples per cycle. Tableau selects 5–60 frames in groups of five across the complete cycles, sums stereo to mono, and resamples each frame to 1024 points. Use **+ 5 frames** to append a copy of the final five frames. All frames remain visible in one strip. **One cycle** uses the full file as one waveform. **Factory** restores the selected oscillator’s original table.
-5. For pitched playback, select **Sample** in any oscillator row. Click the name beside it, choose **Load WAV**, and drag the trim markers. Select **Granular** to keep the same file and start with the grain signal. Adjust Cloud to taste.
+4. To import a table, select the WAV's cycle width before pressing **Load WAV**. Choose 256, 512, 1024 or 2048 samples per cycle. Tableau selects 5–60 frames in groups of five across the complete cycles, sums stereo to mono, and resamples each frame to 1024 points. Use **Duplicate** to insert a copy after the selected frame or **Delete** to remove it. Edited tables hold 2–60 frames. All frames remain visible in one strip. **One cycle** uses the full file as one waveform. **Factory** restores the selected oscillator’s original table.
+5. For pitched playback, select **Sample** in any oscillator column. Click the name beside it, choose **Load WAV**, and drag the trim markers. Select **Granular** to keep the same file and start with the grain signal. Adjust Cloud to taste.
 6. For two WAVs on one oscillator, turn on **Capture timbre** in Scenes. Set Base with the first file loaded. Arm a scene, load the second file, then save the scene. Return to Base, hold a note and turn its Morph knob. To replace a single saved file later, Solo that scene before loading the replacement.
 
 The WAV reader accepts mono or stereo integer PCM or 32-bit float, 8–192 kHz, from two to 1,200,000 frames. Samples are embedded as stereo 16-bit PCM at the original rate. Wavetables store the drawn cycles and rebuild their band-limited versions when loaded. Replacing a recording or drawing changes the shared asset for every scene in that preset. The 28 additional source controls and their modulation depths can be captured and morphed independently in each scene.

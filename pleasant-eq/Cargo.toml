@@ -14,4 +14,4 @@ linear-phase = ["dep:realfft"]
 
 [dependencies]
 pleasant-dsp = { path = "../pleasant-dsp" }
-realfft = { version = "3.5", optional = true }
+realfft = { workspace = true, optional = true }

@@ -497,6 +497,9 @@ impl Engine {
     }
     fn optical_gain(&mut self) -> [f64; 2] {
         self.advance_optical_state();
+        if self.wet == 0.0 {
+            return [1.0, 1.0];
+        }
         self.light.map(|light| {
             // A power law approximates the MCD527 light-dependent resistance.
             let rest = 11343.;

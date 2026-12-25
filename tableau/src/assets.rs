@@ -20,9 +20,12 @@ pub enum Kind {
     Granular,
     Additive,
     Resynthesis,
+    Dsf,
+    LiveIn,
+    LiveCloud,
 }
 impl Kind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::Table,
         Self::Sine,
         Self::Saw,
@@ -35,12 +38,23 @@ impl Kind {
         Self::Granular,
         Self::Additive,
         Self::Resynthesis,
+        Self::Dsf,
+        Self::LiveIn,
+        Self::LiveCloud,
     ];
     pub fn label(self) -> &'static str {
         crate::studio::ENGINES[self as usize]
     }
     pub fn cyclic(self) -> bool {
-        (self as usize) < Self::Sample as usize
+        !matches!(
+            self,
+            Self::Sample
+                | Self::Granular
+                | Self::Additive
+                | Self::Resynthesis
+                | Self::LiveIn
+                | Self::LiveCloud
+        )
     }
     pub fn player(self) -> bool {
         matches!(self, Self::Sample | Self::Granular)
@@ -48,8 +62,30 @@ impl Kind {
     pub fn file(self) -> bool {
         self.player() || self == Self::Resynthesis
     }
+    pub fn live(self) -> bool {
+        matches!(self, Self::LiveIn | Self::LiveCloud)
+    }
 }
 pub type Clips = [Option<Arc<Clip>>; 3];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OscRate {
+    Single,
+    #[default]
+    Double,
+    Quad,
+}
+impl OscRate {
+    pub const ALL: [Self; 3] = [Self::Single, Self::Double, Self::Quad];
+    pub const LABELS: [&'static str; 3] = ["1×", "2×", "4×"];
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Single => 2.,
+            Self::Double => 1.,
+            Self::Quad => 0.5,
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(try_from = "LibraryData", into = "LibraryData")]
 pub struct Library {
@@ -57,6 +93,9 @@ pub struct Library {
     pub snapshots: [Option<Arc<Timbre>>; 7],
     pub tables: [Option<Arc<Custom>>; 3],
     pub engines: [Kind; 3],
+    pub rates: [OscRate; 3],
+    #[serde(default)]
+    pub input_bus: [u8; 3],
     pub clips: Clips,
 }
 
@@ -78,8 +117,7 @@ pub struct Custom {
 impl TryFrom<Drawing> for Custom {
     type Error = &'static str;
     fn try_from(drawing: Drawing) -> Result<Self, Self::Error> {
-        if !(FRAMES..=60).contains(&drawing.cycles.len())
-            || !drawing.cycles.len().is_multiple_of(FRAMES)
+        if !(2..=60).contains(&drawing.cycles.len())
             || drawing
                 .cycles
                 .iter()
@@ -260,6 +298,10 @@ impl Library {
 struct LibraryData {
     capture: bool,
     engines: [Kind; 3],
+    #[serde(default)]
+    rates: [OscRate; 3],
+    #[serde(default)]
+    input_bus: [u8; 3],
     tables: [Option<Arc<Custom>>; 3],
     snapshots: [Option<Arc<Timbre>>; 7],
     pool: Vec<Arc<Clip>>,
@@ -288,6 +330,8 @@ impl From<Library> for LibraryData {
         Self {
             capture: l.capture,
             engines: l.engines,
+            rates: l.rates,
+            input_bus: l.input_bus,
             tables: l.tables,
             snapshots: l.snapshots,
             pool,
@@ -326,6 +370,8 @@ impl TryFrom<LibraryData> for Library {
         Ok(Self {
             capture: d.capture,
             engines: d.engines,
+            rates: d.rates,
+            input_bus: d.input_bus,
             tables: d.tables,
             snapshots: d.snapshots,
             clips: files(0),

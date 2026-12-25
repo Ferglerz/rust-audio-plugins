@@ -76,13 +76,55 @@ pub fn assert_no_allocations_or_frees(f: impl FnOnce()) {
 
 use nih_plug::prelude::*;
 
-struct Host<P: Plugin> {
+pub struct Host<P: Plugin> {
     latency: Cell<u32>,
     events: Vec<PluginNoteEvent<P>>,
     status: ProcessStatus,
     transport: Transport,
     note: bool,
     release: std::collections::VecDeque<PluginNoteEvent<P>>,
+}
+
+impl<P: Plugin> Default for Host<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: Plugin> Host<P> {
+    pub fn new() -> Self {
+        let mut transport = Transport::new(48_000.0);
+        transport.tempo = Some(120.0);
+        transport.playing = false;
+        Self {
+            latency: Cell::new(0),
+            events: Vec::new(),
+            status: ProcessStatus::Normal,
+            transport,
+            note: false,
+            release: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn push_event(&mut self, event: PluginNoteEvent<P>) {
+        self.release.push_back(event);
+    }
+
+    pub fn set_tempo(&mut self, bpm: f64) {
+        self.transport.tempo = Some(bpm);
+    }
+
+    pub fn latency(&self) -> u32 {
+        self.latency.get()
+    }
+
+    pub fn output_events(&self) -> &[PluginNoteEvent<P>] {
+        &self.events
+    }
+
+    pub fn take_output_events(&mut self) -> Vec<PluginNoteEvent<P>> {
+        std::mem::take(&mut self.events)
+    }
 }
 
 impl<P: Plugin> InitContext<P> for Host<P> {
@@ -126,7 +168,7 @@ impl<P: Plugin> ProcessContext<P> for Host<P> {
     fn set_current_voice_capacity(&self, _: u32) {}
 }
 
-fn buffer(channels: &mut [Vec<f32>], frames: usize) -> Buffer<'_> {
+pub fn buffer(channels: &mut [Vec<f32>], frames: usize) -> Buffer<'_> {
     let mut buffer = Buffer::default();
     // SAFETY: Each channel is exclusively borrowed for the buffer's lifetime
     // and exposes exactly the frame count given to the host adapter.

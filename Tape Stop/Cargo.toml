@@ -15,14 +15,15 @@ debug-alloc = ["nih_plug/assert_process_allocs"]
 
 [dependencies]
 pleasant-plugin = { path = "../pleasant-plugin" }
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
-nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+pleasant-rt = { path = "../pleasant-rt" }
+nih_plug = { workspace = true }
+nih_plug_vizia = { workspace = true }
 pleasant-curves = { path = "../pleasant-curves" }
 pleasant-dsp = { path = "../pleasant-dsp" }
 pleasant-ui = { path = "../pleasant-ui" }
-atomic_float = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+atomic_float = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 pleasant-test = { path = "../pleasant-test" }

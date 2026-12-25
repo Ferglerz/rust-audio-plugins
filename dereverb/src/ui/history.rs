@@ -62,16 +62,20 @@ impl DereverbView {
         history_key(d, 258.0, 416.0, "In", input_power, MUTED);
         history_key(d, 432.0, 560.0, "Out", output_power, TEAL);
 
-        for db in [-90, -60, -30, 0] {
-            let y = level_y(db as f32);
-            d.line(GRAPH.0, y, GRAPH.0 + GRAPH.2, y, LINE, 1.0);
-            d.text_right(
-                GRAPH.0 - 10.0,
-                y + 4.0,
-                &db.to_string(),
-                READABLE_AXIS_SIZE,
-                MUTED,
-            );
+        const DB_TICKS: [(f32, &str); 4] = [
+            (-90.0, "-90"),
+            (-60.0, "-60"),
+            (-30.0, "-30"),
+            (0.0, "0"),
+        ];
+        let grid_segments: [((f32, f32), (f32, f32)); 4] = std::array::from_fn(|i| {
+            let y = level_y(DB_TICKS[i].0);
+            ((GRAPH.0, y), (GRAPH.0 + GRAPH.2, y))
+        });
+        d.stroke_segments(&grid_segments, LINE, 1.0);
+        for &(db, label) in &DB_TICKS {
+            let y = level_y(db);
+            d.text_right(GRAPH.0 - 10.0, y + 4.0, label, READABLE_AXIS_SIZE, MUTED);
         }
         d.scissor(GRAPH.0, GRAPH.1, GRAPH.2, GRAPH.3);
         let points = |history: &[f32; POINTS]| -> [(f32, f32); POINTS] {
@@ -86,9 +90,7 @@ impl DereverbView {
         }
         // Two sample segments on, one off. A wider dashed input remains visible
         // around the narrower output even when both histories coincide.
-        for start in (0..POINTS - 1).step_by(3) {
-            d.poly(&input[start..(start + 3).min(POINTS)], MUTED, 3.4);
-        }
+        d.stroke_dashed_poly(&input, 2, 1, MUTED, 3.4);
         if d.light {
             d.poly(&output, MUTED, 2.8);
         }

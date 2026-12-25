@@ -53,7 +53,7 @@ fn selector(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, engine: Option
     };
     let size = if compact { 11. } else { 12. };
     d.with_label_font(|d| {
-        let text = d.fit_text(label, w - inset - 18., size).into_owned();
+        let text = d.fit_text(label, w - inset - 18., size);
         d.text_middle(x + inset, y + h / 2., &text, size, ink);
     });
     let (x, y) = (x + w - 11., y + h / 2.);
@@ -169,6 +169,9 @@ impl Menu {
         d.hover = hover;
     }
 }
+fn modulators(j: usize) -> [usize; 3] {
+    [[0, 1, 2], [1, 0, 2], [2, 0, 1]][j]
+}
 fn strings(labels: &[&str]) -> Vec<String> {
     labels.iter().map(|v| v.to_string()).collect()
 }
@@ -177,6 +180,7 @@ impl Surface {
     // Use the pointer only to disambiguate duplicated route controls.
     fn menu_anchor(&self, hit: Hit, x: f32, y: f32) -> Option<Rect> {
         Some(match hit {
+            Hit::OscRate(j) => osc_rate(j),
             Hit::Engine(j) => {
                 if self.page == Page::Oscillators {
                     osc_engine(j)
@@ -193,9 +197,22 @@ impl Surface {
                 }
             }
             Hit::LibraryOption(option) => library_option(option),
-            Hit::Tag(i, star) => tag_rect(i, star),
             Hit::Takeover => TAKEOVER,
             Hit::Zone => ZONE,
+            Hit::AmpMode => {
+                if self.page == Page::Paths {
+                    PATH_AMP_MODE
+                } else {
+                    SETTINGS_AMP_MODE
+                }
+            }
+            Hit::TouchPersist => SETTINGS_TOUCH_PERSIST,
+            Hit::BodyPlace => BODY_PLACE,
+            Hit::GestureRecipe => GESTURE_RECIPE_BTN,
+            Hit::GestureDriver => GESTURE_DRIVER_BTN,
+            Hit::GestureCombine => GESTURE_COMBINE_BTN,
+            Hit::GestureRise => GESTURE_RISE_BTN,
+            Hit::GesturePersist => GESTURE_PERSIST_BTN,
             Hit::Range => RANGE,
             Hit::Lfo(j, b) if j < 2 => lfo_buttons(j).into_iter().find(|v| v.0 == b)?.1,
             Hit::Lfo(j, b) => shape_buttons(j).into_iter().find(|v| v.0 == b)?.1,
@@ -227,6 +244,10 @@ impl Surface {
         }
         let b = &self.browser;
         let (labels, selected) = match hit {
+            Hit::OscRate(j) => (
+                strings(&crate::assets::OscRate::LABELS),
+                self.controls.library.read().rates[j] as usize,
+            ),
             Hit::Engine(j) => (
                 strings(&crate::studio::ENGINES),
                 self.controls.library.read().engines[j] as usize,
@@ -235,24 +256,27 @@ impl Surface {
                 if i == 200 && self.free_orbit() {
                     return None;
                 }
-                let names: &[&str] = if (175..=177).contains(&i) {
-                    &[
-                        "Next oscillator",
-                        "Oscillator A",
-                        "Oscillator B",
-                        "Oscillator C",
-                        "Self",
-                    ]
+                let value = self.sound().knobs[i];
+                if (175..=177).contains(&i) {
+                    let j = i - 175;
+                    let ids = modulators(j);
+                    let labels = ids.map(|id| {
+                        if id == j {
+                            "Self"
+                        } else {
+                            ["Oscillator A", "Oscillator B", "Oscillator C"][id]
+                        }
+                    });
+                    let selected = ids
+                        .iter()
+                        .position(|&id| id == crate::studio::modulator(j, value))
+                        .unwrap();
+                    (strings(&labels), selected)
                 } else {
-                    crate::studio::choices(i)?
-                };
-                (
-                    strings(names),
-                    crate::studio::pick(self.sound().knobs[i], names.len()),
-                )
+                    let names = crate::studio::choices(i)?;
+                    (strings(names), crate::studio::pick(value, names.len()))
+                }
             }
-            Hit::LibraryOption(LibraryControl::Component) => (strings(&IMPORTS), b.component),
-            Hit::LibraryOption(LibraryControl::Category) => (strings(&CATEGORIES), b.filter),
             Hit::LibraryOption(LibraryControl::Target) => (
                 (1..=4)
                     .map(|i| format!("Macro {i}"))
@@ -260,16 +284,69 @@ impl Surface {
                     .collect(),
                 b.target,
             ),
-            Hit::Tag(i, false) => {
-                let tag = b.tags(b.paths.get(b.first + i)?).0;
-                let mut items = strings(&CATEGORIES[1..]);
-                items[0] = "Untagged".into();
-                (items, tag.saturating_sub(1))
-            }
             Hit::Takeover => (
                 strings(&Takeover::ALL.map(Takeover::label)),
                 self.controls.setup.read().takeover as usize,
             ),
+            Hit::AmpMode => (
+                strings(&crate::performance::AmpMode::ALL.map(crate::performance::AmpMode::label)),
+                self.controls.setup.read().amp_mode as usize,
+            ),
+            Hit::TouchPersist => (
+                TIMES
+                    .map(|v| {
+                        if v == 0 {
+                            "Off".into()
+                        } else {
+                            format!("{v} ms")
+                        }
+                    })
+                    .to_vec(),
+                self.controls.setup.read().touch_persist as usize,
+            ),
+            Hit::BodyPlace => (
+                strings(&crate::studio::BodyPlace::ALL.map(crate::studio::BodyPlace::label)),
+                self.controls.design.read().body_place as usize,
+            ),
+            Hit::GestureRecipe => {
+                let idx = (self.page_gesture()).unwrap_or(0);
+                (
+                    strings(&crate::studio::GESTURE_RECIPES),
+                    self.controls.design.read().gestures[idx].recipe as usize,
+                )
+            }
+            Hit::GestureDriver => {
+                let idx = (self.page_gesture()).unwrap_or(0);
+                (
+                    strings(&crate::studio::GESTURE_DRIVERS),
+                    self.controls.design.read().gestures[idx].spec.driver as usize,
+                )
+            }
+            Hit::GestureCombine => {
+                let idx = (self.page_gesture()).unwrap_or(0);
+                (
+                    strings(&crate::studio::GESTURE_COMBINES),
+                    self.controls.design.read().gestures[idx].spec.combine as usize,
+                )
+            }
+            Hit::GestureRise => {
+                let idx = (self.page_gesture()).unwrap_or(0);
+                (
+                    TIMES
+                        .map(|v| if v == 0 { "Off".into() } else { format!("{v} ms") })
+                        .to_vec(),
+                    self.controls.design.read().gestures[idx].spec.rise as usize,
+                )
+            }
+            Hit::GesturePersist => {
+                let idx = (self.page_gesture()).unwrap_or(0);
+                (
+                    TIMES
+                        .map(|v| if v == 0 { "Off".into() } else { format!("{v} ms") })
+                        .to_vec(),
+                    self.controls.design.read().gestures[idx].spec.persist as usize,
+                )
+            }
             Hit::Zone => (
                 strings(&["MPE off", "MPE lower", "MPE upper"]),
                 ZONES
@@ -385,7 +462,7 @@ impl Surface {
                     (via & !MUTE) as usize,
                 )
             }
-            Hit::TimingValue(k, steps) => {
+            Hit::TimingValue(k, field) => {
                 let (s, i, scene) = routing::parts(k);
                 let d = self.controls.design.read();
                 let opt = d
@@ -393,8 +470,8 @@ impl Surface {
                     .get(timing::id(s, if scene { N + i } else { i }))
                     .map(|v| d.timing.0[v])
                     .unwrap_or_default();
-                if steps {
-                    (
+                match field {
+                    2 => (
                         LEVELS
                             .map(|v| {
                                 if v == 0 {
@@ -405,9 +482,22 @@ impl Surface {
                             })
                             .to_vec(),
                         opt.steps as usize,
-                    )
-                } else {
-                    (
+                    ),
+                    1 => (
+                        TIMES
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &v)| {
+                                if idx == 0 {
+                                    "Match rise".into()
+                                } else {
+                                    format!("{v} ms")
+                                }
+                            })
+                            .collect(),
+                        opt.fall as usize,
+                    ),
+                    _ => (
                         TIMES
                             .map(|v| {
                                 if v == 0 {
@@ -418,7 +508,7 @@ impl Surface {
                             })
                             .to_vec(),
                         opt.time as usize,
-                    )
+                    ),
                 }
             }
             _ => return None,
@@ -438,19 +528,12 @@ impl Surface {
                     self.inspector.open && !matches!(self.page, Page::Active | Page::Matrix),
                 ));
             }
-            Hit::LibraryOption(LibraryControl::Component) => self.browser.component = n,
-            Hit::LibraryOption(LibraryControl::Category) => {
-                self.browser.filter = n;
-                self.browser.first = 0;
-                self.browser.refresh();
-            }
             Hit::LibraryOption(LibraryControl::Target) => {
                 self.browser.target = n;
                 self.monitor
                     .learn
                     .store(0, std::sync::atomic::Ordering::Relaxed);
             }
-            Hit::Tag(i, false) => self.browser.mark(i, Some(if n == 0 { 0 } else { n + 1 })),
             Hit::Period => self.assets.period = n,
             Hit::Wavetable(TableTool::Band) => {
                 self.assets.band = n;
@@ -463,6 +546,10 @@ impl Surface {
                     Some(Box::new(crate::program::Program::capture(&self.controls)));
                 self.dirty.set(false);
                 match hit {
+                    Hit::OscRate(j) => {
+                        self.controls.library.write().rates[j] = crate::assets::OscRate::ALL[n];
+                        self.bank_edited(cx);
+                    }
                     Hit::Engine(j) => {
                         let kind = Kind::ALL[n];
                         self.assets.inspect = None;
@@ -479,7 +566,16 @@ impl Surface {
                             self.bank_edited(cx);
                         }
                         let names = crate::studio::choices(i).unwrap();
-                        Value::Knob(i).once(self, cx, n as f32 / (names.len() - 1) as f32);
+                        let index = if (175..=177).contains(&i) {
+                            if n == 0 {
+                                4
+                            } else {
+                                modulators(i - 175)[n] + 1
+                            }
+                        } else {
+                            n
+                        };
+                        Value::Knob(i).once(self, cx, index as f32 / (names.len() - 1) as f32);
                         if let Some(j) = (0..FILTERS).find(|&j| core_corners(j).contains(&i)) {
                             self.enable_blend(cx, j);
                         }
@@ -500,6 +596,42 @@ impl Surface {
                         match hit {
                             Hit::Takeover => {
                                 self.controls.setup.write().takeover = Takeover::ALL[n]
+                            }
+                            Hit::AmpMode => {
+                                self.controls.setup.write().amp_mode =
+                                    crate::performance::AmpMode::ALL[n]
+                            }
+                            Hit::TouchPersist => {
+                                self.controls.setup.write().touch_persist = n as u8
+                            }
+                            Hit::BodyPlace => {
+                                self.controls.design.write().body_place =
+                                    crate::studio::BodyPlace::ALL[n]
+                            }
+                            Hit::GestureRecipe => {
+                                if let Some(idx) = self.page_gesture() {
+                                    self.controls.design.write().gestures[idx].apply_recipe(n);
+                                }
+                            }
+                            Hit::GestureDriver => {
+                                if let Some(idx) = self.page_gesture() {
+                                    self.controls.design.write().gestures[idx].spec.driver = n as u8;
+                                }
+                            }
+                            Hit::GestureCombine => {
+                                if let Some(idx) = self.page_gesture() {
+                                    self.controls.design.write().gestures[idx].spec.combine = n as u8;
+                                }
+                            }
+                            Hit::GestureRise => {
+                                if let Some(idx) = self.page_gesture() {
+                                    self.controls.design.write().gestures[idx].spec.rise = n as u8;
+                                }
+                            }
+                            Hit::GesturePersist => {
+                                if let Some(idx) = self.page_gesture() {
+                                    self.controls.design.write().gestures[idx].spec.persist = n as u8;
+                                }
                             }
                             Hit::Zone => self.controls.setup.write().zone = ZONES[n],
                             Hit::Lfo(j, LfoButton::Mode) => self.controls.edit_curve(j).mode = n,

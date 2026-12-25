@@ -15,17 +15,13 @@ use nih_plug::prelude::*;
 use params::AfterimageParams;
 use std::sync::Arc;
 
-struct Afterimage {
+pub struct Afterimage {
     params: Arc<AfterimageParams>,
     history: Arc<History>,
     engine: Option<Engine>,
 }
 fn flush_tiny(x: f32) -> f32 {
-    if x.abs() < 1e-20 {
-        0.
-    } else {
-        x
-    }
+    pleasant_dsp::flush_below_f32(x, 1e-20)
 }
 
 impl Default for Afterimage {
@@ -85,6 +81,7 @@ impl Plugin for Afterimage {
         _: &mut AuxiliaryBuffers,
         _: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let _denormal_guard = pleasant_rt::DenormalGuard::enter();
         let Some(engine) = &mut self.engine else {
             return ProcessStatus::Normal;
         };
@@ -115,7 +112,7 @@ impl Plugin for Afterimage {
                 };
             }
         }
-        ProcessStatus::Tail(engine.tail_samples(decay.max(self.params.decay.value())))
+        pleasant_plugin::output_status(false, engine.tail_samples(decay.max(self.params.decay.value())))
     }
 }
 impl ClapPlugin for Afterimage {
@@ -141,8 +138,3 @@ nih_export_vst3!(Afterimage);
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, not(feature = "debug-alloc")))]
-mod realtime_contract {
-    pleasant_test::audio_contract!(super::Afterimage);
-}

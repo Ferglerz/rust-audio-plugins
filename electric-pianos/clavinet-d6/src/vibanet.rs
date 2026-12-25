@@ -138,10 +138,15 @@ pub struct Panel {
     volume: f64,
     sensitivity: f64,
     cutoff: f64,
+    wah_g: f64,
+    wah_inv_denom: f64,
+    wah_step: u8,
 }
 impl Panel {
     fn new(rate: f64) -> Self {
         let controls = Controls::default();
+        let wah_g = (PI * 310. / rate).tan();
+        let wah_inv_denom = 1. / (1. + wah_g * (wah_g + 1. / 3.05));
         let mut p = Self {
             rate,
             controls,
@@ -158,6 +163,9 @@ impl Panel {
             sensitivity: controls.sensitivity,
             switch_step: 1. / (0.003 * rate),
             cutoff: 310.,
+            wah_g,
+            wah_inv_denom,
+            wah_step: 0,
         };
         p.load_coils();
         p
@@ -224,13 +232,19 @@ impl Panel {
             self.release
         };
         self.env += coefficient * (rectified - self.env);
-        self.cutoff = 310. + 4640. * (1. - (-155. * self.sensitivity * self.env).exp());
+        let k = 1. / 3.05;
+        if self.wah_step == 0 {
+            self.cutoff = 310. + 4640. * (1. - (-155. * self.sensitivity * self.env).exp());
+            let g = (PI * self.cutoff / self.rate).tan();
+            self.wah_g = g;
+            self.wah_inv_denom = 1. / (1. + g * (g + k));
+        }
+        self.wah_step = (self.wah_step + 1) & 3;
         // Resonant low-pass. A strong low fundamental remains audible while a
         // second peak climbs through the harmonics in the factory demonstration.
-        let g = (PI * self.cutoff / self.rate).tan();
-        let k = 1. / 3.05;
+        let g = self.wah_g;
         let (s1, s2) = (self.integrators[0], self.integrators[1]);
-        let v1 = (s1 + g * (x - s2)) / (1. + g * (g + k));
+        let v1 = (s1 + g * (x - s2)) * self.wah_inv_denom;
         let v2 = s2 + g * v1;
         self.integrators = [2. * v1 - s1, 2. * v2 - s2];
         v2
@@ -258,6 +272,7 @@ impl PickupBoard for Panel {
             self.integrators = [0.; 2];
             self.env = 0.;
             self.cutoff = 310.;
+            self.wah_step = 0;
             return dry * self.volume;
         }
         let wet = self.wah(dry);
