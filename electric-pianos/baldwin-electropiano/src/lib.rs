@@ -98,13 +98,17 @@ impl Engine {
         self.keys.set_sustain(sustain);
     }
     pub fn note_on(&mut self, n: u8, v: f32) {
-        self.keys.note_on(n, v);
+        if let Some(wear) = self.keys.note_on(n, v) {
+            self.rail.strike(n, wear);
+        }
     }
     pub fn note_off(&mut self, n: u8) {
         self.keys.note_off(n);
     }
     pub fn audition(&mut self, n: u8, v: f32) {
-        self.keys.audition(n, v);
+        if let Some(wear) = self.keys.audition(n, v) {
+            self.rail.strike(n, wear);
+        }
     }
     pub fn audition_off(&mut self) {
         self.keys.audition_off();
@@ -118,6 +122,10 @@ impl Engine {
     pub fn sounding(&self) -> bool {
         self.keys.active() || self.tail != 0
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keys.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.keys.reset();
         self.sustain = false;

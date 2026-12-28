@@ -10,6 +10,7 @@ pub const MAX_HZ: f64 = 7.23;
 pub struct PetersonPreamp {
     filter: Filter<27>,
     rate: f64,
+    eq_ratios: [f64; 2],
     setting: (f64, f64, f64),
 }
 
@@ -18,17 +19,26 @@ impl PetersonPreamp {
         let mut preamp = Self {
             filter: Filter::default(),
             rate,
+            eq_ratios: [1.; 2],
             setting: (-1., -1., -1.),
         };
         preamp.set(1., 0.5, 0.5);
         preamp
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            let (volume, bass, treble) = self.setting;
+            self.setting.0 = -1.;
+            self.set(volume, bass, treble);
+        }
+    }
     pub fn set(&mut self, volume: f64, bass: f64, treble: f64) {
         let setting = pots(volume, bass, treble);
         if setting != self.setting {
             self.setting = setting;
-            let circuit: Network<28, 27> = preamp_network(self.rate, setting);
+            let circuit: Network<28, 27> = preamp_network(self.rate, setting, self.eq_ratios);
             circuit.compile(26, &mut self.filter);
             self.filter.fold_three_steps();
         }
@@ -50,6 +60,7 @@ fn pots(volume: f64, bass: f64, treble: f64) -> (f64, f64, f64) {
 fn preamp_network<const N: usize, const S: usize>(
     rate: f64,
     (volume, bass, treble): (f64, f64, f64),
+    ratios: [f64; 2],
 ) -> Network<N, S> {
     let mut n = Network::new(3. * rate, 1, HARP_GROUP_FACTOR, 0.);
     // Local supply, input pair and AC-coupled send to the tone network.
@@ -66,13 +77,13 @@ fn preamp_network<const N: usize, const S: usize>(
     // Treble's feed and return resistors are in series with the pot ends.
     n.resistor(7, 8, 6.8e3 + 100e3 * (1. - treble));
     n.resistor(8, 15, 6.8e3 + 100e3 * treble);
-    n.capacitor(8, 12, 4.7e-9);
+    n.capacitor(8, 12, 4.7e-9 / ratios[1]);
     n.resistor(7, 9, 6.8e3);
     n.resistor(9, 10, 100e3 * (1. - bass));
     n.resistor(10, 11, 100e3 * bass);
     n.resistor(11, 15, 6.8e3);
-    n.capacitor(9, 10, 0.1e-6);
-    n.capacitor(10, 11, 0.1e-6);
+    n.capacitor(9, 10, 0.1e-6 / ratios[0]);
+    n.capacitor(10, 11, 0.1e-6 / ratios[0]);
     n.resistor(10, 12, 22e3);
     n.capacitor(12, 13, 47e-9);
 
@@ -129,6 +140,7 @@ fn preamp_network<const N: usize, const S: usize>(
 pub struct PetersonJ1 {
     filter: Filter<37, 10, 11>,
     rate: f64,
+    eq_ratios: [f64; 2],
     setting: (f64, f64, f64),
 }
 
@@ -137,19 +149,28 @@ impl PetersonJ1 {
         let mut circuit = Self {
             filter: Filter::default(),
             rate,
+            eq_ratios: [1.; 2],
             setting: (-1., -1., -1.),
         };
         circuit.set(1., 0.5, 0.5);
         circuit
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            let (volume, bass, treble) = self.setting;
+            self.setting.0 = -1.;
+            self.set(volume, bass, treble);
+        }
+    }
     pub fn set(&mut self, volume: f64, bass: f64, treble: f64) {
         let setting = pots(volume, bass, treble);
         if self.setting == setting {
             return;
         }
         self.setting = setting;
-        let mut n: Network<39, 37> = preamp_network(self.rate, setting);
+        let mut n: Network<39, 37> = preamp_network(self.rate, setting, self.eq_ratios);
         let (optical, mix, rail, bias) = (26, 27, 28, 29);
         n.resistor(optical, mix, 10e3);
         n.resistor(0, rail, 4.7e3);

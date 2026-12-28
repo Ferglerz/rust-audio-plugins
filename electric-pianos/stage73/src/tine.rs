@@ -119,10 +119,13 @@ impl Tine {
         // polarization, and the first three measured inharmonic tine modes.
         let mut modes = [Mode::default(); 6];
         let mut count = 0;
-        // Kahn's E3 and E6 direct-harp recordings anchor the fundamental
-        // loss on this representative Mark II. Clamp outside the fit range.
+        // Kahn's E3, E6 and E7 direct-harp strikes anchor this Mark II.
+        // Ease into the extra top-octave loss above E6. Extended notes use
+        // the end tine's materials, never an extrapolated decay multiplier.
         let register = ((index as f64 + 28. - 52.) / 36.).clamp(0., 1.);
-        let mark_ii_fundamental = 1.05 * (0.29_f64 / 1.05).powf(register);
+        let treble = f64::from(edge.saturating_sub(88)) / 12.;
+        let mark_ii_fundamental =
+            1.05 * (0.29_f64 / 1.05).powf(register) * (1. + 0.5 * treble * treble);
         for (frequency, loss) in [
             (hz, decay),
             (hz + 0.42, decay * 0.72),
@@ -172,8 +175,15 @@ impl Tine {
             weight: if index < 4 { 0.25 } else { 1.0 / 3.0 },
         }
     }
+    #[cfg(test)]
     pub fn strike(&mut self, v: f64, rate: f64, era: Era) {
+        self.strike_worn(Default::default(), v, rate, era);
+    }
+    pub fn strike_worn(&mut self, wear: pleasant_dsp::wear::Wear, v: f64, rate: f64, era: Era) {
         (self.height, self.gap) = era.geometry(self.key_index);
+        // Settled grommets move the tine relative to its pole. Closer
+        // to the centre line the pickup produces more second harmonic.
+        self.height *= 1. + 0.48 * wear.alignment;
         let swing = era.swing(self.key_index, v);
         // Uncompressed felt broadens contact at low velocities. Its
         // compression at harder strikes brings back the upper partials.
@@ -183,10 +193,12 @@ impl Tine {
             _ => 1.,
         };
         let stock_time = self.contact * v.max(0.01).powf(-0.3011);
-        let time = stock_time * contact_ratio;
+        // Compacted tips spend less time on the tine. Tired felts seat more slowly.
+        let time = stock_time * contact_ratio * wear.stiffness().powf(-0.4);
         // A stiffer damper on the Mark V returns more promptly. The size
         // of this release correction is a model estimate (research/eras.md).
         let loss = self.damper_loss
+            * wear.damping()
             * match era {
                 Era::Sparkletop => 1.0 / 2.0,
                 Era::MarkV => 1.10,
@@ -231,6 +243,7 @@ impl Tine {
             } else {
                 m.stock_rotation
             };
+            (m.sin, m.cos) = wear.mode(m.sin, m.cos, rate.recip(), m.omega);
             m.impulse_gain = impact * excitation[i];
         }
         if self.choke_gain < 1.0 {
@@ -322,6 +335,34 @@ impl Tine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_ii_treble_loss_eases_in_above_e6_and_stops_at_e7() {
+        let ratio = |note| {
+            let mode = Tine::new(note, 192000.).modes[0];
+            let loss = |(s, c): (f64, f64)| -s.hypot(c).ln();
+            loss(mode.mark_ii_rotation) / loss(mode.stock_rotation)
+        };
+        assert!((ratio(88) - 0.29).abs() < 1e-8);
+        assert!((ratio(100) - 0.435).abs() < 1e-8);
+        for n in 89..=100 {
+            assert!((0.0..0.025).contains(&(ratio(n) - ratio(n - 1))));
+        }
+        assert!((ratio(105) - ratio(100)).abs() < 1e-8);
+        let mut tine = Tine::new(100, 192000.);
+        for era in Era::ALL {
+            tine.strike(0.69, 192000., era);
+            let m = tine.modes[0];
+            assert_eq!(
+                (m.sin, m.cos),
+                if era == Era::MarkII {
+                    m.mark_ii_rotation
+                } else {
+                    m.stock_rotation
+                }
+            );
+        }
+    }
 
     #[test]
     fn elastic_impact_transfers_one_impulse_then_separates() {

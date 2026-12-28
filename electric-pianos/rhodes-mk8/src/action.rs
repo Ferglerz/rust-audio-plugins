@@ -36,6 +36,7 @@ pub struct Action {
     damper: f64,
     damper_step: f64,
     damper_loss: f64,
+    wear: pleasant_dsp::wear::Wear,
 }
 impl Action {
     pub fn new(n: u8, rate: f64, host_rate: f64) -> Self {
@@ -89,6 +90,7 @@ impl Action {
             pedal: false,
             damper: 1.,
             damper_step: 1. / (rate * 0.004),
+            wear: Default::default(),
             damper_loss: 1. - 10_f64.powf(-3. / (rate * (0.080 - 0.052 * reg))),
         }
     }
@@ -103,8 +105,9 @@ impl Action {
     }
     fn flux(&self, x: f64, y: f64) -> f64 {
         let g = self.gap + self.offset;
-        let r = (self.height + x).hypot(y);
-        self.pole.linkage(r, g) - self.pole.linkage(self.height, g)
+        let height = self.height * (1. + 0.42 * self.wear.alignment);
+        let r = (height + x).hypot(y);
+        self.pole.linkage(r, g) - self.pole.linkage(height, g)
     }
     pub fn set_pickup_gap_mm(&mut self, offset: f64) {
         if !offset.is_finite() {
@@ -113,6 +116,16 @@ impl Action {
         let mm = offset.clamp(-0.25, 2.);
         if self.offset != mm {
             self.offset = mm;
+            let (x, y) = self.motion();
+            self.last_flux = self.flux(x, y);
+        }
+    }
+    pub(crate) fn wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.vertical.tune(wear);
+        self.side.tune(wear);
+        let moved = self.wear.alignment != wear.alignment;
+        self.wear = wear;
+        if moved {
             let (x, y) = self.motion();
             self.last_flux = self.flux(x, y);
         }
@@ -148,7 +161,7 @@ impl Action {
         let (hammer, force) = step_hammer_contact(
             self.hammer,
             || self.at_hammer(),
-            self.contact,
+            self.contact * self.wear.stiffness(),
             self.mass,
             self.dt,
         );
@@ -158,7 +171,7 @@ impl Action {
         } else {
             (self.damper + self.damper_step).min(1.)
         };
-        let damping = 1. - self.damper_loss * self.damper;
+        let damping = 1. - self.damper_loss * self.wear.damping() * self.damper;
         self.vertical.step(force * self.dt, damping);
         self.side.step(force * self.dt, damping);
         let (x, y) = self.motion();

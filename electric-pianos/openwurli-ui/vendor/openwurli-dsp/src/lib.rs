@@ -3,12 +3,19 @@
 //! Pure DSP math with no audio framework dependencies.
 
 // Reed/voice synthesis
+pub mod air_drag_tables;
 pub mod filters;
 pub mod hammer;
+#[cfg(test)]
+mod hammer_oracle;
+pub mod hammer_tables;
 pub mod mlp_correction;
 pub mod pickup;
+pub mod pickup_lump_tables;
 pub mod pickup_tables;
+pub mod pickup_voiced_tables;
 pub mod reed;
+pub mod strike_cache;
 pub mod tables;
 pub mod variation;
 pub mod voice;
@@ -24,6 +31,9 @@ pub mod tremolo;
 
 // Output stage
 #[cfg(any(test, not(feature = "legacy-power-amp"), feature = "runtime-models"))]
+// Melange-generated: clippy's needless_bool (Rust 1.100) fires on its Newton-step guard.
+// Allowed for this module only, so hand-written code keeps the lint.
+#[allow(clippy::needless_bool)]
 pub mod gen_power_amp;
 pub mod gen_tremolo;
 pub mod power_amp;

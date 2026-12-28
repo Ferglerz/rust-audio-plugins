@@ -1,6 +1,6 @@
 use super::*;
 
-fn view(model: PianoType, era: Era) -> PianoView {
+pub(super) fn view(model: PianoType, era: Era) -> PianoView {
     let mut p = OpenWurliUiParams {
         piano: EnumParam::new("Piano", model),
         ..Default::default()
@@ -15,9 +15,225 @@ fn view(model: PianoType, era: Era) -> PianoView {
         fonts: pleasant_ui::UiFonts::default(),
         hover: None,
         drag: None,
+        eq_drag: None,
+        eq_cache: Default::default(),
         era_open: false,
-        hohner_open: false,
+        piano_menu_open: false,
         regulation_open: false,
+        rig_open: false,
+    }
+}
+
+#[test]
+fn studio_and_global_controls_stay_reachable_with_the_instrument() {
+    let mut v = view(PianoType::Stage, Era::LateI);
+    let hit = |v: &PianoView, (x, y, w, h): Rect| v.hit(x + w * 0.5, y + h * 0.5);
+    assert!(
+        THEME.0 > piano_menu::SELECTOR.0 + piano_menu::SELECTOR.2
+            && THEME.1 == piano_menu::SELECTOR.1
+    );
+    assert_eq!(hit(&v, piano_menu::SELECTOR), Some(Target::PianoMenu));
+    assert_eq!(hit(&v, EQ_OVERRIDE), Some(Target::EqOverride));
+    assert_eq!(hit(&v, REPLAY), Some(Target::Replay));
+    assert_eq!(hit(&v, MODEL_SWITCH), Some(Target::Peterson));
+    assert_eq!(hit(&v, studio::POWER), Some(Target::StudioPower));
+    assert_eq!(hit(&v, studio::LOCK), Some(Target::StudioLock));
+    assert_eq!(hit(&v, studio::SELECTOR), Some(Target::StudioMenu));
+    assert_eq!(hit(&v, studio::MENU), None);
+    v.rig_open = true;
+    let (x, y, w, h) = studio::MENU;
+    for rig in Rig::ALL {
+        let mid = (rig.to_index() as f32 + 0.5) / Rig::ALL.len() as f32;
+        assert_eq!(
+            v.hit(x + w / 2., y + 4. + (h - 8.) * mid),
+            Some(Target::StudioRig(rig))
+        );
+    }
+    v.rig_open = false;
+    for out in [false, true] {
+        let k = Knob::StudioTrim(v.studio_index(), out);
+        assert_eq!(hit(&v, k.rect()), Some(Target::Dial(k)));
+    }
+    for touch in Touch::ALL {
+        assert_eq!(hit(&v, touch_rect(touch)), Some(Target::Touch(touch)));
+    }
+    assert_eq!(hit(&v, KEYS), Some(Target::Keyboard));
+    assert_eq!(hit(&v, Knob::Age.rect()), Some(Target::Dial(Knob::Age)));
+    v.piano_menu_open = true;
+    let mut seen = [false; Instrument::VIEW_COUNT];
+    for (rect, _, model) in piano_menu::entries() {
+        assert_eq!(hit(&v, rect), model.map(Target::PianoChoice));
+        if let Some(m) = model {
+            assert!(!seen[m.index()]);
+            seen[m.index()] = true;
+        }
+    }
+    assert!(seen.into_iter().all(|present| present));
+}
+
+#[test]
+fn mk8_controls_use_vertical_knob_gestures_on_all_pages() {
+    use mk8::{FxKnob, Part};
+    let mut v = view(PianoType::Wurli, Era::LateI);
+    let p = Arc::get_mut(&mut v.params).unwrap();
+    p.select_model(Instrument::Mk8);
+    p.mk8.fx.fitted = BoolParam::new("Factory FX Board", true);
+    v.slide = Slide::new(Instrument::Mk8);
+    for (page, part) in [
+        (0, Part::Drive),
+        (1, Part::Fx(FxKnob::Time)),
+        (2, Part::Fx(FxKnob::DriveOut)),
+    ] {
+        v.params.mk8.fx.set_page(page);
+        let (x, y, w, h) = part.rect();
+        let target = v.hit(x + w / 2., y + h / 2.).unwrap();
+        assert_eq!(target, Target::Mk8(part));
+        assert_eq!(target.knob().unwrap().rect(), part.rect());
+        assert_eq!(target.horizontal_slider_value(x), None);
+    }
+}
+
+#[test]
+fn pianet_pad_and_duo_help_follow_the_visible_action() {
+    let mut v = view(PianoType::Wurli, Era::LateI);
+    for r in [
+        pianet_n::Model::N,
+        pianet_n::Model::T,
+        pianet_n::Model::C,
+        pianet_n::Model::L,
+    ] {
+        let m = Instrument::Reed(r);
+        Arc::get_mut(&mut v.params).unwrap().select_model(m);
+        v.slide = Slide::new(m);
+        for y in [139., 170., 176.] {
+            assert_eq!(v.hit(420., y), Some(Target::HohnerKey));
+        }
+    }
+    let p = Arc::get_mut(&mut v.params).unwrap();
+    p.select_model(Instrument::Duo);
+    p.sustain_mod.duo.enabled = BoolParam::new("Sustain Mod", true);
+    let help = v.help(Some(Target::Duo(duo::Part::Foot)));
+    assert!(help.contains("MIDI CC64 holds the Pianet pads"));
+}
+
+#[cfg(target_os = "macos")]
+fn preview(
+    gl: &mut pleasant_ui::preview::OffscreenGl,
+    v: &PianoView,
+    light: bool,
+    path: std::path::PathBuf,
+) {
+    let (font, labels) = v.fonts.load(gl.canvas_mut());
+    let appearance = if light {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    };
+    gl.render_ppm(EDITOR_WIDTH as u32, HEIGHT as u32, path, |c| {
+        let mut d = Draw::new_fitted(c, light, (0., 0., EDITOR_WIDTH, HEIGHT), SIZE, font).unwrap();
+        d.with_readable_style(labels, |d| v.paint(d, appearance));
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "offscreen Studio and instrument layout proofs"]
+fn render_studio_previews() {
+    let mut gl = pleasant_ui::preview::OffscreenGl::new();
+    for (name, model, rig, enabled, lock, menu) in [
+        (
+            "mark-ii",
+            Instrument::Piano(PianoType::Stage),
+            Rig::Clean,
+            true,
+            false,
+            false,
+        ),
+        ("duo", Instrument::Duo, Rig::Driven, false, false, false),
+        (
+            "wurli",
+            Instrument::Piano(PianoType::Wurli),
+            Rig::Clean,
+            false,
+            false,
+            false,
+        ),
+        (
+            "cp70b",
+            Instrument::Piano(PianoType::Grand),
+            Rig::Clean,
+            false,
+            false,
+            false,
+        ),
+        (
+            "console",
+            Instrument::StereoVibe,
+            Rig::Console,
+            true,
+            true,
+            false,
+        ),
+        (
+            "grand",
+            Instrument::Piano(PianoType::Grand),
+            Rig::Driven,
+            true,
+            true,
+            false,
+        ),
+        (
+            "menu",
+            Instrument::Piano(PianoType::Wurli),
+            Rig::Clean,
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let mut v = view(PianoType::Stage, Era::MarkII);
+        let p = Arc::get_mut(&mut v.params).unwrap();
+        p.select_model(model);
+        if let Instrument::Piano(piano) = model {
+            p.piano = EnumParam::new("Piano", piano);
+        }
+        if name == "duo" {
+            p.extended_notes = BoolParam::new("Extended Notes", true);
+        }
+        if name == "cp70b" {
+            p.grand_model = EnumParam::new("Grand", GrandModel::Cp70B);
+        }
+        if name != "wurli" {
+            p.age = crate::params::percent_param("Age", if enabled { 0.75 } else { 1. });
+        }
+        p.studio.locked = BoolParam::new("Locked", lock);
+        let slot = p.studio.active(p.studio_slot(model));
+        let setup = p.studio.test_setup_mut(slot);
+        setup.enabled = BoolParam::new("Studio", enabled);
+        setup.rig = EnumParam::new("Setup", rig);
+        v.slide = Slide::new(model);
+        v.rig_open = name == "mark-ii";
+        v.piano_menu_open = menu;
+        if !menu {
+            v.params.keyboard.publish_with_pedal(|| {
+                (
+                    1 << 60,
+                    if model == Instrument::Duo {
+                        0
+                    } else {
+                        (1 << 52) | (1 << 55)
+                    },
+                )
+            });
+            v.keyboard.poll();
+        }
+        if lock {
+            v.hover = Some((studio::LOCK.0 + 20., studio::LOCK.1 + 10.));
+        }
+        for light in [false, true] {
+            let path = std::env::temp_dir().join(format!("ep-studio-{name}-{light}.ppm"));
+            preview(&mut gl, &v, light, path);
+        }
     }
 }
 
@@ -33,8 +249,17 @@ fn cp70b_diagram_and_model_buttons_follow_the_selected_grand() {
             Some(Target::GrandModel(model))
         );
     }
-    assert_eq!(v.hit(220., 285.), None);
-    assert_eq!(v.hit(327., 349.), None);
+    assert!(matches!(v.hit(220., 285.), Some(Target::Eq(_))));
+    for model in [GrandModel::Cp70B, GrandModel::Cp80] {
+        Arc::get_mut(&mut v.params).unwrap().grand_model = EnumParam::new("Grand Model", model);
+        for i in 0..3 {
+            let (x, y, w, h) = brilliance(i);
+            assert_eq!(
+                v.hit(x + w / 2., y + h / 2.),
+                (model == GrandModel::Cp80).then_some(Target::Brilliance(i))
+            );
+        }
+    }
     assert_eq!(v.hit(554., 166.), Some(Target::String(StringPart::Piezo)));
 }
 
@@ -43,30 +268,41 @@ fn controls_and_era_dropdown_remain_reachable_in_short_hosts() {
     for model in PianoType::ALL {
         for era in [Era::Sparkletop, Era::LateI] {
             let mut v = view(model, era);
-            for bounds in [(WIDTH, HEIGHT), (720., 340.), (360., 550.)] {
+            for bounds in [(EDITOR_WIDTH, HEIGHT), (720., 340.), (360., 550.)] {
                 let fit = EditorViewport::fit((0., 0., bounds.0, bounds.1), SIZE).unwrap();
                 let check = |view: &PianoView, r: Rect, want: Target| {
-                    assert!(r.0 >= 0. && r.1 >= 0. && r.0 + r.2 <= WIDTH && r.1 + r.3 <= HEIGHT);
+                    assert!(
+                        r.0 >= 0. && r.1 >= 0. && r.0 + r.2 <= EDITOR_WIDTH && r.1 + r.3 <= HEIGHT
+                    );
                     let (x, y) = fit.to_local(
                         fit.x + (r.0 + r.2 * 0.5) * fit.scale,
                         fit.y + (r.1 + r.3 * 0.5) * fit.scale,
                     );
                     assert_eq!(view.hit(x, y), Some(want));
                 };
-                for i in 0..3 {
-                    check(&v, tab(i), Target::Piano(i));
-                }
+                check(&v, piano_menu::SELECTOR, Target::PianoMenu);
                 for &k in visible(model, era, false) {
                     check(&v, k.rect(), Target::Dial(k));
                 }
                 check(&v, Knob::Volume.rect(), Target::Dial(Knob::Volume));
                 check(&v, EXTENDED, Target::Extended);
                 check(&v, THEME, Target::Theme);
+                check(&v, studio::POWER, Target::StudioPower);
+                for out in [false, true] {
+                    let k = Knob::StudioTrim(v.studio_index(), out);
+                    check(&v, k.rect(), Target::Dial(k));
+                }
                 if model == PianoType::Stage {
                     check(&v, ERA, Target::Era);
                     v.era_open = true;
                     for i in 0..6 {
-                        check(&v, era_row(i), Target::EraChoice(i));
+                        let row = (
+                            ERA_MENU.0 + 4.,
+                            ERA_MENU.1 + 4. + 26. * i as f32,
+                            ERA_MENU.2 - 8.,
+                            26.,
+                        );
+                        check(&v, row, Target::EraChoice(i));
                     }
                     v.era_open = false;
                 }
@@ -87,25 +323,22 @@ fn controls_and_era_dropdown_remain_reachable_in_short_hosts() {
 #[test]
 fn output_switches_show_the_controls_for_the_selected_instrument() {
     let mut stage = view(PianoType::Stage, Era::LateI);
-    assert_eq!(stage.hit(260., 285.), Some(Target::Peterson));
+    assert_eq!(
+        stage.hit(MODEL_SWITCH.0 + 24., 285.),
+        Some(Target::Peterson)
+    );
     Arc::get_mut(&mut stage.params).unwrap().stage.peterson =
         BoolParam::new("Peterson Suitcase", true);
     for k in [Knob::StageVolume, Knob::Cable] {
         let (x, y, w, h) = k.rect();
         assert_ne!(stage.hit(x + w / 2., y + h / 2.), Some(Target::Dial(k)));
     }
-    for k in [
-        Knob::PetersonVolume,
-        Knob::PetersonBass,
-        Knob::PetersonTreble,
-        Knob::VibratoSpeed,
-        Knob::Intensity,
-    ] {
+    for k in [Knob::PetersonVolume, Knob::VibratoSpeed, Knob::Intensity] {
         let (x, y, w, h) = k.rect();
         assert_eq!(stage.hit(x + w / 2., y + h / 2.), Some(Target::Dial(k)));
     }
     assert_ne!(
-        view(PianoType::Stage, Era::Sparkletop).hit(260., 285.),
+        view(PianoType::Stage, Era::Sparkletop).hit(MODEL_SWITCH.0 + 24., 285.),
         Some(Target::Peterson)
     );
     let mut grand = view(PianoType::Grand, Era::LateI);
@@ -145,19 +378,17 @@ fn render_piano_previews() {
         let params = Arc::get_mut(&mut v.params).unwrap();
         params.stage.peterson = BoolParam::new("Peterson Suitcase", peterson);
         params.grand_model = EnumParam::new("Grand Model", grand);
-        let (font, labels) = v.fonts.load(gl.canvas_mut());
         for light in [false, true] {
             let path = std::env::temp_dir().join(format!(
                 "electric-pianos-{model:?}-{era:?}{}{}-{light}.ppm",
                 if peterson { "-peterson" } else { "" },
-                if grand == GrandModel::Cp70B { "-cp70b" } else { "" }
+                if grand == GrandModel::Cp70B {
+                    "-cp70b"
+                } else {
+                    ""
+                }
             ));
-            gl.render_ppm(WIDTH as u32, HEIGHT as u32, path, |c| {
-                let mut d =
-                    Draw::new_fitted(c, light, (0., 0., WIDTH, HEIGHT), SIZE, font)
-                        .unwrap();
-                d.with_readable_style(labels, |d| v.paint(d));
-            });
+            preview(&mut gl, &v, light, path);
         }
     }
 }
@@ -186,10 +417,17 @@ fn tab_slide_can_reverse_or_retarget_without_jump() {
         layers(&v.slide),
         [(PianoType::Wurli, 0.), (PianoType::Grand, 0.5)]
     );
-    assert_eq!(v.hit(45., 440.), Some(Target::Dial(Knob::Volume)));
-    assert_eq!(v.hit(300., 500.), Some(Target::Keyboard));
-    assert_eq!(v.hit(tab(2).0 + 20., 24.), Some(Target::Piano(2)));
+    assert_eq!(v.hit(51., 459.), Some(Target::Dial(Knob::Volume)));
+    assert_eq!(v.hit(300., 540.), Some(Target::Keyboard));
+    assert_eq!(
+        v.hit(piano_menu::SELECTOR.0 + 20., 24.),
+        Some(Target::PianoMenu)
+    );
     assert_eq!(v.hit(350., 340.), None);
+    assert_eq!(
+        v.hit(studio::POWER.0 + 15., studio::POWER.1 + 15.),
+        Some(Target::StudioPower)
+    );
     assert!(v.slide.select(PianoType::Stage, start + half));
     v.slide.tick(start + half);
     assert_eq!(
@@ -216,7 +454,6 @@ fn render_tab_animation() {
     use std::time::Duration;
     let mut gl = pleasant_ui::preview::OffscreenGl::new();
     let mut v = view(PianoType::Wurli, Era::LateI);
-    let (font, labels) = v.fonts.load(gl.canvas_mut());
     let dir = std::env::temp_dir().join("electric-pianos-tab-animation");
     std::fs::create_dir_all(&dir).unwrap();
     let start = Instant::now();
@@ -230,16 +467,11 @@ fn render_tab_animation() {
         for frame in 0..=15 {
             v.slide
                 .tick(t + Duration::from_secs_f64(frame as f64 / 60.));
-            gl.render_ppm(
-                WIDTH as u32,
-                HEIGHT as u32,
+            preview(
+                &mut gl,
+                &v,
+                false,
                 dir.join(format!("{leg}-{frame:02}.ppm")),
-                |c| {
-                    let mut d =
-                        Draw::new_fitted(c, false, (0., 0., WIDTH, HEIGHT), SIZE, font)
-                            .unwrap();
-                    d.with_readable_style(labels, |d| v.paint(d));
-                },
             );
         }
     }
@@ -269,10 +501,15 @@ fn pickup_and_extended_controls_follow_each_keyboard() {
             view.hit(regulation::BUTTON.0 + 30., regulation::BUTTON.1 + 16.),
             Some(Target::PickupMenu)
         );
-        use crate::regulation::Adjustment::{Gap, Bridge, ReedGap};
+        use crate::regulation::Adjustment::{Bridge, Gap, ReedGap};
         match model {
-            Instrument::Vibanet => assert_eq!(crate::regulation::adjustments(model), &[Gap, Bridge]),
-            Instrument::Road => assert_eq!(crate::regulation::adjustments(model), &[Gap, Bridge, ReedGap]),
+            Instrument::Vibanet => {
+                assert_eq!(crate::regulation::adjustments(model), &[Gap, Bridge])
+            }
+            Instrument::Road => assert_eq!(
+                crate::regulation::adjustments(model),
+                &[Gap, Bridge, ReedGap]
+            ),
             _ => {}
         }
         if model == Instrument::Piano(PianoType::Grand) {
@@ -302,19 +539,12 @@ fn pickup_and_extended_controls_follow_each_keyboard() {
 #[test]
 fn hohner_selectors_and_action_targets_are_reachable() {
     let mut v = view(PianoType::Grand, Era::LateI);
-    for (i, page) in Instrument::extra_models().enumerate() {
-        v.hohner_open = true;
-        let (x, y, w, h) = hohner::menu_row(i);
-        assert_eq!(
-            v.hit(x + w / 2., y + h / 2.),
-            Some(Target::HohnerChoice(page))
-        );
-        v.hohner_open = false;
+    for page in Instrument::extra_models() {
         Arc::get_mut(&mut v.params).unwrap().select_model(page);
         v.slide = Slide::new(page);
         let key = if page == Instrument::Vv64 {
             use vv64::Part;
-            for part in [Part::Volume, Part::Bass, Part::Treble, Part::Sustain] {
+            for part in [Part::Volume, Part::Sustain] {
                 let (x, y, w, h) = part.rect();
                 assert_eq!(v.hit(x + w / 2., y + h / 2.), Some(Target::Vv64(part)));
             }
@@ -323,8 +553,6 @@ fn hohner_selectors_and_action_targets_are_reachable() {
             use stereovibe::Part;
             for part in [
                 Part::Volume,
-                Part::Bass,
-                Part::Treble,
                 Part::Rate,
                 Part::Depth,
                 Part::Tremolo,
@@ -359,10 +587,6 @@ fn hohner_selectors_and_action_targets_are_reachable() {
                 Part::Volume,
                 Part::Drive,
                 Part::Envelope,
-                Part::Low,
-                Part::Mid,
-                Part::High,
-                Part::Frequency,
                 Part::Resonance,
                 Part::Rate,
                 Part::Depth,
@@ -381,7 +605,6 @@ fn hohner_selectors_and_action_targets_are_reachable() {
                 Part::Sensitivity,
                 Part::Mute,
                 Part::Wah,
-                Part::Eq(1, 0),
                 Part::Pickup(2),
             ] {
                 let (x, y, w, h) = part.rect();
@@ -390,7 +613,7 @@ fn hohner_selectors_and_action_targets_are_reachable() {
             (180., 155.)
         } else if page == Instrument::Valente {
             use valente::Part;
-            for part in [Part::Volume, Part::Brilliance, Part::Sustain] {
+            for part in [Part::Volume, Part::Sustain] {
                 let (x, y, w, h) = part.rect();
                 assert_eq!(v.hit(x + w / 2., y + h / 2.), Some(Target::Valente(part)));
             }
@@ -404,7 +627,7 @@ fn hohner_selectors_and_action_targets_are_reachable() {
             (180., 155.)
         } else if page == Instrument::Elepian {
             use elepian::Part;
-            for part in [Part::Volume, Part::Tone, Part::Alignment, Part::Sustain] {
+            for part in [Part::Volume, Part::Alignment, Part::Sustain] {
                 let (x, y, w, h) = part.rect();
                 assert_eq!(v.hit(x + w / 2., y + h / 2.), Some(Target::Elepian(part)));
             }
@@ -420,7 +643,7 @@ fn hohner_selectors_and_action_targets_are_reachable() {
                     .chain([Part::FootSwell, Part::Power, Part::Sustain])
                     .collect(),
                 pianet_n::claviset::Instrument::Pianotron => {
-                    vec![Part::KneeSwell, Part::Tone, Part::Depth, Part::Rate]
+                    vec![Part::KneeSwell, Part::Depth, Part::Rate]
                 }
             };
             for part in parts {
@@ -464,9 +687,9 @@ fn hohner_selectors_and_action_targets_are_reachable() {
             }
         }
         if page == Instrument::Duo {
-            assert_eq!(v.hit(64., 326.), Some(Target::Duo(duo::Part::Two)));
-            assert_eq!(v.hit(255., 326.), Some(Target::Duo(duo::Part::Foot)));
-            assert_eq!(v.hit(569., 371.), Some(Target::Duo(duo::Part::Recording)));
+            assert_eq!(v.hit(490., 234.), Some(Target::Duo(duo::Part::Two)));
+            assert_eq!(v.hit(635., 234.), Some(Target::Duo(duo::Part::Foot)));
+            assert_eq!(v.hit(569., 371.), Some(Target::Duo(duo::Part::Tone(2))));
         }
         if let Instrument::Reed(m @ (pianet_n::Model::C | pianet_n::Model::L)) = page {
             assert_eq!(v.hit(100., 357.), Some(Target::EarlyLocalOut));
@@ -480,7 +703,7 @@ fn hohner_selectors_and_action_targets_are_reachable() {
             );
         }
         if page == Instrument::Clavinet(ClavinetModel::E7) {
-            assert_eq!(v.hit(640., 289.), Some(Target::E7Power));
+            assert_eq!(v.hit(640., 371.), Some(Target::E7Power));
         }
         assert_eq!(
             v.hit(EXTENDED.0 + 30., EXTENDED.1 + 14.),
@@ -490,10 +713,10 @@ fn hohner_selectors_and_action_targets_are_reachable() {
             assert_eq!(v.hit(640., 350.), None);
             for (i, mode) in Pickup::ALL.into_iter().enumerate() {
                 assert_eq!(
-                    v.hit(50. + 82. * i as f32, 310.),
+                    v.hit(390. + 84. * i as f32, 287.),
                     Some(Target::Pickup(mode))
                 );
-                assert_eq!(v.hit(50. + 82. * i as f32, 364.), Some(Target::ToneTab(i)));
+                assert_eq!(v.hit(390. + 84. * i as f32, 326.), Some(Target::ToneTab(i)));
             }
         }
     }
@@ -508,7 +731,6 @@ fn render_hohner_previews() {
         let mut v = view(PianoType::Wurli, Era::LateI);
         Arc::get_mut(&mut v.params).unwrap().select_model(page);
         v.slide = Slide::new(page);
-        let (font, labels) = v.fonts.load(gl.canvas_mut());
         let previews: &[(bool, bool, &str)] = if page == Instrument::Duo {
             &[
                 (false, false, ""),
@@ -533,7 +755,7 @@ fn render_hohner_previews() {
             &[(false, false, "")]
         };
         for &(menu, light, suffix) in previews {
-            v.hohner_open = menu;
+            v.piano_menu_open = menu;
             v.regulation_open = suffix == "-pickups";
             if matches!(suffix, "-fx" | "-alt") {
                 let fx = &mut Arc::get_mut(&mut v.params).unwrap().mk8.fx;
@@ -550,11 +772,7 @@ fn render_hohner_previews() {
                 c.publish_catches(1u128 << 60);
             }
             let path = std::env::temp_dir().join(format!("electric-pianos-{page:?}{suffix}.ppm"));
-            gl.render_ppm(WIDTH as u32, HEIGHT as u32, path, |c| {
-                let mut d = Draw::new_fitted(c, light, (0., 0., WIDTH, HEIGHT), SIZE, font)
-                    .unwrap();
-                d.with_readable_style(labels, |d| v.paint(d));
-            });
+            preview(&mut gl, &v, light, path);
         }
     }
 }
@@ -584,6 +802,77 @@ fn sustain_mod_buttons_follow_only_the_four_pads_and_duo() {
                 which.enabled = BoolParam::new("Sustain Mod", true);
             }
             assert_eq!(v.hit(x, y), Some(Target::ModPedal));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "offscreen editor previews with non-neutral EQ"]
+fn render_eq_previews() {
+    use crate::params::percent_param;
+    let mut gl = pleasant_ui::preview::OffscreenGl::new();
+    for (name, instrument) in [
+        ("MK8", Instrument::Mk8),
+        ("CP80", Instrument::Piano(PianoType::Grand)),
+        ("Peterson", Instrument::Piano(PianoType::Stage)),
+        ("Vibanet", Instrument::Vibanet),
+        ("StereoVibe", Instrument::StereoVibe),
+        ("D6", Instrument::Clavinet(ClavinetModel::D6)),
+        ("E7", Instrument::Clavinet(ClavinetModel::E7)),
+        (
+            "Claviset",
+            Instrument::Claviset(pianet_n::claviset::Instrument::Claviset200),
+        ),
+        ("Duo", Instrument::Duo),
+        ("VV64", Instrument::Vv64),
+    ] {
+        let mut v = view(
+            if let Instrument::Piano(m) = instrument {
+                m
+            } else {
+                PianoType::Wurli
+            },
+            Era::LateI,
+        );
+        let p = Arc::get_mut(&mut v.params).unwrap();
+        p.select_model(instrument);
+        let gain = |n| {
+            FloatParam::new(
+                "Gain",
+                n,
+                FloatRange::Linear {
+                    min: -15.,
+                    max: 15.,
+                },
+            )
+        };
+        p.eq.enabled = BoolParam::new("EQ Frequency Override", name != "E7");
+        p.eq.mk8.bands[1].hz = FloatParam::new("High", 5500., p.eq.mk8.bands[1].hz.range());
+        p.d6.medium = BoolParam::new("Medium", false);
+        p.duo.treble = BoolParam::new("Treble", false);
+        p.claviset.register = EnumParam::new("Register", crate::claviset::ToneTab::ALL[8]);
+        p.mk8.low = gain(7.);
+        p.mk8.mid = gain(-9.);
+        p.mk8.high = gain(5.);
+        p.grand.bass = percent_param("Bass", 0.74);
+        p.grand.middle = percent_param("Middle", 0.25);
+        p.grand.treble = percent_param("Treble", 0.75);
+        p.stage.peterson = BoolParam::new("Peterson", true);
+        p.stage.peterson_bass = percent_param("Bass", 0.86);
+        p.stage.peterson_treble = percent_param("Treble", 0.23);
+        let step = |n| IntParam::new("Step", n, IntRange::Linear { min: -2, max: 2 });
+        p.vibanet.low = step(-2);
+        p.vibanet.mid = step(1);
+        p.vibanet.high = step(-1);
+        p.stereovibe.bass = percent_param("Bass", 0.8);
+        p.stereovibe.treble = percent_param("Treble", 0.2);
+        p.vv64.bass = percent_param("Bass", 0.2);
+        p.vv64.treble = percent_param("Treble", 0.3);
+        v.slide = Slide::new(instrument);
+        for light in [false, true] {
+            let path = std::env::temp_dir().join(format!("electric-pianos-eq-{name}-{light}.ppm"));
+            preview(&mut gl, &v, light, path);
         }
     }
 }

@@ -99,6 +99,9 @@ impl Voice {
 
 use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
 impl StruckAction for Voice {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.course.set_wear(wear);
+    }
     fn strike_key(&mut self, v: f32) {
         let speed =
             (0.16 + 3.4 * f64::from(v.clamp(0., 1.)).powf(1.5)) * if self.soft { 0.62 } else { 1. };
@@ -172,6 +175,10 @@ impl Engine {
             phase: 0,
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keys.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.set_soft(false);
         self.set_sustain(false);

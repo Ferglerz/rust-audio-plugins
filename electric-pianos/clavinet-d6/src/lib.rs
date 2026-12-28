@@ -200,12 +200,15 @@ pub struct StringVoice {
     tangent: usize,
     rate: f64,
     stencil: [f64; 3],
+    stock_steps: (f64, f64),
+    wear: pleasant_dsp::wear::Wear,
     tension_step: f64,
     bending_step: f64,
     viscous_step: f64,
     cell_mass: f64,
     tip_ratio: f64,
     steel_loss: f64,
+    mute_amount: f64,
     anvil_m: f64,
     tip: f64,
     pressed: bool,
@@ -276,6 +279,8 @@ impl StringVoice {
             gel_tangent_inv: 1.,
             tangent,
             rate,
+            stock_steps: (tension_step, bending_step),
+            wear: Default::default(),
             stencil: [
                 tension_step + 4.0 * bending_step + viscous_step,
                 2.0 - 2.0 * tension_step - 6.0 * bending_step - 2.0 * viscous_step,
@@ -287,6 +292,7 @@ impl StringVoice {
             cell_mass,
             anvil_m: k.anvil_m,
             steel_loss: k.loss / rate,
+            mute_amount: 0.,
             tip_ratio: TIP_STIFFNESS / (cell_mass * rate * rate),
             tip: REST,
             pressed: false,
@@ -303,12 +309,37 @@ impl StringVoice {
     }
 
     /// Key travel changes without replacing either string segment.
+    pub fn set_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        let retune = wear.cents != self.wear.cents;
+        let friction = wear.fatigue != self.wear.fatigue;
+        self.wear = wear;
+        if friction {
+            self.mute(self.mute_amount);
+        }
+        if !retune {
+            return;
+        }
+        // Both elastic terms scale with frequency squared. Keep the prepared
+        // grid and viscous loss, including the margin on extended keys.
+        let (t, b) = self.stock_steps;
+        let v = self.viscous_step;
+        let mut scale = wear.ratio().powi(2);
+        if scale > 1. {
+            scale = scale.min(((0.999 - 2. * v) / (t + 4. * b)).max(1.));
+        }
+        self.tension_step = t * scale;
+        self.bending_step = b * scale;
+        self.stencil[0] = self.tension_step + 4. * self.bending_step + v;
+        self.stencil[1] = 2. - 2. * self.tension_step - 6. * self.bending_step - 2. * v;
+    }
+
     pub fn press(&mut self, velocity: u8) {
         if velocity == 0 {
             self.release();
             return;
         }
-        self.speed = 1.0 + 3.0 * f64::from(velocity.min(127) - 1) / 126.0;
+        self.speed = (1.0 + 3.0 * f64::from(velocity.min(127) - 1) / 126.0)
+            * (1. - 0.28 * self.wear.fatigue);
         self.pressed = true;
     }
 
@@ -335,7 +366,7 @@ impl StringVoice {
         self.tip = if self.pressed {
             (self.tip + self.speed / self.rate).min(self.anvil_m + OVERTRAVEL)
         } else {
-            (self.tip - 0.6 / self.rate).max(REST)
+            (self.tip - 0.6 * (1. - 0.48 * self.wear.fatigue) / self.rate).max(REST)
         };
         self.solve::<TRACE>()
     }
@@ -378,7 +409,7 @@ impl StringVoice {
         // First solve the implicit one-sided rubber spring, then impose the rigid stop.
         let j = self.tangent;
         let free = self.next[j];
-        let stiffness = self.tip_ratio * self.inv[j] * self.gel_tangent_inv;
+        let stiffness = self.tip_ratio * self.wear.stiffness() * self.inv[j] * self.gel_tangent_inv;
         let contact = free + (self.tip - free).max(0.0) * stiffness / (1.0 + stiffness);
         self.next[j] = contact.min(self.anvil_m);
         for cell in &mut self.gel {

@@ -167,8 +167,15 @@ impl Course {
             Strings::Wound { right: Some(_), .. } => self.midi.min(62),
             _ => self.midi,
         };
-        let control =
-            KeySpec::for_note(loss_key).expect("73-key compass is inside the CP-80 scale");
+        // In particular the CP-80 B-flat 5 and B6 fits use different
+        // unison separation and bearing balance. Keep the original CP-70
+        // comparison model unchanged.
+        let control = if self.b_wiring.is_some() {
+            crate::scale::base_spec(loss_key)
+        } else {
+            KeySpec::for_note(loss_key)
+        }
+        .expect("73-key compass is inside the CP-80 scale");
         KeySpec {
             midi: self.midi,
             strings: count,
@@ -248,6 +255,23 @@ mod tests {
             }
         }
         eprintln!("CP-70B live vs 384 kHz, maximum partial level error {worst:.3} dB");
+    }
+
+    #[test]
+    fn losses_follow_construction_without_copying_individual_cp80_pairs() {
+        for note in LOW..=HIGH {
+            let losses = |revision| course(revision, note).unwrap().mechanics().losses_db_s;
+            // D#4 and E4 are still wound on both 73s. The CP-80 changes
+            // construction earlier, so use the final wound anchor for them.
+            let reference = if (63..=64).contains(&note) { 62 } else { note };
+            let stock = KeySpec::for_note(reference).unwrap().losses_db_s;
+            assert_eq!(losses(Revision::Original), stock);
+            assert_eq!(
+                losses(Revision::B),
+                crate::scale::base_spec(reference).unwrap().losses_db_s
+            );
+            assert_eq!(losses(Revision::B) != stock, matches!(note, 82 | 95));
+        }
     }
 
     #[test]

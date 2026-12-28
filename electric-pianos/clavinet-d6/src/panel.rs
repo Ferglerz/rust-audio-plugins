@@ -137,16 +137,17 @@ pub fn tone_ladder<const S: usize, const N: usize, const R: usize>(
     ladder: [usize; 5],
     treble_coil: usize,
     brilliant_coil: usize,
+    ratios: [f64; 4],
 ) {
     let [top, low, mid, high, ground] = ladder;
     c.r(top, low, 30_000.0);
-    c.c(top, low, 100e-9);
+    c.c(top, low, 100e-9 / ratios[0]);
     c.r(low, mid, 10_000.0);
-    c.c(low, mid, 15e-9);
-    c.l(mid, treble_coil, 2.0);
+    c.c(low, mid, 15e-9 / ratios[1]);
+    c.l(mid, treble_coil, 2.0 / ratios[2]);
     c.r(treble_coil, high, 43.0);
-    c.c(mid, high, 4.7e-9);
-    c.l(high, brilliant_coil, 0.6);
+    c.c(mid, high, 4.7e-9 / ratios[2]);
+    c.l(high, brilliant_coil, 0.6 / ratios[3]);
     c.r(brilliant_coil, ground, 20.0);
 }
 
@@ -173,6 +174,7 @@ pub struct Panel {
     network: CrossfadingFilter<13>,
     centre: f64,
     bridge: f64,
+    eq_ratios: [f64; 4],
     controls: Option<(Switch, Wiring, u8, f64)>,
 }
 
@@ -198,12 +200,21 @@ impl Panel {
             network: CrossfadingFilter::new(rate),
             centre: 0.0,
             bridge: 0.0,
+            eq_ratios: [1.; 4],
             controls: None,
         };
         panel.set_controls(selector, wiring, tones, volume);
         panel
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 4]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            if let Some((selector, wiring, tones, volume)) = self.controls.take() {
+                self.set_controls(selector, wiring, tones, volume);
+            }
+        }
+    }
     /// Reconnect the switches while preserving capacitor and coil histories.
     pub fn set_controls(&mut self, selector: Switch, wiring: Wiring, tones: u8, volume: f64) {
         let controls = (selector, wiring, tones, volume);
@@ -238,7 +249,7 @@ impl Panel {
         c.c(collector1, base1, 8.2e-12);
         c.c(collector1, top, 220e-9);
 
-        tone_ladder(&mut c, ladder, treble_coil, brilliant_coil);
+        tone_ladder(&mut c, ladder, treble_coil, brilliant_coil, self.eq_ratios);
 
         c.r(top, coupled, 30_000.0);
         c.c(coupled, base2, 10e-9);

@@ -7,25 +7,14 @@ pub(super) fn color(key: usize) -> Ink {
         242 => APRICOT,
         246 => SKY,
         247 => LIME,
-        243..=245 => GOLD,
+        243 => GOLD,
         _ => IRIS,
     }
 }
 impl Surface {
-    pub(in crate::ui) fn osc_tabs(&self, d: &mut Draw, j: usize) {
-        for osc in 0..3 {
-            let c = super::color(POSITIONS[osc]);
-            let r = osc_tab(osc);
-            d.panel_fill(r, PANEL);
-            quiet(d, r, &format!("Osc {}", OSC_NAMES[osc]), c, j == osc);
-            if j == osc {
-                d.rect(r.0, r.1 + r.3 - 2., r.2, 2., c);
-            }
-        }
-    }
     pub(super) fn voices(&self, d: &mut Draw, j: usize, p: &Patch, r: Rect) {
         let key = stack(j);
-        let extra = cross(j) + 3;
+        let extra = EXTRA_VOICES + j;
         if let Some(s) = self.source() {
             for (i, name) in [(key, "Base"), (extra, "Added")] {
                 let rect = voice_depth_rect(r, i != key);
@@ -60,7 +49,7 @@ impl Surface {
             if d.is_hovered(r) {
                 d.soft_circle(layout.cx, layout.cy, 33., tint(c, 0.28));
             }
-            d.knob_with_layout(&layout, "Voices", &format!("{count}×"), value, c, false);
+            labeled_dial(d, &layout, "Voices", &format!("{count}×"), 0., value, c);
             let mut dot = 0;
             for (s, &ink) in SOURCE.iter().enumerate() {
                 if p.depth[s][key].abs() > 1e-5 || p.depth[s][extra].abs() > 1e-5 {
@@ -83,30 +72,25 @@ impl Surface {
         let cyclic = self.engines()[j].cyclic();
         let count = self.effective_voices(j, k);
         let accent = super::color(POSITIONS[j]);
-        // The stack controls join the lane graph along its column boundary.
-        d.panel_fill(SPREAD_PANEL, PANEL);
-        d.rect(
-            STACK_PANEL.0,
-            STACK_PANEL.1 + STACK_PANEL.3 - 10.,
-            STACK_PANEL.2,
-            SPREAD_PANEL.1 - (STACK_PANEL.1 + STACK_PANEL.3) + 20.,
-            PANEL,
-        );
-        for (r, label, c) in [
-            (STACK_PANEL, "Unison", accent),
-            (LOW_PANEL, "Sub", accent),
-            (HIGH_PANEL, "Upper", accent),
-            (PITCH_MOTION, "Drift", accent),
-            (VOICE_CHARACTER, "Shared character", GOLD),
+        let dimmed = d.dimmed;
+        let bypass = self.controls.library.read().bypass[j];
+        d.dimmed |= bypass;
+        for (r, label) in [
+            (
+                STACK_PANEL,
+                ["Osc A Unison", "Osc B Unison", "Osc C Unison"][j],
+            ),
+            (LOW_PANEL, "Sub"),
+            (HIGH_PANEL, "Upper"),
+            (PITCH_MOTION, "Drift"),
         ] {
-            d.panel_fill(r, PANEL);
-            self.title(d, r.0 + 13., r.1 + 19., label, 13., c);
+            self.title(d, r.0 + 13., r.1 + 19., label, 13., accent);
         }
         let status = if !cyclic {
-            "Single-voice engine".into()
+            "Single voice".into()
         } else if design.eco {
             let requested = voice_count(j, &p.knobs);
-            format!("{requested}× → {count}× · Eco")
+            format!("Eco {requested}× → {count}×")
         } else if count == 1 {
             "Single voice".into()
         } else if count != voice_count(j, &p.knobs) {
@@ -132,7 +116,7 @@ impl Surface {
             d.poly(&wave, if k[keys[0]] > 0. { accent } else { MUTED }, 1.5);
         }
         let top = SPREAD_PANEL.1;
-        d.line(STACK_PANEL.0 + 12., top, 862., top, LINE, 1.);
+        let end = SPREAD_PANEL.0 + SPREAD_PANEL.2 - 10.;
         let selected = match self.drag {
             Some(Drag::Offset { row, voice, .. }) => Some((row, voice)),
             _ => match self.hovered() {
@@ -144,40 +128,35 @@ impl Surface {
         let heading = |d: &mut Draw, x, label: &str| self.title(d, x, top + 21., label, 12., TEXT);
         heading(
             d,
-            30.,
+            SPREAD_PANEL.0 + 10.,
             if self.source().is_some() {
                 "Route depth"
             } else {
                 "Voice spread"
             },
         );
-        heading(d, 203., "Played notes");
-        heading(d, 497., "Stack lanes");
-        d.line(
-            STACK_PANEL.0,
-            top + 7.,
-            STACK_PANEL.0,
-            spread_row(3).1 - 3.,
-            LINE,
-            1.,
-        );
-        d.panel_fill((23., spread_row(3).1, 843., 102.), tint(GOLD, 0.035));
+        let notes = offset_grid(0);
+        let lanes = offset_grid(5);
+        let divider = (notes.0 + notes.2 + lanes.0) * 0.5;
+        d.line(divider, top + 7., divider, spread_row(3).1 - 3., LINE, 1.);
+        heading(d, notes.0, "Notes");
+        heading(d, lanes.0, "Lanes");
         d.text_right(
-            474.,
+            notes.0 + notes.2 - 5.,
             top + 21.,
             &format!("{:.0}%  ·  {} / 16", (1. - mix) * 100., f.voices),
             11.,
             MUTED,
         );
         d.text_right(
-            769.,
+            lanes.0 + lanes.2,
             top + 21.,
             &format!("{:.0}%  ·  {count} / 16", mix * 100.),
             11.,
             MUTED,
         );
         d.text_right(
-            859.,
+            end,
             top + 21.,
             &selected.map_or("Range".into(), |(row, v)| {
                 format!("{} {:02}", if row >= 5 { "Lane" } else { "Note" }, v + 1)
@@ -186,6 +165,7 @@ impl Surface {
             TEXT,
         );
         for (row, label) in SPREAD_LABELS.into_iter().enumerate() {
+            d.dimmed = dimmed || (bypass && row < 3);
             let key = row_key(j, row);
             let r = spread_row(row);
             let y = r.1;
@@ -200,11 +180,14 @@ impl Surface {
             } else {
                 (readout(key, p.knobs[key]), p.knobs[key], ink)
             };
-            d.line(28., y - 1., 862., y - 1., LINE, 1.);
+            d.line(SPREAD_PANEL.0 + 10., y - 1., end, y - 1., LINE, 1.);
             if d.is_hovered(r) {
                 d.panel_fill(r, tint(c, 0.1));
             }
-            bar(d, (r.0 + 4., y + 6., r.2 - 8., 40.), label, &value, n, c);
+            // Stack the readouts to keep all sixteen lane targets 12 units wide.
+            d.with_label_font(|d| d.text(r.0 + 5., y + 14., label, 12., TEXT));
+            d.text_right(r.0 + r.2 - 5., y + 28., &value, 11., c);
+            slider_fill(d, (r.0 + 7., y + 37., r.2 - 14.), 6., 0., n, c);
             if self.source().is_none() {
                 let step = ((r.2 - 14.) / SOURCES.len() as f32).min(6.);
                 for (i, _) in p
@@ -230,15 +213,16 @@ impl Surface {
             } else {
                 format!("{}{limit:.1}{unit}", if row == 2 { "−" } else { "±" })
             };
-            d.text_right(859., y + 29., &value, 11., ink);
+            d.text_right(end, y + 32., &value, 11., ink);
         }
         for row in 0..8 {
+            d.dimmed = dimmed || (bypass && row % 5 < 3);
             let (x, y, w, h) = offset_grid(row);
             let stack = row >= 5;
             let ink = color(row_key(0, row % 5));
             let level = row % 5 == 2;
             let zero = if level { y + 6. } else { y + h / 2. };
-            let height = if level { h - 12. } else { h / 2. - 6. };
+            let height = offset_travel(row);
             let travel = range(k, j, row % 5) / [0.4, 0.5, 0.6, 0.15, 0.1125][row % 5];
             d.line(x, zero, x + w, zero, LINE, 1.);
             for v in 0..16 {
@@ -285,5 +269,6 @@ impl Surface {
                 });
             }
         }
+        d.dimmed = dimmed;
     }
 }

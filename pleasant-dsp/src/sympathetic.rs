@@ -16,6 +16,7 @@ struct Receiver {
     position: f64,
     velocity: f64,
     rotation: (f64, f64),
+    stock_rotation: (f64, f64),
     damp: f64,
     pickup: [f64; 2],
     // Contribution of this key to the common support mode.
@@ -87,6 +88,7 @@ impl<const N: usize> Sympathetic<N> {
             let r = (-spec.decay / rate).exp();
             Receiver {
                 rotation: (s * r, c * r),
+                stock_rotation: (s * r, c * r),
                 damp: (-spec.damped_decay / rate).exp(),
                 pickup: spec.pickup,
                 ..Default::default()
@@ -129,9 +131,23 @@ impl<const N: usize> Sympathetic<N> {
 
     pub fn clear(&mut self) {
         self.clear_motion();
+        for key in &mut self.keys {
+            key.rotation = key.stock_rotation;
+        }
         self.held = 0;
         self.choked = 0;
         self.pedal = false;
+    }
+
+    /// The receiver belongs to the same tine or string as the struck voice.
+    /// Retune at impact, leaving held notes and ongoing releases undisturbed.
+    pub fn strike(&mut self, note: u8, wear: crate::wear::Wear) {
+        if self.notes.contains(&note) {
+            let key = &mut self.keys[usize::from(note - self.notes.start)];
+            let (s, c) = key.stock_rotation;
+            key.rotation = wear.rotation(s, c);
+            self.held(note, true);
+        }
     }
 
     pub fn held(&mut self, note: u8, held: bool) {

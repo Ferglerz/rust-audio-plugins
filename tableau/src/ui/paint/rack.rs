@@ -11,14 +11,32 @@ const COLORS: [Ink; UNITS] = [
     LIME,
     GOLD,
     rgb(255, 130, 96),
-    rgb(92, 232, 188),
-    rgb(164, 148, 255),
+    AQUA,
+    IRIS,
+    ROSE,
+    rgb(122, 204, 255),
 ];
 
 #[derive(Clone, Copy)]
 pub(in crate::ui) struct RackMotion {
     y: [f32; UNITS],
     time: std::time::Instant,
+}
+
+impl RackMotion {
+    fn new(order: Order, time: std::time::Instant) -> Self {
+        let mut y = [0.; UNITS];
+        for (slot, u) in order.ids().into_iter().enumerate() {
+            y[u] = insert_row(slot).1;
+        }
+        Self { y, time }
+    }
+
+    // Animation is tracked in chain coordinates. Only the displacement from
+    // the target travels with a row when it is painted in the viewport.
+    fn offset(&self, u: usize, slot: usize) -> f32 {
+        self.y[u] - insert_row(slot).1
+    }
 }
 
 impl Surface {
@@ -51,25 +69,24 @@ impl Surface {
         d.dimmed = dimmed;
         let mut dragged = None;
         let mut pointer_y = 0.;
+        let first = self.rack_first.min(UNITS.saturating_sub(RACK_VISIBLE));
         if let Some(Drag::Insert(from, grab)) = self.drag {
             if let Some((x, y)) = self.hover {
-                let to = insert_slot(x, y).unwrap_or(from);
+                let to = insert_slot(first, x, y).unwrap_or(from);
                 dragged = Some(order.ids()[from]);
-                pointer_y = (y - grab).clamp(insert_row(0).1, insert_row(UNITS - 1).1);
+                pointer_y = (y - grab).clamp(insert_row(0).1, insert_row(RACK_VISIBLE - 1).1)
+                    + (insert_row(first).1 - insert_row(0).1);
                 order.move_to(from, to);
                 d.dimmed = bypassed(order.ids()[to]);
-                d.panel_fill(insert_row(to), tint(COLORS[order.ids()[to]], 0.065));
+                d.panel_fill(insert_row(to - first), tint(COLORS[order.ids()[to]], 0.065));
                 d.dimmed = dimmed;
             }
         }
         let now = std::time::Instant::now();
-        let mut motion = self.rack_motion.get().unwrap_or_else(|| {
-            let mut y = [0.; UNITS];
-            for (i, id) in design.order.ids().into_iter().enumerate() {
-                y[id] = insert_row(i).1;
-            }
-            RackMotion { y, time: now }
-        });
+        let mut motion = self
+            .rack_motion
+            .get()
+            .unwrap_or_else(|| RackMotion::new(design.order, now));
         let amount = 1. - (-24. * (now - motion.time).as_secs_f32().min(0.05)).exp();
         motion.time = now;
         let mut moving = false;
@@ -84,39 +101,6 @@ impl Surface {
                 motion.y[u] += dy * amount;
                 moving = true;
             }
-            // Compact signal path follows the proposed order during a drag.
-            d.dimmed = bypassed(u);
-            let chip = chain_item(slot);
-            let x = chip.0;
-            let c = if f.values[effect(u) + POWER] * f.values[effect(u) + 5] > 1e-6 {
-                COLORS[u]
-            } else {
-                MUTED
-            };
-            if dragged == Some(u)
-                || (self.eq_expanded && u == EQ)
-                || (self.vocoder_expanded && u == VOCODER)
-            {
-                d.panel_fill(chip, tint(c, 0.18));
-            } else if dragged.is_none() && d.is_hovered(chip) {
-                d.panel_fill(chip, PANEL);
-                d.outline(chip, c);
-            }
-            let short = match u {
-                COMP => "Comp",
-                SC_COMP => "SC",
-                VOCODER => "Voc",
-                SPECTRAL => "Spec",
-                _ => TITLES[u],
-            };
-            d.with_label_font(|d| d.text_centered(x + chip.2 * 0.5, 83., short, 10.5, c));
-            if slot + 1 < UNITS {
-                d.poly(
-                    &[(x + 61., 76.), (x + 64., 79.), (x + 61., 82.)],
-                    MUTED,
-                    1.1,
-                );
-            }
         }
         d.dimmed = dimmed;
         if moving {
@@ -128,8 +112,6 @@ impl Surface {
         if dragged.is_some() || moving {
             d.hover = None;
         }
-        // Keep the chain stationary. Only the insert area fades in when the
-        // graph expands or closes, with all controls live from the first frame.
         let alpha = d.alpha_mul;
         if let Some(start) = self.eq_transition {
             let t = start.elapsed().as_secs_f32() / 0.14;
@@ -146,16 +128,16 @@ impl Surface {
                 self.knob_state(effect(EQ)).draw(d, |d| self.eq_graph(d, f));
             }
         } else if self.vocoder_expanded {
-            d.dimmed = bypassed(VOCODER);
-            self.vocoder_graph(d, f, &design.input);
+            self.vocoder_graph(d, f, &design.input, design.eco);
+        } else if self.shaper_expanded {
+            self.transfer_curve(d, p, f);
         } else {
             scroll::List::Rack.draw(d, self.rack_first, UNITS, RACK_VISIBLE);
         }
         // Paint the lifted card last. Its grab point stays under the cursor
         // while the other modules ease into the available slots.
         let ids = order.ids();
-        let first = self.rack_first.min(UNITS.saturating_sub(RACK_VISIBLE));
-        let expanded = self.eq_expanded || self.vocoder_expanded;
+        let expanded = self.rack_expanded();
         let visible_range = if expanded {
             0..UNITS
         } else {
@@ -167,6 +149,9 @@ impl Surface {
             .chain(visible_range.filter(|&i| Some(ids[i]) == dragged))
         {
             let u = ids[slot];
+            if self.shaper_expanded && u != SHAPER {
+                continue;
+            }
             if self.eq_expanded && u != EQ {
                 continue;
             }
@@ -179,7 +164,7 @@ impl Surface {
             let row = insert_row(vis_slot);
             let lifted = dragged == Some(u);
             if !expanded {
-                d.oy = origin + (motion.y[u] - row.1) * d.s;
+                d.oy = origin + motion.offset(u, slot) * d.s;
             }
             let (_, top, _, h) = row;
             let y = top + 7.;
@@ -188,7 +173,7 @@ impl Surface {
             let power = f.values[base + POWER];
             let wet = power * f.values[base + 5] > 1e-6;
             let c = if d.dimmed { TEXT } else { COLORS[u] };
-            let ink = if power > 0.001 || d.is_hovered(insert_control(slot, POWER)) {
+            let ink = if power > 0.001 || d.is_hovered(insert_control(vis_slot, POWER)) {
                 c
             } else {
                 TEXT
@@ -201,23 +186,11 @@ impl Surface {
                     );
                 }
             }
+            d.panel_fill(row, PANEL);
             if lifted {
-                d.panel_fill(row, PANEL);
                 d.panel_fill(row, tint(c, 0.105));
-                d.rect(row.0 + 2., top + 10., 2.5, h - 20., c);
-            } else {
-                d.panel(row, PANEL, LINE);
             }
-            if !lifted {
-                d.rect(
-                    17.,
-                    top + 6.,
-                    2.5,
-                    h - 12.,
-                    tint(c, if power > 0.001 { 1. } else { 0.4 }),
-                );
-            }
-            if !self.eq_expanded {
+            if !expanded {
                 grip(
                     d,
                     26.,
@@ -258,23 +231,30 @@ impl Surface {
                     d.circle(66., cy - 11., 2., SOURCE[s], true);
                 }
             }
+            let has_routing = matches!(u, SC_COMP | SPECTRAL);
             self.title(
                 d,
                 76.,
-                y + 34.,
+                y + if has_routing { 17. } else { 34. },
                 TITLES[u],
-                13.,
+                // Reserve space for the disclosure chevron on the longest title.
+                if u == SHAPER && !expanded { 13. } else { 14. },
                 if wet || d.dimmed { TEXT } else { MUTED },
             );
             if self.eq_expanded {
                 self.title(d, EQ_MODEL.0 + 10., y + 34., "Pleasant EQ", 12., IRIS);
             } else {
-                let preview = insert_preview(slot);
+                let preview = if has_routing {
+                    (173., top + 7., 101., 24.)
+                } else {
+                    insert_preview(slot)
+                };
                 display(
                     d,
                     preview,
                     u,
                     f,
+                    &design.input,
                     if d.dimmed {
                         MUTED
                     } else if wet {
@@ -283,30 +263,50 @@ impl Surface {
                         tint(c, 0.54)
                     },
                 );
-                if u == EQ || u == VOCODER {
-                    chevron(d, (140., y + 8., 28., 42.), ink);
+                if !expanded && matches!(u, EQ | VOCODER | SHAPER) {
+                    chevron(d, (146., y + 8., 28., 42.), ink);
                     if d.is_hovered(eq_link(slot)) {
                         d.outline(preview, c);
                     }
                 }
-                if u == SC_COMP {
+                if has_routing {
+                    let previous = d.dimmed;
+                    d.dimmed = dimmed;
                     choices::select(
                         d,
                         rack_mode_chip(slot),
-                        design.input.sc_source.label(),
-                        c,
+                        if u == SC_COMP {
+                            design.input.sc_source.label()
+                        } else {
+                            design.input.spectral_mode.label()
+                        },
+                        COLORS[u],
                         false,
                     );
-                } else if u == SPECTRAL {
-                    choices::select(
-                        d,
-                        rack_mode_chip(slot),
-                        design.input.spectral_mode.label(),
-                        c,
-                        false,
-                    );
+                    if u == SC_COMP {
+                        let listening = matches!(self.drag, Some(Drag::ScListen));
+                        button(
+                            d,
+                            rack_listen(slot),
+                            if listening { "Listening" } else { "Listen" },
+                            GOLD,
+                            listening,
+                        );
+                    } else {
+                        let aux = design.input.spectral_source == 0;
+                        choices::select(
+                            d,
+                            rack_source(slot),
+                            if aux { "Aux In" } else { "Main In" },
+                            SOURCE[if aux { AUX_MOD } else { MAIN_MOD }],
+                            true,
+                        );
+                    }
+                    d.dimmed = previous;
                 }
             }
+            let divider = insert_control(slot, 5).0 - 9.;
+            d.line(divider, y + 6., divider, y + 52., LINE, 1.);
             for (i, name) in LABELS[u].iter().enumerate() {
                 let key = base + i;
                 let r = insert_control(slot, i);
@@ -342,11 +342,36 @@ impl Surface {
                 } else {
                     MUTED
                 };
-                d.with_label_font(|d| d.text_centered(center, y + 14., name, 11.5, text));
-                d.text_centered(center, y + h - 6., &value, 11., col);
+                d.with_label_font(|d| d.text_centered(center, y + 14., name, 12.5, text));
+                if key == J_MODE && source.is_none() {
+                    let manual = crate::studio::pick(n, J_MODES.len());
+                    let live = crate::studio::pick(f.values[key], J_MODES.len());
+                    let label = if manual != live {
+                        format!("{value} → {}", J_MODES[live])
+                    } else {
+                        value
+                    };
+                    choices::select(d, (x, y + 19., w, 26.), &label, col, manual != live);
+                    for (s, &accent) in SOURCE.iter().enumerate() {
+                        if p.depth[s][key].abs() > 1e-5 {
+                            d.circle(
+                                x + 5. + s as f32 * (w - 10.) / SOURCE.len() as f32,
+                                y + h - 3.,
+                                1.5,
+                                accent,
+                                true,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                d.text_centered(center, y + h - 6., &value, 12., col);
                 let left = x + 6.;
                 let span = w - 12.;
-                let start = if source.is_some() || bipolar(key) {
+                let start = if source.is_some()
+                    || bipolar(key)
+                    || matches!((u, i), (VOCODER, 0) | (SPECTRAL, 1) | (SHAPER, 1 | 4))
+                {
                     center
                 } else {
                     left
@@ -418,6 +443,8 @@ const TRACKS: [[Track; 6]; UNITS] = {
         [Level, Ratio, Attack, Decay, Frequency, Mix],
         [Frequency, Attack, Decay, Depth, Depth, Mix],
         [Depth, Level, Attack, Decay, Depth, Mix],
+        [Level, Level, Depth, Depth, Level, Mix],
+        [Level, Rate, Depth, Stereo, Level, Mix],
     ]
 };
 
@@ -511,10 +538,9 @@ fn track(d: &mut Draw, style: Track, (x, y, w): (f32, f32, f32), start: f32, end
             } else if style == Level {
                 d.line(start, y - 5., start, y + 5., MUTED, 1.2);
             }
-            let width = if style == Mix { 3.5 } else { 1.8 };
-            d.line(x, y, x + w, y, LINE, width);
-            d.line(start, y, end, y, c, width);
             if style == Level {
+                d.line(x, y, x + w, y, LINE, 1.8);
+                d.line(start, y, end, y, c, 1.8);
                 d.poly(
                     &[
                         (end - 4., y),
@@ -527,18 +553,60 @@ fn track(d: &mut Draw, style: Track, (x, y, w): (f32, f32, f32), start: f32, end
                     1.8,
                 );
             } else {
-                d.circle(end, y, if style == Mix { 4. } else { 3.1 }, c, true);
+                slider_fill(
+                    d,
+                    (x, y, w),
+                    if style == Mix { 8. } else { 6.2 },
+                    (start - x) / w,
+                    (end - x) / w,
+                    c,
+                );
             }
         }
     }
 }
 
-fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, c: Ink) {
+fn missing_bus(u: usize, f: &Frame, input: &crate::input::InputDesign) -> Option<&'static str> {
+    use crate::input::ScSource;
+    let main = (!f.has_main_input).then_some("No Main In");
+    let aux = (!f.has_aux_input).then_some("No Aux In");
+    match u {
+        SC_COMP => match input.sc_source {
+            ScSource::Main => main,
+            ScSource::Aux => aux,
+            ScSource::Both if main.is_some() && aux.is_some() => Some("No buses"),
+            _ => None,
+        },
+        VOCODER => match input.vocoder_routing.sources(None, main, aux) {
+            [Some(_), Some(_)] => Some("No buses"),
+            [carrier, modulator] => carrier.or(modulator),
+        },
+        SPECTRAL if input.spectral_source == 0 => aux,
+        SPECTRAL => main,
+        _ => None,
+    }
+}
+
+fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::InputDesign, c: Ink) {
     let (x, y, w, h) = r;
     let k = &f.values[effect(u)..];
     let mid = y + h / 2.;
+    if let Some(status) = missing_bus(u, f, input) {
+        d.panel_fill(r, BG);
+        d.with_label_font(|d| d.text_centered(x + 0.5 * w, mid + 4., status, 11., MUTED));
+        return;
+    }
     plots::grid(d, r, 4);
     match u {
+        SHAPER => {
+            let points: [_; 9] = std::array::from_fn(|i| {
+                (
+                    x + i as f32 * w / 8.,
+                    y + 3. + (h - 6.) * (1. - f.values[SHAPE + i]),
+                )
+            });
+            d.poly(&points, c, 1.6);
+        }
         PHASER | FLANGER => {
             // Notch positions sweep logarithmically for the phaser and at
             // equal frequency intervals for the short modulated delay.
@@ -559,6 +627,25 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, c: Ink) {
                     )
                 });
                 d.poly(&pts, tint(c, 1. - side * 0.6), 1.5);
+            }
+        }
+        J_CHORUS => {
+            let mode = scale(u, 0, k[0]) as usize;
+            let depth = scale(u, 2, k[2]);
+            // Compress the time scale of the fast shared sweep so the two
+            // individual delay paths remain legible in the small preview.
+            let cycles = [1., 1.68, 3.][mode];
+            for side in [1, 0] {
+                let points: [_; 81] = std::array::from_fn(|i| {
+                    let t = i as f32 / 80.;
+                    let delays = j_sweep(mode, f.effects.j_phase + cycles * t, depth);
+                    let avg = 0.5 * (delays[0] + delays[1]);
+                    let v = avg + k[3] * (delays[side] - avg);
+                    let span = if mode == 2 { 1. } else { 7.5 };
+                    (x + 3. + (w - 6.) * t, mid - v * h / span)
+                });
+                d.poly(&points, tint(c, if side == 0 { 1. } else { 0.5 }), 1.55);
+                d.circle(points[0].0, points[0].1, 2., c, true);
             }
         }
         CHORUS => {
@@ -619,60 +706,43 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, c: Ink) {
             });
             plots::glow(d, &pts, c);
         }
-        COMP => {
-            let reduction = f.effects.reduction;
-            let threshold = k[0];
-            let pts: [_; 33] = std::array::from_fn(|i| {
-                let t = i as f32 / 32.;
-                let level = t.min(threshold) + (t - threshold).max(0.) / 20f32.powf(k[1]);
-                (x + 3. + t * (w - 6.), y + h - 4. - level * (h - 8.))
-            });
-            d.poly(&pts, c, 1.6);
-            d.rect(
-                x + 2.,
-                y + 2.,
-                (w - 4.) * (reduction / 24.).min(1.),
-                3.,
-                ROSE,
-            );
-        }
-        SC_COMP => {
-            let reduction = f.effects.sc_reduction;
-            let key = f.effects.sc_key.clamp(0., 1.);
-            d.rect(x + 3., y + h - 6., (w - 6.) * key, 3., AQUA);
-            d.rect(
-                x + 3.,
-                y + 4.,
-                (w - 6.) * (reduction / 24.).min(1.),
-                5.,
-                ROSE,
-            );
-            let pts: [_; 25] = std::array::from_fn(|i| {
-                let t = i as f32 / 24.;
-                let th = k[0];
-                let lvl = t.min(th) + (t - th).max(0.) / 20f32.powf(k[1]);
-                (x + 3. + t * (w - 6.), y + h - 10. - lvl * (h - 18.))
-            });
-            d.poly(&pts, c, 1.4);
-        }
-        VOCODER => {
-            let bw = (w - 6.) / BANDS as f32;
-            for b in 0..BANDS {
-                let bh = (h - 6.) * f.effects.vocoder_bands[b].clamp(0., 1.);
-                d.rect(x + 3. + b as f32 * bw, y + h - 3. - bh, (bw - 1.).max(1.), bh, c);
+        COMP | SC_COMP => {
+            let reduction = if u == SC_COMP {
+                let key = (w - 6.) * f.effects.sc_key.clamp(0., 1.);
+                if key >= 0.5 {
+                    d.rect(x + 3., y + h - 5., key, 3., AQUA);
+                }
+                f.effects.sc_reduction
+            } else {
+                f.effects.reduction
+            };
+            let width = (w - 6.) * (reduction / 24.).min(1.);
+            if width >= 0.5 {
+                d.rect(x + 3., y + 2., width, 3., ROSE);
             }
+            let th = k[0];
+            let top = th + (1. - th) / 20f32.powf(k[1]);
+            let point =
+                |t: f32, level: f32| (x + 3. + t * (w - 6.), y + h - 6. - level * (h - 12.));
+            d.poly(&[point(0., 0.), point(th, th), point(1., top)], c, 1.4);
         }
-        SPECTRAL => {
+        VOCODER | SPECTRAL => {
+            let (bands, color) = if u == VOCODER {
+                (&f.effects.vocoder_bands, c)
+            } else {
+                (&f.effects.spectral_bands, tint(c, 0.8))
+            };
             let bw = (w - 6.) / BANDS as f32;
-            for b in 0..BANDS {
-                let bh = (h - 6.) * f.effects.spectral_bands[b].clamp(0., 1.);
-                d.rect(
-                    x + 3. + b as f32 * bw,
-                    y + 3.,
-                    (bw - 1.).max(1.),
-                    bh,
-                    tint(c, 0.8),
-                );
+            for (b, value) in bands.iter().enumerate() {
+                let bh = (h - 6.) * value.clamp(0., 1.);
+                if bh >= 0.5 {
+                    let top = if u == VOCODER {
+                        y + h - 3. - bh
+                    } else {
+                        y + 3.
+                    };
+                    d.rect(x + 3. + b as f32 * bw, top, (bw - 1.).max(1.), bh, color);
+                }
             }
         }
         _ => unreachable!(),
@@ -680,36 +750,99 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, c: Ink) {
 }
 
 impl Surface {
-    fn vocoder_graph(&self, d: &mut Draw, f: &Frame, input: &crate::input::InputDesign) {
-        let g = EQ_GRAPH;
-        d.panel(g, PANEL, LINE);
-        plots::grid(d, g, 12);
+    fn vocoder_graph(&self, d: &mut Draw, f: &Frame, input: &crate::input::InputDesign, eco: bool) {
+        d.panel((16., 104., 840., 466.), PANEL, LINE);
         let c = COLORS[VOCODER];
-        choices::select(
-            d,
-            VOC_ROUTING_BTN,
-            input.vocoder_routing.label(),
-            c,
-            true,
-        );
+        choices::select(d, VOC_ROUTING_BTN, input.vocoder_routing.label(), c, true);
         button(
             d,
             VOC_STEREO_BTN,
-            "Stereo mod",
+            if input.vocoder_stereo {
+                "Stereo mod"
+            } else {
+                "Mono mod"
+            },
             c,
             input.vocoder_stereo,
         );
-        let (x, y, w, h) = (g.0 + 18., g.1 + 42., g.2 - 36., g.3 - 64.);
-        let bw = w / BANDS as f32;
-        for b in 0..BANDS {
-            let live = f.effects.vocoder_bands[b].clamp(0., 1.);
-            let frz = f.effects.vocoder_frozen[b].clamp(0., 1.);
+        let peak = |[l, r]: [f32; 2]| l.max(r);
+        // With no active insert the rack is skipped, so its input and
+        // output are identical. External meters remain live in bypass.
+        let synth = if f.effects.tail {
+            f.effects.vocoder_input
+        } else {
+            peak(f.peak)
+        };
+        let sources = input.vocoder_routing.sources(
+            (
+                "Synth",
+                SKY,
+                if synth > 1e-5 { "Signal" } else { "Silent" },
+                synth,
+            ),
+            (
+                "Main In",
+                SOURCE[MAIN_MOD],
+                self.bus_status(f, 0),
+                peak(f.input_peaks[0]),
+            ),
+            (
+                "Aux In",
+                SOURCE[AUX_MOD],
+                self.bus_status(f, 1),
+                peak(f.input_peaks[1]),
+            ),
+        );
+        for (i, (name, ink, status, level)) in sources.into_iter().enumerate() {
+            let x = 338. + i as f32 * 256.;
+            let role = ["Carrier", "Modulator"][i];
+            self.title(d, x, 130., role, 12., TEXT);
+            d.with_label_font(|d| d.text(x + 78., 130., name, 12., ink));
+            d.rect(x, 141., 244., 7., BG);
+            if status == "Signal" {
+                let db = 20. * level.log10();
+                d.text_right(x + 244., 130., &format!("{db:.1} dBFS"), 11., TEXT);
+                d.rect(x, 141., 244. * (1. + db / 100.).clamp(0., 1.), 7., ink);
+            } else {
+                d.text_right(x + 244., 130., status, 11., MUTED);
+            }
+        }
+        let (x, y, w, h) = (34., 166., 804., 362.);
+        plots::grid(d, (x, y, w, h), 12);
+        let bands = if eco { 12 } else { BANDS };
+        let bw = w / bands as f32;
+        for b in 0..bands {
+            let index = b * BANDS / bands;
+            let live = f.effects.vocoder_bands[index].clamp(0., 1.);
+            let frz = f.effects.vocoder_frozen[index].clamp(0., 1.);
             let bx = x + b as f32 * bw + 2.;
             let bar_w = (bw - 4.).max(2.);
             let lh = h * live;
-            d.rect(bx, y + h - lh, bar_w, lh, tint(c, 0.72));
-            let fy = y + h - h * frz;
-            d.line(bx, fy, bx + bar_w, fy, GOLD, 2.);
+            if lh >= 0.5 {
+                d.rect(bx, y + h - lh, bar_w, lh, tint(c, 0.72));
+            }
+            if h * frz >= 0.5 {
+                let fy = y + h - h * frz;
+                d.line(bx, fy, bx + bar_w, fy, GOLD, 2.);
+            }
         }
+        d.rect(x, 544., 12., 8., c);
+        d.line(x + 135., 548., x + 149., 548., GOLD, 2.);
+        d.with_label_font(|d| {
+            d.text(x + 20., 552., "Live envelope", 11.5, TEXT);
+            d.text(x + 157., 552., "Frozen envelope", 11.5, TEXT);
+        });
+        let status = if f.values[effect(VOCODER) + POWER] <= 0.001 {
+            "Bypassed".into()
+        } else if f.values[effect(VOCODER) + 5] <= 0.001 {
+            "Mix 0%".into()
+        } else {
+            format!("{bands} bands")
+        };
+        d.text_right(x + w, 552., &status, 11.5, MUTED);
     }
 }
+
+#[cfg(test)]
+#[path = "rack_tests.rs"]
+mod tests;

@@ -1,4 +1,4 @@
-//! Shapers and filter pads share the same gesture and split into two
+//! Shapers, oscillator and filter pads share the same gesture and split into two
 //! independent destinations when dragging a source or editing depths.
 use super::*;
 use paint::{color, AQUA, IRIS, ROSE, SOURCE};
@@ -13,7 +13,7 @@ pub(super) struct Pad {
 
 impl Pad {
     pub fn triangle(key: usize, rect: Rect) -> Option<Self> {
-        matches!(key, 22 | 24 | 26 | 28 | 30 | 48 | 80 | CURVE3).then(|| Self {
+        matches!(key, 22 | 24 | 26 | 28 | 48 | 80 | CURVE3).then(|| Self {
             rect,
             keys: [key, curve_y(key - 1)],
             filter: None,
@@ -36,13 +36,28 @@ impl Pad {
             filter: Some(j),
         }
     }
-    pub fn find(page: Page, key: usize) -> Option<Self> {
-        if page == Page::Filters {
+    pub fn wave(j: usize) -> Self {
+        Self {
+            rect: WAVE_PAD,
+            keys: [WAVE_X[j], WAVE_Y[j]],
+            filter: None,
+        }
+    }
+    fn is_xy(self) -> bool {
+        self.filter.is_some() || WAVE_X.contains(&self.keys[0])
+    }
+    pub fn find(page: Page, engines: [Kind; 3], key: usize) -> Option<Self> {
+        if matches!(page, Page::Filters) {
             if key == BLEND_X {
                 return Some(Self::blend());
             }
             if let Some(j) = (0..FILTERS).find(|&j| core_axes(j)[0] == key) {
                 return Some(Self::core(j));
+            }
+        }
+        if let Page::Oscillators(j) = page {
+            if engines[j] == Kind::Basic && key == WAVE_X[j] {
+                return Some(Self::wave(j));
             }
         }
         let mut pad = Self::triangle(key, (0., 0., 0., 0.))?;
@@ -51,7 +66,7 @@ impl Pad {
                 pad.rect = r
             }
         };
-        knobs(page, &mut locate);
+        knobs_for(page, engines, &mut locate);
         (pad.rect.2 > 0.).then_some(pad)
     }
     pub fn axis(self, y: f32) -> usize {
@@ -59,11 +74,11 @@ impl Pad {
     }
     pub(super) fn plot(self) -> Rect {
         let (x, y, w, h) = self.rect;
-        if self.filter.is_some() {
+        if self.is_xy() {
             return (x + 7., y + 7., w - 14., h - 14.);
         }
-        let (bx, by, bw, bh) = if h < 50. {
-            (x + 43., y + 10., w - 86., h - 13.)
+        let (bx, by, bw, bh) = if h <= 60. {
+            (x + 43., y + 8., w - 86., h - 14.)
         } else {
             (x + 17., y + 18., w - 34., h - 37.)
         };
@@ -75,7 +90,7 @@ impl Pad {
         if self.is_blend() {
             return pleasant_ui::triangle_pad::blend_to_point(self.plot(), a, b);
         }
-        let t = if self.filter.is_some() {
+        let t = if self.is_xy() {
             b
         } else {
             1. - crate::waves::shape_weights(a, b)[1]
@@ -86,7 +101,7 @@ impl Pad {
         let (x, y, w, h) = self.plot();
         let a = ((px - x) / w).clamp(0., 1.);
         let b = ((py - y) / h).clamp(0., 1.);
-        if self.filter.is_some() {
+        if self.is_xy() {
             return [a, b];
         }
         if self.is_blend() {
@@ -168,6 +183,8 @@ impl Surface {
         let live = pad.point(&f.values);
         let ink = if let Some(j) = pad.filter {
             color(FILTER_KEYS[j])
+        } else if WAVE_X.contains(&pad.keys[0]) {
+            color(pad.keys[0])
         } else {
             color(if pad.is_blend() {
                 BLEND_X
@@ -175,7 +192,7 @@ impl Surface {
                 pad.keys[0] - 1
             })
         };
-        if pad.filter.is_some() {
+        if pad.is_xy() {
             d.panel(pad.rect, tint(BG, 0.78), LINE);
             for n in 1..4 {
                 let ratio = n as f32 / 4.;
@@ -218,10 +235,10 @@ impl Surface {
                 d.line(cx, cy, u, v, tint(ink, 0.62), 1.25);
                 d.line(cx, cy, live.0, live.1, tint(colors[i], 0.58), 1.);
                 d.circle(cx, cy, 2.5 + 1.5 * weights[i], colors[i], true);
-                let (tx, ty) = if height < 50. {
+                let (tx, ty) = if height <= 60. {
                     [
                         (l + 19., t + height * 0.5 + 4.),
-                        (l + width / 2. + 23., t + 9.),
+                        (l + width / 2. + 23., t + 13.),
                         (l + width - 19., t + height * 0.5 + 4.),
                     ][i]
                 } else {
@@ -257,7 +274,8 @@ impl Surface {
                 let [a, b] = pad.keys;
                 let weights = core_weights(f.values[a], f.values[b]);
                 for (n, k) in core_corners(j).into_iter().enumerate() {
-                    let r = core_rect(j, n);
+                    let (x, y, w, h) = core_rect(j, n);
+                    let r = (x, y, w, h - 12.);
                     let value = readout(k, patch.knobs[k]);
                     if let Some(s) = self.source() {
                         paint::button(
@@ -270,7 +288,7 @@ impl Surface {
                     } else {
                         choices::select(d, r, &value, c, weights[n] > 0.001);
                     }
-                    let y = if n < 2 { r.1 + 41. } else { r.1 - 6. };
+                    let y = y + h - 1.;
                     let live = readout(k, f.values[k]);
                     let label = if value == live || weights[n] < 0.005 {
                         format!("{:.0}%", 100. * weights[n])
@@ -278,10 +296,10 @@ impl Surface {
                         format!("{live}  {:.0}%", 100. * weights[n])
                     };
                     d.text_centered(
-                        r.0 + r.2 / 2.,
+                        x + w / 2.,
                         y,
                         &label,
-                        11.,
+                        10.5,
                         if weights[n] > 0.001 { c } else { MUTED },
                     );
                 }

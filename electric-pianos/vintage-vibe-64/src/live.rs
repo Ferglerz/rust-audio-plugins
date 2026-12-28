@@ -15,6 +15,9 @@ pub fn hammer_speed(velocity: f32) -> f64 {
 use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
 
 impl StruckAction for Action {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.wear(wear);
+    }
     fn strike_key(&mut self, v: f32) {
         self.strike(hammer_speed(v));
     }
@@ -90,6 +93,9 @@ impl Engine {
     pub fn new(rate: f64) -> Self {
         Self::with_panel(rate, Panel::new(rate, Controls::default()))
     }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        self.panel.set_eq_ratios(ratios);
+    }
     pub fn set_controls(&mut self, c: Controls) {
         self.panel.set_controls(c);
     }
@@ -102,6 +108,9 @@ impl Engine {
 impl StereoEngine {
     pub fn active(rate: f64) -> Self {
         Self::with_panel(rate, stereo::Panel::new(rate, stereo::Controls::default()))
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        self.panel.set_eq_ratios(ratios);
     }
     pub fn set_controls(&mut self, c: stereo::Controls) {
         self.panel.set_controls(c);
@@ -129,6 +138,10 @@ impl<P: OutputStage> Engine<P> {
             tail: 0,
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keys.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.keys.reset();
         self.filter.reset();

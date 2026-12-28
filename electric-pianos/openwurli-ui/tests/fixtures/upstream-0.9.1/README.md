@@ -8,10 +8,12 @@ voicing, speaker character 0.65, tremolo depth 0.7, neutral character, and a fix
 sequence of chord, sustain, release and restrike events. Three rates exercise
 both oversampled and native-rate processing.
 
-`../../upstream_audio.rs` compares the locally adapted runtime engine with these
+The 0.9.1 version of `../../upstream_audio.rs` compared the locally adapted runtime engine with these
 samples using absolute tolerance 1e-7 plus relative tolerance 1e-5, allowing minor
 platform floating-point differences. These are sound-model regressions, not CPU
 benchmarks or an exhaustive stability/aliasing assessment.
+
+These historical snapshots remain available for comparison. See [0.10.0](../upstream-0.10.0/README.md) for the active references.
 
 To reproduce, clone the upstream repository into a temporary directory, check
 out the exact revision above, and create a separate temporary Cargo binary with

@@ -12,7 +12,9 @@ pub mod claviset;
 pub mod duo;
 #[path = "instruments/elepian/params.rs"]
 pub mod elepian;
+mod eq_tuning;
 mod hohner;
+mod key_display;
 #[path = "instruments/mk8/params.rs"]
 pub mod mk8;
 pub mod models;
@@ -26,6 +28,7 @@ pub mod road;
 pub mod stereovibe;
 #[path = "instruments/storytone/params.rs"]
 pub mod storytone;
+pub mod studio;
 pub mod sustain_mod;
 #[path = "instruments/valente/params.rs"]
 pub mod valente;
@@ -46,31 +49,32 @@ mod output;
 mod wurli_finish;
 use wurli_finish::FastFinish;
 
-// Use upstream v0.9's nominal physical volume-pot position. The wrapper's
+// Use upstream v0.10's nominal physical volume-pot position. The wrapper's
 // Volume remains a linear output control with its existing 50% default.
 const ENGINE_VOLUME: f64 = 0.8;
 const OUTPUT_VOLUME_REFERENCE: f32 = 0.5;
 // Upstream's plugin-level alignment, applied after the physical signal chain.
-const OUTPUT_ALIGNMENT_DB: f32 = 14.0;
+const OUTPUT_ALIGNMENT_DB: f32 = 12.0;
 
 // The adapter names vary across independently usable instrument crates.
 macro_rules! hosted_operation {
+    ((age, $age:expr), $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.set_age($age) };
     (reset, $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.reset() };
     (held, $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.$($held)* };
     (ringing, $engine:expr, [$($held:tt)*], [$($ringing:tt)*]) => { $engine.$($ringing)* };
 }
 macro_rules! dispatch_hosted {
-    ($host:expr, $op:ident, $( $model:pat => [$($field:tt)*], [$($held:tt)*], [$($ringing:tt)*]; )*) => {
+    ($host:expr, $op:tt, $( $model:pat => [$($field:tt)*], [$($held:tt)*], [$($ringing:tt)*]; )*) => {
         match $host.active {
             $( $model => hosted_operation!($op, $host.$($field)*, [$($held)*], [$($ringing)*]), )*
         }
     };
 }
 macro_rules! instrument_table {
-    ($host:expr, $op:ident) => {
+    ($host:expr, $op:tt) => {
         dispatch_hosted!($host, $op,
-            Instrument::Piano(PianoType::Wurli) => [engine], [playing_notes()], [active_voice_count() > 0];
-            Instrument::Piano(PianoType::Stage) => [stage], [playing_notes()], [is_ringing()];
+            Instrument::Piano(PianoType::Wurli) => [engine], [pressed()], [active_voice_count() > 0];
+            Instrument::Piano(PianoType::Stage) => [stage], [pressed()], [is_ringing()];
             Instrument::Piano(PianoType::Grand) => [grand], [pressed()], [sounding()];
             Instrument::Clavinet(_) => [d6], [held_notes()], [sounding()];
             Instrument::Reed(m) => [reeds[m as usize]], [pressed()], [sounding()];
@@ -94,8 +98,11 @@ macro_rules! instrument_table {
 
 struct PianoHost {
     engine_rate: f32,
+    wear_reset: u32,
     params: Arc<OpenWurliUiParams>,
     engine: WurliEngine,
+    // The last holder cancels and joins the worker. Drop outside the audio callback.
+    strike_cache_job: Option<Arc<openwurli_dsp::strike_cache::StrikeCacheJob>>,
     inactive_wurli_settled: bool,
     finish: FastFinish,
     stage: stage73::engine::Stage73Engine,
@@ -124,7 +131,9 @@ struct PianoHost {
     bass_pedal: bool,
     soft_pedal: bool,
     pedal: bool,
+    key_display: key_display::KeyDisplay,
     transition: output::Transition,
+    studio: studio::Processor,
 }
 
 impl PianoHost {
@@ -132,7 +141,9 @@ impl PianoHost {
         Self {
             params,
             engine_rate: rate,
+            wear_reset: 0,
             engine: WurliEngine::new(rate.into()),
+            strike_cache_job: None,
             inactive_wurli_settled: false,
             finish: FastFinish::new(rate),
             stage: stage73::engine::Stage73Engine::extended(rate.into()),
@@ -161,7 +172,9 @@ impl PianoHost {
             bass_pedal: false,
             soft_pedal: false,
             pedal: false,
+            key_display: Default::default(),
             transition: Default::default(),
+            studio: studio::Processor::new(rate),
         }
     }
 }
@@ -586,6 +599,7 @@ impl PianoHost {
             self.active_grand = grand_model;
         }
         self.active = next;
+        self.key_display = Default::default();
         match next {
             Instrument::Piano(PianoType::Wurli) => self.engine.set_sustain(self.pedal),
             Instrument::Piano(PianoType::Stage) => self.stage.sustain(self.pedal),
@@ -620,6 +634,13 @@ impl PianoHost {
         let changed = self.active != model;
         self.select(model);
         let params = self.params.clone();
+        // This identity follows the physical model even when Studio is locked.
+        let age = pleasant_dsp::wear::Age::new(
+            params.age.value(),
+            params.studio_slot(model) as u32,
+            self.wear_reset,
+        );
+        instrument_table!(self, (age, age));
         let pickups = regulation::PickupControls::new(&params, model);
         if changed {
             pickups.snap();
@@ -790,12 +811,17 @@ impl PianoHost {
                     .drain_auditions(range, |n, v| self.grand.audition(n, v));
             }
         }
+        self.sync_eq();
+        self.observe_keys(None);
         pleasant_dsp::instrument::render_event_spans(
             self,
             left.len(),
             next,
             NoteEvent::timing,
-            Self::handle_event,
+            |host, event| {
+                host.handle_event(event);
+                host.observe_keys(Some(event));
+            },
             |plugin, span| {
                 let (l, r) = (&mut left[span.clone()], &mut right[span]);
                 let mut moving = 0;
@@ -809,21 +835,27 @@ impl PianoHost {
                 }
             },
         );
+        let slot = params.studio_slot(self.active);
+        let setup = params.studio.setup(params.studio.active(slot));
+        if self.studio.prepare(slot, setup) {
+            self.transition.start(self.engine_rate);
+        }
         let gain = output::trim(self.active, self.active_grand) / OUTPUT_VOLUME_REFERENCE;
         for (l, r) in left.iter_mut().zip(right) {
-            let frame = self.transition.apply([*l * gain, *r * gain]);
+            let frame = self.studio.process([*l * gain, *r * gain]);
+            let frame = self.transition.apply(frame);
             let volume = self.params.volume.smoothed.next();
             *l = frame[0] * volume;
             *r = frame[1] * volume;
         }
-        self.params.keyboard.publish(|| {
+        self.params.keyboard.publish_with_pedal(|| {
             let pads = match self.active {
                 Instrument::Reed(m) => self.reeds[m as usize].caught_pads(),
                 Instrument::Duo => self.duo.caught_pads(),
                 _ => 0,
             };
             self.params.sustain_mod.publish_catches(pads);
-            self.held_notes()
+            self.display_notes(pads)
         });
     }
 
@@ -881,17 +913,7 @@ impl PianoHost {
                 self.stage.render_stereo(l, r);
                 return;
             }
-            Instrument::Duo => {
-                if self.params.duo.separate_outputs() {
-                    for (left, right) in l.iter_mut().zip(r) {
-                        let [clavinet, pianet, _] = self.duo.jacks();
-                        *left = clavinet as f32;
-                        *right = pianet as f32;
-                    }
-                    return;
-                }
-                self.duo.render(l);
-            }
+            Instrument::Duo => self.duo.render(l),
             Instrument::StereoVibe => {
                 self.stereovibe.render_stereo(l, r);
                 return;
@@ -998,6 +1020,7 @@ impl Plugin for OpenWurliUi {
 
     fn filter_state(state: &mut PluginState) {
         use nih_plug::wrapper::state::ParamValue;
+        studio::validate_state(state);
         state.params.remove("cpu_mode");
         state.params.remove("grand_frame_ring");
         regulation::restore_missing(state);
@@ -1007,6 +1030,7 @@ impl Plugin for OpenWurliUi {
         pleasant_plugin::backfill_state(
             state,
             &[
+                ("age", ParamValue::F32(0.)),
                 ("stage_peterson", ParamValue::Bool(false)),
                 ("stage_peterson_hz", ParamValue::F32(5.)),
                 ("stage_peterson_depth", ParamValue::F32(0.7)),
@@ -1070,6 +1094,9 @@ impl Plugin for OpenWurliUi {
         if !(22050.0..=384000.0).contains(&rate) {
             return false;
         }
+        self.parameters()
+            .display_rate
+            .store(rate.round() as u32, std::sync::atomic::Ordering::Relaxed);
         if !matches!(&self.state, HostState::Ready(host) if host.engine_rate == rate) {
             self.state =
                 HostState::Ready(Box::new(PianoHost::new(self.parameters().clone(), rate)));
@@ -1085,8 +1112,15 @@ impl Plugin for OpenWurliUi {
         host.engine
             .ensure_buffer_capacity(buffer_config.max_buffer_size as usize);
         host.sync_params();
+        host.strike_cache_job = host.engine.use_shared_strike_cache();
         self.reset();
         true
+    }
+
+    fn deactivate(&mut self) {
+        if let HostState::Ready(host) = &mut self.state {
+            host.strike_cache_job = None;
+        }
     }
 
     fn reset(&mut self) {
@@ -1094,12 +1128,24 @@ impl Plugin for OpenWurliUi {
             return;
         };
         let wurli = Instrument::Piano(PianoType::Wurli);
+        // Inactive engines pick up the new generation on their next block.
+        host.wear_reset = host.wear_reset.wrapping_add(1);
         let inactive = host.active != wurli && host.params.instrument() != wurli;
         // An inactive Wurli receives neither audio nor controls. Its first reset
         // clears the previous performance and leaves the analog circuits settled.
         if !inactive || !host.inactive_wurli_settled {
             host.engine.reset();
             host.inactive_wurli_settled = inactive;
+        }
+        // A transport reset may follow an era or panel change before the
+        // next audio block. Start from the requested circuit, without ramping
+        // across the first attack from the previous piano's settings.
+        match host.active {
+            Instrument::Piano(PianoType::Stage) => {
+                host.stage.set_controls(host.params.stage_controls())
+            }
+            Instrument::Piano(PianoType::Grand) => host.grand.set(host.params.grand_controls()),
+            _ => {}
         }
         host.reset_selected_piano();
         host.road_board_mix = f64::from(host.params.road.board.value());
@@ -1110,6 +1156,8 @@ impl Plugin for OpenWurliUi {
             .electra_pedals
             .store(0, std::sync::atomic::Ordering::Relaxed);
         host.transition = Default::default();
+        host.studio.reset();
+        host.key_display = Default::default();
         host.pedal = false;
         host.params.sustain_mod.update_midi(false);
         host.params.sustain_mod.publish_catches(0);
@@ -1144,7 +1192,7 @@ impl Plugin for OpenWurliUi {
         } else {
             0
         };
-        pleasant_plugin::output_status(ringing, tail)
+        pleasant_plugin::output_status(ringing, tail.max(host.studio.tail_samples()))
     }
 }
 

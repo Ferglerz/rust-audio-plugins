@@ -5,13 +5,12 @@ use pleasant_ui::{
     draw::Draw,
     instrument_action::{self as action, CASTING, RUBBER, STEEL, WOOD},
     point_in_rect,
-    theme::{GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
+    theme::{GOLD, LINE, MUTED, PANEL, TEAL},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Pickup(u8),
-    Eq(usize, i8),
     Wah,
     Volume,
     Sensitivity,
@@ -25,12 +24,6 @@ impl Part {
                 139. + 33. * f32::from(i / 2),
                 109.,
                 28.,
-            ),
-            Self::Eq(band, step) => (
-                91. + f32::from(step + 2) * 52.,
-                278. + band as f32 * 35.,
-                48.,
-                27.,
             ),
             Self::Wah => (390., 279., 107., 29.),
             Self::Sensitivity => (511., 273., 169., 43.),
@@ -55,7 +48,6 @@ impl Part {
             Self::Pickup(1) => "Solo the pickup nearer the middle of the string.",
             Self::Pickup(2) => "Combine both pickups in phase.",
             Self::Pickup(_) => "Combine both pickups with opposite polarity.",
-            Self::Eq(_, _) => "Select a fixed 7.5 dB step on the five-position equalizer switch.",
             Self::Wah => "Switch the envelope-controlled filter into the instrument output.",
             Self::Sensitivity => "Adjust how strongly the pickup signal opens the wah filter.",
             Self::Mute => "Move the mute bar onto the speaking strings to shorten their decay.",
@@ -70,7 +62,6 @@ impl PianoView {
         }
         (0..4)
             .map(Part::Pickup)
-            .chain((0..3).flat_map(|band| (-2..=2).map(move |step| Part::Eq(band, step))))
             .chain([Part::Volume, Part::Mute, Part::Wah, Part::Sensitivity])
             .find(|part| point_in_rect(x, y, part.rect()))
             .map(Target::Vibanet)
@@ -79,7 +70,6 @@ impl PianoView {
         let p = &self.params.vibanet;
         match part {
             Part::Pickup(i) => set(cx, &p.selector, i32::from(i)),
-            Part::Eq(i, step) => set(cx, [&p.low, &p.mid, &p.high][i], i32::from(step)),
             Part::Wah => toggle(cx, &p.wah),
             _ => {}
         }
@@ -146,32 +136,18 @@ impl PianoView {
             );
         }
         d.panel((18., 264., 692., 134.), PANEL, LINE);
-        for (i, label) in ["BASS", "MID", "TREBLE"].iter().enumerate() {
-            d.text(32., 295. + i as f32 * 35., label, 10., TEAL);
-            for (step, text) in (-2..=2).zip(["−15", "−7.5", "0 dB", "+7.5", "+15"]) {
-                d.button(Part::Eq(i, step).rect(), text, c.eq[i] == step, GOLD);
-            }
-        }
         d.button(Part::Wah.rect(), "Auto-wah", c.wah, GOLD);
         for (part, value, label) in [
             (Part::Sensitivity, c.sensitivity, "SENSITIVITY"),
             (Part::Volume, c.volume, "VOLUME"),
             (Part::Mute, c.mute, "MUTE BAR"),
         ] {
-            let (x, y, w, _) = part.rect();
-            d.text(x + 6., y + 11., label, 10., TEAL);
-            d.text_right(
-                x + w - 6.,
-                y + 11.,
+            d.horizontal_slider(
+                part.rect(),
+                label,
                 &format!("{:.0}%", value * 100.),
-                10.,
-                TEXT,
-            );
-            d.line(x + 6., y + 31., x + w - 6., y + 31., LINE, 3.);
-            d.panel(
-                (x + 3. + (w - 12.) * value as f32, y + 23., 6., 16.),
+                value as f32,
                 TEAL,
-                LINE,
             );
         }
     }

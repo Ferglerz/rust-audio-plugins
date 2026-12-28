@@ -8,9 +8,61 @@ pub(in crate::ui) struct MotionTrace {
 }
 impl Surface {
     pub(super) fn motion(&self, d: &mut Draw, p: &Patch, f: &Frame, s: usize) {
+        if matches!(s, MAIN_MOD | AUX_MOD) {
+            self.audio_input_panel(d, p, f, s - MAIN_MOD);
+            return;
+        }
         d.panel(MOTION_PANEL, PANEL, LINE);
+        if AMP_SOURCES.contains(&s) {
+            self.title(d, 32., 96., "Source envelopes", 17., TEXT);
+            let design = self.controls.design.read();
+            let routing = design.amp_routing;
+            envelope_link(d, ENV_PAGE_LINK, !design.split_envelopes);
+            drop(design);
+            choices::select(
+                d,
+                ENV_MODE,
+                self.controls.setup.read().amp_mode.label(),
+                SKY,
+                false,
+            );
+            let retrigger = self.controls.setup.read().retrigger;
+            let bypass = self.controls.library.read().bypass;
+            let dimmed = d.dimmed;
+            for (row, src) in AMP_SOURCES.into_iter().enumerate() {
+                let c = SOURCE[src];
+                let r = env_handle(row);
+                d.line(30., r.1 - 14., 860., r.1 - 14., LINE, 1.);
+                if d.is_hovered(r) || self.source() == Some(src) {
+                    d.panel_fill(r, tint(c, 0.10));
+                }
+                self.title(d, r.0 + 9., r.1 + 21., SOURCES[src], 14., c);
+                for (i, label) in ["A", "B", "C", "Feed"].into_iter().enumerate() {
+                    d.dimmed |= i < 3 && bypass[i];
+                    button(d, env_target(row, i), label, c, routing.targets[row].includes(i));
+                    d.dimmed = dimmed;
+                }
+                let op = routing.ops[row] as usize;
+                choices::select(d, env_op(row), ENV_OPS[op], c, op != 0);
+                d.with_label_font(|d| d.text(r.0 + 9., r.1 + 84., "Retrigger", 12., TEXT));
+                let mode = retrigger[row];
+                choices::select(
+                    d,
+                    env_retrigger(row),
+                    mode.label(),
+                    c,
+                    mode != crate::performance::Retrigger::Follow,
+                );
+                plots::env_graph(d, env_plot(row), f, ADSR[row], src, c, self.global(src));
+            }
+            return;
+        }
         let c = SOURCE[s];
-        let level = if f.voices == 0 {
+        let level = if matches!(s, CHORD_SIZE | CHORD_SPAN | GAIN_REDUCTION) {
+            f.shared[s]
+        } else if s == PITCH_WHEEL && f.voices == 0 {
+            2. * f.wheels[0] - 1.
+        } else if f.voices == 0 {
             0.
         } else if self.global(s) {
             f.shared[s]
@@ -18,17 +70,17 @@ impl Surface {
             f.sources[s]
         };
         if self.expression.is_none() {
-            grip(d, 35., 94., c);
-            self.title(d, 52., 100., SOURCES[s], 17., c);
+            self.title(d, 36., 100., SOURCES[s], 17., c);
             d.text_right(253., 99., &format!("{:.1}%", level * 100.), 13., c);
         }
         match s {
             0 | 1 => self.classic_lfo(d, p, f, s),
             15..=20 => self.curves(d, f, s - 13),
-            2 | 5 | 6 => plots::env_graph(d, AUX_PLOT, f, env_start(s), s, c, self.global(s)),
             11 | 12 => self.generator_graph(d, f, s - 11),
-            23 | 24 => self.gesture_graph(d, f, s - 23),
-            MAIN_MOD | AUX_MOD => self.audio_input_panel(d, p, f),
+            VELOCITY | PRESSURE | SLIDE => {
+                let j = EXPRESSION_SOURCES.iter().position(|&id| id == s).unwrap();
+                self.gesture_graph(d, level, j);
+            }
             _ => {
                 let graph = match s {
                     9 | 10 => (36., 128., 818., 332.),
@@ -47,7 +99,7 @@ impl Surface {
                 trace.values.push_back(level);
                 let points: [_; 256] = std::array::from_fn(|i| {
                     let v = trace.values[i];
-                    let n = if matches!(s, 7..=10) {
+                    let n = if matches!(s, 7..=10) || bipolar_source(s) {
                         0.5 + v * 0.5
                     } else {
                         v
@@ -91,91 +143,6 @@ impl Surface {
             };
             bar(d, macro_amount(s), label, &text, n, c);
         }
-    }
-
-    fn audio_input_panel(&self, d: &mut Draw, p: &Patch, f: &Frame) {
-        let input = self.controls.view_design().input;
-        let names = ["Main In (Ch 1/2)", "Aux In (Ch 3/4)"];
-        let connected = [f.has_main_input, f.has_aux_input];
-        let gain_keys = [IN_MAIN_GAIN, IN_AUX_GAIN];
-        let width_keys = [IN_MAIN_WIDTH, IN_AUX_WIDTH];
-        for bus in 0..2 {
-            let card = AUDIO_BUS_CARD[bus];
-            let ink = SOURCE[MAIN_MOD + bus];
-            d.panel(card, BG, LINE);
-            self.title(d, card.0 + 18., card.1 + 30., names[bus], 14., ink);
-            let status = if connected[bus] { "Connected" } else { "No bus" };
-            d.text_right(
-                card.0 + card.2 - 18.,
-                card.1 + 30.,
-                status,
-                11.,
-                if connected[bus] { AQUA } else { MUTED },
-            );
-            // Stereo peak meters
-            for ch in 0..2 {
-                let my = card.1 + 48. + ch as f32 * 14.;
-                let mw = card.2 - 64.;
-                let peak = f.input_peaks[bus][ch].clamp(0., 1.);
-                d.text(card.0 + 18., my + 9., if ch == 0 { "L" } else { "R" }, 10., MUTED);
-                d.rect(card.0 + 36., my + 2., mw, 7., PANEL);
-                d.rect(card.0 + 36., my + 2., mw * peak, 7., if peak > 0.92 { ROSE } else { ink });
-            }
-            let gk = gain_keys[bus];
-            let wk = width_keys[bus];
-            bar(d, audio_bus_gain(bus), "Gain", &readout(gk, p.knobs[gk]), p.knobs[gk], ink);
-            bar(d, audio_bus_width(bus), "Width", &readout(wk, p.knobs[wk]), p.knobs[wk], ink);
-            let cfg = &input.buses[bus];
-            choices::select(d, audio_bus_channel(bus), cfg.channel.label(), ink, false);
-            choices::select(d, audio_bus_feature(bus), cfg.feature.label(), ink, true);
-            button(d, audio_bus_stereo(bus), "Stereo env", ink, cfg.stereo_env);
-            button(d, audio_bus_freeze(bus), "Capture", ink, false);
-            // Live pitch / analyzer readout
-            let pitch_txt = if f.input_pitch_conf[bus] > 0.45 {
-                let hz = 440. * ((f.input_midi[bus] - 69.) / 12.).exp2();
-                format!("Pitch  MIDI {:.0}  ({hz:.0} Hz)", f.input_midi[bus])
-            } else {
-                format!("Env  {:.0}%", f.shared[MAIN_MOD + bus] * 100.)
-            };
-            d.text(card.0 + 18., card.1 + 266., &pitch_txt, 12., TEXT);
-        }
-        // Global Thru / Audio Gate / Filter Aux / Body Excite strip
-        d.panel(AUDIO_GLOBAL_STRIP, BG, LINE);
-        choices::select(d, AUDIO_THRU_BTN, input.thru.label(), AQUA, input.thru != crate::input::ThruMode::Midi);
-        choices::select(
-            d,
-            AUDIO_GATE_SRC_BTN,
-            if input.gate_source == 0 { "Gate: Main" } else { "Gate: Aux" },
-            AQUA,
-            false,
-        );
-        button(d, AUDIO_GATE_PITCH_BTN, "Pitch track", AQUA, input.gate_pitch);
-        bar(
-            d,
-            AUDIO_THRU_BAR,
-            "Thru level",
-            &readout(IN_THRU_LEVEL, p.knobs[IN_THRU_LEVEL]),
-            p.knobs[IN_THRU_LEVEL],
-            AQUA,
-        );
-        bar(
-            d,
-            AUDIO_GATE_BAR,
-            "Gate thresh",
-            &readout(IN_GATE_THRESH, p.knobs[IN_GATE_THRESH]),
-            p.knobs[IN_GATE_THRESH],
-            AQUA,
-        );
-        choices::select(d, AUDIO_AUX_SEND_BTN, &format!("Aux: {}", input.aux_send.label()), IRIS, input.aux_send != crate::input::AuxSendSource::Noise);
-        choices::select(d, AUDIO_BODY_EXCITE_BTN, &format!("Body: {}", input.body_excite.label()), GOLD, input.body_excite != crate::input::BodyExciteSource::Internal);
-        bar(
-            d,
-            AUDIO_BODY_EXCITE_BAR,
-            "Body ext",
-            &readout(BODY_EXT_EXCITE, p.knobs[BODY_EXT_EXCITE]),
-            p.knobs[BODY_EXT_EXCITE],
-            GOLD,
-        );
     }
 
     fn generator_graph(&self, d: &mut Draw, f: &Frame, j: usize) {
@@ -250,24 +217,18 @@ impl Surface {
             d.circle(x, y, 3., TEXT, true);
         }
     }
-    fn gesture_graph(&self, d: &mut Draw, f: &Frame, j: usize) {
+    fn gesture_graph(&self, d: &mut Draw, level: f32, j: usize) {
+        use crate::studio::{ExpressionMode, GESTURE_RECIPES};
         let design = self.controls.view_design();
         let g = &design.gestures[j];
-        let c = SOURCE[GESTURE_1 + j];
-        let level = if f.voices == 0 {
-            0.
-        } else if self.global(GESTURE_1 + j) {
-            f.shared[GESTURE_1 + j]
-        } else {
-            f.sources[GESTURE_1 + j]
-        };
+        let c = SOURCE[EXPRESSION_SOURCES[j]];
         if let Some((idx, text)) = &self.expression {
             if *idx == 2 + j {
                 let ok = crate::formula::Formula::compile(text).is_ok();
                 button(
                     d,
                     (30., 76., 828., 30.),
-                    &format!("G{}   ƒ   {}▏", j + 1, text),
+                    &format!("{}   ƒ   {}▏", SOURCES[EXPRESSION_SOURCES[j]], text),
                     if ok { c } else { ROSE },
                     true,
                 );
@@ -276,36 +237,34 @@ impl Surface {
                 }
             }
         } else {
-            button(
-                d,
-                GESTURE_MODE_BTN,
-                if g.formula_mode { "Formula" } else { "Gesture" },
-                c,
-                g.formula_mode,
-            );
-            choices::select(
-                d,
-                GESTURE_RECIPE_BTN,
-                crate::studio::GESTURE_RECIPES
-                    [g.recipe as usize % crate::studio::GESTURE_RECIPES.len()],
-                c,
-                false,
-            );
-            let expr = if g.formula_mode {
-                g.formula.text().to_string()
-            } else {
-                g.spec.to_formula_string()
-            };
-            let label = d
-                .fit_text(&expr, GESTURE_FORMULA_BTN.2 - 18., 12.)
-                .into_owned();
-            button(d, GESTURE_FORMULA_BTN, &label, c, g.formula_mode);
+            choices::select(d, GESTURE_MODE_BTN, ExpressionMode::LABELS[g.mode as usize], c,
+                g.mode != ExpressionMode::Direct);
+            match g.mode {
+                ExpressionMode::Direct => (),
+                ExpressionMode::Shaped => choices::select(
+                    d, GESTURE_RECIPE_BTN, GESTURE_RECIPES[g.recipe as usize % GESTURE_RECIPES.len()], c, false,
+                ),
+                ExpressionMode::Formula => {
+                    let label = d.fit_text(g.formula.text(), GESTURE_FORMULA_BTN.2 - 18., 12.).into_owned();
+                    button(d, GESTURE_FORMULA_BTN, &label, c, true);
+                }
+            }
         }
-        plots::grid(d, GESTURE_GRAPH, 16);
-        let (x, y, w, h) = GESTURE_GRAPH;
+        let mut graph = GESTURE_GRAPH;
+        graph.3 = match g.mode {
+            ExpressionMode::Direct => 500.,
+            ExpressionMode::Formula => GESTURE_RISE_BTN.1 - 16. - graph.1,
+            ExpressionMode::Shaped => graph.3,
+        };
+        if self.expression.is_some() {
+            graph.1 += 20.;
+            graph.3 -= 20.;
+        }
+        plots::grid(d, graph, 16);
+        let (x, y, w, h) = graph;
         let mut trace = self.motion_trace.borrow_mut();
-        if trace.source != Some(GESTURE_1 + j) {
-            trace.source = Some(GESTURE_1 + j);
+        if trace.source != Some(EXPRESSION_SOURCES[j]) {
+            trace.source = Some(EXPRESSION_SOURCES[j]);
             trace.values.clear();
             trace.values.resize(256, level);
         }
@@ -318,6 +277,9 @@ impl Surface {
         plots::glow(d, &points, c);
         d.circle(points[255].0, points[255].1, 4., c, true);
 
+        if g.mode == crate::studio::ExpressionMode::Direct {
+            return;
+        }
         let driver = crate::studio::GESTURE_DRIVERS
             [g.spec.driver as usize % crate::studio::GESTURE_DRIVERS.len()];
         let combine = crate::studio::GESTURE_COMBINES
@@ -334,10 +296,13 @@ impl Surface {
         } else {
             format!("Persist  {persist_ms} ms")
         };
-        choices::select(d, GESTURE_DRIVER_BTN, driver, c, false);
-        choices::select(d, GESTURE_COMBINE_BTN, combine, c, false);
         choices::select(d, GESTURE_RISE_BTN, &rise_label, c, rise_ms > 0);
         choices::select(d, GESTURE_PERSIST_BTN, &persist_label, c, persist_ms > 0);
+        if g.mode != crate::studio::ExpressionMode::Shaped {
+            return;
+        }
+        choices::select(d, GESTURE_DRIVER_BTN, driver, c, false);
+        choices::select(d, GESTURE_COMBINE_BTN, combine, c, false);
         bar(
             d,
             GESTURE_BAR_0,
@@ -387,14 +352,15 @@ impl Surface {
             }
         }
         plots::editor(d, j, lfo, f, self.global(j), c);
-        for (key, name) in [(RATE_1 + j * 2, "Rate"), (RATE_1 + j * 2 + 1, "Shape")] {
+        for (key, name) in [
+            (RATE_1 + j * 2, "Rate"),
+            (AUDIO + j, "Audio rate"),
+            (RATE_1 + j * 2 + 1, "Shape"),
+        ] {
             let r = motion_bar(key);
             self.knob_state(key).draw(d, |d| {
-                let muted = if key % 2 == 1 {
-                    lfo.division != 0
-                } else {
-                    lfo.custom
-                };
+                let muted = (key == RATE_1 + j * 2 && lfo.division != 0)
+                    || (key == RATE_1 + j * 2 + 1 && lfo.custom);
                 let ink = if muted { MUTED } else { c };
                 if let Some(s) = self.source() {
                     let n = p.depth[s][key];

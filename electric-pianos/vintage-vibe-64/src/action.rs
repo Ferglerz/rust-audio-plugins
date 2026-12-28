@@ -29,9 +29,11 @@ pub struct Action {
     damper: f64,
     damper_step: f64,
     damper_loss: f64,
+    wear: pleasant_dsp::wear::Wear,
     gap_m: f64,
     height: f64,
     last_flux: f64,
+    pickup_offset: f64,
 }
 #[derive(Clone, Copy, Default)]
 pub struct Motion {
@@ -127,10 +129,20 @@ impl Action {
             sustain: false,
             damper: 1.,
             damper_step: 1. / (0.005 * rate),
+            wear: Default::default(),
             damper_loss: 1. - 10_f64.powf(-3. / (rate * (0.070 * 0.30_f64.powf(reg)))),
             gap_m: 0.00155 - 0.00033 * reg,
             height: 0.00060 + 0.00050 * reg,
             last_flux: 0.,
+            pickup_offset: 0.,
+        }
+    }
+    pub(crate) fn wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.modes.tune(wear);
+        let moved = self.wear.alignment != wear.alignment;
+        self.wear = wear;
+        if moved {
+            self.reposition(self.pickup_offset);
         }
     }
     pub fn strike(&mut self, speed: f64) {
@@ -162,12 +174,14 @@ impl Action {
         // Finite-width end-pole approximation; radial offset and longitudinal
         // setback independently affect the field and its first/second derivatives.
         let gz = self.gap_m + gap;
-        let r = self.height + tip;
+        let height = self.height * (1. + 0.42 * self.wear.alignment);
+        let r = height + tip;
         let pole = 0.0012;
         let s = pole * pole + gz * gz;
-        3.2e-4 * pole * pole * ((s + r * r).recip() - (s + self.height * self.height).recip())
+        3.2e-4 * pole * pole * ((s + r * r).recip() - (s + height * height).recip())
     }
     pub(crate) fn reposition(&mut self, gap: f64) {
+        self.pickup_offset = gap;
         let tip = self.modes.sensed_displacement();
         self.last_flux = self.linkage(tip, gap);
     }
@@ -175,7 +189,7 @@ impl Action {
         let (hammer, force) = step_hammer_contact(
             self.hammer,
             || self.modes.hit_displacement(),
-            self.stiffness,
+            self.stiffness * self.wear.stiffness(),
             self.hammer_mass,
             self.dt,
         );
@@ -185,7 +199,10 @@ impl Action {
         } else {
             (self.damper + self.damper_step).min(1.)
         };
-        self.modes.step(force * self.dt, 1. - self.damper * self.damper_loss);
+        self.modes.step(
+            force * self.dt,
+            1. - self.damper * self.damper_loss * self.wear.damping(),
+        );
         let tip = self.modes.sensed_displacement();
         let flux = self.linkage(tip, gap_m);
         let emf = -(flux - self.last_flux) / self.dt;

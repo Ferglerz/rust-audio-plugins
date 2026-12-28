@@ -74,9 +74,9 @@ impl Availability {
             stack(0),
             stack(1),
             stack(2),
-            cross(0) + 3,
-            cross(1) + 3,
-            cross(2) + 3,
+            EXTRA_VOICES,
+            EXTRA_VOICES + 1,
+            EXTRA_VOICES + 2,
         ];
         let enabled = |s, i| design.modifiers.get(s, i) & crate::modulation::MUTE == 0;
         let modulated = |i: usize| {
@@ -90,7 +90,7 @@ impl Availability {
         }
         if !solo {
             let library = ui.controls.library.read();
-            let orbit = p.knobs[202] > 0. || modulated(202);
+            let orbit = design.pad.active(&p);
             for (s, slot) in bank.slots.iter().enumerate() {
                 let Some(scene) = slot else { continue };
                 if !((orbit && !design.pad.disabled[s])
@@ -100,14 +100,13 @@ impl Availability {
                     continue;
                 }
                 for &i in &keys {
-                    changes[i] |= scene.edits.knobs[i].unwrap_or(bank.base.knobs[i]) != p.knobs[i]
+                    changes[i] |= scene.sound.knobs[i] != p.knobs[i]
                         || scene
-                            .edits
+                            .sound
                             .depth
                             .iter()
-                            .zip(&bank.base.depth)
                             .enumerate()
-                            .any(|(s, (r, b))| r[i].unwrap_or(b[i]) != 0. && enabled(s, i));
+                            .any(|(s, r)| r[i] != 0. && enabled(s, i));
                 }
                 for (j, file) in files.iter_mut().enumerate() {
                     *file |= library.clip_at(j, FIRST + s).is_some();
@@ -128,7 +127,7 @@ impl Availability {
     // Extra cannot be reached in Eco even when the base count is modulated.
     fn possible_voices(&self, j: usize) -> usize {
         let u = stack(j);
-        let extra = cross(j) + 3;
+        let extra = EXTRA_VOICES + j;
         let base = if self.changes[u] { 4 } else { lanes(self.k[u]) };
         let added = if self.design.eco {
             0
@@ -162,11 +161,23 @@ impl Availability {
     }
     fn knob(&self, i: usize) -> State {
         let k = &self.k;
+        if let Some((unit, column)) = crate::effects::parameter(i) {
+            let base = effect(unit);
+            return match column {
+                5 | crate::effects::POWER => Active,
+                _ if k[base + crate::effects::POWER] == 0. => BYPASS,
+                _ if k[base + 5] == 0. => DRY,
+                _ => Active,
+            };
+        }
         if !path_enabled(self.engines, i) {
             return CYCLIC;
         }
         if let Some((j, n)) = engine_control(i) {
             let kind = self.engines[j];
+            if kind == Kind::LiveCloud && (4..=13).contains(&n) {
+                return Active;
+            }
             if !(match n {
                 0..=13 => kind.player(),
                 14..=20 => kind == Kind::Additive,
@@ -193,11 +204,26 @@ impl Availability {
         }
         for (j, &kind) in self.engines.iter().enumerate() {
             let u = stack(j);
+            if i == OSC_SYMMETRY[j] && !kind.supports_symmetry() {
+                return Blocked(
+                    "Symmetry works with waveforms, Table, Organ, FM and Discrete Summation Formula.",
+                );
+            }
+            if (i == WAVE_X[j] || i == WAVE_Y[j]) && kind != Kind::Basic {
+                return Blocked(
+                    "Choose Sine, Triangle, Saw or Pulse to edit the waveform mix.",
+                );
+            }
+            if kind == Kind::LiveIn
+                && (i == OSC_TRACK[j] || (POSITIONS[j] + 1..=POSITIONS[j] + 2).contains(&i))
+            {
+                return Blocked("Live In passes the input at its original pitch. Select Live Cloud to transpose it.");
+            }
             if i == POSITIONS[j]
-                && !matches!(kind, Kind::Table | Kind::Pulse | Kind::Fm | Kind::Dsf)
+                && !matches!(kind, Kind::Table | Kind::Basic | Kind::Fm | Kind::Dsf)
             {
                 return Blocked(
-                    "Choose Table for Position, Pulse for pulse width, FM for FM index or DSF for brightness.",
+                    "Choose Table for position, Pulse for width, FM for index or Discrete Summation Formula for brightness.",
                 );
             }
             if (i == u || i == VARIATION[j][3]) && !kind.cyclic() {
@@ -207,19 +233,19 @@ impl Availability {
                 return self.stack(j);
             }
             if (i == u + 3 || i == u + 4) && !matches!(kind, Kind::Table | Kind::Dsf) {
-                return Blocked("Select Table or DSF for this oscillator.");
+                return Blocked("Select Table or Discrete Summation Formula for this oscillator.");
             }
-            if i == cross(j) + 3 && self.design.eco {
+            if i == EXTRA_VOICES + j && self.design.eco {
                 return Blocked("Turn Eco off to use the saved lanes above four.");
             }
-            if i == cross(j) + 2 && !self.changes[175 + j] {
+            if i == SYNC_DEPTH + j && !self.changes[175 + j] {
                 let src = crate::studio::modulator(j, k[175 + j]);
                 if !self.engines[src].cyclic() {
                     return Blocked("Choose a cyclic modulator to provide Sync resets.");
                 }
             }
             let t = FILTER_TONES[j];
-            if i == FILTER_MODELS[j] && k[t + 1] == 1. && !uses_core(k, j, 0..=0) {
+            if i == FILTER_MODELS[j] && !uses_original_model(k, j) {
                 return Quiet("Lower Blend to hear the original filter model.");
             }
             if i == t + 3 && k[t + 2] == 0. {
@@ -265,16 +291,6 @@ impl Availability {
                     Active
                 }
             }
-            FX..GLIDE if (i - FX) % STRIDE < 5 => {
-                let base = effect((i - FX) / STRIDE);
-                if k[base + crate::effects::POWER] == 0. {
-                    BYPASS
-                } else if k[base + 5] == 0. {
-                    DRY
-                } else {
-                    Active
-                }
-            }
             170..=173 if !(0..FILTERS).any(|j| feedback(k, j)) => {
                 Quiet("Raise a filter Return to hear the feedback loop.")
             }
@@ -293,12 +309,6 @@ impl Availability {
                 }
             }
             ORBIT..GRAIN if self.solo => SOLO,
-            203..=206 if !self.slots[i - 203] => {
-                Blocked("Save a scene in this slot to set its radius.")
-            }
-            203..=206 if self.design.pad.disabled[i - 203] => {
-                Blocked("Right-click this scene on the pad to include it again.")
-            }
             199..=201
                 if self.design.pad.count < 2
                     && !(i == 200 && (k[209] > 0. || self.changes[209])) =>
@@ -312,28 +322,28 @@ impl Availability {
             {
                 Blocked("Choose a playback mode other than Manual to move along the path.")
             }
-            ORBIT..=201 | 203..=209 if k[202] == 0. => Quiet("Raise Pad mix to hear Scene Orbit."),
             225..=237 if k[BODY] == 0. && k[226] == 0. && k[227] == 0. => {
-                Quiet("Raise Body mix and either Strike or Bow to hear the resonator.")
+                Quiet("Raise Resonance mix and either Strike or Bow to hear the resonator.")
             }
-            225..=237 if k[BODY] == 0. => Quiet("Raise Body mix to hear the resonator."),
+            225..=237 if k[BODY] == 0. => Quiet("Raise Resonance mix to hear the resonator."),
             BODY..=237 if k[226] == 0. && k[227] == 0. && !matches!(i, 226 | 227) => {
                 Quiet("Raise Strike or Bow to excite the resonator.")
             }
             SHAPE..=288 if curve_users(k).is_empty() => {
-                Quiet("Raise Shape mix, choose Drawn with drive or select Curve on a macro.")
+                Quiet("Enable Waveshaper and raise Mix, choose Drawn with drive or select Curve on a macro.")
             }
-            289..=292 if k[293] == 0. => Quiet("Raise Shape mix to hear the voice shaper."),
             _ => Active,
         }
     }
     fn inspecting_inactive(&self, ui: &Surface, i: usize) -> bool {
-        let (Page::Sources(j), Some((osc, kind))) = (ui.page, ui.assets.inspect) else {
+        let (Page::Oscillators(j), Some((osc, kind))) = (ui.page, ui.assets.inspect) else {
             return false;
         };
         j == osc
             && kind != self.engines[j]
             && (i == POSITIONS[j]
+                || i == WAVE_X[j]
+                || i == WAVE_Y[j]
                 || engine_control(i).is_some_and(|(owner, _)| owner == j)
                 || (stack(j)..stack(j) + 5).contains(&i))
     }
@@ -382,7 +392,7 @@ impl Availability {
             Hit::Cue(c) if c >= FIRST && matches!(ui.drag, Some(events::Drag::Route(_))) => {
                 self.value(Value::Morph(c - FIRST))
             }
-            Hit::OrbitPad | Hit::OrbitButton(0 | 1 | 3) if self.solo => SOLO,
+            Hit::OrbitPad | Hit::OrbitButton(0 | 1 | 3 | 4) if self.solo => SOLO,
             Hit::OrbitButton(1) if self.design.pad.count < 2 => {
                 Blocked("Record an Orbit path to enable playback.")
             }
@@ -426,6 +436,9 @@ impl Surface {
                     Active
                 }
             }
+            Hit::Priority if self.controls.playing_mode() == crate::performance::Mode::Poly => {
+                Quiet("Note priority applies in Mono and Legato.")
+            }
             Hit::Range | Hit::Takeover => {
                 if self.controls.setup.read().zone == Zone::Off {
                     Blocked(
@@ -446,7 +459,7 @@ impl Surface {
             | Hit::Frame(_)
             | Hit::Pencil
             | Hit::Wavetable(_) => {
-                if let Page::Sources(j) = self.page {
+                if let Page::Oscillators(j) = self.page {
                     let lib = self.controls.view_library();
                     if self.engines()[j] != lib.engines[j] {
                         return INACTIVE;
@@ -520,15 +533,20 @@ impl Surface {
         }
     }
     pub(super) fn destination_name(&self, i: usize) -> &'static str {
+        if let Some((j, 4)) = engine_control(i) {
+            if self.engines()[j] == Kind::LiveCloud {
+                return ["A lookback", "B lookback", "C lookback"][j];
+            }
+        }
         if let Some(j) = (0..3).find(|&j| stack(j) == i) {
             return ["A base voices", "B base voices", "C base voices"][j];
         }
-        if let Some(j) = (0..3).find(|&j| cross(j) + 3 == i) {
+        if let Some(j) = (0..3).find(|&j| EXTRA_VOICES + j == i) {
             return ["A added voices", "B added voices", "C added voices"][j];
         }
         if let Some(j) = POSITIONS.iter().position(|&p| p == i) {
             return match self.controls.library.read().engines[j] {
-                Kind::Pulse => ["A pulse width", "B pulse width", "C pulse width"][j],
+                Kind::Basic => ["A pulse width", "B pulse width", "C pulse width"][j],
                 Kind::Fm => ["A FM index", "B FM index", "C FM index"][j],
                 _ => NAMES[i],
             };
@@ -536,6 +554,19 @@ impl Surface {
         NAMES[i]
     }
     pub(super) fn display_value(&self, i: usize, n: f32) -> String {
+        if let Some((j, control @ (4 | 6))) = engine_control(i) {
+            if self.engines()[j] == Kind::LiveCloud {
+                if control == 4 {
+                    return format!("{:.0} ms", sources::lookback(n) * 1000.);
+                }
+                let limit = if self.controls.design.read().eco {
+                    3.
+                } else {
+                    10.
+                };
+                return format!("{:.1}×", 1. + limit * n);
+            }
+        }
         if i == 200 && self.free_orbit() {
             return format!("{:.2} Hz", crate::studio::pad_speed(n, 1., 120.));
         }
@@ -568,21 +599,27 @@ fn uses_core(k: &[f32; N], j: usize, kinds: std::ops::RangeInclusive<usize>) -> 
         .zip(core_weights(k[x], k[y]))
         .any(|(id, w)| w > 0. && kinds.contains(&pick(k[id], crate::studio::CORES.len())))
 }
+pub(super) fn uses_original_model(k: &[f32; N], j: usize) -> bool {
+    k[FILTER_TONES[j] + 1] < 1. || uses_core(k, j, 0..=0)
+}
 pub(super) fn feedback(k: &[f32; N], j: usize) -> bool {
     let t = FILTER_TONES[j];
     k[t + 4] > 0. || k[t + 1] > 0. && uses_core(k, j, 5..=7)
 }
 pub(super) fn curve_users(k: &[f32; N]) -> String {
     let mut users = Vec::new();
-    if k[293] > 0. {
-        users.push("voice");
+    let base = effect(crate::effects::SHAPER);
+    if k[base + crate::effects::POWER] * k[base + 5] > 1e-6 {
+        users.push("Waveshaper");
     }
     for (j, t) in FILTER_TONES.into_iter().enumerate() {
-        if k[t + 2] > 0. && pick(k[t + 3], 9) == 8 {
+        if k[t + 2] > 0. && pick(k[t + 3], crate::studio::SHAPES.len()) == 8 {
             users.push(["F1", "F2", "F3"][j]);
         }
     }
-    if k[171] > 0. && pick(k[172], 9) == 8 && (0..FILTERS).any(|j| feedback(k, j)) {
+    if k[171] > 0. && pick(k[172], crate::studio::MEMORYLESS_SHAPES) == 8
+        && (0..FILTERS).any(|j| feedback(k, j))
+    {
         users.push("feedback");
     }
     for (i, name) in [(182, "Macro 1"), (189, "Macro 2")] {

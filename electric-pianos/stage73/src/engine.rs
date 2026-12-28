@@ -69,6 +69,7 @@ fn decimate(filter: &mut Decimator<1>, samples: &[f64]) -> f32 {
 }
 
 pub struct Stage73Engine {
+    wear: pleasant_dsp::wear::KeyboardWear,
     rate: f64,
     os: usize,
     low: u8,
@@ -112,6 +113,7 @@ impl Stage73Engine {
         Self {
             rate,
             os,
+            wear: Default::default(),
             low,
             high,
             voices: (low..=high).map(|n| Tine::new(n, subrate)).collect(),
@@ -144,6 +146,10 @@ impl Stage73Engine {
         self.active != 0 || self.harp.modes.ringing() || self.tail > 0
     }
 
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         for v in &mut self.voices {
             v.silence();
@@ -172,6 +178,19 @@ impl Stage73Engine {
     /// Open-circuit harp voltage for offline comparisons recorded before the panel.
     pub fn set_harp_tap(&mut self, enabled: bool) {
         self.harp_tap = enabled;
+    }
+
+    pub fn set_eq_ratios(
+        &mut self,
+        stage: [f64; 1],
+        early: [f64; 1],
+        jordan: [f64; 2],
+        peterson: [f64; 2],
+    ) {
+        self.panel.set_eq_ratios(stage);
+        self.early.set_eq_ratios(early);
+        self.jordan.set_eq_ratios(jordan);
+        self.peterson.preamp.set_eq_ratios(peterson);
     }
 
     pub fn set_controls(&mut self, c: Controls) {
@@ -283,6 +302,19 @@ impl Stage73Engine {
         }
     }
 
+    pub fn pressed(&self) -> u128 {
+        let mut notes = self.audition.map_or(0, |n| 1u128 << n);
+        let mut active = self.active;
+        while active != 0 {
+            let i = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if self.voices[i].held {
+                notes |= 1 << (self.low as usize + i);
+            }
+        }
+        notes
+    }
+
     pub fn playing_notes(&self) -> u128 {
         let mut notes = 0;
         let mut active = self.active;
@@ -298,9 +330,11 @@ impl Stage73Engine {
 
     fn strike(&mut self, note: u8, velocity: f32) {
         let i = (note - self.low) as usize;
-        self.harp.modes.held(note, true);
-        self.voices[i].strike(
-            velocity.min(1.0) as f64,
+        let wear = self.wear.strike(note);
+        self.harp.modes.strike(note, wear);
+        self.voices[i].strike_worn(
+            wear,
+            wear.velocity(velocity).min(1.0) as f64,
             self.rate * self.os as f64,
             self.target.era,
         );

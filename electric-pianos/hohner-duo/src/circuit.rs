@@ -6,6 +6,7 @@ use pleasant_dsp::circuit::{CrossfadingFilter, SizedCircuit};
 type Net = SizedCircuit<19, 34, 22>;
 pub struct Panel {
     rate: f64,
+    eq_ratios: [f64; 4],
     network: CrossfadingFilter<19, 2, 3>,
     weights: [f64; 2],
     powered: bool,
@@ -54,10 +55,17 @@ impl Panel {
             weights: [1., 0.],
             powered: true,
             open_outputs: [true; 2],
+            eq_ratios: [1.; 4],
             network: CrossfadingFilter::new(rate),
         };
         p.set(controls);
         p
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 4], controls: Controls) {
+        if ratios != self.eq_ratios {
+            self.eq_ratios = ratios;
+            self.set(controls);
+        }
     }
     pub fn set(&mut self, controls: Controls) {
         let (strings, reeds) = controls.split.banks();
@@ -89,7 +97,7 @@ impl Panel {
         c.r(c1, b1, 1e6);
         c.c(c1, b1, 8.2e-12);
         c.c(c1, ladder[0], 220e-9);
-        tone_ladder(&mut c, ladder, coil1, coil2);
+        tone_ladder(&mut c, ladder, coil1, coil2, self.eq_ratios);
         c.c(ladder[0], b2, 15e-9);
         c.r(b2, rail, 620e3);
         c.r(b2, 0, 100e3);

@@ -40,6 +40,7 @@ pub struct Observation {
 
 #[derive(Clone)]
 pub struct Reed {
+    wear: pleasant_dsp::wear::Wear,
     modes: Vec<Mode>,
     step: f64,
     key_down: bool,
@@ -50,6 +51,7 @@ pub struct Reed {
     pad_speed: f64,
     stiffness: f64,
     dashpot: f64,
+    return_dashpot: f64,
     bond_force: f64,
     seated: f64,
     seat_step: f64,
@@ -134,6 +136,15 @@ impl Reed {
         let static_compliance: f64 = modes.iter().map(|m| m.pad * m.compliance).sum();
         let stiffness = 2.4 / static_compliance;
         let dashpot = 1.7 * (stiffness * mass).sqrt();
+        // Effective compression loss during T pad return. The isolated A2
+        // release rings well beyond the first contact. Ease back to the
+        // original treble contact at A5. Leave pull-off and free motion alone.
+        let return_dashpot = if model == Model::T {
+            let treble = ((f64::from(anchor) - 45.) / 36.).clamp(0., 1.);
+            dashpot * (0.063 + 0.937 * treble.powi(8))
+        } else {
+            dashpot
+        };
         let pad_rest = -pluck * 0.35;
         let force = stiffness * pad_rest / (1.0 + stiffness * static_compliance);
         let force_compliance = modes.iter().map(|m| m.pad * m.dx_per_force).sum();
@@ -145,6 +156,7 @@ impl Reed {
         let cup_depth = pluck * 0.22;
         let peel_height = pluck * 0.30;
         let mut reed = Self {
+            wear: Default::default(),
             modes,
             step,
             key_down: false,
@@ -155,6 +167,7 @@ impl Reed {
             pad_speed: 0.0,
             stiffness,
             dashpot,
+            return_dashpot,
             bond_force,
             seated: 1.0,
             seat_step: -(-step / if model != Model::T { 0.025 } else { 0.012 }).exp_m1(),
@@ -196,6 +209,9 @@ impl Reed {
     }
 
     pub fn reset(&mut self) {
+        // Parking samples the seated key before the next strike. It must
+        // see the stock rotation and return force, even after a worn note.
+        self.set_wear(Default::default());
         self.tip = self.rest_tip;
         self.previous_tip = self.rest_tip;
         self.contact_ticks = 0;
@@ -267,6 +283,13 @@ impl Reed {
         }
     }
 
+    pub fn set_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        for mode in &mut self.modes {
+            mode.tune(wear);
+        }
+        self.wear = wear;
+    }
+
     pub fn press(&mut self, velocity: u8) {
         if velocity == 0 {
             self.release();
@@ -322,7 +345,7 @@ impl Reed {
         } else {
             (self.pad_rest, 0.55)
         };
-        self.move_pad(target, speed)
+        self.move_pad(target, speed, self.return_dashpot * self.wear.damping())
     }
 
     /// Follow the moving pad arm of the Duo's shared key lever. The pad retains
@@ -336,10 +359,12 @@ impl Reed {
         } else {
             0.55
         };
-        self.move_pad(target, speed)
+        // The T's isolated pad-return recordings do not measure this lever.
+        // The Duo retains the contact loss of its shared key mechanism.
+        self.move_pad(target, speed, self.dashpot * self.wear.damping())
     }
 
-    fn move_pad(&mut self, target: f64, speed: f64) -> Observation {
+    fn move_pad(&mut self, target: f64, speed: f64, return_loss: f64) -> Observation {
         // The virtual catch decouples only the pad arm from the key. On a
         // repeat, wait until contact has recovered half its area before pulling
         // again. Adhesive-film and suction-seal recovery times remain distinct.
@@ -388,6 +413,8 @@ impl Reed {
             // layers dissipate more energy than the thin adhesive film in tension.
             let damping = if self.pad_height > free_x {
                 self.dashpot * 0.12
+            } else if can_seat {
+                return_loss
             } else {
                 self.dashpot
             };
@@ -413,7 +440,11 @@ impl Reed {
                 Model::N | Model::C | Model::L => {
                     let pull_rate = (self.pad_speed / 0.38).clamp(0.0, 1.0);
                     if self.bonded
-                        && contact > self.bond_force * self.seated * (1.0 + 0.5 * pull_rate)
+                        && contact
+                            > self.bond_force
+                                * (1. - 0.40 * self.wear.fatigue)
+                                * self.seated
+                                * (1.0 + 0.5 * pull_rate)
                     {
                         self.bonded = false;
                         self.seated = 0.0;
@@ -443,7 +474,9 @@ impl Reed {
                             (2.0 * load * (h - self.air_height) / (h + c * load + root)).max(0.0);
                         let stretch = gap - c * force;
                         let height = self.cup_depth + stretch;
-                        if stretch > self.peel_height * self.seated {
+                        if stretch
+                            > self.peel_height * (1. - 0.36 * self.wear.fatigue) * self.seated
+                        {
                             self.bonded = false;
                             self.seated = 0.0;
                             self.air_height = self.cup_depth;
@@ -515,6 +548,21 @@ mod tests {
             observation = reed.step();
         }
         observation
+    }
+
+    #[test]
+    fn duo_lever_and_t_pad_have_independent_return_losses() {
+        let mut duo = Reed::at_rate(Model::T, 45, 192000.).unwrap();
+        let mut comparison = duo.clone();
+        comparison.return_dashpot = comparison.dashpot;
+        assert!(duo.return_dashpot < duo.dashpot);
+        for i in 0..24000 {
+            let down = i < 12000;
+            let position = if down { 1. } else { 0. };
+            let a = duo.follow_key(position, down);
+            let b = comparison.follow_key(position, down);
+            assert_eq!(a.flux_wb_turns, b.flux_wb_turns);
+        }
     }
 
     #[test]

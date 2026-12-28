@@ -159,6 +159,7 @@ fn grand_frame(rate: f64, revision: Option<seventy::Revision>) -> Option<Sympath
 }
 
 pub struct Engine {
+    wear: pleasant_dsp::wear::KeyboardWear,
     low: u8,
     high: u8,
     keys: Vec<LiveKey>,
@@ -234,6 +235,7 @@ impl Engine {
         Self {
             low,
             high,
+            wear: Default::default(),
             keys: (low..=high)
                 .map(|n| LiveKey::realtime(spec(n), rate, fine_treble_from))
                 .collect(),
@@ -274,6 +276,10 @@ impl Engine {
             control_alpha: 1. - (-1. / (0.003 * rate)).exp(),
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         for k in &mut self.keys {
             k.clear();
@@ -303,6 +309,9 @@ impl Engine {
             Wiring::Cp80 => {}
         }
         self.resampler = Resampler::new();
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 3]) {
+        self.panel.set_eq_ratios(ratios);
     }
     pub fn set(&mut self, c: Controls) {
         let mut c = c.bounded(self.controls);
@@ -336,11 +345,13 @@ impl Engine {
     fn strike(&mut self, n: u8, v: f32) {
         let i = usize::from(n - self.low);
         self.active |= 1u128 << n;
+        let wear = self.wear.strike(n);
         if let Some(frame) = &mut self.frame {
-            frame.held(n, true);
+            frame.strike(n, wear);
         }
         self.choke[i] = 0;
-        self.keys[i].strike(v as f64);
+        self.keys[i].0.set_wear(wear);
+        self.keys[i].strike(wear.velocity(v) as f64);
     }
     pub fn note_off(&mut self, n: u8) {
         if !(self.low..=self.high).contains(&n) {

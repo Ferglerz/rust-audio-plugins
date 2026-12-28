@@ -19,10 +19,10 @@ struct Stream {
 
 #[derive(Clone, Copy, Default)]
 pub struct Generator {
-    streams: [Stream; 8],
+    streams: [Stream; crate::patch::CUES],
     partials: Partials,
     live_cloud: Cloud,
-    indices: [usize; 8],
+    indices: [usize; crate::patch::CUES],
     len: usize,
     refresh: bool,
     started: bool,
@@ -36,8 +36,8 @@ impl Generator {
     pub fn refresh(&mut self) {
         self.refresh = true
     }
-    fn gains(&mut self, j: usize, lib: &Library, levels: [f32; 8]) {
-        let mut target = [0.; 8];
+    fn gains(&mut self, j: usize, lib: &Library, levels: [f32; crate::patch::CUES]) {
+        let mut target = [0.; crate::patch::CUES];
         for (cue, level) in levels.into_iter().enumerate() {
             if level <= 0. {
                 continue;
@@ -106,7 +106,7 @@ impl Generator {
         k: &[f32; N],
         hz: f32,
         rate: f32,
-        levels: [f32; 8],
+        levels: [f32; crate::patch::CUES],
     ) -> [f32; 2] {
         self.render::<SIDE, 1>(j, lib, k, hz, rate, levels)[0]
     }
@@ -119,7 +119,7 @@ impl Generator {
         k: &[f32; N],
         hz: f32,
         rate: f32,
-        levels: [f32; 8],
+        levels: [f32; crate::patch::CUES],
     ) -> [[f32; 2]; FRAMES] {
         let kind = lib.engines[j];
         if self.kind != kind {

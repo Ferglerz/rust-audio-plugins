@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    performance::{Mode, Zone},
+    performance::{GlideMode, Mode, Zone},
     program,
 };
 
@@ -20,26 +20,68 @@ fn chip(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool) {
     } else {
         tint(BG, 0.55)
     };
-    d.rounded_rect(x, y, w, h, rad, border);
-    if w > 2. && h > 2. {
-        d.rounded_rect(x + 1., y + 1., w - 2., h - 2., (rad - 1.).max(0.), fill);
-    }
-    let ink = if on || hover { c } else { TEXT };
+    d.rounded_rect(x, y, w, h, rad, fill);
+    d.outline_rounded(x + 0.5, y + 0.5, w - 1., h - 1., rad - 0.5, border, 1.);
     d.with_label_font(|d| {
         let fitted = d.fit_text(text, (w - 10.).max(8.), 11.).into_owned();
-        d.text_centered(x + w / 2., y + h / 2. + 3.5, &fitted, 11., ink);
+        d.text_centered(x + w / 2., y + h / 2. + 3.5, &fitted, 11., TEXT);
     });
 }
 
-impl Surface {
-    pub(super) fn library_page(&self, d: &mut Draw) {
-        let current = self.controls.setup.read().name.clone();
-        let b = &self.browser;
-        d.panel((16., 64., 300., 588.), PANEL, LINE);
-        d.panel((332., 64., 542., 588.), PANEL, LINE);
+fn favourite(d: &mut Draw, r: Rect, on: bool) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    if hover {
+        d.panel_fill(r, tint(GOLD, 0.12));
+    }
+    let points: [(f32, f32); 10] = std::array::from_fn(|i| {
+        let angle = i as f32 * std::f32::consts::TAU / 10.;
+        let radius = if i % 2 == 0 { 8. } else { 3.7 };
+        (
+            x + w * 0.5 + radius * angle.sin(),
+            y + h * 0.5 - radius * angle.cos(),
+        )
+    });
+    if on {
+        d.fill_rounded_poly(&points, 0.65, GOLD);
+    } else {
+        d.stroke_rounded_poly(&points, 0.65, if hover { GOLD } else { MUTED }, 1.3);
+    }
+}
 
-        // Left panel: Filter chips
-        self.title(d, 30., 94., "Filter", 15., TEXT);
+impl Surface {
+    pub(super) fn draw_tag_editor(&self, d: &mut Draw, editor: &library::TagEditor) {
+        d.rect(-LEFT, 0., SIZE.0, 720., tint(BG, 0.78));
+        d.panel(TAG_DIALOG, PANEL, LINE);
+        self.title(d, 392., 217., "Edit Tags", 17., TEXT);
+        let name = d.fit_text(&editor.name, 366., 13.).into_owned();
+        d.text(392., 240., &name, 13., AQUA);
+        for (i, &label) in program::TAGS.iter().enumerate() {
+            let r = tag_checkbox(i);
+            let (x, y, _, _) = r;
+            let on = editor.tags & (1 << i) != 0;
+            if d.is_hovered(r) {
+                d.panel_fill(r, tint(IRIS, 0.11));
+            }
+            d.outline((x + 5., y + 6., 16., 16.), if on { IRIS } else { MUTED });
+            if on {
+                d.poly(
+                    &[(x + 8., y + 14.), (x + 12., y + 18.), (x + 18., y + 10.)],
+                    IRIS,
+                    1.8,
+                );
+            }
+            d.text_middle(x + 29., y + 14., label, 12., TEXT);
+        }
+        button(d, TAG_CANCEL, "Cancel", MUTED, false);
+        button(d, TAG_DONE, "Done", AQUA, true);
+    }
+
+    pub(super) fn library_filters(&self, d: &mut Draw) {
+        let setup = self.controls.setup.read();
+        let b = &self.browser;
+        let (x, _, w, _) = FILTER_FAV;
+        self.title(d, x, 94., "Filter", 15., TEXT);
         chip(
             d,
             FILTER_MODE,
@@ -47,7 +89,7 @@ impl Surface {
             IRIS,
             b.match_all,
         );
-        let filtering = b.filter_tags != 0 || b.fav_only;
+        let filtering = b.filter_tags != 0 || b.fav_only || b.bank != library::PresetBank::All;
         chip(d, FILTER_ALL, "Clear", AQUA, filtering);
         chip(d, FILTER_FAV, "Favourites", GOLD, b.fav_only);
         for (i, &tag) in program::TAGS.iter().enumerate() {
@@ -55,39 +97,55 @@ impl Surface {
             chip(d, filter_tag_chip(i), tag, IRIS, on);
         }
 
-        d.line(30., 269., 302., 269., LINE, 1.);
-
-        // Left panel: Active / targeted preset tag chips
-        let target_name = b.tag_target.as_deref().unwrap_or(current.as_str());
-        let (target_tags, _) = b.meta_for(target_name);
-        self.title(d, 30., 294., "Tags", 15., TEXT);
-        let short_target = d.with_label_font(|d| d.fit_text(target_name, 195., 11.5).into_owned());
-        d.with_label_font(|d| d.text_right(302., 294., &short_target, 11.5, AQUA));
-        for (i, &tag) in program::TAGS.iter().enumerate() {
-            let on = (target_tags & (1 << i)) != 0;
-            chip(d, preset_tag_chip(i), tag, IRIS, on);
-        }
-
-        d.line(30., 434., 302., 434., LINE, 1.);
-
-        // Left panel: Load-part chips
-        self.title(d, 30., 458., "Load parts", 15., TEXT);
+        let target = b
+            .tag_target
+            .as_deref()
+            .or(b.selected.as_deref())
+            .unwrap_or(&setup.name);
+        button(d, EDIT_PRESET_TAGS, "Edit Tags", AQUA, false);
+        let name = d
+            .fit_text(target, w - EDIT_PRESET_TAGS.2 - 8., 11.)
+            .into_owned();
+        d.text_right(x + w, 312., &name, 11., MUTED);
+        d.line(x, 335., x + w, 335., LINE, 1.);
+        self.title(d, x, 363., "Load parts", 15., TEXT);
         chip(d, LOAD_ALL_CHIP, "All", AQUA, b.load_parts == LOAD_ALL);
         for (i, &part) in LOAD_PARTS.iter().enumerate() {
             let on = (b.load_parts & (1 << i)) != 0;
             chip(d, load_part_chip(i), part, AQUA, on);
         }
-
+        chip(
+            d,
+            KEEP_PATCH_TAILS,
+            "Keep patch tails",
+            AQUA,
+            *self.controls.keep_patch_tails.read(),
+        );
+        d.line(x, 535., x + w, 535., LINE, 1.);
         button(d, IMPORT_PRESET, "Import", AQUA, false);
         button(d, REFRESH, "Refresh", IRIS, false);
+        button(d, NEW_BANK, "New bank", AQUA, false);
+    }
 
-        // Right panel: Header & Save actions
-        self.title(d, 348., 99., "Presets", 17., TEXT);
+    pub(super) fn library_page(&self, d: &mut Draw) {
+        let b = &self.browser;
+        let setup = self.controls.setup.read();
+        d.panel(PRESET_PANEL, PANEL, LINE);
+        let new_bank = b.naming.is_some() && b.creating_bank;
+        self.title(
+            d,
+            32.,
+            99.,
+            if new_bank { "Bank" } else { "Presets" },
+            17.,
+            TEXT,
+        );
         if let Some(name) = &b.naming {
-            d.rect(434., 78., 322., 30., BG);
-            d.outline((434., 78., 322., 30.), AQUA);
-            let text = d.fit_text(&format!("{name}│"), 306., 13.).into_owned();
-            d.text(442., 98., &text, 13., TEXT);
+            let (x, y, w, h) = PRESET_NAME;
+            d.rect(x, y, w, h, BG);
+            d.outline(PRESET_NAME, AQUA);
+            let text = d.fit_text(&format!("{name}│"), w - 16., 13.).into_owned();
+            d.text(x + 8., y + 20., &text, 13., TEXT);
         } else {
             let count_text = if b.entries.len() == b.total {
                 let label = if b.total == 1 { "preset" } else { "presets" };
@@ -95,13 +153,15 @@ impl Surface {
             } else {
                 format!("{} of {}", b.entries.len(), b.total)
             };
-            d.text(426., 99., &count_text, 12., MUTED);
+            d.text(110., 99., &count_text, 12., MUTED);
             button(d, SAVE_DIRECT, "Save", AQUA, false);
         }
         button(
             d,
             SAVE,
-            if b.naming.is_some() {
+            if new_bank {
+                "Create"
+            } else if b.naming.is_some() {
                 "Save"
             } else {
                 "Save as"
@@ -110,6 +170,13 @@ impl Surface {
             b.naming.is_some(),
         );
 
+        choices::select(
+            d,
+            BANK_SELECTOR,
+            &b.bank.menu_label(),
+            IRIS,
+            b.bank != library::PresetBank::All,
+        );
         // Search box
         d.rect(SEARCH_BOX.0, SEARCH_BOX.1, SEARCH_BOX.2, SEARCH_BOX.3, BG);
         d.outline(SEARCH_BOX, if b.searching { AQUA } else { LINE });
@@ -138,6 +205,8 @@ impl Surface {
 
         // Unified preset list
         scroll::List::Presets.draw(d, b.first, b.entries.len(), PRESET_ROWS);
+        let grey = if d.light { 86 } else { 168 };
+        let number_ink = rgb(grey, grey, grey);
         for i in 0..PRESET_ROWS {
             let n = b.first + i;
             let Some(entry) = b.entries.get(n) else {
@@ -145,8 +214,8 @@ impl Surface {
             };
             let r = preset_row(i);
             let (x, y, w, h) = r;
-            let active = current == entry.name;
-            let targeted = b.tag_target.as_deref() == Some(entry.name.as_str());
+            let active = b.selected.as_deref().unwrap_or(&setup.name) == entry.key;
+            let targeted = b.tag_target.as_deref() == Some(entry.key.as_str());
             let c = AQUA;
             d.rect(
                 x,
@@ -169,9 +238,9 @@ impl Surface {
             } else {
                 format!("{:02}", n + 1)
             };
-            d.text(x + 12., y + 24., &num, 11., c);
+            d.with_raw_colors(|d| d.text(x + 12., y + 24., &num, 11., number_ink));
 
-            // Inline tag chips (up to 3) right-aligned before Fav button
+            // Inline tag chips (up to 3) right-aligned before the star.
             let mut right_edge = fav_rect(i).0 - 8.;
             let mut shown_tags = 0usize;
             for (ti, &label) in program::TAGS.iter().enumerate() {
@@ -197,24 +266,39 @@ impl Surface {
 
             let name_left = x + if b.total >= 100 { 46. } else { 38. };
             let name_max = (right_edge - name_left - 8.).max(60.);
-            let fitted_name = d.with_label_font(|d| d.fit_text(&entry.name, name_max, 13.).into_owned());
-            d.with_label_font(|d| d.text(name_left, y + 24., &fitted_name, 13., TEXT));
+            let fitted_name =
+                d.with_label_font(|d| d.fit_text(&entry.name, name_max, 13.).into_owned());
+            d.with_label_font(|d| {
+                if b.bank == library::PresetBank::All {
+                    d.text(name_left, y + 17., &fitted_name, 13., TEXT);
+                    let bank = d.fit_text(entry.bank.label(), name_max, 10.);
+                    d.text(name_left, y + 31., &bank, 10., MUTED);
+                } else {
+                    d.text(name_left, y + 24., &fitted_name, 13., TEXT);
+                }
+            });
 
-            button(d, fav_rect(i), "Fav", GOLD, entry.fav);
+            favourite(d, fav_rect(i), entry.fav);
         }
 
         if b.entries.is_empty() {
-            d.text_centered(603., 340., "No matching presets", 14., MUTED);
+            d.text_centered(
+                PRESET_PANEL.0 + PRESET_PANEL.2 * 0.5,
+                340.,
+                "No matching presets",
+                14.,
+                MUTED,
+            );
         }
 
         // Bottom status line
         if let Some(message) = b.status {
             d.text(
-                348.,
+                32.,
                 630.,
                 message,
                 12.,
-                if matches!(message, "Saved" | "Loaded" | "Imported") {
+                if matches!(message, "Saved" | "Loaded" | "Imported" | "Bank created") {
                     AQUA
                 } else {
                     ROSE
@@ -229,7 +313,7 @@ impl Surface {
                 format!("Load: {count}/{} parts", LOAD_PARTS.len())
             };
             d.text_right(
-                858.,
+                504.,
                 630.,
                 &badge,
                 12.,
@@ -239,8 +323,7 @@ impl Surface {
     }
 
     fn midi_assignment(&self, d: &mut Draw) {
-        d.panel((450., 259., 424., 195.), PANEL, LINE);
-        self.title(d, 468., 292., "MIDI assignment", 15., TEXT);
+        self.title(d, 546., 584., "MIDI assignment", 14., TEXT);
         let b = &self.browser;
         let design = self.controls.design.read();
         let learned = design.midi[b.target];
@@ -290,20 +373,45 @@ impl Surface {
                 );
             });
     }
-    pub(super) fn settings_page(&self, d: &mut Draw, p: &Patch, f: &Frame) {
+
+    pub(super) fn settings_panel(&self, d: &mut Draw, p: &Patch, f: &Frame) {
+        d.panel(SETTINGS_PANEL, PANEL, LINE);
+        for y in [218., 352., 461., 555.] {
+            d.line(546., y, 860., y, LINE, 1.);
+        }
         self.midi_assignment(d);
         let mpe = self.state(Hit::Range);
+        let priority = self.state(Hit::Priority);
+        let override_mode = *self.controls.mode_override.read();
         let setup = self.controls.setup.read();
-        d.panel((16., 64., 424., 185.), PANEL, LINE);
-        d.panel((450., 64., 424., 185.), PANEL, LINE);
-        self.title(d, 34., 97., "Voicing", 15., TEXT);
-        for (r, (label, mode)) in MODES_ROW.into_iter().zip([
-            ("Poly", Mode::Poly),
-            ("Mono", Mode::Mono),
-            ("Legato", Mode::Legato),
-        ]) {
-            button(d, r, label, AQUA, setup.mode == mode);
+        self.title(d, 546., 94., "Voicing", 15., TEXT);
+        let saved = format!("As saved · {}", setup.mode.label());
+        for (r, mode) in VOICING {
+            let label = mode.map(Mode::label).unwrap_or(&saved);
+            button(d, r, label, AQUA, override_mode == mode);
         }
+        priority.draw(d, |d| {
+            choices::select(
+                d,
+                PRIORITY,
+                &format!("Priority   {}", setup.priority.label()),
+                AQUA,
+                override_mode.unwrap_or(setup.mode) != Mode::Poly,
+            );
+        });
+        let rate = setup.glide_mode == GlideMode::Rate;
+        choices::select(d, GLIDE_MODE, setup.glide_mode.label(), AQUA, rate);
+        choices::select(d, GLIDE_CURVE, setup.glide_curve.label(), AQUA, false);
+        menu_icons::Icons::Response.draw(
+            d,
+            (
+                GLIDE_CURVE.0 + GLIDE_CURVE.2 - 51.,
+                GLIDE_CURVE.1 + GLIDE_CURVE.3 * 0.5,
+            ),
+            AQUA,
+            setup.glide_curve as usize,
+            &p.knobs,
+        );
         if let Some(s) = self.source() {
             let depth = p.depth[s][GLIDE];
             bar(
@@ -316,22 +424,18 @@ impl Surface {
             );
             d.outline(GLIDE_BAR, SOURCE[s]);
         } else {
-            bar(
-                d,
-                GLIDE_BAR,
-                "Glide",
-                &readout(GLIDE, p.knobs[GLIDE]),
-                p.knobs[GLIDE],
-                AQUA,
-            );
+            let mut time = readout(GLIDE, p.knobs[GLIDE]);
+            if rate && p.knobs[GLIDE] > 0. {
+                time.push_str("/oct");
+            }
+            bar(d, GLIDE_BAR, "Glide", &time, p.knobs[GLIDE], AQUA);
             let (x, y, w, h) = GLIDE_BAR;
             let px = x + 3. + (w - 6.) * f.values[GLIDE];
             if (p.knobs[GLIDE] - f.values[GLIDE]).abs() > 0.001 {
                 d.line(px, y + h - 14., px, y + h - 3., TEXT, 2.);
             }
         }
-        d.panel((16., 259., 424., 195.), PANEL, LINE);
-        self.title(d, 34., 292., "Expression", 15., TEXT);
+        self.title(d, 546., 246., "Expression", 14., TEXT);
         let zone = match setup.zone {
             Zone::Off => "MPE off",
             Zone::Lower => "MPE lower",
@@ -354,8 +458,7 @@ impl Surface {
             SKY,
             setup.amp_mode != crate::performance::AmpMode::Envelope,
         );
-        let p_ms = crate::timing::TIMES
-            [setup.touch_persist as usize % crate::timing::TIMES.len()];
+        let p_ms = crate::timing::TIMES[setup.touch_persist as usize % crate::timing::TIMES.len()];
         let p_label = if p_ms == 0 {
             "Persist Off".into()
         } else {
@@ -370,34 +473,28 @@ impl Surface {
         );
         button(d, EXPRESSIVE_SETUP, "Expressive setup", AQUA, false);
         for (i, name) in ["Pressure", "Slide"].into_iter().enumerate() {
-            let y = 379. + i as f32 * 34.;
+            let x = 546. + i as f32 * 167.;
             let n = f.sources[PRESSURE + i];
             let c = SOURCE[PRESSURE + i];
-            d.with_label_font(|d| d.text(34., y + 9., name, 12., TEXT));
-            d.rect(116., y + 3., 250., 4., LINE);
-            d.rect(116., y + 3., 250. * n, 4., c);
-            d.text_right(422., y + 9., &format!("{:.0}%", 100. * n), 12., c);
+            d.with_label_font(|d| d.text(x, 339., name, 11.5, TEXT));
+            slider_fill(d, (x + 54., 335., 58.), 4., 0., n, c);
+            d.text_right(x + 147., 339., &format!("{:.0}%", 100. * n), 11., c);
         }
         let master = setup.zone.master();
-        d.panel((16., 464., 858., 188.), PANEL, LINE);
-        self.title(d, 34., 503., "Channel takeover", 15., TEXT);
+        self.title(d, 546., 379., "Channel takeover", 14., TEXT);
         mpe.draw(d, |d| {
             choices::select(d, TAKEOVER, setup.takeover.label(), SKY, master.is_some());
         });
-        for (i, (name, ink)) in [
-            ("Master", GOLD),
-            ("Following", AQUA),
-            ("Held expression", IRIS),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 517. + i as f32 * 103.;
-            d.circle(x, 498., 3., ink, true);
-            d.with_label_font(|d| d.text(x + 10., 502., name, 11.5, MUTED));
+        for (x, name, ink) in [
+            (550., "Master", GOLD),
+            (635., "Following", AQUA),
+            (734., "Held expression", IRIS),
+        ] {
+            d.circle(x, 446., 3., ink, true);
+            d.with_label_font(|d| d.text(x + 9., 450., name, 11., MUTED));
         }
         for (i, [live, frozen]) in f.channel_voices.into_iter().enumerate() {
-            let x = 31. + i as f32 * 52.;
+            let x = 546. + i as f32 * 19.75;
             let ink = if master == Some(i) {
                 GOLD
             } else if live > 0 {
@@ -408,7 +505,7 @@ impl Surface {
                 MUTED
             };
             d.panel_fill(
-                (x, 537., 46., 96.),
+                (x, 396., 17.75, 38.),
                 tint(
                     ink,
                     if live + frozen > 0 || master == Some(i) {
@@ -418,42 +515,40 @@ impl Surface {
                     },
                 ),
             );
-            d.text_centered(x + 23., 570., &(i + 1).to_string(), 13., ink);
+            d.text_centered(x + 8.875, 409., &(i + 1).to_string(), 10., ink);
+            // Four rows of four dots cover the full 16-voice pool.
             let n = live + frozen;
             for j in 0..n {
-                let cx = x + 23. + (j % 6) as f32 * 6.
-                    - (n.saturating_sub(j / 6 * 6).min(6) - 1) as f32 * 3.;
+                let row = j / 4;
+                let columns = (n - row * 4).min(4);
+                let cx = x + 8.875 + 3.7 * (j % 4) as f32 - 1.85 * (columns - 1) as f32;
                 d.circle(
                     cx,
-                    598. + (j / 6) as f32 * 7.,
-                    2.3,
+                    416. + row as f32 * 4.,
+                    1.55,
                     if j < live { AQUA } else { IRIS },
                     true,
                 );
             }
         }
-        self.title(d, 468., 97., "Tuning", 15., TEXT);
-        d.text_right(856., 97., "A4  440 Hz", 12., MUTED);
-        let label = setup
-            .scale
-            .as_ref()
-            .map_or("Equal temperament", |s| s.name.as_str());
-        let name = d.with_label_font(|d| d.fit_text(label, 380., 16.).into_owned());
-        self.title(d, 468., 138., &name, 16., IRIS);
+
+        self.title(d, 546., 483., "Tuning", 14., TEXT);
+        d.text_right(860., 483., "A4  440 Hz", 11., MUTED);
+        if f.voices > 0 {
+            let hz = 440. * ((f.note - 69.) / 12.).exp2();
+            d.text_right(770., 483., &format!("{hz:.2} Hz"), 11., IRIS);
+        }
         if let Some(message) = self.assets.error {
-            d.text(468., 166., message, 12., ROSE);
+            d.text(546., 507., message, 12., ROSE);
         } else {
-            let size = setup.scale.as_ref().map_or(12, |s| s.degrees.len());
-            d.text(468., 166., &format!("{size} steps"), 12., MUTED);
-            if f.voices > 0 {
-                d.text_right(
-                    857.,
-                    166.,
-                    &format!("{:.2} Hz", 440. * ((f.note - 69.) / 12.).exp2()),
-                    12.,
-                    IRIS,
-                );
-            }
+            let (name, size) = setup.scale.as_ref().map_or(("Equal temperament", 12), |s| {
+                (s.name.as_str(), s.degrees.len())
+            });
+            d.with_label_font(|d| {
+                let name = d.fit_text(name, 230., 12.).into_owned();
+                d.text(546., 507., &name, 12., TEXT);
+            });
+            d.text_right(860., 507., &format!("{size} steps"), 11., MUTED);
         }
         button(d, SCALE, "Load .scl", IRIS, setup.scale.is_some());
         button(d, EQUAL, "12-TET", IRIS, setup.scale.is_none());

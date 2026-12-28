@@ -216,14 +216,9 @@ fn early_pianet_local_headroom() {
     );
 }
 #[test]
-#[ignore = "Duo mixer and recording jacks"]
+#[ignore = "Duo mono mixer calibration"]
 fn duo_combined_headroom() {
     headroom(&[Instrument::Duo], false);
-}
-#[test]
-#[ignore = "Duo recording jack calibration"]
-fn duo_recording_headroom() {
-    headroom(&[Instrument::Duo], true);
 }
 
 #[test]
@@ -324,7 +319,6 @@ fn headroom(models: &'static [Instrument], local: bool) {
                 let params = Arc::get_mut(&mut p.params).unwrap();
                 params.select_model(instrument);
                 params.early_local_output = BoolParam::new("Early Pianet Local Output", local);
-                params.duo.recording = BoolParam::new("Duo Separate Recording Outputs", local);
                 assert!(p.initialize(
                     &OpenWurliUi::AUDIO_IO_LAYOUTS[0],
                     &BufferConfig {
@@ -403,18 +397,39 @@ fn headroom(models: &'static [Instrument], local: bool) {
             );
         }
         for (instrument, db) in peaks {
-            if instrument == Instrument::Duo && local {
-                // The two recording jacks keep the same conversion as the combined mixer.
-                assert!(
-                    db.is_finite() && db <= -1.,
-                    "Duo recording peak {db:.3} dBFS"
-                );
-            } else {
-                assert!(
-                    (db + 1.).abs() < 0.05,
-                    "{instrument:?}: calibrated peak {db:.3} dBFS"
-                );
-            }
+            assert!(
+                (db + 1.).abs() < 0.05,
+                "{instrument:?}: calibrated peak {db:.3} dBFS"
+            );
+        }
+    });
+}
+
+/// With all voicing controls neutral the host must let OpenWurli set
+/// the decay, even at the keys formerly given a register correction.
+#[test]
+fn wurli_uses_upstream_decay_across_registers() {
+    with_circuit_stack(|| {
+        let mut piano = TestPiano::new();
+        let mut stock = WurliEngine::new(44100.);
+        piano.sync_params();
+        stock.set_volume(ENGINE_VOLUME);
+        stock.set_mlp_enabled(true);
+        stock.set_noise_enabled(false);
+        stock.set_tremolo_depth(piano.params.tremolo_depth.value().into());
+        stock.set_speaker_character(piano.params.speaker_character.value().into());
+        piano.engine.reset();
+        stock.reset();
+        for n in [52, 62, 70, 74, 78, 82, 86, 96] {
+            piano.engine.note_on(n, 80. / 127.);
+            stock.note_on(n, 80. / 127.);
+        }
+        for block in 0..256 {
+            let mut actual = [0.; 256];
+            let mut reference = actual;
+            piano.engine.render(&mut actual);
+            stock.render(&mut reference);
+            assert!(actual == reference, "different decay in block {block}");
         }
     });
 }

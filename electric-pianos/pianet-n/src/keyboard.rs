@@ -4,6 +4,7 @@ use pleasant_dsp::instrument::Decimator;
 pub trait Action {
     type Observation: Copy;
     fn reset(&mut self);
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear);
     fn press(&mut self, velocity: f64);
     fn release(&mut self);
     fn set_pickup_distance_mm(&mut self, offset: f32);
@@ -32,6 +33,7 @@ struct Slot<K> {
     choke: usize,
 }
 pub struct Keyboard<K, P> {
+    wear: pleasant_dsp::wear::KeyboardWear,
     native: std::ops::RangeInclusive<u8>,
     supports_pedal: bool,
     keys: Vec<Slot<K>>,
@@ -68,6 +70,7 @@ impl<K: Action, P: Board> Keyboard<K, P> {
         Self {
             native,
             supports_pedal,
+            wear: Default::default(),
             keys: (0..=127)
                 .map(|m| Slot {
                     in_audio_band: crate::beam::midi_hz(m) < 0.5 * host_rate,
@@ -95,6 +98,10 @@ impl<K: Action, P: Board> Keyboard<K, P> {
             choke_ticks: (0.004 * rate).ceil() as usize,
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         let mut bits = self.active;
         while bits != 0 {
@@ -199,7 +206,9 @@ impl<K: Action, P: Board> Keyboard<K, P> {
         s.choke = 0;
         s.tail = 0;
         s.key.set_pickup_distance_mm(self.gap_mm);
-        s.key.press(f64::from(v.clamp(0., 1.)));
+        let wear = self.wear.strike(n);
+        s.key.apply_wear(wear);
+        s.key.press(f64::from(wear.velocity(v).clamp(0., 1.)));
     }
     fn lift_key(&mut self, n: u8) {
         self.panel.hold(n, false);

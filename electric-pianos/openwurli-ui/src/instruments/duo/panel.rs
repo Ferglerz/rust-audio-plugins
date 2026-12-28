@@ -1,4 +1,4 @@
-//! Duo key linkage, keyboard selector, two branch sliders and recording routing.
+//! Duo key linkage, keyboard selector and independent branch levels.
 use super::{set, toggle, EventContext, Instrument, Knob, PianoView, Pickup, Rect, Target, WIDTH};
 use crate::duo::Registration;
 use pleasant_ui::{
@@ -18,7 +18,6 @@ pub(super) enum Part {
     Tone(usize),
     Mute,
     Power,
-    Recording,
     ClavVolume,
     ReedVolume,
 }
@@ -31,7 +30,7 @@ impl Part {
         }
     }
     pub(super) fn slider_value(self, x: f32) -> f32 {
-        super::slider_position(x, slider(0.), 0.)
+        super::slider_position(x, slider(0.), 6.)
     }
     pub(super) fn help(self) -> &'static str {
         match self {
@@ -46,7 +45,6 @@ impl Part {
             Self::Tone(_) => "Switch a section of the Clavinet tone circuit. This affects only the string branch.",
             Self::Mute => "Bring the felt mute against the strings. The Pianet reeds continue ringing.",
             Self::Power => "Switch the preamp power. The key, string and suction pad continue moving.",
-            Self::Recording => "Select the combined mono jack or the separated recording sockets, Clavinet left and Pianet right.",
             Self::ClavVolume => "Drag to set the Clavinet's logarithmic volume slider from 0 to 5.",
             Self::ReedVolume => "Drag to set the Pianet's logarithmic volume slider from 0 to 5.",
         }
@@ -55,20 +53,24 @@ impl Part {
 const SLIDER_X: f32 = 510.;
 const SLIDER_W: f32 = 168.;
 const KEY: Rect = (61., 105., 391., 98.);
-const TWO: Rect = (32., 312., 83., 28.);
-const THREE: Rect = (120., 312., 83., 28.);
-const FOOT: Rect = (209., 312., 90., 28.);
-const POWER: Rect = (590., 273., 103., 28.);
-const MUTE: Rect = (438., 357., 102., 28.);
-const RECORD: Rect = (546., 357., 147., 28.);
+const TWO: Rect = (461., 222., 63., 26.);
+const THREE: Rect = (528., 222., 63., 26.);
+const FOOT: Rect = (595., 222., 95., 26.);
+const POWER: Rect = (524., 67., 98., 26.);
+const MUTE: Rect = (408., 67., 97., 26.);
 fn split(i: usize) -> Rect {
-    (32. + i as f32 * 138., 273., 133., 28.)
+    (
+        361. + (i % 2) as f32 * 169.,
+        271. + (i / 2) as f32 * 29.,
+        164.,
+        26.,
+    )
 }
 fn pickup(i: usize) -> Rect {
-    (310. + i as f32 * 97., 312., 92., 28.)
+    (361. + i as f32 * 84., 333., 80., 25.)
 }
 fn tone(i: usize) -> Rect {
-    (32. + i as f32 * 100., 357., 95., 28.)
+    (361. + i as f32 * 84., 364., 80., 26.)
 }
 pub(super) fn slider(y: f32) -> Rect {
     (SLIDER_X - 5., y - 24., SLIDER_W + 10., 39.)
@@ -86,7 +88,6 @@ impl PianoView {
             (FOOT, Part::Foot),
             (POWER, Part::Power),
             (MUTE, Part::Mute),
-            (RECORD, Part::Recording),
             (slider(142.), Part::ClavVolume),
             (slider(205.), Part::ReedVolume),
         ] {
@@ -119,7 +120,6 @@ impl PianoView {
             Part::Tone(i) => toggle(cx, p.tabs()[i]),
             Part::Power => toggle(cx, &p.power),
             Part::Mute => toggle(cx, &p.mute),
-            Part::Recording => toggle(cx, &p.recording),
             Part::ClavVolume | Part::ReedVolume => {}
         }
     }
@@ -208,7 +208,7 @@ impl PianoView {
         d.text(312., 207., "SUCTION PAD & REED", 10., MUTED);
         let bass = n <= hohner_duo::LAST_BASS;
         let split = p.split.value();
-        let (controls, separate_outputs) = p.display_state();
+        let controls = p.display_state();
         let [clav, reed] = controls.selected_branches(n);
         let foot = controls.foot;
         for (y, label, v, a) in [
@@ -216,17 +216,7 @@ impl PianoView {
             (205., "PIANET", p.pianet_volume.value(), reed),
         ] {
             let tint = if a { TEAL } else { MUTED };
-            d.text(SLIDER_X, y - 13., label, 11., tint);
-            d.text_right(
-                SLIDER_X + SLIDER_W,
-                y - 13.,
-                &format!("{:.1}", v * 5.),
-                12.,
-                TEXT,
-            );
-            d.line(SLIDER_X, y, SLIDER_X + SLIDER_W, y, LINE, 4.);
-            let x = SLIDER_X + SLIDER_W * v;
-            d.panel((x - 4., y - 8., 8., 16.), tint, LINE);
+            d.horizontal_slider(slider(y), label, &format!("{:.1}", v * 5.), v, tint);
         }
         d.text(
             32.,
@@ -254,7 +244,7 @@ impl PianoView {
             );
             d.button(
                 pickup(i),
-                ["CA · Centre", "CB · Bridge", "DA · Both", "DB · Opposed"][i],
+                ["CA · Centre", "CB · Bridge", "DA · Both", "DB · Diff"][i],
                 p.pickup.value() == Pickup::ALL[i],
                 TEAL,
             );
@@ -280,15 +270,5 @@ impl PianoView {
         d.button(FOOT, if foot { "Pedal B" } else { "Pedal A" }, foot, GOLD);
         d.toggle_switch(POWER, "POWER", p.power.value(), TEAL);
         d.toggle_switch(MUTE, "MUTE", p.mute.value(), TEAL);
-        d.button(
-            RECORD,
-            if separate_outputs {
-                "Recording · C / P"
-            } else {
-                "Combined jack"
-            },
-            separate_outputs,
-            GOLD,
-        );
     }
 }

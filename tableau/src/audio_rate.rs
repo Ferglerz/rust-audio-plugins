@@ -7,7 +7,7 @@ use crate::{
 };
 
 const FILTER_ROUTES: usize = 7 * FILTERS;
-const TARGETS: [usize; FILTER_ROUTES + 18] = [
+const TARGETS: [usize; FILTER_ROUTES + 44] = [
     CUTOFF,
     RES,
     MODE,
@@ -29,25 +29,55 @@ const TARGETS: [usize; FILTER_ROUTES + 18] = [
     TONE3 + 4,
     TONE3 + 6,
     TONE3 + 1,
-    CROSS,
-    CROSS + 1,
-    CROSS + 2,
+    MATRIX_FM,
+    MATRIX_FM + 1,
+    MATRIX_FM + 2,
+    MATRIX_FM + 3,
+    MATRIX_FM + 4,
+    MATRIX_FM + 5,
+    MATRIX_FM + 6,
+    MATRIX_FM + 7,
+    MATRIX_FM + 8,
+    MATRIX_RING,
+    MATRIX_RING + 1,
+    MATRIX_RING + 2,
+    MATRIX_RING + 3,
+    MATRIX_RING + 4,
+    MATRIX_RING + 5,
+    MATRIX_RING + 6,
+    MATRIX_RING + 7,
+    MATRIX_RING + 8,
+    NOISE_FM,
+    NOISE_FM + 1,
+    NOISE_FM + 2,
+    NOISE_FM + 3,
+    NOISE_FM + 4,
+    NOISE_FM + 5,
+    NOISE_FM + 6,
+    NOISE_RING,
+    NOISE_RING + 1,
+    NOISE_RING + 2,
+    NOISE_RING + 3,
+    NOISE_RING + 4,
+    NOISE_RING + 5,
+    NOISE_RING + 6,
+    SYNC_DEPTH,
     52,
     53,
     DRIVE_A,
-    CROSS + 4,
-    CROSS + 5,
-    CROSS + 6,
+    SYNC_DEPTH + 1,
     57,
     58,
     DRIVE_B,
-    CROSS + 8,
-    CROSS + 9,
-    CROSS + 10,
+    SYNC_DEPTH + 2,
     62,
     63,
     DRIVE_C,
 ];
+
+pub fn supports(key: usize, filter_fm: bool) -> bool {
+    TARGETS[if filter_fm { 0 } else { FILTER_ROUTES }..].contains(&key)
+}
 
 #[derive(Clone, Copy, Default)]
 struct Assignment {
@@ -92,6 +122,16 @@ impl Fast {
     }
     pub fn active(&self) -> bool {
         self.len != 0
+    }
+    pub fn drives_matrix(&self) -> bool {
+        self.routes[..self.len]
+            .iter()
+            .any(|r| (MATRIX_FM..MATRIX_MIX).contains(&r.key))
+    }
+    pub fn drives_noise(&self) -> bool {
+        self.routes[..self.len]
+            .iter()
+            .any(|r| (NOISE_FM..NOISE_END).contains(&r.key))
     }
     pub fn clear(&mut self) {
         self.len = 0;
@@ -155,7 +195,7 @@ impl Fast {
                     || (s == MAIN_MOD && self.ext_depth[0] > 0.0001)
                     || (s == AUX_MOD && self.ext_depth[1] > 0.0001);
                 if !replaced && row[key] != 0. {
-                    base += design.contribution(s, key, sources, row[key]);
+                    base += design.contribution(s, key, sources, row[key], base);
                 }
             }
             target[key] = base.clamp(0., 1.);

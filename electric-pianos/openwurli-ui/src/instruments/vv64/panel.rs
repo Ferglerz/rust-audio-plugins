@@ -10,24 +10,18 @@ use pleasant_ui::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Volume,
-    Bass,
-    Treble,
     Sustain,
 }
 impl Part {
     pub(super) fn rect(self) -> Rect {
         match self {
-            Self::Volume => (37., 292., 147., 57.),
-            Self::Bass => (205., 292., 147., 57.),
-            Self::Treble => (372., 292., 147., 57.),
-            Self::Sustain => (541., 306., 137., 35.),
+            Self::Volume => (377., 289., 301., 46.),
+            Self::Sustain => (382., 343., 290., 34.),
         }
     }
     pub(super) fn level(self) -> Option<Knob> {
         match self {
             Self::Volume => Some(Knob::Vv64Volume),
-            Self::Bass => Some(Knob::Vv64Bass),
-            Self::Treble => Some(Knob::Vv64Treble),
             Self::Sustain => None,
         }
     }
@@ -37,8 +31,6 @@ impl Part {
     pub(super) fn help(self) -> &'static str {
         match self {
             Self::Volume => "Move the wiper of the passive output volume pot.",
-            Self::Bass => "Turn down the bass control to attenuate the lowest frequencies.",
-            Self::Treble => "Turn down the treble control to shunt higher frequencies to ground.",
             Self::Sustain => {
                 "Move the pedal rod to lift the tine dampers. MIDI CC64 also operates the rod."
             }
@@ -51,7 +43,7 @@ impl PianoView {
         if point_in_rect(x, y, (36., 100., 395., 138.)) {
             return Some(Target::HohnerKey);
         }
-        [Part::Volume, Part::Bass, Part::Treble, Part::Sustain]
+        [Part::Volume, Part::Sustain]
             .into_iter()
             .find(|p| point_in_rect(x, y, p.rect()))
             .map(Target::Vv64)
@@ -182,19 +174,13 @@ impl PianoView {
         d.text(456., 180., "PICKUP SETBACK", 11., TEAL);
         d.text(456., 203., &format!("{gap:+.2} mm"), 14., TEXT);
         d.panel((18., 264., 692., 134.), PANEL, LINE);
-        for (p, label, v) in [
-            (Part::Volume, "VOLUME", c.volume),
-            (Part::Bass, "BASS", c.bass),
-            (Part::Treble, "TREBLE", c.treble),
-        ] {
-            d.horizontal_slider(
-                p.rect(),
-                label,
-                &format!("{:.0}%", v * 100.),
-                v as f32,
-                TEAL,
-            );
-        }
+        d.horizontal_slider(
+            Part::Volume.rect(),
+            "VOLUME",
+            &format!("{:.0}%", c.volume * 100.),
+            c.volume as f32,
+            TEAL,
+        );
         d.button(Part::Sustain.rect(), "Damper pedal", pedal, GOLD);
     }
 }

@@ -41,6 +41,7 @@
 //! alone moved upper harmonics by several dB; it has been removed.)
 
 use crate::WurliEngine;
+use crate::tables;
 
 /// MIDI note number for the canonical single-note stimulus (C6).
 pub const STIMULUS_NOTE: u8 = 84;
@@ -175,8 +176,10 @@ impl AliasAuditResult {
                 ));
             }
         } else {
-            // Energy ratios, so the linear difference is taken in energy.
-            let lin = mag_to_db((10f64.powf(hb / 10.0) - 10f64.powf(hr / 10.0)).abs().sqrt());
+            // The band's RMS amplitudes re H1, compared as the quiet harmonics' are. (An energy
+            // difference held to the same figure would be about 14 dB stricter than the dB rule
+            // at the line between the two.)
+            let lin = mag_to_db((10f64.powf(hb / 20.0) - 10f64.powf(hr / 20.0)).abs());
             if lin > LADDER_LIN_TOL_DBC {
                 f.push(format!(
                     "quiet hf_band differs by {lin:.1} dBc (tolerance {LADDER_LIN_TOL_DBC} dBc)"
@@ -209,7 +212,7 @@ pub fn run_with_note_at_volume(note: u8, velocity: u8, volume: f64) -> AliasAudi
         STIMULUS_SAMPLE_RATE,
         &reference,
         REFERENCE_SAMPLE_RATE,
-        midi_note_hz(note),
+        tables::midi_to_freq(note),
     )
 }
 
@@ -505,16 +508,14 @@ fn refine_f0(signal: &[f64], sr: f64, nominal_f0: f64) -> f64 {
     scan(coarse.0 - 0.1, coarse.0 + 0.1, 0.005, coarse).0
 }
 
-#[inline]
-fn midi_note_hz(note: u8) -> f64 {
-    440.0 * 2.0_f64.powf((note as f64 - 69.0) / 12.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reed::DB_PER_NEPER;
 
     const FIXTURE_F0: f64 = 1045.2023;
+    /// The fixtures' decay, dB/s.
+    const FIXTURE_DECAY_DB_S: f64 = 12.0;
 
     /// The same analog input at any rate: a decaying, harmonic-rich C6-ish tone
     /// (f0 not commensurate with 44.1 kHz).
@@ -523,7 +524,7 @@ mod tests {
             .map(|i| {
                 let t = i as f64 / sr;
                 let w = 2.0 * std::f64::consts::PI * FIXTURE_F0 * t;
-                (-t * 12.0 / 8.686).exp()
+                (-t * FIXTURE_DECAY_DB_S / DB_PER_NEPER).exp()
                     * (0.6 * w.sin() + 0.2 * (2.0 * w).sin() + 0.1 * (3.0 * w).sin())
             })
             .collect()
@@ -658,6 +659,72 @@ mod tests {
     }
 
     #[test]
+    fn catches_a_stray_partial_in_a_quiet_hf_band() {
+        // A band that is quiet at both rates, with one more on-grid harmonic at the base rate only.
+        // It sits above H12, so neither the ladder nor the off-grid limit sees it: the band must.
+        const QUIET_PARTIAL: (f64, f64) = (13.0, -90.0); // harmonic, dBc, at both rates
+        const STRAY_PARTIAL: (f64, f64) = (14.0, -85.0); // the same, at the base rate only
+        let audit = |stray: bool| {
+            audit_process(|x, sr| {
+                let partial = |(h, dbc): (f64, f64), t: f64| {
+                    0.6 * f64::powf(10.0, dbc / 20.0)
+                        * (-t * FIXTURE_DECAY_DB_S / DB_PER_NEPER).exp()
+                        * (2.0 * std::f64::consts::PI * h * FIXTURE_F0 * t).sin()
+                };
+                x.iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let t = i as f64 / sr;
+                        let mut y = v + partial(QUIET_PARTIAL, t);
+                        if stray && sr == STIMULUS_SAMPLE_RATE {
+                            y += partial(STRAY_PARTIAL, t);
+                        }
+                        y
+                    })
+                    .collect()
+            })
+        };
+        let clean = audit(false);
+        assert!(clean.failures().is_empty(), "{:?}", clean.failures());
+        let r = audit(true);
+        assert!(
+            r.base.hf_band_dbc < LADDER_REL_ABOVE_DBC,
+            "the band must be quiet: {:.1} dBc",
+            r.base.hf_band_dbc
+        );
+        let failures = r.failures();
+        assert!(
+            failures.len() == 1 && failures[0].starts_with("quiet hf_band"),
+            "the band alone must catch it: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn hf_band_rule_is_the_same_on_both_sides_of_its_line() {
+        // The band is compared in dB above the line and linearly below it. A disagreement well
+        // inside the dB tolerance passes on both sides, and one past it fails on both.
+        const STEP_DB: f64 = 2.0;
+        let converged = audit_process(|x, _sr| x.to_vec());
+        for (apart_db, passes) in [(0.3, true), (1.5, false)] {
+            for level in [
+                LADDER_REL_ABOVE_DBC + STEP_DB,
+                LADDER_REL_ABOVE_DBC - STEP_DB,
+            ] {
+                let mut r = converged.clone();
+                r.base.hf_band_dbc = level;
+                r.reference.hf_band_dbc = level - apart_db;
+                r.hf_band_delta_db = apart_db;
+                assert_eq!(
+                    r.failures().is_empty(),
+                    passes,
+                    "{apart_db} dB apart at {level} dBc: {:?}",
+                    r.failures()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dft_magnitude_recovers_known_sinusoid() {
         let sr = 44_100.0;
         let f = 1000.0;
@@ -686,7 +753,7 @@ mod tests {
         let signal: Vec<f64> = (0..n)
             .map(|i| {
                 let t = i as f64 / sr;
-                let env = (-t * 12.0 / 8.686).exp(); // 12 dB/s decay
+                let env = (-t * FIXTURE_DECAY_DB_S / DB_PER_NEPER).exp();
                 let w = 2.0 * std::f64::consts::PI * f0 * t;
                 env * (w.sin() + a10 * (10.0 * w + 0.7).sin())
             })

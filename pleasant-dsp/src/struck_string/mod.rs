@@ -49,6 +49,14 @@ struct StringModes<V: Lanes> {
 }
 
 impl<V: Lanes> StringModes<V> {
+    fn tune(&mut self, lane: usize, omega: f64, radius: f64, rate: f64, steps: usize) {
+        let (sn, cs) = (omega / rate).sin_cos();
+        self.sin_step.set_lane(lane, radius * sn);
+        self.cos_step.set_lane(lane, radius * cs);
+        let (sn, cs) = (steps as f64 * omega / rate).sin_cos();
+        self.sin_host.set_lane(lane, sn * radius.powi(steps as i32));
+        self.cos_host.set_lane(lane, cs * radius.powi(steps as i32));
+    }
     #[inline(always)]
     fn advance(&mut self, sn: V, cs: V, velocity: V, damping: V) -> V {
         let position = self.position * cs + velocity * sn;
@@ -69,6 +77,9 @@ struct Partials<V: Lanes> {
 
 pub struct Course<V: Lanes> {
     spec: CourseSpec,
+    tuning: Vec<(f64, f64)>,
+    wear: crate::wear::Wear,
+    rate: f64,
     partials: Vec<Partials<V>>,
     steps: usize,
     dt: f64,
@@ -92,6 +103,7 @@ impl<V: Lanes> Course<V> {
         let f1 = spec.frequency_hz;
         let modal_mass = spec.tension / (8. * f1.powi(2) * spec.length);
         let mut partials: Vec<Partials<V>> = Vec::new();
+        let mut tuning = Vec::new();
         for n in 1..=192 {
             let order = n as f64;
             let freq =
@@ -105,6 +117,7 @@ impl<V: Lanes> Course<V> {
                 spec.losses_db_s[5] + (order - 6.) * 2.
             };
             let radius = 10f64.powf(-loss / (20. * rate));
+            tuning.push((freq, radius));
             let lane = (n - 1) % V::WIDTH;
             if lane == 0 {
                 partials.push(Partials::default());
@@ -134,12 +147,7 @@ impl<V: Lanes> Course<V> {
                     0.
                 };
                 let omega = TAU * freq * 2f64.powf(cents / 1200.);
-                let (sn, cs) = (omega / rate).sin_cos();
-                s.sin_step.set_lane(lane, radius * sn);
-                s.cos_step.set_lane(lane, radius * cs);
-                let (sn, cs) = (steps as f64 * omega / rate).sin_cos();
-                s.sin_host.set_lane(lane, sn * radius.powi(steps as i32));
-                s.cos_host.set_lane(lane, cs * radius.powi(steps as i32));
+                s.tune(lane, omega, radius, rate, steps);
                 s.contact_read.set_lane(lane, contact / omega);
                 let weight = 1. + (2. * i as f64 - 1.) * spec.read_imbalance;
                 s.read_weight.set_lane(lane, readout / omega * weight);
@@ -154,6 +162,9 @@ impl<V: Lanes> Course<V> {
         Self {
             spec,
             partials,
+            tuning,
+            wear: Default::default(),
+            rate,
             steps,
             dt: 1. / rate,
             hammer_pos: 0.,
@@ -164,6 +175,33 @@ impl<V: Lanes> Course<V> {
             pedal: false,
             rail_loss: Vec::new(),
             rail_down: false,
+        }
+    }
+
+    /// Apply wear to both rates from the nominal tuning. The two strings
+    /// keep their original spacing and any motion under the hammer.
+    pub fn set_wear(&mut self, wear: crate::wear::Wear) {
+        let old = self.wear;
+        self.wear = wear;
+        if old.cents == wear.cents && old.fatigue == wear.fatigue {
+            return;
+        }
+        for i in 0..self.spec.strings {
+            let offset = if self.spec.strings == 2 {
+                (i as f64 - 0.5) * self.spec.unison_cents
+            } else {
+                0.
+            };
+            let frequency_ratio = 2f64.powf((offset + wear.cents) / 1200.);
+            for (n, &(freq, radius)) in self.tuning.iter().enumerate() {
+                self.partials[n / V::WIDTH].strings[i].tune(
+                    n % V::WIDTH,
+                    TAU * freq * frequency_ratio,
+                    radius * (-self.dt * wear.loss_at(freq)).exp(),
+                    self.rate,
+                    self.steps,
+                );
+            }
         }
     }
 
@@ -281,8 +319,8 @@ impl<V: Lanes> Course<V> {
                 }
             }
             let share = if PAIRED { 0.5 } else { 1.0 };
-            let quadratic = self.spec.contact_k * share;
-            let linear = self.spec.contact_linear * share;
+            let quadratic = self.spec.contact_k * share * self.wear.stiffness();
+            let linear = self.spec.contact_linear * share * self.wear.stiffness();
             for i in 0..if PAIRED { 2 } else { 1 } {
                 let compression = (self.hammer_pos - surfaces[i].sum_lanes()).max(0.);
                 forces[i] = quadratic * compression.powi(2) + linear * compression;
@@ -322,6 +360,9 @@ impl<V: Lanes> Course<V> {
             } else {
                 V::ONE
             };
+            if damp && self.wear.fatigue != 0. {
+                damping += (V::ONE - damping) * V::uniform(1. - self.wear.damping());
+            }
             if self.rail_down {
                 let (tick, host) = self.rail_loss[i];
                 damping = damping * if FREE { host } else { tick };

@@ -24,6 +24,7 @@ pub struct Output {
 }
 
 pub struct Panel {
+    eq_ratios: [f64; 2],
     n: CrossfadingFilter<5, 1, 2>,
     controls: Controls,
     rate: f64,
@@ -31,6 +32,7 @@ pub struct Panel {
 impl Panel {
     pub fn new(rate: f64, controls: Controls) -> Self {
         let mut p = Self {
+            eq_ratios: [1.; 2],
             n: CrossfadingFilter::new(rate),
             controls: Controls::default(),
             rate,
@@ -38,6 +40,12 @@ impl Panel {
         p.compile();
         p.set_controls(controls);
         p
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.compile();
+        }
     }
     fn compile(&mut self) {
         let mut n = Circuit::<5>::new(5, self.rate);
@@ -48,9 +56,9 @@ impl Panel {
         n.c(2, 0, 150e-12);
         // Finite contacts retain each capacitor state during pot movement.
         n.r(2, 3, 1. + 500e3 * (1. - self.controls.bass).powi(2));
-        n.c(2, 3, 2.2e-9);
+        n.c(2, 3, 2.2e-9 / self.eq_ratios[0]);
         n.r(3, 4, 1. + 500e3 * self.controls.treble.powi(2));
-        n.c(4, 0, 22e-9);
+        n.c(4, 0, 22e-9 / self.eq_ratios[1]);
         let vol = self.controls.volume.powf(2.5);
         n.r(3, 5, 1. + 250e3 * (1. - vol));
         n.r(5, 0, 1. + 250e3 * vol);

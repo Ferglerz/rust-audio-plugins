@@ -1,6 +1,8 @@
 mod filters;
+mod inputs;
 mod monitors;
 mod motion;
+mod orbit;
 mod oscillators;
 mod paths;
 mod rack;
@@ -17,83 +19,105 @@ use pleasant_ui::{
 };
 pub(super) use rack::RackMotion;
 
-pub(super) const AQUA: Ink = rgb(95, 221, 200);
-pub(super) const IRIS: Ink = rgb(176, 159, 255);
+pub(super) fn pressure_label<'a>(d: &Draw, name: &'a str, width: f32, size: f32) -> &'a str {
+    if name == SOURCES[PRESSURE] && d.text_width(name, size) > width {
+        SHORT[PRESSURE]
+    } else {
+        name
+    }
+}
+
+pub(super) const AQUA: Ink = rgb(255, 226, 84);
+pub(super) const IRIS: Ink = rgb(255, 138, 65);
 const APRICOT: Ink = rgb(249, 178, 112);
 const SKY: Ink = rgb(110, 189, 252);
 pub(super) const ROSE: Ink = rgb(247, 137, 167);
-const LIME: Ink = rgb(185, 218, 129);
-pub(super) const SCENE: [Ink; SLOTS.len()] = [AQUA, APRICOT, SKY, ROSE];
+pub(super) const LIME: Ink = rgb(242, 211, 117);
+pub(super) const SCENE: [Ink; SLOTS.len()] = [GOLD, rgb(47, 211, 124), APRICOT, SKY, ROSE];
+pub(super) const LFO_COLORS: [Ink; 4] = [AQUA, IRIS, SKY, ROSE];
 pub(super) const SOURCE: [Ink; SOURCES.len()] = [
-    AQUA,
-    IRIS,
-    SKY,
+    LFO_COLORS[0],
+    LFO_COLORS[1],
+    LFO_COLORS[0], // Env 1
     APRICOT,
     ROSE,
-    rgb(104, 213, 250),
-    rgb(240, 147, 209),
+    LFO_COLORS[1], // Env 2
+    LFO_COLORS[2], // Env 3
     LIME,
     GOLD,
-    AQUA,
-    APRICOT,
-    IRIS,
-    ROSE,
+    LFO_COLORS[0], // Macro 1
+    LFO_COLORS[1],
+    LFO_COLORS[2],
+    LFO_COLORS[3],
     LIME,
     SKY,
-    AQUA,
-    IRIS,
-    APRICOT,
-    ROSE,
-    LIME,
-    SKY,
+    LFO_COLORS[2],
+    LFO_COLORS[3],
+    LFO_COLORS[0], // Env 5
+    LFO_COLORS[1],
+    LFO_COLORS[2],
+    LFO_COLORS[3],
     GOLD,
     ROSE,
-    IRIS,
     AQUA,
-    rgb(90, 232, 168),
     rgb(255, 164, 92),
+    LFO_COLORS[3], // Env 4
+    AQUA,          // Pitch wheel
+    SKY,           // Glide velocity
+    AQUA,          // Chord size
+    IRIS,          // Chord span
+    APRICOT,       // Gain reduction
 ];
 const STAGE: [Ink; 5] = [AQUA, IRIS, GOLD, APRICOT, SKY];
 
 pub(super) fn color(i: usize) -> Ink {
+    if let Some(row) = env_index(i) {
+        return SOURCE[AMP_SOURCES[row]];
+    }
     if let Some((j, _)) = engine_control(i) {
-        return [AQUA, IRIS, LIME][j];
+        return LFO_COLORS[j];
     }
     if let Some(j) = (0..3).find(|&j| {
-        LOWER[j].contains(&i)
+        [WAVE_X[j], WAVE_Y[j], OSC_TRACK[j], OSC_SYMMETRY[j]].contains(&i)
+            || LOWER[j].contains(&i)
             || UPPER[j].contains(&i)
             || VARIATION[j].contains(&i)
+            || i == WARMTH[j]
             || i == DRIFT_MIX + j
     }) {
-        return [AQUA, IRIS, LIME][j];
+        return LFO_COLORS[j];
     }
     match i {
+        AUX | NOISE_PM..NOISE_END => LFO_COLORS[3],
         CHAIN_ORDER | BLEND_X | BLEND_Y => GOLD,
         CUT3.. => LIME,
         238..=248 => unison::color(i),
         154..=160 => APRICOT,
         161..=167 => SKY,
+        MATH..ORBIT => SOURCE[9 + (i - MATH) / 7],
         PATHS.. => [AQUA, IRIS, LIME, GOLD, ROSE][(i - TONE) / 14 % 5],
         AUDIO.. => SOURCE[i - AUDIO],
-        CROSS.. => [AQUA, IRIS, LIME][(i - CROSS) / 4],
+        SYNC_DEPTH.. => LFO_COLORS[(i - SYNC_DEPTH) % 3],
+        INPUT_BASE.. => AQUA,
         0..=4 | 17..=18 => AQUA,
         5..=9 | 19..=20 => IRIS,
         CUTOFF..=MODE | TRACK | MODEL | WET | SEND..=85 => APRICOT,
         CUT2..=MODE2 | 74 | 76 | 78..=80 | 86.. => SKY,
-        ATTACK..=RELEASE => SKY,
         DRIVE_A..=30 => STAGE[(i - DRIVE_A) / 2],
-        42..=48 | 59..=63 => LIME,
+        42..=48 | 59..=63 => LFO_COLORS[2],
         49..=53 => AQUA,
         54..=58 => IRIS,
         64..=69 => ROSE,
-        32..=35 => SOURCE[5],
-        36..=39 => SOURCE[6],
         40 => LIME,
         _ => GOLD,
     }
 }
 
 pub(super) fn button(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool) {
+    button_sized(d, r, text, c, on, 12.);
+}
+
+pub(super) fn button_sized(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool, size: f32) {
     let hover = d.is_hovered(r);
     let (x, y, w, h) = r;
     d.rect(
@@ -109,9 +133,9 @@ pub(super) fn button(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool) {
     d.with_label_font(|d| {
         d.text_centered(
             x + w / 2.,
-            y + h / 2. + 4.,
+            y + h / 2. + size / 3.,
             text,
-            12.,
+            size,
             if on { c } else { TEXT },
         )
     });
@@ -143,14 +167,57 @@ pub(super) fn bar(d: &mut Draw, r: Rect, name: &str, value: &str, n: f32, c: Ink
     let (x, y, w, h) = r;
     d.with_label_font(|d| d.text(x + 2., y + 15., name, 12., TEXT));
     d.text_right(x + w - 2., y + 15., value, 12., c);
-    d.rect(x + 3., y + h - 10., w - 6., 3., LINE);
-    d.rect(x + 3., y + h - 10., (w - 6.) * n, 3., c);
-    d.circle(
-        x + 3. + (w - 6.) * n,
-        y + h - 8.5,
-        if d.is_hovered(r) { 5. } else { 3.6 },
-        c,
-        true,
+    slider_fill(d, (x + 3., y + h - 8.5, w - 6.), 7.2, 0., n, c);
+}
+
+pub(super) fn slider_fill(
+    d: &mut Draw,
+    (x, cy, w): (f32, f32, f32),
+    height: f32,
+    start: f32,
+    end: f32,
+    ink: Ink,
+) {
+    let y = cy - height * 0.5;
+    let a = start.clamp(0., 1.);
+    let b = end.clamp(0., 1.);
+    d.square_rect(x, y, w, height, LINE);
+    if a != b {
+        d.square_rect(x + w * a.min(b), y, w * (b - a).abs(), height, ink);
+    }
+}
+
+pub(super) fn osc_caption(d: &mut Draw, r: Rect, label: &str, value: &str, ink: Ink) {
+    let label_width = d.with_label_font(|d| d.text_width(label, 12.));
+    let value_width = d.text_width(value, 11.5);
+    let gap = 5.;
+    // A signed two-digit pitch can be wider than the default readout.
+    let scale = ((r.2 - 2.) / (label_width + gap + value_width)).min(1.);
+    let x = r.0 + (r.2 - scale * (label_width + gap + value_width)) * 0.5;
+    let y = r.1 + 76.;
+    d.with_label_font(|d| d.text(x, y, label, 12. * scale, TEXT));
+    d.text(x + (label_width + gap) * scale, y, value, 11.5 * scale, ink);
+}
+
+fn labeled_dial(
+    d: &mut Draw,
+    layout: &KnobLayout,
+    label: &str,
+    value: &str,
+    origin: f32,
+    n: f32,
+    ink: Ink,
+) {
+    d.with_label_font(|d| {
+        d.text_centered(layout.cx, layout.label_y, label, layout.label_size, TEXT)
+    });
+    plots::dial(d, (layout.cx, layout.cy), layout.radius, origin, n, ink);
+    d.text_centered(
+        layout.cx,
+        layout.value_y,
+        value,
+        layout.value_size,
+        if d.light { TEXT } else { ink },
     );
 }
 
@@ -168,7 +235,61 @@ fn depth_knob(d: &mut Draw, layout: &KnobLayout, label: &str, s: usize, depth: f
     } else {
         format!("{:+.1}%", depth * 100.)
     };
-    d.knob_with_layout_bipolar(layout, label, &value, 0.5 + 0.5 * depth, ink, false);
+    labeled_dial(d, layout, label, &value, 0.5, 0.5 + 0.5 * depth, ink);
+}
+
+fn envelope_link(d: &mut Draw, r: Rect, linked: bool) {
+    let (cx, cy) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
+    let ink = if linked || d.is_hovered(r) {
+        SKY
+    } else {
+        MUTED
+    };
+    if linked || d.is_hovered(r) {
+        d.panel_fill(r, tint(SKY, if linked { 0.17 } else { 0.08 }));
+    }
+    // Two opposing open links, rotated together about the button centre.
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    let point = |u: f32, v: f32| (cx + (u + v) * scale, cy + (v - u) * scale);
+    for side in [-1., 1.] {
+        let gap = if linked { 0.5 } else { 2.5 };
+        let mut half = [point(side * gap, -3.); 13];
+        for (i, p) in half[1..12].iter_mut().enumerate() {
+            let angle = (i as f32 / 10. - 0.5) * std::f32::consts::PI;
+            *p = point(side * (5.5 + 3. * angle.cos()), 3. * angle.sin());
+        }
+        half[12] = point(side * gap, 3.);
+        d.poly(&half, ink, 1.65);
+    }
+    if linked {
+        d.poly(&[point(-4., 0.), point(4., 0.)], ink, 1.65);
+    }
+}
+
+fn eco_leaf(d: &mut Draw, on: bool) {
+    let green = rgb(47, 211, 124);
+    button(d, ECO, "", green, on);
+    let ink = if on || d.is_hovered(ECO) { green } else { TEXT };
+    let (x, y, w, h) = ECO;
+    let point = |u, v| (x + w / 2. + u, y + h / 2. + v);
+    let base = point(-5., 5.);
+    let tip = point(7., -8.);
+    let upper = CubicBezier([base, point(-11., -6.), point(1., -3.), tip]);
+    let lower = CubicBezier([tip, point(8., 3.), point(3., 9.), base]);
+    let leaf: [_; 25] = std::array::from_fn(|i| {
+        if i <= 12 {
+            upper.point(i as f32 / 12.)
+        } else {
+            lower.point((i - 12) as f32 / 12.)
+        }
+    });
+    if on {
+        d.fill_poly(&leaf, ink);
+    }
+    d.poly(&leaf, ink, 1.5);
+    d.poly(&[point(-8., 8.), base], ink, 1.6);
+    let vein = CubicBezier([base, point(-3., 2.), point(1., 1.), point(4., -3.)]);
+    d.stroke_cubic(vein, if on { PANEL } else { ink }, 1.5, false);
 }
 
 fn grip(d: &mut Draw, x: f32, y: f32, c: Ink) {
@@ -176,13 +297,6 @@ fn grip(d: &mut Draw, x: f32, y: f32, c: Ink) {
         for i in 0..2 {
             d.circle(x + i as f32 * 4., y + j as f32 * 4., 1.1, c, true);
         }
-    }
-}
-
-pub(super) fn page_osc(page: Page) -> Option<usize> {
-    match page {
-        Page::Sources(j) | Page::Unison(j) => Some(j),
-        _ => None,
     }
 }
 
@@ -211,51 +325,55 @@ impl Surface {
         {
             let setup = self.controls.setup.read();
             d.with_label_font(|d| {
-                let preset = d.fit_text(&setup.name, 99., 11.5);
-                d.text(59., 45., &preset, 11.5, AQUA);
+                let preset = d.fit_text(&setup.name, 132., 13.);
+                d.text(59., 45., &preset, 13., AQUA);
             });
         }
-        d.poly(&[(157., 39.), (161., 43.), (165., 39.)], AQUA, 1.5);
+        d.poly(&[(195., 39.), (199., 43.), (203., 39.)], AQUA, 1.5);
         d.offset_x = 0.;
-        let eco = self.controls.design.read().eco;
-        button(d, ECO, if eco { "Eco on" } else { "Eco off" }, LIME, eco);
-        for (i, (page, name)) in TABS.into_iter().enumerate() {
+        for (i, (_, name)) in TABS.into_iter().enumerate() {
             let r = tab(i);
-            let on = self.page.section() == page;
+            let on = self.page.section_index() == Some(i);
             let mid = r.0 + r.2 * 0.5;
             if d.is_hovered(r) {
                 d.panel_fill(r, PANEL);
             }
             let font = d.font;
             d.font = self.bold.get();
-            d.text_centered(mid, 21., name, 13., if on { AQUA } else { TEXT });
+            let cy = r.1 + r.3 * 0.5;
+            d.text_middle(
+                mid - 0.5 * d.text_width(name, 14.),
+                cy,
+                name,
+                14.,
+                if on { AQUA } else { TEXT },
+            );
             d.font = font;
             if on {
-                d.rounded_rect(mid - 14., 28., 28., 2., 1., AQUA);
+                d.rounded_rect(mid - 14., cy + 11., 28., 2., 1., AQUA);
             }
         }
-        let selected = self.page.position().1;
-        for (i, &(_, label)) in self.page.editors().iter().enumerate() {
-            let r = editor_tab(self.page, i);
-            let ink = if i == selected {
-                AQUA
-            } else if d.is_hovered(r) {
-                TEXT
-            } else {
-                MUTED
-            };
-            d.with_label_font(|d| d.text_centered(r.0 + 0.5 * r.2, r.1 + 16., label, 11.5, ink));
-        }
+        self.inputs_shortcut(d, f);
         if let Some(s) = self.source() {
-            button(d, ROUTING, &format!("{}   ×", SOURCES[s]), SOURCE[s], true);
+            let name = match s {
+                GLIDE_VELOCITY => "Glide",
+                GAIN_REDUCTION => "Gain red",
+                _ => SOURCES[s],
+            };
+            button(d, ROUTING, &format!("{name}   ×"), SOURCE[s], true);
+            for (ch, &peak) in f.peak.iter().enumerate() {
+                inputs::meter(
+                    d,
+                    ROUTING.0 + 2.,
+                    46. + ch as f32 * 7.,
+                    ROUTING.2 - 4.,
+                    peak,
+                    AQUA,
+                );
+            }
         } else {
             d.text_right(768., 34., &format!("{:02}", f.voices), 12., MUTED);
-            for (i, peak) in f
-                .peak
-                .iter()
-                .enumerate()
-                .filter(|_| self.page != Page::Effects)
-            {
+            for (i, peak) in f.peak.iter().enumerate() {
                 let y = 21. + 9. * i as f32;
                 let n = (1. + peak.max(0.0001).log10() / 2.4).clamp(0., 1.);
                 for j in 0..23 {
@@ -308,28 +426,33 @@ impl Surface {
             .map(|(a, _)| knot(a));
         let source = self.source();
         let ink = source.map_or(color(SHAPE), |s| SOURCE[s]);
-        if hover.is_none() {
-            self.title(
-                d,
-                x,
-                y - 9.,
-                if source.is_some() {
-                    "Knot depths"
-                } else {
-                    "Transfer curve"
-                },
-                13.,
-                TEXT,
-            );
-        }
-        if let Some(key) = hover {
+        d.panel(SHAPER_PANEL, PANEL, LINE);
+        self.title(d, x, y - 24., "Waveshaper", 15., ink);
+        let status = if let Some(key) = hover {
             let label = source.map_or_else(
                 || readout(key, p.knobs[key]),
                 |s| format!("{:+.1}%", 100. * p.depth[s][key]),
             );
-            d.text_right(x + w, y - 9., &format!("{}  {label}", NAMES[key]), 11., ink);
+            format!("{}  {label}", NAMES[key])
+        } else if source.is_some() {
+            "Point depths".into()
+        } else if p.knobs[effect(crate::effects::SHAPER) + crate::effects::POWER] == 0. {
+            "Bypassed".into()
+        } else {
+            "Stereo insert".into()
+        };
+        d.text_right(357., y - 24., &status, 11.5, MUTED);
+        for (i, name) in SHAPE_PRESETS.into_iter().enumerate() {
+            let active = shape_points(i)
+                .iter()
+                .enumerate()
+                .all(|(j, n)| (p.knobs[SHAPE + j] - n).abs() < 1e-5);
+            button(d, shape_preset(i), name, ROSE, active);
         }
         plots::grid(d, TRANSFER, 8);
+        d.line(x, y + h, x + w, y, tint(MUTED, 0.4), 1.);
+        d.line(x, y + h * 0.5, x + w, y + h * 0.5, LINE, 1.5);
+        d.line(x + w * 0.5, y, x + w * 0.5, y + h, LINE, 1.5);
         let points = |keys: &[f32; N]| {
             std::array::from_fn::<_, 9, _>(|n| {
                 (x + w * n as f32 / 8., y + h * (1. - keys[SHAPE + n]))
@@ -372,7 +495,50 @@ impl Surface {
 
     fn rail(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let (x, y, w, h) = MOD_STRIP;
-        d.panel_fill(MOD_STRIP, PANEL);
+        // Use the oscillator tab contour for the inside corner above the keys.
+        let right = WHEEL_PANEL.0 + WHEEL_PANEL.2;
+        let bottom = WHEEL_PANEL.1 + WHEEL_PANEL.3;
+        d.fill_rounded_poly(
+            &[
+                (x, y),
+                (x + w, y),
+                (x + w, y + h),
+                (right, y + h),
+                (right, bottom),
+                (x, bottom),
+            ],
+            pleasant_ui::theme::RADII.panel,
+            PANEL,
+        );
+        let library = self.page == Page::Library;
+        let transition = self.slide.and_then(|(from, start)| {
+            let t = start.elapsed().as_secs_f32();
+            ((from == Page::Library) != library && t < pleasant_ui::page_slide::DURATION)
+                .then_some(t)
+        });
+        if let Some(t) = transition {
+            let hover = d.hover.take();
+            self.modulator_rail(d, p, f);
+            d.scissor(x, y, w, h);
+            d.offset_x = if library {
+                pleasant_ui::page_slide::position(-w, 0., t)
+            } else {
+                pleasant_ui::page_slide::position(0., -w, t)
+            };
+            d.panel_fill(MOD_STRIP, PANEL);
+            self.library_filters(d);
+            d.offset_x = 0.;
+            d.reset_scissor();
+            d.hover = hover;
+        } else if library {
+            self.library_filters(d);
+        } else {
+            self.modulator_rail(d, p, f);
+        }
+    }
+
+    fn modulator_rail(&self, d: &mut Draw, p: &Patch, f: &Frame) {
+        let (x, y, w, h) = MOD_STRIP;
         let open = self.inspector.open;
         quiet(d, rail_tab(false), "Modulators", AQUA, !open);
         quiet(d, rail_tab(true), "Inspector", AQUA, open);
@@ -404,11 +570,35 @@ impl Surface {
         }
     }
 
+    fn source_assigned(&self, p: &Patch, s: usize) -> bool {
+        p.depth[s]
+            .iter()
+            .enumerate()
+            .any(|(i, v)| !retired(i) && v.abs() > 1e-5)
+            || (0..SLOTS.len()).any(|i| self.route(s, i).depth != 0.)
+    }
+
     fn sources(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let design = self.controls.view_design();
-        for y in [201., 303., 381., 439., 497.] {
+        let linked = !design.split_envelopes;
+        let top = ENV_OPEN.1 - 1.;
+        if linked {
+            let (_, last, _, height) = env_strip(3);
+            d.panel_fill(
+                (SOURCE_X + 3., top, SOURCE_WIDTH - 6., last + height - top),
+                tint(SKY, 0.06),
+            );
+        }
+        d.line(SOURCE_X, 104., SOURCE_X, 642., LINE, 1.);
+        let dividers = [
+            top,
+            source(KEY_SOURCE).1 - 8.,
+            source(7).1 - 2.,
+            source(MAIN_MOD).1 - 2.,
+        ];
+        for &y in &dividers[usize::from(linked)..] {
             d.line(
-                MOD_STRIP.0 + 12.,
+                SOURCE_X + 12.,
                 y,
                 MOD_STRIP.0 + MOD_STRIP.2 - 12.,
                 y,
@@ -416,51 +606,70 @@ impl Surface {
                 1.,
             );
         }
+        for (r, page, label) in ROUTE_LINKS {
+            button(d, r, label, AQUA, self.page == page);
+        }
+        envelope_link(d, ENV_LINK, linked);
+        let header = if d.is_hovered(ENV_OPEN) { SKY } else { TEXT };
+        let label = if linked { "Amp Env 1–4" } else { "Env 1–4" };
+        d.with_label_font(|d| d.text(ENV_OPEN.0 + 9., ENV_OPEN.1 + 17., label, 13., header));
+        chevron(d, ENV_OPEN, SKY);
         for (s, &c) in SOURCE.iter().enumerate() {
+            if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+                continue;
+            }
             let r = source(s);
             let (x, y, w, h) = r;
             let link = source_link(s);
             let hover = d.is_hovered(r) && !link.is_some_and(|a| d.is_hovered(a));
             let on = self.source() == Some(s) || self.page == Page::Motion(s);
-            let assigned = p.depth[s]
-                .iter()
-                .enumerate()
-                .any(|(i, v)| !retired(i) && v.abs() > 1e-5)
-                || (0..SLOTS.len()).any(|i| self.route(s, i).depth != 0.);
+            let assigned = self.source_assigned(p, s);
             if on || hover {
                 d.panel_fill(r, tint(c, if on { 0.15 } else { 0.075 }));
             }
-            let ink = if on || hover {
+            let envelope = AMP_SOURCES.iter().position(|&id| id == s);
+            let manual = (9..=12).contains(&s);
+            let numbered = manual || is_lfo(s) || envelope.is_some() || matches!(s, 17..=20);
+            let ink = if on || hover || numbered {
                 c
             } else if assigned {
                 TEXT
             } else {
                 MUTED
             };
+            if let Some(row) = envelope {
+                let label = amp_label(row, design.amp_routing.targets[row]);
+                d.with_label_font(|d| d.text(x + 10., y + h * 0.5 + 4., label, 13., ink));
+                let stages = env_stages(row, &p.knobs);
+                plots::env_preview(d, stages, p.knobs[ADSR[row] + 2], ink);
+                continue;
+            }
             let name = match s {
-                2 => "Amp",
-                4 => "Wheel",
                 7 => "Hold",
                 21 => "Key",
                 22 => "Strike",
-                23 => "Gest 1",
-                24 => "Gest 2",
+                MAIN_MOD => "Main",
+                AUX_MOD => "Aux",
+                GLIDE_VELOCITY => "Glide",
                 _ => SOURCES[s],
             };
-            let compact_env = matches!(s, 3..=6 | 13 | 14 | 17..=22);
+            let meter_below = matches!(s, 3..=6 | 13 | 14 | 23..=26 | GLIDE_VELOCITY);
             let cy = y + if matches!(s, 7 | 8) {
-                15.
-            } else if compact_env {
-                10.5
+                10.
+            } else if meter_below {
+                h * 0.5 - 2.
             } else {
                 h * 0.5
             };
-            if on || hover {
-                grip(d, x + 5., cy - 4., c);
-            } else if assigned {
-                d.circle(x + 7., cy, 2., c, true);
+            if assigned {
+                d.circle(x + 4., cy, 2., c, true);
             }
-            d.with_label_font(|d| d.text(x + 14., cy + 4., name, 12., ink));
+            d.with_label_font(|d| {
+                let size = if s == PRESSURE { 12. } else { 13. };
+                let available = w - if link.is_some() { 32. } else { 14. };
+                let name = pressure_label(d, name, available, size);
+                d.text(x + 10., cy + 4., name, size, ink);
+            });
             if let Some(r) = link {
                 chevron(
                     d,
@@ -483,7 +692,7 @@ impl Surface {
                 plots::low_freq(
                     d,
                     s,
-                    (x + 59., y + 2., w - 65., h - 4.),
+                    (MOD_PREVIEW_X, y + 2., MOD_PREVIEW_WIDTH, h - 4.),
                     f,
                     if on || hover || assigned {
                         c
@@ -495,7 +704,9 @@ impl Surface {
                 );
                 continue;
             }
-            let live = if f.voices == 0 {
+            let live = if matches!(s, MAIN_MOD | AUX_MOD | GAIN_REDUCTION) {
+                f.shared[s]
+            } else if f.voices == 0 {
                 0.
             } else if global {
                 f.shared[s]
@@ -504,28 +715,25 @@ impl Surface {
             };
             if matches!(s, 7 | 8) {
                 let k = RANDOM + s - 7;
-                let bar_rect = motion_bar(k);
-                if let Some(src) = self.source() {
+                let (left, top, width, _) = motion_bar(k);
+                let (zero, value, label, ink) = if let Some(src) = self.source() {
                     let n = p.depth[src][k];
-                    bar(
-                        d,
-                        bar_rect,
-                        "",
-                        &format!("{:+.0}%", 100. * n),
+                    (
+                        0.5,
                         0.5 + n * 0.5,
+                        format!("{:+.0}%", 100. * n),
                         SOURCE[src],
-                    );
-                    d.outline(bar_rect, tint(SOURCE[src], 0.5));
+                    )
                 } else {
-                    bar(
-                        d,
-                        bar_rect,
-                        "",
-                        &readout(k, p.knobs[k]),
+                    (
+                        0.,
                         p.knobs[k],
+                        readout(k, p.knobs[k]),
                         if hover { c } else { MUTED },
-                    );
-                }
+                    )
+                };
+                d.text_centered(left + width * 0.5, top + 9., &label, 11.5, ink);
+                slider_fill(d, (left, top + 15., width), 5., zero, value, ink);
                 d.circle(
                     x + w - 9.,
                     cy,
@@ -535,56 +743,71 @@ impl Surface {
                 );
                 continue;
             }
-            let manual = (9..13).contains(&s);
-            let n = if manual {
-                self.controls.macros[s - 9].amount.value()
-            } else {
-                live
-            };
-            let (left, width, cy) = if compact_env {
-                (x + 14., w - 17., y + 21.)
-            } else if manual {
-                let (l, _, width, _) = macro_bar(s - 9);
-                if s >= 11 {
-                    let g = design.generators[s - 11];
-                    let label = if g.mode == 0 {
-                        format!("{:.0}%", n * 100.)
-                    } else {
-                        availability::macro_rate(g.sync, n)
-                    };
-                    d.text_centered(l + width / 2., cy - 1., &label, 10., c);
-                    (l + 6., width - 12., cy + 7.)
-                } else {
-                    (l + 6., width - 12., cy)
-                }
-            } else {
-                let offset = if s == 2 { 53. } else { 74. };
-                (x + offset, w - offset - 8., cy)
-            };
-            d.rounded_rect(left, cy - 1.5, width, 3., 1.5, LINE);
-            if n > 0. {
-                d.rounded_rect(left, cy - 1.5, width * n, 3., 1.5, c);
-            }
             if manual {
-                d.circle(
-                    left + width * n,
-                    cy,
-                    if hover { 4.5 } else { 3.5 },
-                    if hover || on || assigned { c } else { MUTED },
-                    true,
-                );
+                let j = s - 9;
+                let r = macro_dial(j);
+                let center = (r.0 + r.2 * 0.5, r.1 + 29.);
+                let n = self.controls.macros[j].amount.value();
+                let value = if j >= 2 && design.generators[j - 2].mode != 0 {
+                    availability::macro_rate(design.generators[j - 2].sync, n)
+                } else {
+                    format!("{:.0}%", n * 100.)
+                };
+                if d.is_hovered(r) {
+                    d.soft_circle(center.0, center.1, 32., tint(c, 0.27));
+                }
+                plots::amount_dial(d, center, 21., n, c);
                 if f.voices > 0 && (live - n).abs() > 0.002 {
-                    d.circle(left + width * live.clamp(0., 1.), cy, 2.4, TEXT, true);
+                    plots::range(d, center, 25., n, live, TEXT);
+                }
+                d.text_centered(center.0, r.1 + 66., &value, 11.5, c);
+                continue;
+            }
+            let n = live;
+            let (left, width, cy) = if matches!(s, 17..=22) {
+                (MOD_PREVIEW_X, MOD_PREVIEW_WIDTH, cy)
+            } else if meter_below {
+                (x + 10., w - 14., y + h - 3.)
+            } else {
+                (x + 103., w - 111., cy)
+            };
+            if bipolar_source(s) {
+                slider_fill(d, (left, cy, width), 3., 0.5, 0.5 + 0.5 * n, c);
+                d.square_rect(left + 0.5 * width - 0.5, cy - 2.5, 1., 5., MUTED);
+            } else {
+                d.rounded_rect(left, cy - 1.5, width, 3., 1.5, LINE);
+                if n > 0. {
+                    d.rounded_rect(left, cy - 1.5, width * n, 3., 1.5, c);
                 }
             }
         }
     }
 
-    fn knobs(&self, d: &mut Draw, p: &Patch, f: &Frame, page: Page) {
+    fn knobs(&self, d: &mut Draw, p: &Patch, f: &Frame, page: Page, overview: bool) {
         let drop = destination(self.hovered());
+        let bypass = self.controls.library.read().bypass;
+        let dimmed = d.dimmed;
         knobs_for(page, self.engines(), |key, r, label| {
+            // The overview includes all three strips. Only the lower editor
+            // follows the selected oscillator. Shared voice settings stay lit.
+            let owner = POSITIONS
+                .iter()
+                .position(|&pos| (pos + 1..=pos + 4).contains(&key));
+            if owner.is_some() != overview {
+                return;
+            }
+            let engine = overview || matches!(page, Page::Oscillators(_));
+            d.dimmed = dimmed
+                || match (owner, page) {
+                    (Some(j), _) | (_, Page::Oscillators(j)) => bypass[j],
+                    (_, Page::Unison(j)) => bypass[j] && !matches!(key, 241 | 242),
+                    _ => false,
+                };
             let state = self.knob_state(key);
             if let Page::Unison(j) = page {
+                if point_in_rect(r.0, r.1, SPREAD_PANEL) {
+                    return; // Spread rows draw their own depth and amount bars.
+                }
                 if key == stack(j) {
                     self.voices(d, j, p, r);
                     return;
@@ -595,11 +818,23 @@ impl Surface {
                     self.draw_pad(d, p, f, pad);
                     return;
                 }
-                if STAGES.contains(&key) {
-                    self.drive_field(d, p, f, key, r, label);
+                if let Some(j) = WAVE_X.iter().position(|&i| key == i) {
+                    self.draw_pad(d, p, f, pads::Pad::wave(j));
                     return;
                 }
-                if page == Page::Oscillators && r.3 <= 36. {
+                if let Some(j) = OSC_TRACK.iter().position(|&i| i == key) {
+                    self.tracking_keyboard(d, p, f, j);
+                    return;
+                }
+                if STAGES.contains(&key) {
+                    self.osc_dial(d, p, f, key, r, label);
+                    return;
+                }
+                if OSC_SYMMETRY.contains(&key) || POSITIONS.contains(&key) {
+                    self.osc_slider(d, p, f, key, r, label);
+                    return;
+                }
+                if engine && r.3 <= 36. {
                     self.osc_field(d, p, f, key, r, label);
                     return;
                 }
@@ -611,16 +846,13 @@ impl Surface {
                 layout.cy = r.1 + 45.;
                 layout.label_y = r.1 + 14.;
                 layout.value_y = r.1 + 82.;
-                if matches!(page, Page::Unison(_)) && r.3 == 50. {
-                    return;
-                }
                 let c = color(key);
                 let n = p.knobs[key];
+                let paired = overview && self.source().is_none();
+                if paired {
+                    layout.cy = r.1 + 36.;
+                }
                 if self.source().is_none() {
-                    if matches!(key, 1 | 2 | 6 | 7 | 43 | 44) {
-                        fields::tuning(d, key, r, label, p, f, c);
-                        return;
-                    }
                     if let Some(field) = fields::Field::new(key, r) {
                         field.draw(d, label, p, f, c, self);
                         return;
@@ -642,30 +874,41 @@ impl Surface {
                 let display = self.display_value(key, n);
                 if let Some(s) = editing {
                     depth_knob(d, &layout, label, s, p.depth[s][key], drop == Some(key));
-                } else if bipolar(key) {
-                    d.knob_with_layout_bipolar(&layout, label, &display, n, c, false);
                 } else {
-                    d.knob_with_layout(&layout, label, &display, n, c, false);
+                    let origin = if bipolar(key) { 0.5 } else { 0. };
+                    if paired {
+                        plots::dial(d, (layout.cx, layout.cy), layout.radius, origin, n, c);
+                        osc_caption(d, r, label, &display, if d.light { TEXT } else { c });
+                    } else {
+                        labeled_dial(d, &layout, label, &display, origin, n, c);
+                    }
                 }
+                // Keep assignment colours and live modulation legible on grey controls.
+                d.dimmed = dimmed;
                 let mut last = None;
                 let mut dot = 0.;
                 for (s, &accent) in SOURCE.iter().enumerate() {
                     if editing.is_none() && p.depth[s][key].abs() > 1e-5 {
                         last = Some(s);
-                        d.circle(
-                            center.0 + 28. + (dot / 30.0_f32).floor() * 5.,
-                            center.1 - 12. + dot % 30.,
-                            2.3,
-                            accent,
-                            true,
-                        );
+                        if !engine {
+                            d.circle(
+                                center.0 + 28. + (dot / 30.0_f32).floor() * 5.,
+                                center.1 - 12. + dot % 30.,
+                                2.3,
+                                accent,
+                                true,
+                            );
+                        }
                         dot += 6.;
                     }
+                }
+                if last.is_some() && engine {
+                    oscillators::route_dots(d, p, key, (r.0, r.1 + 6., r.2, r.3), "", 11.5, 0.);
                 }
                 if let Some(s) = self.source().or(last) {
                     let depth = p.depth[s][key];
                     if depth.abs() > 1e-5 {
-                        let (start, end) = if is_lfo(s) {
+                        let (start, end) = if bipolar_source(s) {
                             (n - depth, n + depth)
                         } else {
                             (n, n + depth)
@@ -673,11 +916,29 @@ impl Surface {
                         plots::range(d, center, 22.5, start, end, tint(SOURCE[s], 0.78));
                     }
                     if f.voices > 0 && (last.is_some() || depth.abs() > 1e-5) {
-                        plots::range(d, center, 22.5, f.values[key], f.values[key], TEXT);
+                        plots::range(d, center, 22.5, n, f.values[key], TEXT);
                     }
                 }
             });
         });
+        d.dimmed = dimmed;
+    }
+
+    pub(super) fn active_adjustment(&self) -> Option<Value> {
+        match self.drag {
+            Some(Drag::Adjust {
+                key, started: true, ..
+            }) => Some(key),
+            None => {
+                let (key, when) = self.recent_scroll?;
+                if when.elapsed().as_millis() >= 350 {
+                    return None;
+                }
+                self.animating.set(true);
+                Some(key)
+            }
+            _ => None,
+        }
     }
 
     fn scenes(&self, d: &mut Draw, p: &Patch, f: &Frame) {
@@ -685,8 +946,10 @@ impl Surface {
         let bank = self.controls.bank.read();
         let isolated = self.controls.solo_in(&bank);
         let cue = isolated.map_or_else(|| self.cue(), |i| FIRST + i);
-        let weights = self.controls.weights();
-        if let Some(i) = isolated {
+        let weights = self.controls.scene_weights(&bank, p, f.orbit, f.note as u8);
+        let amounts = self.scene_weights(&bank, p, f);
+        let adjusting = self.active_adjustment();
+        if let Some(i) = isolated.filter(|_| self.armed.is_none()) {
             self.title(
                 d,
                 901.,
@@ -714,31 +977,20 @@ impl Surface {
             button(d, CANCEL, "Cancel", MUTED, false);
         } else {
             self.title(d, 901., 91., "Scenes", 16., TEXT);
-            button(
-                d,
-                CAPTURE,
-                "Capture timbre",
-                AQUA,
-                self.controls.library.read().capture,
-            );
+            button(d, LIVE_BUTTON, "Live", AQUA, cue == LIVE);
             if let Some(s) = self.source() {
                 d.text_right(1127., 90., "DEPTH", 11., SOURCE[s]);
-            } else {
-                d.text_right(1127., 90., "MORPH", 11., MUTED);
             }
         }
-        button(d, LIVE_BUTTON, "Live", AQUA, cue == LIVE);
-        button(d, BASE_BUTTON, "Base", GOLD, cue == BASE);
-        button(d, SET_BASE, "Set base", GOLD, false);
         for (i, &c) in SCENE.iter().enumerate() {
             let r = row(i);
-            let (x, y, w, _) = r;
+            let (x, y, _, _) = r;
             let slot = bank.slots[i].as_ref();
             let empty = slot.is_none();
             let armed = self.armed == Some(i);
             let on = cue == i + FIRST && !empty;
             let moving = isolated.is_none() && f.modulating && f.voices > 0;
-            let current = if moving { f.weights[i] } else { weights[i] };
+            let current = amounts[i];
             let cy = y + r.3 * 0.5;
             if empty && !armed {
                 let hover = d.is_hovered(r);
@@ -746,8 +998,7 @@ impl Surface {
                     d.panel_fill(r, tint(c, 0.07));
                 }
                 let ink = if hover { c } else { MUTED };
-                d.circle(x + 10., cy, 4., ink, false);
-                let px = x + w - 29.;
+                let px = morph(i).0 + 24.;
                 d.line(px - 6., cy, px + 6., cy, ink, 1.6);
                 d.line(px, cy - 6., px, cy + 6., ink, 1.6);
                 continue;
@@ -764,10 +1015,8 @@ impl Surface {
             if on || armed {
                 d.rounded_rect(x + 1., y + 4., 3., 38., 1.5, if armed { ROSE } else { c });
             }
-            d.circle(x + 10., cy, 4., c, true);
             let name = slot.map_or("New", |v| v.name.as_str());
-            let nx = x + 20.;
-            let width = arm(i).0 - nx - 4.;
+            let (nx, _, width, _) = scene_name(i);
             if let Some(rename) = self.rename.as_ref().filter(|r| r.slot == i) {
                 d.panel_fill((nx - 3., cy - 11., width + 6., 22.), tint(BG, 0.72));
                 let sel = rename.selection();
@@ -789,39 +1038,47 @@ impl Surface {
             } else {
                 let prev = d.font;
                 d.font = self.bold.get();
-                let title = d.fit_text(name, width, 13.).into_owned();
-                d.text(nx, cy + 4., &title, 13., TEXT);
+                let (title, ink) = match adjusting {
+                    Some(Value::Morph(slot)) if slot == i => {
+                        let amount = match self.drag {
+                            Some(Drag::Adjust { n, .. }) => n,
+                            _ => self.controls.morph[i].amount.value(),
+                        };
+                        (format!("{:.0}%", amount * 100.), c)
+                    }
+                    Some(key @ Value::SceneDepth(s, slot)) if slot == i => {
+                        let depth = inspector::dragged_depth(self, key)
+                            .unwrap_or_else(|| self.route(s, i).depth);
+                        (format!("{:+.1}%", depth * 100.), SOURCE[s])
+                    }
+                    _ => (d.fit_text(name, width, 13.).into_owned(), TEXT),
+                };
+                d.text(nx, cy + 4., &title, 13., ink);
                 d.font = prev;
             }
             if armed {
-                let count = self.controls.sound(&bank, cue).changes(&bank.base).count();
                 let save = full_arm(i);
                 d.panel_fill(
                     save,
                     tint(ROSE, if d.is_hovered(save) { 0.28 } else { 0.16 }),
                 );
                 d.with_label_font(|d| {
-                    d.text_centered(
-                        save.0 + save.2 / 2.,
-                        cy + 4.,
-                        &format!("Save {count}"),
-                        11.,
-                        ROSE,
-                    )
+                    d.text_centered(save.0 + save.2 / 2., cy + 4., "Save", 11., ROSE)
                 });
             } else {
                 let record = arm(i);
                 let hover = d.is_hovered(record);
-                d.panel_fill(record, if hover { tint(ROSE, 0.18) } else { LINE });
+                if hover {
+                    d.panel_fill(record, tint(ROSE, 0.18));
+                }
                 d.circle(
                     record.0 + record.2 * 0.5,
                     cy,
-                    4.5,
-                    if hover { ROSE } else { MUTED },
+                    if hover { 5. } else { 4. },
+                    ROSE,
                     true,
                 );
                 if self.armed.is_none() {
-                    d.panel_fill(solo(i), LINE);
                     quiet(d, solo(i), "S", GOLD, isolated == Some(i));
                 }
             }
@@ -829,15 +1086,18 @@ impl Surface {
                 continue;
             }
             let mr = morph(i);
-            if isolated.is_some() {
-                d.text_right(mr.0 + mr.2 - 10., cy + 4., "Paused", 11.5, MUTED);
-                continue;
-            }
             let mut knob = KnobLayout::new(mr);
-            knob.cx = x + w - 29.;
+            knob.cx = mr.0 + 24.;
             knob.cy = cy;
             knob.radius = 15.5;
             let center = (knob.cx, knob.cy);
+            if isolated.is_some() {
+                plots::dial(d, center, knob.radius, 0., current, MUTED);
+                for x in [knob.cx - 3., knob.cx + 3.] {
+                    d.line(x, knob.cy - 4., x, knob.cy + 4., MUTED, 2.5);
+                }
+                continue;
+            }
             let mut shown = None;
             let mut poly = false;
             let mut dot = 0.;
@@ -849,13 +1109,13 @@ impl Surface {
                 }
                 if editing.is_none() {
                     d.circle(
-                        knob.cx + 22. + (dot / 35.0_f32).floor() * 4.,
-                        knob.cy - 15. + dot % 35.,
-                        2.,
+                        nx + 2. + dot,
+                        cy + 11.,
+                        1.35,
                         if r.bypass { MUTED } else { ink },
                         true,
                     );
-                    dot += 5.;
+                    dot += 3.5;
                 }
                 if r.active() {
                     shown = Some(s);
@@ -875,68 +1135,41 @@ impl Surface {
                 let depth = self.route(s, i).depth;
                 let visible = depth.abs() > 1e-5 || hover;
                 let ink = if visible { SOURCE[s] } else { MUTED };
-                d.knob_with_layout_bipolar(&knob, "", "", 0.5 + depth * 0.5, ink, false);
-                if visible {
-                    let pct = if depth.abs() < 0.1 && depth != 0. {
-                        format!("{:+.1}%", 100. * depth)
-                    } else {
-                        format!("{:+.0}%", 100. * depth)
-                    };
-                    d.text_right(knob.cx - 25., cy + 4., &pct, 11., ink);
-                }
+                plots::dial(d, center, knob.radius, 0.5, 0.5 + depth * 0.5, ink);
             } else {
-                let pct = format!("{:.0}%", current * 100.);
-                d.text_right(
-                    knob.cx - 25.,
-                    cy + 4.,
-                    &pct,
-                    11.5,
-                    if isolated.is_some() { MUTED } else { TEXT },
-                );
-                d.knob_with_layout(
-                    &knob,
-                    "",
-                    "",
-                    weights[i],
-                    if isolated.is_some() { MUTED } else { c },
-                    isolated.is_some(),
-                );
-                if isolated.is_some() {
-                    for x in [knob.cx - 3., knob.cx + 3.] {
-                        d.line(x, knob.cy - 4., x, knob.cy + 4., MUTED, 2.5);
-                    }
+                plots::amount_dial(d, center, knob.radius, current, c);
+            }
+            if let Some(s) = editing.or(shown) {
+                let r = self.route(s, i);
+                if r.active() {
+                    let low = if r.bipolar {
+                        weights[i] - r.depth
+                    } else {
+                        weights[i]
+                    };
+                    plots::range(d, center, 20., low, weights[i] + r.depth, SOURCE[s]);
                 }
             }
-            if isolated.is_none() || editing.is_some() {
-                if let Some(s) = editing.or(shown) {
-                    let r = self.route(s, i);
-                    if r.active() {
-                        let low = if r.bipolar {
-                            weights[i] - r.depth
-                        } else {
-                            weights[i]
-                        };
-                        plots::range(d, center, 20., low, weights[i] + r.depth, SOURCE[s]);
-                    }
+            if moving && shown.is_some() {
+                if poly {
+                    let (lo, hi) = f.dots[..f.voices]
+                        .iter()
+                        .fold((current, current), |(lo, hi), voice| {
+                            (lo.min(voice[i]), hi.max(voice[i]))
+                        });
+                    plots::range(d, center, 20., lo, hi, tint(c, 0.8));
                 }
-                if moving && shown.is_some() {
-                    if poly {
-                        for dot in &f.dots[..f.voices] {
-                            plots::range(d, center, 20., dot[i], dot[i], tint(c, 0.8));
-                        }
-                    }
-                    plots::range(d, center, 20., current, current, TEXT);
-                }
+                plots::range(d, center, 20., weights[i], current, TEXT);
             }
         }
-        self.orbit(d, p, f, &bank);
+        self.orbit(d, p, &bank, amounts);
         let fade = self.controls.fade.value();
         bar(d, FADE, "Cue fade", &time_label(fade_ms(fade)), fade, GOLD);
     }
 
     fn orbit_setting(&self, d: &mut Draw, p: &Patch, key: usize, label: &str, c: Ink) {
         self.knob_state(key).draw(d, |d| {
-            let r = orbit_control(key);
+            let r = self.orbit_field(key);
             let (x, y, w, h) = r;
             let (v, value, ink) = if let Some(s) = self.source() {
                 let n = p.depth[s][key];
@@ -972,30 +1205,22 @@ impl Surface {
         self.title(d, x + 14., y + 30., "Orbit", 15., c);
         self.state(Hit::OrbitButton(3))
             .draw(d, |d| button(d, panel_button(3), "Reset", ROSE, false));
-        for (key, label) in ORBIT_OPTIONS.into_iter().zip([
-            "Playback",
-            "Speed",
-            "Influence",
-            "Jitter",
-            "Note offset",
-        ]) {
+        for (key, label) in
+            ORBIT_OPTIONS
+                .into_iter()
+                .zip(["Playback", "Speed", "Jitter", "Note offset"])
+        {
             self.orbit_setting(d, p, key, label, c);
-        }
-        d.line(x + 14., y + 188., x + w - 14., y + 188., LINE, 1.);
-        self.title(d, x + 14., y + 209., "Scene radius", 13., c);
-        let bank = self.controls.bank.read();
-        for (i, slot) in bank.slots.iter().enumerate() {
-            let name = slot.as_ref().map_or("Empty", |s| s.name.as_str());
-            let label = d.with_label_font(|d| d.fit_text(name, 79., 12.).into_owned());
-            self.orbit_setting(d, p, 203 + i, &label, SCENE[i]);
         }
     }
 
-    fn orbit(&self, d: &mut Draw, p: &Patch, f: &Frame, bank: &Bank) {
+    fn orbit(&self, d: &mut Draw, p: &Patch, bank: &Bank, amounts: crate::morph::Weights) {
         let c = color(ORBIT);
         self.title(d, 901., 353., "Orbit", 14., c);
         self.state(Hit::OrbitButton(0)).draw(d, |d| {
-            button(d, panel_button(0), "Record", ROSE, self.record_path);
+            let r = panel_button(0);
+            button(d, r, "", ROSE, self.record_path);
+            d.circle(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5, 5., ROSE, true);
         });
         self.state(Hit::OrbitButton(1)).draw(d, |d| {
             let r = panel_button(1);
@@ -1013,6 +1238,41 @@ impl Surface {
                 d.fill_poly(&[(x - 3.5, y - 5.5), (x + 5.5, y), (x - 3.5, y + 5.5)], ink);
             }
         });
+        self.state(Hit::OrbitButton(4)).draw(d, |d| {
+            let r = panel_button(4);
+            button(d, r, "", c, self.orbit_latch);
+            d.touch_icon(
+                r.0 + r.2 * 0.5,
+                r.1 + r.3 * 0.5,
+                if self.orbit_latch { c } else { TEXT },
+            );
+        });
+        let r = panel_button(5);
+        button(d, r, "", c, self.orbit_expanded);
+        for i in [-1., 1.] {
+            for j in [-1., 1.] {
+                let x = r.0 + r.2 * 0.5 + i * if self.orbit_expanded { 2. } else { 7. };
+                let y = r.1 + r.3 * 0.5 + j * if self.orbit_expanded { 2. } else { 7. };
+                let len = if self.orbit_expanded { 5. } else { -5. };
+                d.poly(
+                    &[(x + i * len, y), (x, y), (x, y + j * len)],
+                    if self.orbit_expanded { c } else { TEXT },
+                    1.6,
+                );
+            }
+        }
+        if self.orbit_expanded {
+            for (key, label) in
+                ORBIT_OPTIONS
+                    .into_iter()
+                    .zip(["Playback", "Speed", "Jitter", "Note offset"])
+            {
+                self.orbit_setting(d, p, key, label, c);
+            }
+            self.state(Hit::OrbitButton(3))
+                .draw(d, |d| button(d, WIDE_RESET, "Reset", ROSE, false));
+            return;
+        }
         let r = panel_button(2);
         button(d, r, "", c, self.orbit_menu);
         for dx in [-6., 0., 6.] {
@@ -1024,14 +1284,51 @@ impl Surface {
                 true,
             );
         }
-        plots::grid(d, ORBIT_HIT, 8);
-        self.orbit_wave(d);
+        self.orbit_plot(d, p, bank, amounts, ORBIT_HIT, ORBIT_GRAPH);
+    }
+
+    fn orbit_plot(
+        &self,
+        d: &mut Draw,
+        p: &Patch,
+        bank: &Bank,
+        amounts: crate::morph::Weights,
+        bounds: Rect,
+        graph: Rect,
+    ) {
+        let c = color(ORBIT);
+        let screen = |v| orbit_screen(graph, v);
+        if bounds == WIDE_ORBIT {
+            d.square_rect(bounds.0, bounds.1, bounds.2, bounds.3, BG);
+        }
+        let pad = if bounds == WIDE_ORBIT {
+            wide_pad()
+        } else {
+            bounds
+        };
+        d.panel_fill(pad, BG);
+        self.orbit_wave(d, pad);
+        let show_axes = self.source().is_some() && graph == self.orbit_graph();
         self.state(Hit::OrbitPad).draw(d, |d| {
-            let pad = self.controls.design.read().pad;
-            let path: Vec<_> = pad
+            let design = self.controls.design.read().pad;
+            let (cx, cy) = screen([0.5, 0.5]);
+            let nodes = design.nodes.map(screen);
+            let mut planets = nodes;
+            planets.sort_by(|a, b| {
+                (a.1 - cy)
+                    .atan2(a.0 - cx)
+                    .total_cmp(&(b.1 - cy).atan2(b.0 - cx))
+            });
+            for (i, &(x, y)) in planets.iter().enumerate() {
+                let (nx, ny) = planets[(i + 1) % SLOTS.len()];
+                d.line(x, y, nx, ny, tint(MUTED, 0.42), 1.);
+                d.line(x, y, cx, cy, tint(MUTED, 0.36), 1.);
+            }
+            d.circle(cx, cy, 4., MUTED, false);
+            let path: Vec<_> = design
                 .path
                 .iter()
-                .take(pad.count as usize)
+                .take(design.count as usize)
                 .map(|v| screen(*v))
                 .collect();
             if path.len() > 1 {
@@ -1040,39 +1337,56 @@ impl Surface {
                     d.circle(x, y, 1.6, c, true);
                 }
             }
+            let axes = show_axes.then(|| [self.orbit_field(196), self.orbit_field(197)]);
+            let mut labels = orbit::Labels::new(pad, nodes, axes);
+            let font = d.font;
+            d.font = self.bold.get();
+            let size = if bounds == WIDE_ORBIT { 16. } else { 14. };
             for (i, scene) in bank.slots.iter().enumerate() {
-                let (x, y) = screen(pad.nodes[i]);
-                let enabled = scene.is_some() && !pad.disabled[i];
+                let (x, y) = nodes[i];
+                let enabled = scene.is_some() && !design.disabled[i];
                 let ink = if enabled { SCENE[i] } else { MUTED };
-                d.circle(x, y, 8. + f.weights[i] * 7., tint(ink, 0.22), true);
+                d.circle(x, y, 8. + amounts[i] * 7., tint(ink, 0.22), true);
                 d.circle(x, y, 4., ink, enabled);
                 if let Some(slot) = scene {
-                    d.with_label_font(|d| {
-                        let name = d.fit_text(&slot.name, 69., 10.5).into_owned();
-                        if x < 1015. {
-                            d.text(x + 10., y + 3., &name, 10.5, ink);
-                        } else {
-                            d.text_right(x - 10., y + 3., &name, 10.5, ink);
-                        }
-                    });
+                    let width = d.text_width(&slot.name, size);
+                    let (left, top, w, h) = labels.place(i, width, size);
+                    if width <= w {
+                        d.text_middle(left, top + h * 0.5, &slot.name, size, ink);
+                    } else {
+                        let name = d.fit_text(&slot.name, w, size);
+                        d.text_middle(left, top + h * 0.5, &name, size, ink);
+                    }
                 }
             }
-            let (x, y) = screen(pad.pos(&f.values, f.orbit));
+            d.font = font;
+            let (x, y) = screen(design.point(amounts));
+            if self.orbit_tracking {
+                // Beyond the planet polygon the blend stops at its edge.
+                let (mx, my) = screen([p.knobs[196], p.knobs[197]]);
+                if (mx - x).hypot(my - y) > 8. {
+                    d.line(x, y, mx, my, tint(c, 0.42), 1.);
+                    d.circle(mx, my, 6., c, false);
+                }
+            }
             d.circle(x, y, 7., tint(TEXT, 0.6), false);
             d.circle(x, y, 3.5, TEXT, true);
         });
-        if self.source().is_some() {
+        if show_axes {
             self.orbit_setting(d, p, 196, "X", c);
             self.orbit_setting(d, p, 197, "Y", c);
         }
-        self.orbit_setting(d, p, 202, "Pad mix", c);
     }
 
     fn cable(&self, d: &mut Draw) {
         let (Some(Drag::Route(s)), Some((x, y))) = (self.drag, self.hover) else {
             return;
         };
-        let (sx, sy, w, h) = if self.inspector.open {
+        let (sx, sy, w, h) = if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+            source(s)
+        } else if self.page == Page::Library {
+            PRESET
+        } else if self.inspector.open {
             rail_tab(false)
         } else {
             source(s)
@@ -1095,24 +1409,42 @@ impl Surface {
 
     fn pane(&self, d: &mut Draw, p: &Patch, f: &Frame, current: Page) {
         match current {
-            Page::Paths => self.paths(d, p, f),
+            Page::Noise(osc) | Page::OscMod(osc) | Page::Resonance(osc) | Page::Unison(osc) | Page::Oscillators(osc) => {
+                self.osc_overview(current, d, p, f);
+                self.knobs(d, p, f, current, true);
+                if let Some(active) = current.detail() {
+                    self.accordion(d, p, f, osc, active);
+                } else if matches!(current, Page::Noise(_)) {
+                    self.noise(d, p, f);
+                } else if matches!(current, Page::Resonance(_)) {
+                    self.resonance(d, f);
+                    self.knobs(d, p, f, current, false);
+                } else {
+                    self.osc_modulation(d, p, f);
+                }
+                return;
+            }
             Page::Filters => self.filters(d, p, f),
-            Page::Body => self.body(d, f),
-            Page::Unison(j) => self.unison(d, p, f, j),
-            Page::Sources(osc) => self.source_page(d, osc, p, f),
-            Page::Settings => self.settings_page(d, p, f),
-            Page::Library => self.library_page(d),
+            Page::Paths => self.paths(d, p, f),
+            Page::Library => {
+                self.library_page(d);
+                self.settings_panel(d, p, f);
+            }
             Page::Effects => self.effects(d, p, f),
-            Page::Oscillators => self.oscillators(d, p, f),
             Page::Motion(s) => self.motion(d, p, f, s),
             Page::Active => self.active_routes(d, p),
             Page::Matrix => self.draw_matrix(d, p, f),
         }
-        self.knobs(d, p, f, current);
+        self.knobs(d, p, f, current, false);
     }
     pub(super) fn paint(&self, d: &mut Draw, p: &Patch, f: &Frame, appearance: &str) {
         let pointer = d.hover;
-        if self.menu.is_some() || self.group_menu || self.response.is_some() {
+        if self.menu.is_some()
+            || self.group_menu
+            || self.response.is_some()
+            || self.capture.is_some()
+            || self.browser.tag_editor.is_some()
+        {
             d.hover = None;
         }
         let menu_hover = d.hover;
@@ -1127,69 +1459,54 @@ impl Surface {
         let fading = self.scope.borrow_mut().update(&self.monitor, f);
         self.animating
             .set(motion.is_some() || fading || self.rename.is_some());
-        if let Some((from, elapsed)) = motion {
-            let shared_osc = page_osc(from).is_some() && page_osc(self.page).is_some();
-            let shared_sources = matches!(
-                (from, self.page),
-                (Page::Sources(0..=2), Page::Sources(0..=2))
-            );
-            let travel = if matches!(self.page, Page::Unison(_))
-                || from.position() < self.page.position()
-                || (from == Page::Oscillators && matches!(self.page, Page::Sources(0..=2)))
-                || (shared_sources
-                    && matches!((from,self.page), (Page::Sources(a),Page::Sources(b)) if a < b))
-            {
-                874.
+        let fraction = self.orbit_fraction();
+        if fraction < 1. {
+            if let Some((from, elapsed)) = motion {
+                let travel = if from.section_index() < self.page.section_index() {
+                    874.
+                } else {
+                    -874.
+                };
+                let entry = pleasant_ui::page_slide::position(travel, 0., elapsed);
+                d.scissor(14., 62., 862., 592.);
+                let hover = d.hover.take();
+                for (page, offset) in [(from, entry - travel), (self.page, entry)] {
+                    d.offset_x = offset;
+                    self.pane(d, p, f, page);
+                }
+                d.offset_x = 0.;
+                d.hover = hover;
+                d.reset_scissor();
             } else {
-                -874.
-            };
-            let entry = pleasant_ui::page_slide::position(travel, 0., elapsed);
-            let top = if shared_osc { 99. } else { 62. };
-            d.scissor(14., top, 862., 654. - top);
-            let hover = d.hover.take();
-            for (page, offset) in [(from, entry - travel), (self.page, entry)] {
-                d.offset_x = offset;
-                if !shared_osc {
-                    if let Some(osc) = page_osc(page) {
-                        self.osc_tabs(d, osc);
-                    }
-                }
-                if !shared_sources {
-                    if let Page::Sources(osc) = page {
-                        self.source_toolbar(d, osc, p);
-                    }
-                }
-                self.pane(d, p, f, page);
+                self.pane(d, p, f, self.page);
             }
-            d.offset_x = 0.;
-            d.hover = hover;
-            d.reset_scissor();
-            if shared_osc {
-                if let Some(osc) = page_osc(self.page) {
-                    self.osc_tabs(d, osc);
-                }
-            }
-            if shared_sources {
-                if let Page::Sources(osc) = self.page {
-                    self.source_toolbar(d, osc, p);
-                }
-            }
-        } else {
-            if let Some(osc) = page_osc(self.page) {
-                self.osc_tabs(d, osc);
-            }
-            if let Page::Sources(osc) = self.page {
-                self.source_toolbar(d, osc, p);
-            }
-            self.pane(d, p, f, self.page);
+            self.rail(d, p, f);
         }
-        self.rail(d, p, f);
+        if fraction != self.orbit_expanded as u8 as f32 {
+            self.animating.set(true);
+        }
+        if fraction > 0. {
+            let (x, y, w, h) = WIDE_ORBIT;
+            let bank = self.controls.bank.read();
+            let amounts = self.scene_weights(&bank, p, f);
+            d.scissor(x, y, w, h);
+            d.offset_x = w * (1. - fraction);
+            self.orbit_plot(d, p, &bank, amounts, WIDE_ORBIT, wide_graph());
+            d.offset_x = 0.;
+            d.reset_scissor();
+        }
         self.scenes(d, p, f);
         if self.orbit_menu {
             d.hover = menu_hover;
             self.orbit_options(d, p);
         }
-        if motion.is_none() {
+        if motion.is_none()
+            && fraction == 0.
+            && self
+                .page
+                .detail()
+                .is_none_or(|part| self.detail_shares(part) == part.shares())
+        {
             self.draw_highlight(d);
         }
         if self.group_menu {
@@ -1216,13 +1533,42 @@ impl Surface {
         if let Some(Drag::Route(s)) = self.drag {
             d.outline(OUTPUT, tint(SOURCE[s], 0.48));
         }
+        self.performance_wheels(d, p, f);
         self.keyboard_with_spectrum(d, f.rate);
+        self.chord_bracket(d, f.chord);
         self.cable(d);
         self.state(Hit::History(false))
             .draw(d, |d| button(d, UNDO, "Undo", AQUA, false));
         self.state(Hit::History(true))
             .draw(d, |d| button(d, REDO, "Redo", IRIS, false));
-        d.bottom_tooltip((20. - LEFT, 724., 980. + LEFT, 40.), &self.tooltip(), MUTED);
+        eco_leaf(d, self.controls.design.read().eco);
+        let (x, y, w, h) = SETTINGS_COG;
+        let (cx, cy) = (x + w / 2., y + h / 2.);
+        let active = self.page == Page::Library;
+        button(d, SETTINGS_COG, "", AQUA, active);
+        let ink = if active || d.is_hovered(SETTINGS_COG) {
+            AQUA
+        } else {
+            TEXT
+        };
+        let teeth: [_; 32] = std::array::from_fn(|i| {
+            let angle = i as f32 * std::f32::consts::TAU / 32.;
+            let radius = if i % 4 < 2 { 9. } else { 6.5 };
+            (cx + radius * angle.cos(), cy + radius * angle.sin())
+        });
+        d.fill_poly(&teeth, ink);
+        d.circle(cx, cy, 3.5, PANEL, true);
+        let end = if self.back.is_empty() {
+            UNDO.0
+        } else {
+            button(d, BACK, "‹  Back", AQUA, false);
+            BACK.0
+        };
+        d.bottom_tooltip(
+            (20. - LEFT, 724., end - 25. + LEFT, 40.),
+            &self.tooltip(),
+            MUTED,
+        );
         if let Some(menu) = &self.menu {
             d.hover = pointer;
             menu.draw(d, &p.knobs);
@@ -1231,21 +1577,30 @@ impl Surface {
             d.hover = pointer;
             editor.draw(self, d);
         }
+        if let Some(take) = &self.capture {
+            d.hover = pointer;
+            take.draw(self, d);
+        }
+        if let Some(editor) = &self.browser.tag_editor {
+            d.hover = pointer;
+            self.draw_tag_editor(d, editor);
+        }
     }
 }
 
 impl Surface {
-    fn body(&self, d: &mut Draw, f: &Frame) {
-        for i in 0..2 {
-            d.panel_fill(editor_row(i), PANEL);
-        }
-        d.panel_fill((16., 64., 858., 347.), PANEL);
+    fn resonance(&self, d: &mut Draw, f: &Frame) {
         let k = &f.values;
         let c = color(BODY);
-        quiet(d, BODY_BACK, "‹  Paths", c, false);
-        self.title(d, 143., 96., "Body", 15., c);
+        self.title(d, 288., 103., "Resonance", 15., c);
         let place = self.controls.view_design().body_place;
-        choices::select(d, BODY_PLACE, place.label(), c, place != crate::studio::BodyPlace::PostFilters);
+        choices::select(
+            d,
+            BODY_PLACE,
+            place.label(),
+            c,
+            place != crate::studio::BodyPlace::PostFilters,
+        );
         let n = 4 + crate::studio::pick(
             if self.controls.design.read().eco {
                 k[236].min(0.28)
@@ -1254,10 +1609,10 @@ impl Surface {
             },
             29,
         );
-        d.text_right(856., 96., &format!("{n} modes"), 13., c);
+        d.text(404., 103., &format!("{n} modes"), 13., c);
         self.knob_state(236).draw(d, |d| {
-            plots::grid(d, MOTION_GRAPH, 16);
-            let (x, y, w, h) = MOTION_GRAPH;
+            plots::grid(d, BODY_GRAPH, 16);
+            let (x, y, w, h) = BODY_GRAPH;
             for i in 0..n {
                 let x = x + w * (i as f32 + 0.5) / n as f32;
                 let level = (h - 12.) / (1. + k[229] * i as f32 * 0.65);

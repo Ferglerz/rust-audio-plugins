@@ -4,10 +4,29 @@ use crate::waves::{self, Tables, Wave, FRAMES, LEN};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
+/// Audio engine identities. Waveform corners belong to the patch, not the library.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Kind {
     #[default]
+    Table,
+    Basic,
+    Noise,
+    Organ,
+    Fm,
+    Sample,
+    Granular,
+    Additive,
+    Resynthesis,
+    Dsf,
+    LiveIn,
+    LiveCloud,
+}
+
+/// Engine chooser commands, also used to author factory sounds. Only Kind
+/// is serialized. Sine, Saw, Pulse and Triangle set the two Basic axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
     Table,
     Sine,
     Saw,
@@ -23,9 +42,10 @@ pub enum Kind {
     Dsf,
     LiveIn,
     LiveCloud,
+    Basic,
 }
-impl Kind {
-    pub const ALL: [Self; 15] = [
+impl Source {
+    pub const ALL: [Self; 16] = [
         Self::Table,
         Self::Sine,
         Self::Saw,
@@ -41,9 +61,73 @@ impl Kind {
         Self::Dsf,
         Self::LiveIn,
         Self::LiveCloud,
+        Self::Basic,
     ];
     pub fn label(self) -> &'static str {
         crate::studio::ENGINES[self as usize]
+    }
+    pub fn xy(self) -> Option<[f32; 2]> {
+        Some(match self {
+            Self::Sine => [0., 0.],
+            Self::Triangle => [1., 0.],
+            Self::Saw => [0., 1.],
+            Self::Pulse => [1., 1.],
+            _ => return None,
+        })
+    }
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Sine | Self::Triangle | Self::Saw | Self::Pulse | Self::Basic => Kind::Basic,
+            Self::Table => Kind::Table,
+            Self::Noise => Kind::Noise,
+            Self::Organ => Kind::Organ,
+            Self::Fm => Kind::Fm,
+            Self::Sample => Kind::Sample,
+            Self::Granular => Kind::Granular,
+            Self::Additive => Kind::Additive,
+            Self::Resynthesis => Kind::Resynthesis,
+            Self::Dsf => Kind::Dsf,
+            Self::LiveIn => Kind::LiveIn,
+            Self::LiveCloud => Kind::LiveCloud,
+        }
+    }
+}
+impl Kind {
+    #[cfg(test)]
+    pub const ALL: [Self; 12] = [
+        Self::Table,
+        Self::Basic,
+        Self::Noise,
+        Self::Organ,
+        Self::Fm,
+        Self::Sample,
+        Self::Granular,
+        Self::Additive,
+        Self::Resynthesis,
+        Self::Dsf,
+        Self::LiveIn,
+        Self::LiveCloud,
+    ];
+    pub fn source(self, j: usize, k: &[f32; crate::patch::N]) -> Source {
+        use crate::patch::{WAVE_X, WAVE_Y};
+        if self == Self::Basic {
+            let xy = [k[WAVE_X[j]], k[WAVE_Y[j]]];
+            for corner in [Source::Sine, Source::Triangle, Source::Saw, Source::Pulse] {
+                if corner.xy() == Some(xy) {
+                    return corner;
+                }
+            }
+        }
+        self.command()
+    }
+    fn command(self) -> Source {
+        Source::ALL
+            .into_iter()
+            .find(|s| s.kind() == self && s.xy().is_none())
+            .unwrap()
+    }
+    pub fn label(self) -> &'static str {
+        self.command().label()
     }
     pub fn cyclic(self) -> bool {
         !matches!(
@@ -56,11 +140,18 @@ impl Kind {
                 | Self::LiveCloud
         )
     }
+    pub fn supports_symmetry(self) -> bool {
+        self.cyclic() && self != Self::Noise
+    }
     pub fn player(self) -> bool {
         matches!(self, Self::Sample | Self::Granular)
     }
     pub fn file(self) -> bool {
         self.player() || self == Self::Resynthesis
+    }
+    /// Input clips, analyzed spectra and the live ring play at 1× on C4.
+    pub fn native_c4(self) -> bool {
+        self.file() || self == Self::LiveCloud
     }
     pub fn live(self) -> bool {
         matches!(self, Self::LiveIn | Self::LiveCloud)
@@ -89,14 +180,46 @@ impl OscRate {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(try_from = "LibraryData", into = "LibraryData")]
 pub struct Library {
-    pub capture: bool,
-    pub snapshots: [Option<Arc<Timbre>>; 7],
+    pub snapshots: [Option<Arc<Timbre>>; crate::patch::SLOTS.len()],
     pub tables: [Option<Arc<Custom>>; 3],
     pub engines: [Kind; 3],
     pub rates: [OscRate; 3],
+    pub bypass: [bool; 3],
     #[serde(default)]
     pub input_bus: [u8; 3],
     pub clips: Clips,
+}
+
+impl Library {
+    pub fn set_source(&mut self, k: &mut [f32; crate::patch::N], j: usize, source: Source) {
+        use crate::patch::{WAVE_X, WAVE_Y};
+        self.engines[j] = source.kind();
+        if let Some([x, y]) = source.xy() {
+            k[WAVE_X[j]] = x;
+            k[WAVE_Y[j]] = y;
+        }
+    }
+    pub fn set_sources(&mut self, k: &mut [f32; crate::patch::N], sources: [Source; 3]) {
+        for (j, source) in sources.into_iter().enumerate() {
+            self.set_source(k, j, source);
+        }
+    }
+    pub fn same_assets(&self, other: &Self) -> bool {
+        fn same<T, const N: usize>(a: &[Option<Arc<T>>; N], b: &[Option<Arc<T>>; N]) -> bool {
+            a.iter().zip(b).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+        }
+        self.engines == other.engines
+            && self.rates == other.rates
+            && self.bypass == other.bypass
+            && self.input_bus == other.input_bus
+            && same(&self.snapshots, &other.snapshots)
+            && same(&self.tables, &other.tables)
+            && same(&self.clips, &other.clips)
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -296,16 +419,17 @@ impl Library {
 // Clip indices are local to each instrument. The runtime only sees shared, immutable buffers.
 #[derive(Serialize, Deserialize)]
 struct LibraryData {
-    capture: bool,
     engines: [Kind; 3],
     #[serde(default)]
     rates: [OscRate; 3],
     #[serde(default)]
+    bypass: [bool; 3],
+    #[serde(default)]
     input_bus: [u8; 3],
     tables: [Option<Arc<Custom>>; 3],
-    snapshots: [Option<Arc<Timbre>>; 7],
+    snapshots: [Option<Arc<Timbre>>; crate::patch::SLOTS.len()],
     pool: Vec<Arc<Clip>>,
-    files: [[Option<usize>; 3]; 8],
+    files: [[Option<usize>; 3]; crate::patch::CUES],
 }
 impl From<Library> for LibraryData {
     fn from(l: Library) -> Self {
@@ -328,9 +452,9 @@ impl From<Library> for LibraryData {
             })
         });
         Self {
-            capture: l.capture,
             engines: l.engines,
             rates: l.rates,
+            bypass: l.bypass,
             input_bus: l.input_bus,
             tables: l.tables,
             snapshots: l.snapshots,
@@ -342,7 +466,7 @@ impl From<Library> for LibraryData {
 impl TryFrom<LibraryData> for Library {
     type Error = &'static str;
     fn try_from(mut d: LibraryData) -> Result<Self, Self::Error> {
-        if d.pool.len() > 24
+        if d.pool.len() > 3 * crate::patch::CUES
             || d.files
                 .iter()
                 .flatten()
@@ -351,7 +475,6 @@ impl TryFrom<LibraryData> for Library {
         {
             return Err("Invalid sample bank");
         }
-        d.snapshots[1 + crate::patch::SLOTS.len()..].fill(None);
         let files = |i: usize| d.files[i].map(|id| id.map(|id| d.pool[id].clone()));
         for (i, t) in d.snapshots.iter_mut().enumerate() {
             if let Some(s) = t {
@@ -368,9 +491,9 @@ impl TryFrom<LibraryData> for Library {
             }
         }
         Ok(Self {
-            capture: d.capture,
             engines: d.engines,
             rates: d.rates,
+            bypass: d.bypass,
             input_bus: d.input_bus,
             tables: d.tables,
             snapshots: d.snapshots,
@@ -380,14 +503,13 @@ impl TryFrom<LibraryData> for Library {
 }
 impl Library {
     pub fn table_changes(&self) -> bool {
-        self.capture
-            && self.snapshots.iter().flatten().any(|s| {
-                (0..3).any(|j| {
-                    self.engines[j] == Kind::Table
-                        && self.tables[j].as_ref().map(Arc::as_ptr)
-                            != s.tables[j].as_ref().map(Arc::as_ptr)
-                })
+        self.snapshots.iter().flatten().any(|s| {
+            (0..3).any(|j| {
+                self.engines[j] == Kind::Table
+                    && self.tables[j].as_ref().map(Arc::as_ptr)
+                        != s.tables[j].as_ref().map(Arc::as_ptr)
             })
+        })
     }
     pub fn valid(&self) -> bool {
         self.clips
@@ -421,25 +543,19 @@ impl Timbre {
 }
 impl Library {
     pub fn store(&mut self, i: usize, d: &crate::modulation::Design) {
-        self.snapshots[i] = self.capture.then(|| {
-            Arc::new(Timbre {
-                clips: self.clips.clone(),
-                tables: self.tables.clone(),
-                offsets: d.offsets,
-                lfos: d.lfos,
-                curves: d.curves,
-                order: d.order,
-            })
-        });
+        self.snapshots[i] = Some(Arc::new(Timbre {
+            clips: self.clips.clone(),
+            tables: self.tables.clone(),
+            offsets: d.offsets,
+            lfos: d.lfos,
+            curves: d.curves,
+            order: d.order,
+        }));
     }
     pub fn snapshot(&self, cue: usize) -> Option<&Timbre> {
-        if !self.capture || cue == 0 {
-            return None;
-        }
         self.snapshots
-            .get(cue - 1)?
+            .get(cue.checked_sub(crate::patch::FIRST)?)?
             .as_deref()
-            .or(self.snapshots[0].as_deref())
     }
     pub fn table_at<'a>(
         &'a self,

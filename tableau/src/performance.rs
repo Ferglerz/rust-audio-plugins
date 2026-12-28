@@ -9,6 +9,90 @@ pub enum Mode {
     Mono,
     Legato,
 }
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Poly => "Poly",
+            Self::Mono => "Mono",
+            Self::Legato => "Legato",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Retrigger {
+    #[default]
+    Follow,
+    Always,
+    Hold,
+}
+impl Retrigger {
+    pub const ALL: [Self; 3] = [Self::Follow, Self::Always, Self::Hold];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Follow => "Follow",
+            Self::Always => "Always",
+            Self::Hold => "Hold",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Priority {
+    #[default]
+    Last,
+    Low,
+    High,
+}
+impl Priority {
+    pub const ALL: [Self; 3] = [Self::Last, Self::Low, Self::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Last => "Last note",
+            Self::Low => "Lowest note",
+            Self::High => "Highest note",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlideMode {
+    #[default]
+    Time,
+    Rate,
+}
+impl GlideMode {
+    pub const ALL: [Self; 2] = [Self::Time, Self::Rate];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Time => "Constant time",
+            Self::Rate => "Constant rate",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlideCurve {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    SCurve,
+    Steps,
+}
+impl GlideCurve {
+    pub const ALL: [Self; crate::modulation::MAPS.len()] = [
+        Self::Linear,
+        Self::EaseIn,
+        Self::EaseOut,
+        Self::SCurve,
+        Self::Steps,
+    ];
+
+    pub fn label(self) -> &'static str {
+        crate::modulation::MAPS[self as usize]
+    }
+
+    pub fn position(self, progress: f32) -> f32 {
+        crate::modulation::remap(self as u8, progress)
+    }
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Zone {
     #[default]
@@ -133,6 +217,10 @@ impl Scale {
 pub struct Setup {
     pub name: String,
     pub mode: Mode,
+    pub priority: Priority,
+    pub glide_mode: GlideMode,
+    pub glide_curve: GlideCurve,
+    pub retrigger: [Retrigger; 4],
     pub zone: Zone,
     pub takeover: Takeover,
     pub range: u8,
@@ -147,6 +235,10 @@ impl Default for Setup {
         Self {
             name: "Initial sound".into(),
             mode: Mode::Poly,
+            priority: Priority::Last,
+            glide_mode: GlideMode::Time,
+            glide_curve: GlideCurve::Linear,
+            retrigger: [Retrigger::Follow; 4],
             zone: Zone::Off,
             takeover: Takeover::Follow,
             range: 48,
@@ -160,6 +252,10 @@ impl Setup {
     pub fn performance(&self) -> Performance {
         let mut p = Performance {
             mode: self.mode,
+            priority: self.priority,
+            glide_mode: self.glide_mode,
+            glide_curve: self.glide_curve,
+            retrigger: self.retrigger,
             zone: self.zone,
             takeover: self.takeover,
             range: self.range.clamp(1, 96) as f32,
@@ -176,6 +272,10 @@ impl Setup {
 #[derive(Clone, Copy)]
 pub struct Performance {
     pub mode: Mode,
+    pub priority: Priority,
+    pub glide_mode: GlideMode,
+    pub glide_curve: GlideCurve,
+    pub retrigger: [Retrigger; 4],
     pub zone: Zone,
     pub takeover: Takeover,
     pub range: f32,
@@ -218,7 +318,7 @@ pub enum Expression {
     Pitch(f32),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Key {
     pub channel: u8,
     pub note: u8,
@@ -243,6 +343,10 @@ impl Default for Held {
     }
 }
 impl Held {
+    pub fn contains(&self, channel: u8, note: u8, id: Option<i32>) -> bool {
+        self.keys[..self.len].iter().any(|k| k.matches(channel, note, id))
+    }
+
     pub fn push(&mut self, key: Key) {
         self.remove(|k| k.matches(key.channel, key.note, key.id));
         if self.len == self.keys.len() {
@@ -262,8 +366,15 @@ impl Held {
         }
         self.len = count;
     }
-    pub fn last(&self) -> Option<Key> {
-        self.keys[..self.len].last().copied()
+    pub fn selected(&self, priority: Priority) -> Option<Key> {
+        let held = &self.keys[..self.len];
+        // max_by_key picks the newest equal pitch, including across MPE channels.
+        match priority {
+            Priority::Last => held.last(),
+            Priority::Low => held.iter().max_by_key(|key| std::cmp::Reverse(key.note)),
+            Priority::High => held.iter().max_by_key(|key| key.note),
+        }
+        .copied()
     }
     pub fn bits(&self) -> u128 {
         self.keys[..self.len]

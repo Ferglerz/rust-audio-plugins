@@ -1,9 +1,11 @@
 mod availability;
 use availability::{Availability, State as ControlState};
+mod capture;
 mod choices;
 mod eq;
 mod events;
 mod fields;
+mod inputs;
 mod inspector;
 mod layout;
 mod library;
@@ -198,19 +200,22 @@ struct Surface {
     controls: Arc<Controls>,
     monitor: Arc<Monitor>,
     keyboard: Rc<PlayableKeyboard>,
+    wake: Box<dyn Fn()>,
     font: Cell<Option<FontId>>,
     label: Cell<Option<FontId>>,
     bold: Cell<Option<FontId>>,
     page: Page,
     assets: sources::AssetEditor,
-    last_editor: [Page; TABS.len()],
+    last_overview: Page,
     last_osc: usize,
+    accordion: Option<([f32; 2], std::time::Instant)>,
     highlight: Option<(Rect, std::time::Instant)>,
+    recent_scroll: Option<(Value, std::time::Instant)>,
     response: Option<response::Editor>,
-    network: usize,
     expression: Option<(usize, String)>,
     record_path: bool,
     history: crate::program::History,
+    capture: Option<capture::Take>,
     dirty: Cell<bool>,
     paint_state: std::cell::RefCell<Option<Availability>>,
     browser: library::Browser,
@@ -225,15 +230,22 @@ struct Surface {
     inspector: inspector::Inspector,
     menu: Option<choices::Menu>,
     previous: Page,
+    back: Vec<Page>,
+    input_pages: [usize; 2],
     slide: Option<(Page, std::time::Instant)>,
     animating: Rc<Cell<bool>>,
     rack_motion: Cell<Option<paint::RackMotion>>,
     rack_first: usize,
     eq_expanded: bool,
     vocoder_expanded: bool,
+    shaper_expanded: bool,
     eq_transition: Option<std::time::Instant>,
     filtered: bool,
     orbit_menu: bool,
+    orbit_latch: bool,
+    orbit_tracking: bool,
+    orbit_expanded: bool,
+    orbit_slide: Option<(f32, std::time::Instant)>,
     group_menu: bool,
     tab_down: bool,
     matrix: matrix::State,
@@ -249,19 +261,22 @@ impl Surface {
             controls,
             monitor,
             keyboard,
+            wake: Box::new(|| {}),
             font: Cell::new(None),
             label: Cell::new(None),
             bold: Cell::new(None),
             page: Page::default(),
             assets: Default::default(),
-            last_editor: TABS.map(|t| t.0),
+            last_overview: Page::default(),
             last_osc: 0,
+            accordion: None,
             highlight: None,
+            recent_scroll: None,
             response: None,
-            network: 0,
             expression: None,
             record_path: false,
             history: Default::default(),
+            capture: None,
             dirty: Cell::new(false),
             paint_state: Default::default(),
             browser: Default::default(),
@@ -276,15 +291,22 @@ impl Surface {
             inspector: Default::default(),
             menu: None,
             previous: Page::default(),
+            back: Vec::new(),
+            input_pages: [0; 2],
             slide: None,
             animating: Default::default(),
             rack_motion: Default::default(),
             rack_first: 0,
             eq_expanded: false,
             vocoder_expanded: false,
+            shaper_expanded: false,
             eq_transition: None,
             filtered: false,
             orbit_menu: false,
+            orbit_latch: false,
+            orbit_tracking: false,
+            orbit_expanded: false,
+            orbit_slide: None,
             group_menu: false,
             tab_down: false,
             matrix: Default::default(),
@@ -303,14 +325,128 @@ impl Surface {
     fn cue(&self) -> usize {
         self.controls.cue.value() as usize
     }
+    fn rack_expanded(&self) -> bool {
+        self.eq_expanded || self.vocoder_expanded || self.shaper_expanded
+    }
+
     fn sound(&self) -> Patch {
-        self.controls.sound(&self.controls.bank.read(), self.cue())
+        let frame = self.monitor.frame.read();
+        self.controls.sound_at(
+            &self.controls.bank.read(),
+            self.cue(),
+            frame.orbit,
+            frame.note as u8,
+        )
+    }
+
+    fn scene_weights(&self, bank: &Bank, p: &Patch, f: &Frame) -> crate::morph::Weights {
+        if self.controls.solo_in(bank).is_some() {
+            return [0.; SLOTS.len()];
+        }
+        let mut weights = if f.modulating && f.voices > 0 {
+            f.weights
+        } else {
+            self.controls.scene_weights(bank, p, f.orbit, f.note as u8)
+        };
+        let total = weights.iter().sum::<f32>().max(1.);
+        for w in &mut weights {
+            *w /= total;
+        }
+        weights
+    }
+    // The oscillator shortcut can edit retrigger directly only for a single route.
+    fn oscillator_envelope(&self, osc: usize) -> Option<usize> {
+        let targets = self.controls.design.read().amp_routing.targets;
+        let mut rows = (0..targets.len()).filter(|&row| targets[row].includes(osc));
+        let row = rows.next()?;
+        rows.next().is_none().then_some(row)
+    }
+    fn detail_shares(&self, active: Detail) -> [f32; 2] {
+        let target = active.shares();
+        let Some((from, start)) = self.accordion else {
+            return target;
+        };
+        let elapsed = start.elapsed().as_secs_f32();
+        if elapsed >= pleasant_ui::page_slide::DURATION {
+            return target;
+        }
+        std::array::from_fn(|i| pleasant_ui::page_slide::position(from[i], target[i], elapsed))
+    }
+
+    fn orbit_fraction(&self) -> f32 {
+        let target = self.orbit_expanded as u8 as f32;
+        self.orbit_slide.map_or(target, |(from, start)| {
+            pleasant_ui::page_slide::position(from, target, start.elapsed().as_secs_f32())
+        })
+    }
+    fn toggle_orbit(&mut self) {
+        self.orbit_slide = Some((self.orbit_fraction(), std::time::Instant::now()));
+        self.orbit_expanded = !self.orbit_expanded;
+        self.orbit_menu = false;
+        self.highlight = None;
+        self.animating.set(true);
+    }
+    fn orbit_graph(&self) -> Rect {
+        if self.orbit_expanded {
+            wide_graph()
+        } else {
+            ORBIT_GRAPH
+        }
+    }
+    fn orbit_field(&self, key: usize) -> Rect {
+        if !self.orbit_expanded {
+            return orbit_control(key);
+        }
+        if matches!(key, 196 | 197) {
+            let (x, y, w, h) = WIDE_ORBIT;
+            return (
+                x + w * 0.5 - 105. + 110. * (key - 196) as f32,
+                y + h * 0.5 - 18.,
+                100.,
+                36.,
+            );
+        }
+        let row = ORBIT_OPTIONS.iter().position(|&i| i == key).unwrap();
+        (900., 370. + 46. * row as f32, 230., 39.)
     }
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.raw_hit_at(x, y).filter(|&h| !self.state(h).blocked())
     }
     fn raw_hit_at(&self, x: f32, y: f32) -> Option<Hit> {
-        if self.menu.is_some() || self.response.is_some() {
+        if self.capture.is_some() || self.menu.is_some() || self.response.is_some() {
+            return None;
+        }
+        if !self.back.is_empty() && point_in_rect(x, y, BACK) {
+            return Some(Hit::Back);
+        }
+        if point_in_rect(x, y, INPUTS) {
+            return Some(Hit::Inputs);
+        }
+        if self.orbit_expanded {
+            if point_in_rect(x, y, WIDE_ORBIT) {
+                if self.orbit_fraction() < 1. || !point_in_rect(x, y, wide_pad()) {
+                    return None;
+                }
+                if self.source().is_some() {
+                    return (196..=197)
+                        .find(|&i| point_in_rect(x, y, self.orbit_field(i)))
+                        .map(|i| Hit::Value(Value::Knob(i)));
+                }
+                return Some(Hit::OrbitPad);
+            }
+            if point_in_rect(x, y, ORBIT_HIT) {
+                if point_in_rect(x, y, WIDE_RESET) {
+                    return Some(Hit::OrbitButton(3));
+                }
+                return ORBIT_OPTIONS
+                    .into_iter()
+                    .find(|&i| point_in_rect(x, y, self.orbit_field(i)))
+                    .map(|i| Hit::Value(Value::Knob(i)));
+            }
+            if point_in_rect(x, y, panel_button(2)) {
+                return None;
+            }
+        } else if self.orbit_fraction() > 0. && point_in_rect(x, y, WIDE_ORBIT) {
             return None;
         }
         if self.orbit_menu && point_in_rect(x, y, ORBIT_MENU) {
@@ -327,7 +463,7 @@ impl Surface {
                 .find(|&i| point_in_rect(x, y, orbit_control(i)))
                 .map(|i| Hit::Value(Value::Knob(i)));
         }
-        if point_in_rect(x, y, MOD_STRIP) {
+        if self.page != Page::Library && point_in_rect(x, y, MOD_STRIP) {
             for open in [false, true] {
                 if point_in_rect(x, y, rail_tab(open)) {
                     return Some(Hit::Rail(open));
@@ -337,9 +473,29 @@ impl Surface {
                 return self.inspector_hit(x, y);
             }
         }
-        if let Page::Sources(osc @ 0..=2) = self.page {
-            if self.engines()[osc] == Kind::Table && point_in_rect(x, y, FRAME_STRIP) {
-                return Some(Hit::Frame(frame_index(x, self.frame_count(osc))));
+        if let Some(active) = self.page.detail() {
+            let shares = self.detail_shares(active);
+            if shares != active.shares() && point_in_rect(x, y, OSC_DETAIL) {
+                // Only folded tabs are live while the controls are sliding.
+                let osc = self.page.overview_osc()?;
+                return DETAILS
+                    .into_iter()
+                    .find(|&panel| {
+                        panel != active
+                            && shares[panel as usize] < 0.08
+                            && point_in_rect(x, y, panel.animated_rect(shares))
+                    })
+                    .map(|panel| Hit::Page(panel.page(osc)));
+            }
+        }
+        if let Page::Oscillators(osc @ 0..=2) = self.page {
+            if self.engines()[osc] == Kind::Table {
+                if let Some(hit) = self.frame_action_at(osc, x, y) {
+                    return Some(hit);
+                }
+                if point_in_rect(x, y, FRAME_STRIP) {
+                    return Some(Hit::Frame(frame_index(x, self.frame_count(osc))));
+                }
             }
         }
         if self.group_menu && self.page == Page::Matrix {
@@ -357,19 +513,12 @@ impl Surface {
                 if home == Page::Effects && self.page == home && self.vocoder_expanded {
                     return Some(Hit::VocToggle);
                 }
-                if matches!(home, Page::Motion(_)) {
-                    return Some(Hit::Page(if self.page.section() == home {
-                        self.page
-                    } else {
-                        self.selected
-                            .map(Page::Motion)
-                            .unwrap_or(self.last_editor[i])
-                    }));
-                }
-                return Some(Hit::Page(if self.page.section() == home {
-                    home
+                return Some(Hit::Page(if home == Page::Oscillators(0) {
+                    self.page
+                        .overview_osc()
+                        .map_or(self.last_overview, Page::Oscillators)
                 } else {
-                    self.last_editor[i]
+                    home
                 }));
             }
         }
@@ -386,9 +535,6 @@ impl Surface {
             if point_in_rect(x, y, VOC_TOGGLE) {
                 return Some(Hit::VocToggle);
             }
-            if let Some(slot) = (0..UNITS).find(|&i| point_in_rect(x, y, chain_item(i))) {
-                return Some(Hit::RackSlot(slot));
-            }
             if self.eq_expanded {
                 return self
                     .eq_point(x, y)
@@ -404,108 +550,65 @@ impl Surface {
                 }
                 return insert_parameter(crate::effects::VOCODER, EQ_ROW, x, y);
             }
+            if self.shaper_expanded {
+                return insert_parameter(crate::effects::SHAPER, EQ_ROW, x, y)
+                    .or_else(|| hit_for(self.page, self.engines(), self.armed, x, y));
+            }
             return insert_hit(self.controls.view_design().order, self.rack_first, x, y);
         }
-        if let Page::Motion(s @ (MAIN_MOD | AUX_MOD)) = self.page {
-            for bus in 0..2 {
-                if point_in_rect(x, y, audio_bus_gain(bus)) {
-                    return Some(Hit::Value(Value::Knob(if bus == 0 {
-                        IN_MAIN_GAIN
-                    } else {
-                        IN_AUX_GAIN
-                    })));
-                }
-                if point_in_rect(x, y, audio_bus_width(bus)) {
-                    return Some(Hit::Value(Value::Knob(if bus == 0 {
-                        IN_MAIN_WIDTH
-                    } else {
-                        IN_AUX_WIDTH
-                    })));
-                }
-                if point_in_rect(x, y, audio_bus_channel(bus)) {
-                    return Some(Hit::InputAction(InputControl::Channel(bus)));
-                }
-                if point_in_rect(x, y, audio_bus_feature(bus)) {
-                    return Some(Hit::InputAction(InputControl::Feature(bus)));
-                }
-                if point_in_rect(x, y, audio_bus_stereo(bus)) {
-                    return Some(Hit::InputAction(InputControl::StereoEnv(bus)));
-                }
-                if point_in_rect(x, y, audio_bus_freeze(bus)) {
-                    return Some(Hit::InputAction(InputControl::FreezeRing(bus)));
-                }
-            }
-            if point_in_rect(x, y, AUDIO_THRU_BTN) {
-                return Some(Hit::InputAction(InputControl::Thru));
-            }
-            if point_in_rect(x, y, AUDIO_GATE_SRC_BTN) {
-                return Some(Hit::InputAction(InputControl::GateSource));
-            }
-            if point_in_rect(x, y, AUDIO_GATE_PITCH_BTN) {
-                return Some(Hit::InputAction(InputControl::GatePitch));
-            }
-            if point_in_rect(x, y, AUDIO_THRU_BAR) {
-                return Some(Hit::Value(Value::Knob(IN_THRU_LEVEL)));
-            }
-            if point_in_rect(x, y, AUDIO_GATE_BAR) {
-                return Some(Hit::Value(Value::Knob(IN_GATE_THRESH)));
-            }
-            if point_in_rect(x, y, AUDIO_AUX_SEND_BTN) {
-                return Some(Hit::InputAction(InputControl::AuxSend));
-            }
-            if point_in_rect(x, y, AUDIO_BODY_EXCITE_BTN) {
-                return Some(Hit::InputAction(InputControl::BodyExcite));
-            }
-            if point_in_rect(x, y, AUDIO_BODY_EXCITE_BAR) {
-                return Some(Hit::Value(Value::Knob(BODY_EXT_EXCITE)));
-            }
-            let _ = s;
+        if self.page.inputs() && point_in_rect(x, y, MOTION_PANEL) {
+            return self.audio_input_hit(x, y);
         }
-        if self.page == Page::Oscillators {
-            let engines = self.engines();
-            for j in 0..3 {
-                if engines[j].live() {
-                    if point_in_rect(x, y, osc_bus_btn(j)) {
-                        return Some(Hit::OscInputBus(j));
-                    }
-                    if point_in_rect(x, y, osc_capture_sample(j)) {
-                        return Some(Hit::CaptureLive(j, false));
-                    }
-                    if point_in_rect(x, y, osc_capture_table(j)) {
-                        return Some(Hit::CaptureLive(j, true));
-                    }
-                }
-            }
-        }
-        if self.page == Page::Filters && point_in_rect(x, y, FILTER_AUX_SRC) {
-            return Some(Hit::InputAction(InputControl::AuxSend));
-        }
-        if self.page == Page::Paths {
-            if point_in_rect(x, y, PATH_EXT_MAIN) {
-                return Some(Hit::Value(Value::Knob(AUDIO_EXT_MAIN)));
-            }
-            if point_in_rect(x, y, PATH_EXT_AUX) {
-                return Some(Hit::Value(Value::Knob(AUDIO_EXT_AUX)));
-            }
-        }
-        if self.page == Page::Paths && point_in_rect(x, y, PATH_MATRIX) {
-            let start = NETWORK + 9 * self.network;
-            if let Some(key) = (start..start + 9)
-                .chain([MATRIX_MIX])
-                .find(|&k| point_in_rect(x, y, network_cell(k)))
-            {
-                return Some(Hit::Value(Value::Knob(key)));
+        if self.page == Page::Paths && point_in_rect(x, y, PATH_SIGNAL) {
+            if let Some(hit) = self.signal_hit(x, y) {
+                return Some(hit);
             }
         }
         let engines = self.engines();
-        if let Page::Sources(j) = self.page {
+        if let Page::Oscillators(j) = self.page {
             if engines[j].player() && point_in_rect(x, y, SAMPLE_WAVE) {
                 return Some(Hit::Value(Value::Knob(self.sample_marker(j, x, y))));
             }
         }
+        if let Some(j) = self.page_gesture().filter(|_| point_in_rect(x, y, MOTION_PANEL)) {
+            use crate::studio::ExpressionMode;
+            let mode = self.controls.design.read().gestures[j].mode;
+            let over = |r| point_in_rect(x, y, r);
+            if mode != ExpressionMode::Direct {
+                if over(GESTURE_RISE_BTN) {
+                    return Some(Hit::GestureRise);
+                }
+                if over(GESTURE_PERSIST_BTN) {
+                    return Some(Hit::GesturePersist);
+                }
+            }
+            if mode == ExpressionMode::Formula && over(GESTURE_FORMULA_BTN) {
+                return Some(Hit::Generator(4));
+            }
+            if mode == ExpressionMode::Shaped {
+                for (r, h) in [
+                    (GESTURE_RECIPE_BTN, Hit::GestureRecipe),
+                    (GESTURE_DRIVER_BTN, Hit::GestureDriver),
+                    (GESTURE_COMBINE_BTN, Hit::GestureCombine),
+                    (GESTURE_BAR_0, Hit::GestureBar(0)),
+                    (GESTURE_BAR_1, Hit::GestureBar(1)),
+                    (GESTURE_BAR_2, Hit::GestureBar(2)),
+                ] {
+                    if over(r) {
+                        return Some(h);
+                    }
+                }
+            }
+        }
         let hit = hit_for(self.page, engines, self.armed, x, y);
         match hit {
-            Some(Hit::Capture) if self.controls.solo().is_some() => return None,
+            Some(Hit::Retrigger(osc)) if matches!(self.page, Page::Oscillators(_)) => {
+                return Some(
+                    self.oscillator_envelope(osc)
+                        .map_or(Hit::Page(Page::Motion(AMP_SOURCES[0])), Hit::Retrigger),
+                );
+            }
+            Some(Hit::Cue(LIVE)) if self.controls.solo().is_some() => return None,
             Some(Hit::FinishRouting) if self.source().is_none() => return None,
             Some(Hit::Clear)
                 if !self
@@ -523,17 +626,6 @@ impl Surface {
             Some(Hit::SaveDirect) if self.browser.naming.is_some() => return None,
             _ => (),
         }
-        if self.page.section() == Page::Oscillators {
-            for (i, &(page, _)) in self.page.editors().iter().enumerate() {
-                if hit == Some(Hit::Page(page)) && point_in_rect(x, y, editor_tab(self.page, i)) {
-                    return Some(Hit::Page(match page {
-                        Page::Sources(_) => Page::Sources(self.last_osc),
-                        Page::Unison(_) => Page::Unison(self.last_osc),
-                        _ => page,
-                    }));
-                }
-            }
-        }
         if let Some(h @ Hit::Offset(j, row, _)) = hit {
             if self.source().is_some() && !self.state(h).blocked() {
                 return Some(Hit::Value(Value::Knob(crate::unison::row_key(j, row % 5))));
@@ -545,23 +637,22 @@ impl Surface {
                     if key == stack(j) {
                         let (_, r) = self.locate(key)?;
                         if y >= voice_depth_rect(r, true).1 {
-                            return Some(Hit::Value(Value::Knob(cross(j) + 3)));
+                            return Some(Hit::Value(Value::Knob(EXTRA_VOICES + j)));
                         }
                     }
                 }
-                if let Some(pad) = pads::Pad::find(self.page, key) {
+                if let Some(pad) = pads::Pad::find(self.page, self.engines(), key) {
                     return Some(Hit::Value(Value::Knob(pad.axis(y))));
                 }
             }
         }
         if self.source().is_none() {
             let env = match (self.page, hit) {
-                (Page::Paths, Some(Hit::Envelope)) => Some((ATTACK, ENV_PLOT)),
-                (Page::Motion(s @ (2 | 5 | 6)), Some(Hit::Source(_)))
-                    if point_in_rect(x, y, AUX_PLOT) =>
-                {
-                    Some((env_start(s), AUX_PLOT))
-                }
+                (Page::Motion(_), Some(Hit::Source(s))) => AMP_SOURCES
+                    .iter()
+                    .position(|&src| src == s)
+                    .filter(|&row| point_in_rect(x, y, env_plot(row)))
+                    .map(|row| (ADSR[row], env_plot(row))),
                 _ => None,
             };
             if let Some((start, r)) = env {
@@ -613,7 +704,7 @@ impl Surface {
     }
     fn page_gesture(&self) -> Option<usize> {
         match self.page {
-            Page::Motion(s @ 23..=24) => Some(s - 23),
+            Page::Motion(s) => EXPRESSION_SOURCES.iter().position(|&id| id == s),
             _ => None,
         }
     }
@@ -674,11 +765,19 @@ impl Surface {
         d.ox += LEFT * d.s;
         d.hover = self.hover;
         let mut frame = *self.monitor.frame.read();
+        // Audio can run with the editor closed, then stop before the editor
+        // reopens. Use the same published interval the Capture action reads.
+        for (bus, history) in self.monitor.histories.read().iter().enumerate() {
+            if let Some(history) = history {
+                frame.input_seconds[bus] = history.seconds();
+            }
+        }
         let patch = self.display_patch(&frame);
         if frame.voices == 0 {
             if frame.effects.tail {
                 frame.values[..FX].copy_from_slice(&patch.knobs[..FX]);
-                frame.values[GLIDE..].copy_from_slice(&patch.knobs[GLIDE..]);
+                frame.values[GLIDE..FX_EXT].copy_from_slice(&patch.knobs[GLIDE..FX_EXT]);
+                frame.values[FX_END..].copy_from_slice(&patch.knobs[FX_END..]);
             } else {
                 frame.values = patch.knobs;
             }
@@ -699,7 +798,13 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        if matches!(self.drag, Some(events::Drag::Wheel(0))) {
+            self.play_wheel(0, 0.5);
+        }
         self.controls.set_solo(None);
+        self.monitor
+            .sc_listen
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.monitor.preview.write() = None;
     }
 }
@@ -737,6 +842,7 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<B
         controls.editor.clone(),
         ViziaTheming::Custom,
         move |cx, gui| {
+            let wheel_gui = gui.clone();
             let keyboard = Rc::new(PlayableKeyboard::new(monitor.keyboard.clone(), move || {
                 gui.request_process()
             }));
@@ -744,7 +850,11 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<B
             let shared = monitor.clone();
             let last = Cell::new(false);
             let previous_learn = Cell::new(0);
-            let surface = Surface::new(controls.clone(), monitor.clone(), keyboard.clone());
+            let last_inputs = Cell::new((false, false, [0.; 2]));
+            let last_chord = Cell::new(crate::chord::Bracket::default());
+            let mut surface = Surface::new(controls.clone(), monitor.clone(), keyboard.clone());
+            surface.wake = Box::new(move || wheel_gui.request_process());
+            let wheels = Cell::new([0.5, 0.]);
             let animating = surface.animating.clone();
             surface
                 .build(cx, |cx| {
@@ -752,7 +862,17 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<B
                     start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, move |cx| {
                         let busy = {
                             let frame = shared.frame.read();
-                            frame.voices > 0
+                            let inputs = (
+                                frame.has_main_input,
+                                frame.has_aux_input,
+                                frame.input_seconds,
+                            );
+                            wheels.replace(frame.wheels) != frame.wheels
+                                || last_inputs.replace(inputs) != inputs
+                                || frame.input_recent
+                                || frame.input_peaks.iter().flatten().any(|&peak| peak > 1e-5)
+                                || frame.voices > 0
+                                || last_chord.replace(frame.chord) != frame.chord
                                 || frame.effects.tail
                                 || frame.moving
                                 || frame.peak != [0.; 2]

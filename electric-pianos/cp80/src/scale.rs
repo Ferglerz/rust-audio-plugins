@@ -172,6 +172,14 @@ fn diameter(n: u8) -> f64 {
     }
 }
 pub(crate) fn spec(midi: u8) -> Option<KeySpec> {
+    let mut spec = base_spec(midi)?;
+    apply_cp80_voicing(&mut spec);
+    Some(spec)
+}
+
+/// Interpolate within one construction, excluding observations specific
+/// to individual string pairs on the sampled CP-80.
+pub(crate) fn base_spec(midi: u8) -> Option<KeySpec> {
     let anchors = match midi {
         21..=42 => SINGLE,
         43..=62 => WOUND,
@@ -189,7 +197,7 @@ pub(crate) fn spec(midi: u8) -> Option<KeySpec> {
         .binary_search_by_key(&midi, |(key, _)| *key)
         .map(|i| crate::contact::CONTACT[i].1)
         .unwrap_or_else(|_| [lerp(a.k, b.k), lerp(a.pos, b.pos), lerp(a.kg, b.kg)]);
-    let mut spec = KeySpec {
+    let spec = KeySpec {
         midi,
         strings: if midi <= 42 { 1 } else { 2 },
         cents: f64::from(CENTS[usize::from(midi - 21)]),
@@ -208,6 +216,11 @@ pub(crate) fn spec(midi: u8) -> Option<KeySpec> {
         bearing_imbalance: 0.,
         losses_db_s: std::array::from_fn(|i| lerp(a.loss[i], b.loss[i])),
     };
+    Some(spec)
+}
+
+fn apply_cp80_voicing(spec: &mut KeySpec) {
+    let midi = spec.midi;
     if midi == 74 {
         // D5 has no native recording. Fit the ringing fundamental level and
         // relative partials to the two adjacent modeled keys across velocities.
@@ -238,5 +251,4 @@ pub(crate) fn spec(midi: u8) -> Option<KeySpec> {
         spec.unison_cents = 0.35;
         spec.losses_db_s[1] = spec.losses_db_s[0] + 40.;
     }
-    Some(spec)
 }

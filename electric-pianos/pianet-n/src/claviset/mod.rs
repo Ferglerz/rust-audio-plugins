@@ -83,6 +83,9 @@ impl Engine {
             |rate| Panel::new(instrument, rate),
         )
     }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        self.panel.set_eq_ratios(ratios);
+    }
     pub fn set_controls(&mut self, c: Controls) {
         self.panel.set(Controls {
             swell: c.swell.clamp(0., 1.),
@@ -98,6 +101,9 @@ impl crate::keyboard::Action for Key {
     type Observation = Observation;
     fn reset(&mut self) {
         self.reset()
+    }
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.set_wear(wear);
     }
     fn press(&mut self, velocity: f64) {
         self.press(velocity)

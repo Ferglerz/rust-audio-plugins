@@ -18,6 +18,9 @@ impl Engine {
             Panel::new(rate, receiver_ohms)
         })
     }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        self.panel.set_eq_ratios(ratios);
+    }
     pub fn set_controls(&mut self, c: Controls) {
         let alignment = c.alignment_mm.clamp(-1., 1.);
         if alignment != self.panel.controls.alignment_mm {

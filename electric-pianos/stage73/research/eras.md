@@ -170,16 +170,18 @@ Three pitches in `sparkle2.mp3` have exposed releases. The intervals below measu
 | A4 at 13.190 s | 10 / 11 ms | 17 / 10 ms |
 | D5 at 16.655 s | 19 / 9 ms | 16 / 10 ms |
 
-Tim Kahn recorded a Mark II harp through a Bellari tube preamp. Four individual notes are identifiable by pitch. E3 and E6 set the fundamental loss multipliers to 1.05 and 0.29, with logarithmic interpolation across semitones and fixed endpoint values outside the span. E4 and E7 were reserved for evaluation. The E7 tail still decays too slowly. Measured velocities and a keybed identification would help separate this particular harp's voicing from plastic-key action. [E3 recording](https://freesound.org/people/tim.kahn/sounds/65725/) · [E4](https://freesound.org/people/tim.kahn/sounds/65726/) · [E6](https://freesound.org/people/tim.kahn/sounds/65659/) · [E7](https://freesound.org/people/tim.kahn/sounds/65660/)
+Tim Kahn recorded a Mark II harp through a Bellari tube preamp. E3 and E6 set the fundamental loss multipliers to 1.05 and 0.29, with logarithmic interpolation across semitones. Above E6 the multiplier increases quadratically to 0.435 at E7. Both ends clamp to the native keyboard. E7 is now a calibration point. E4 remains outside the decay fit. Measured velocities and a keybed identification would help separate this particular harp's voicing from plastic-key action. [E3 recording](https://freesound.org/people/tim.kahn/sounds/65725/) · [E4](https://freesound.org/people/tim.kahn/sounds/65726/) · [E6](https://freesound.org/people/tim.kahn/sounds/65659/) · [E7](https://freesound.org/people/tim.kahn/sounds/65660/)
 
 A second pass compared 17 individual notes from Kahn’s harp at a fixed modeled velocity of 0.69. At 13 pitches, the stock height and gap were adjusted to the recorded octave and third harmonic during the attack and early sustain. The fit limited changes in fundamental level to 3 dB. The pickups can be positioned individually, and interpolating the same offset to neighboring keys sometimes deepened an octave cancellation. Across all 17 notes the median absolute octave error fell from 13.49 to 1.24 dB over 90–300 ms. In the 400–620 ms window excluded from fitting, octave error fell from 14.43 to 3.85 dB and third-harmonic error from 17.08 to 11.46 dB. These are harmonic levels relative to each strike’s fundamental. The MP3 previews include the Bellari preamp and the original strike velocities are unknown. The optional neighbor filenames are listed by Freesound ID in the comparison script. [Tim Kahn’s Mark II recordings](https://freesound.org/people/tim.kahn/packs/3957/) · [Reference comparison](era_audio.py) · [Individual pickup adjustments](calibration.py)
 
-| Mark II fundamental decay at modeled velocity 0.69 | Recording | Before decay fit | Implemented |
+| Mark II fundamental decay at modeled velocity 0.69 | Recording | Before treble revision | Current |
 | --- | ---: | ---: | ---: |
-| E3, fitted | −2.78 dB/s | −2.64 dB/s | −2.76 dB/s |
-| E4, held out | −3.73 dB/s | −4.98 dB/s | −3.49 dB/s |
-| E6, fitted | −12.32 dB/s | −42.81 dB/s | −12.78 dB/s |
-| E7, held out | −44.51 dB/s | −100.19 dB/s | −29.52 dB/s |
+| E3, fitted | −2.78 dB/s | −3.18 dB/s | −3.18 dB/s |
+| E4, held out | −3.73 dB/s | −3.81 dB/s | −3.81 dB/s |
+| E6, fitted | −12.32 dB/s | −12.79 dB/s | −12.79 dB/s |
+| E7, fitted | −44.51 dB/s | −29.52 dB/s | −44.00 dB/s |
+
+The two model columns use fresh 48 kHz harp renders from the same checkout, changing only the Mark II loss above E6. The recording column uses the previous measurements. At velocities 0.37075, 0.69 and 1.0, the revised E7 slopes are −44.00, −44.00 and −43.98 dB/s. The check also covered MIDI 86–99. Variation across adjacent notes remains substantial. The new multiplier describes a single harp and the upper octave still needs independent recordings. [Windowing and fundamental fit](measurements.py)
 
 Before refining pickup geometry, the median Mark II second-harmonic error across these four notes was 13.79 dB. The resolved attack peak is 7.24 dB too weak on E3 and 6.17 dB too weak on held-out E4, compared with 13.53 and 11.64 dB previously. On E4 the recorded peak was at 2414 Hz and the model peak was at 2386 Hz. E6 had no resolved peak by the same criterion. These recordings give partial validation of sustain and show the remaining spectral error. Isolated, velocity-controlled recordings from identified early, mid and Mark V instruments would support independent calibration of their attacks and releases. The Late Mark I recording comparisons are in the [instrument README](../README.md).
 

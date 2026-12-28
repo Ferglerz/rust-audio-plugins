@@ -85,6 +85,10 @@ impl Piano {
     }
 
     pub fn draw_instrument(self, d: &mut Draw, notes: u128) {
+        self.draw_instrument_with_pedal(d, notes, 0);
+    }
+
+    pub(crate) fn draw_instrument_with_pedal(self, d: &mut Draw, notes: u128, sustained: u128) {
         let hover = d.hover.and_then(|(x, y)| self.note_at(x, y));
         for note in self.keys() {
             let r = self.key_rect(note);
@@ -96,6 +100,9 @@ impl Piano {
             );
             if notes & (1 << note) != 0 {
                 Self::highlight(d, r, with_alpha(GOLD, 0.75));
+            } else if sustained & (1 << note) != 0 {
+                let y = r.1 + r.3 - if is_black(note) { 7. } else { 17. };
+                d.rounded_rect(r.0 + 1., y, (r.2 - 2.).max(1.), 4., 1., crate::TEAL);
             }
         }
         // In extended mode a two-character octave label can span two naturals.

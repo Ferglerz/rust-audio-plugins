@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+wide = { workspace = true }
 pleasant-dsp = { path = "../../pleasant-dsp" }
 
 [dev-dependencies]

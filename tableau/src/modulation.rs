@@ -1,5 +1,5 @@
 //! Fixed-size curve data is copied from the editor at block boundaries.
-use crate::{patch::*, voice::Envelope, waves};
+use crate::{patch::*, waves};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_POINTS: usize = 16;
@@ -149,33 +149,148 @@ pub fn remap(mode: u8, x: f32) -> f32 {
     v.copysign(x)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Discriminants are the four destination bits in A, B, C, Feed order.
+// Serde stores the named selection, including the single-source choices.
+#[repr(u8)]
+pub enum AmpTarget {
+    Off, OscA, OscB, OscAB,
+    OscC, OscAC, OscBC, OscABC,
+    Feed, OscAFeed, OscBFeed, OscABFeed,
+    OscCFeed, OscACFeed, OscBCFeed, OscABCFeed,
+}
+
+impl AmpTarget {
+    pub const ALL: [Self; 4] = [Self::OscA, Self::OscB, Self::OscC, Self::Feed];
+
+    pub fn includes(self, source: usize) -> bool {
+        self as u8 & (1 << source) != 0
+    }
+
+    pub fn toggle(&mut self, source: usize) {
+        use AmpTarget::*;
+        const SETS: [AmpTarget; 16] = [
+            Off, OscA, OscB, OscAB, OscC, OscAC, OscBC, OscABC,
+            Feed, OscAFeed, OscBFeed, OscABFeed, OscCFeed, OscACFeed, OscBCFeed, OscABCFeed,
+        ];
+        *self = SETS[*self as usize ^ (1 << source)];
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmpOp {
+    Add,
+    Multiply,
+}
+
+impl AmpOp {
+    pub const ALL: [Self; 2] = [Self::Add, Self::Multiply];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmpRouting {
+    pub targets: [AmpTarget; 4],
+    pub ops: [AmpOp; 4],
+}
+
+impl Default for AmpRouting {
+    fn default() -> Self {
+        Self {
+            targets: AmpTarget::ALL,
+            ops: [AmpOp::Add; 4],
+        }
+    }
+}
+
+impl AmpRouting {
+    // Combine the contours before applying velocity or touch, once per source.
+    // A product on its own starts at unity, even if every contour is Multiply.
+    pub fn levels(self, envelopes: [f32; 4], gate: f32) -> [f32; 4] {
+        if self.targets == AmpTarget::ALL {
+            return envelopes;
+        }
+        let mut sums = [0.; 4];
+        let mut products = [1.; 4];
+        let mut has_add = [false; 4];
+        let mut assigned = [false; 4];
+        for (row, value) in envelopes.into_iter().enumerate() {
+            let mut bits = self.targets[row] as u8;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                assigned[i] = true;
+                match self.ops[row] {
+                    AmpOp::Add => {
+                        sums[i] += value;
+                        has_add[i] = true;
+                    }
+                    AmpOp::Multiply => products[i] *= value,
+                }
+            }
+        }
+        std::array::from_fn(|i| {
+            if !assigned[i] {
+                return gate;
+            }
+            let base = if has_add[i] { sums[i] } else { 1. };
+            (base * products[i]).min(1.)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Design {
+    pub amp_routing: AmpRouting,
     #[serde(default)]
     pub offsets: crate::unison::Offsets,
     maps: Modifiers,
     pub timing: crate::timing::Timing,
     pub generators: [crate::studio::Generator; 2],
-    #[serde(default)]
-    pub gestures: [crate::studio::GestureGenerator; 2],
+    pub gestures: [crate::studio::GestureGenerator; EXPRESSION_SOURCES.len()],
     #[serde(default)]
     pub body_place: crate::studio::BodyPlace,
     #[serde(default)]
     pub input: crate::input::InputDesign,
     pub eco: bool,
     pub filter_fm: bool,
-    pub midi: [u8; 10],
+    pub split_envelopes: bool,
+    pub midi: [u8; 4 + SLOTS.len()],
     pub pad: crate::studio::Pad,
     pub responses: crate::studio::Responses,
     pub lfos: [Lfo; 2],
     pub curves: Curves,
     pub modifiers: Modifiers,
-    #[serde(deserialize_with = "load_scene_table")]
-    pub scene_via: [[u8; 6]; SOURCES.len()],
+    pub scene_via: SceneAssignments,
     pub order: crate::effects::Order,
-    #[serde(deserialize_with = "load_scene_table")]
-    pub scene: [[u8; STORED_SLOTS]; SOURCES.len()],
+    pub scene: SceneAssignments,
 }
+// Serde and Default only implement arrays up to 32 elements.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SceneAssignments(
+    #[serde(serialize_with = "save_assignments", deserialize_with = "load_assignments")]
+    [[u8; SLOTS.len()]; SOURCES.len()],
+);
+
+impl Default for SceneAssignments {
+    fn default() -> Self {
+        Self([[0; SLOTS.len()]; SOURCES.len()])
+    }
+}
+
+impl std::ops::Index<usize> for SceneAssignments {
+    type Output = [u8; SLOTS.len()];
+    fn index(&self, source: usize) -> &Self::Output {
+        &self.0[source]
+    }
+}
+
+impl std::ops::IndexMut<usize> for SceneAssignments {
+    fn index_mut(&mut self, source: usize) -> &mut Self::Output {
+        &mut self.0[source]
+    }
+}
+
 impl Design {
     pub fn curve_mut(&mut self, j: usize) -> &mut Lfo {
         if j < 2 {
@@ -184,15 +299,33 @@ impl Design {
             &mut self.curves.shapes[j - 2]
         }
     }
+    #[inline]
     pub fn contribution(
         &self,
         s: usize,
         i: usize,
         src: crate::timing::Feed<'_>,
         depth: f32,
+        base: f32,
     ) -> f32 {
         let code = self.modifiers.get(s, i);
-        self.responses.map(self.map(s, i), src.at(s, i)) * depth * via(code, src.raw)
+        let x = src.at(s, i);
+        let map = self.map(s, i);
+        let amount = if map == 0 && code == 0 {
+            x * depth
+        } else {
+            self.responses.map(map, x) * depth * via(code, src.raw)
+        };
+        // Direct feedback into Mix or Power must neither latch a bypassed
+        // compressor on nor switch its own detector off and restart it.
+        const COMP_MIX: usize = effect(crate::effects::COMP) + 5;
+        const COMP_POWER: usize = effect(crate::effects::COMP) + crate::effects::POWER;
+        if s == GAIN_REDUCTION && matches!(i, COMP_MIX | COMP_POWER) {
+            let limit = base.clamp(0., 1.) * 0.95;
+            amount.clamp(-limit, limit)
+        } else {
+            amount
+        }
     }
 
     pub fn map(&self, s: usize, i: usize) -> u8 {
@@ -221,7 +354,7 @@ impl Design {
         }
         let mut used = [false; 32];
         for j in 0..SOURCES.len() {
-            for key in 0..N + 6 {
+            for key in DESTINATIONS.into_iter().chain(N..N + SLOTS.len()) {
                 let v = if key < N {
                     self.map(j, key)
                 } else {
@@ -243,7 +376,7 @@ impl Design {
         for (s, row) in p.depth.iter().enumerate() {
             for (i, (v, d)) in values.iter_mut().zip(row).enumerate() {
                 if *d != 0. {
-                    *v += self.contribution(s, i, sources, *d);
+                    *v += self.contribution(s, i, sources, *d, *v);
                 }
             }
         }
@@ -253,6 +386,8 @@ impl Design {
 
 #[derive(Clone, Copy)]
 pub struct Settings {
+    pub glide_mode: crate::performance::GlideMode,
+    pub glide_curve: crate::performance::GlideCurve,
     pub engines: [crate::assets::Kind; 3],
     pub design: Design,
     pub bpm: f32,
@@ -263,6 +398,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            glide_mode: crate::performance::GlideMode::Time,
+            glide_curve: Default::default(),
             engines: Default::default(),
             design: Design::default(),
             bpm: 120.,
@@ -306,7 +443,6 @@ impl Random {
 
 #[derive(Clone, Copy, Default)]
 pub struct Extra {
-    env: [Envelope; 2],
     random: [Random; 2],
     pub phases: [f32; 6],
     levels: [f32; 6],
@@ -336,14 +472,9 @@ impl Extra {
             self.release_from.copy_from_slice(&self.levels[2..]);
             self.released = true;
         }
-        for e in &mut self.env {
-            e.release();
-        }
     }
     pub fn write(&self, out: &mut [f32; SOURCES.len()], macros: [f32; 4]) {
         out[15..21].copy_from_slice(&self.levels);
-        out[5] = self.env[0].level;
-        out[6] = self.env[1].level;
         out[7] = self.random[0].from;
         let r = self.random[1];
         out[8] = r.from + (r.to - r.from) * remap(3, r.phase);
@@ -395,10 +526,8 @@ impl Extra {
                 self.levels[j] = (l.sample(*phase, 0.) + 1.) * 0.5;
             }
         }
-        for (j, e) in self.env.iter_mut().enumerate() {
-            let a = ENV2 + 4 * j;
-            e.advance([a, a + 1, a + 3].map(|i| dt / seconds(k[i])), k[a + 2]);
-            self.random[j].advance(dt * rate(k[RANDOM + j]));
+        for (j, random) in self.random.iter_mut().enumerate() {
+            random.advance(dt * rate(k[RANDOM + j]));
         }
     }
 }
@@ -451,44 +580,32 @@ impl Default for Curves {
     }
 }
 
-// One byte per assignment. Zero means full depth, 1..=27 selects a
-// secondary source. The upper bit mutes a sound assignment.
+// Zero means full depth. Secondary sources are one-based and the upper bit mutes.
 pub const MUTE: u8 = 128;
-fn load_scene_table<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<[[u8; STORED_SLOTS]; SOURCES.len()], D::Error> {
-    let rows = Vec::<[u8; STORED_SLOTS]>::deserialize(d)?;
-    if !matches!(rows.len(), 21 | 25 | 27) {
-        return Err(serde::de::Error::custom("Invalid scene table"));
-    }
-    let mut out = [[0; STORED_SLOTS]; SOURCES.len()];
-    out[..rows.len()].copy_from_slice(&rows);
-    Ok(out)
-}
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Modifiers(
-    #[serde(serialize_with = "save_modifiers", deserialize_with = "load_modifiers")]
-    [[u8; N]; SOURCES.len()],
+    #[serde(serialize_with = "save_assignments", deserialize_with = "load_assignments")]
+    [[u8; DESTINATIONS.len()]; SOURCES.len()],
 );
 impl Default for Modifiers {
     fn default() -> Self {
-        Self([[0; N]; SOURCES.len()])
+        Self([[0; DESTINATIONS.len()]; SOURCES.len()])
     }
 }
-fn save_modifiers<S: serde::Serializer>(
-    v: &[[u8; N]; SOURCES.len()],
+fn save_assignments<S: serde::Serializer, const WIDTH: usize>(
+    v: &[[u8; WIDTH]; SOURCES.len()],
     s: S,
 ) -> Result<S::Ok, S::Error> {
     s.collect_seq(v.iter().map(|row| row.as_slice()))
 }
-fn load_modifiers<'de, D: serde::Deserializer<'de>>(
+fn load_assignments<'de, D: serde::Deserializer<'de>, const WIDTH: usize>(
     d: D,
-) -> Result<[[u8; N]; SOURCES.len()], D::Error> {
+) -> Result<[[u8; WIDTH]; SOURCES.len()], D::Error> {
     let rows = Vec::<Vec<u8>>::deserialize(d)?;
-    if !matches!(rows.len(), 21 | 25 | 27) || rows.iter().any(|r| r.len() != N) {
+    if rows.len() != SOURCES.len() || rows.iter().any(|r| r.len() != WIDTH) {
         return Err(serde::de::Error::custom("Invalid assignment matrix"));
     }
-    let mut out = [[0; N]; SOURCES.len()];
+    let mut out = [[0; WIDTH]; SOURCES.len()];
     for (r, x) in out.iter_mut().zip(rows) {
         r.copy_from_slice(&x);
     }
@@ -510,7 +627,7 @@ pub fn via(code: u8, sources: &[f32; SOURCES.len()]) -> f32 {
         return 1.;
     };
     let Some(&x) = sources.get(s) else { return 1. };
-    if is_lfo(s) {
+    if bipolar_source(s) {
         (1. + x) * 0.5
     } else {
         x

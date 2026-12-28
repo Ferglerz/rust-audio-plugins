@@ -68,6 +68,7 @@ pub struct Panel {
     classic_mix: f64,
     fet_mix: f64,
     tone_history: [f64; 2],
+    eq_ratios: [f64; 2],
     tone_step: [f64; 2],
     shelf: [f64; 2],
     shelf_target: [f64; 2],
@@ -91,6 +92,7 @@ impl Panel {
             classic_mix: 1.,
             fet_mix: 0.,
             tone_history: [0.; 2],
+            eq_ratios: [1.; 2],
             tone_step: [140., 1800.].map(|hz| -(-std::f64::consts::TAU * hz / rate).exp_m1()),
             shelf: [1.; 2],
             shelf_target: [1.; 2],
@@ -124,6 +126,13 @@ impl Panel {
         n.compile_ports([2, 3], &mut self.input);
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.tone_step = [140. * ratios[0], 1800. * ratios[1]]
+                .map(|hz| -(-std::f64::consts::TAU * hz / self.rate).exp_m1());
+        }
+    }
     pub fn set_controls(&mut self, mut c: Controls) {
         if c == self.controls && self.phase_step > 0. {
             return;

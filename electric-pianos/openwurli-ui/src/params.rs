@@ -17,6 +17,28 @@ impl MidiPedal {
 }
 pub(crate) const PICKUP_DRIVE_MAX: f32 = 1.04;
 
+#[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    #[id = "soft"]
+    Soft,
+    #[id = "medium"]
+    Medium,
+    #[id = "hard"]
+    Hard,
+}
+
+impl Touch {
+    pub const ALL: [Self; 3] = [Self::Soft, Self::Medium, Self::Hard];
+
+    pub fn velocity(self) -> f32 {
+        match self {
+            Self::Soft => 32. / 127.,
+            Self::Medium => 80. / 127.,
+            Self::Hard => 120. / 127.,
+        }
+    }
+}
+
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum PianoType {
     #[id = "wurli"]
@@ -56,6 +78,7 @@ pub enum GrandModel {
 
 #[derive(Params)]
 pub struct OpenWurliUiParams {
+    pub(crate) display_rate: std::sync::atomic::AtomicU32,
     pub(crate) keyboard: Arc<pleasant_ui::playable_keyboard::KeyboardLink>,
     pub(crate) electra_pedals: std::sync::atomic::AtomicU8,
     #[persist = "editor-state"]
@@ -197,6 +220,15 @@ pub struct OpenWurliUiParams {
 
     #[id = "pickup_height"]
     pub pickup_height: FloatParam,
+
+    #[id = "audition_touch"]
+    pub touch: EnumParam<Touch>,
+    #[nested(id_prefix = "eq", group = "EQ frequency")]
+    pub eq: crate::eq_tuning::Tuning,
+    #[nested(id_prefix = "studio", group = "Studio")]
+    pub studio: crate::studio::Bank,
+    #[id = "age"]
+    pub age: FloatParam,
 }
 
 impl OpenWurliUiParams {
@@ -255,11 +287,16 @@ impl OpenWurliUiParams {
 impl Default for OpenWurliUiParams {
     fn default() -> Self {
         Self {
+            display_rate: 48000.into(),
             keyboard: Arc::default(),
+            studio: Default::default(),
+            touch: EnumParam::new("Audition Touch", Touch::Medium).non_automatable(),
             electra_pedals: Default::default(),
             editor_state: ViziaState::new_screen_sized("Electric Pianos", || {
-                (crate::ui::WIDTH as u32, crate::ui::HEIGHT as u32)
+                (crate::ui::EDITOR_WIDTH as u32, crate::ui::HEIGHT as u32)
             }),
+            eq: Default::default(),
+            age: percent_param("Age", 0.),
             volume: percent_param("Volume", 0.5).with_smoother(SmoothingStyle::Linear(5.0)),
             tremolo_depth: percent_param("Tremolo Depth", 0.5)
                 .with_smoother(SmoothingStyle::Linear(50.0)),
@@ -382,7 +419,7 @@ fn multiplier_param(name: &'static str, max: f32) -> FloatParam {
         }))
 }
 
-fn percent_param(name: &'static str, default: f32) -> FloatParam {
+pub(crate) fn percent_param(name: &'static str, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_unit(" %")
         .with_value_to_string(formatters::v2s_f32_percentage(0))

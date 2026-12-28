@@ -28,6 +28,10 @@ impl Engine {
     pub fn set_controls(&mut self, controls: Controls) {
         self.amp.set_controls(controls);
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keyboard.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.keyboard.reset();
         self.amp.reset();

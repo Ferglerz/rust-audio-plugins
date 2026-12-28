@@ -1,31 +1,22 @@
 # Vendored OpenWurli DSP
 
-Source: https://github.com/hal0zer0/openwurli, `crates/openwurli-dsp` at
-`c05403b9b60f95b4908ae19727682e81803a7351` (v0.9.1, upstream main checked
-November 22, 2026). The standalone manifest expands upstream workspace metadata
-and its unchanged melange dependency pin.
+[hal0zer0/openwurli 0.10.0](https://github.com/hal0zer0/openwurli/tree/a8db517f5dd73d0bb2442df0bdb981b0abf3ab37/crates/openwurli-dsp) is pinned in `UPSTREAM_REV`. The manifest expands the upstream workspace metadata and Melange pin. Rust 1.88 or newer is required. The license remains GPL-3.0-or-later.
 
-Local integration changes:
+## Sound and controls
 
-- The scalar modal rotation now calls the workspace’s `pleasant-dsp` primitive, also used by Stage 73. The operand order is preserved. The local DSP manifest resolves that crate by relative path.
+* The hammer, air drag, pickup and learned correction tables are upstream data. The shipping circuit uses the handwritten preamp and behavioural power amp. The wrapper enables the retrained upper-mode corrections, disables hiss and sets the physical volume pot to 80%. After the speaker it applies upstream’s +12 dB alignment, optional Extra Sag and linear output Volume. The collection trim is separate.
+* Hammer Hardness controls the reciprocal of contact time. Reed Decay scales the free decay rates. At 0% Age and neutral Reed Decay, all modes use the upstream decay rates. Pickup Drive scales the physical swing and the associated air drag. Age shifts the comb relative to each reed, varies the motion at the pickup, adds frequency-dependent clamp loss and weakens damper contact. It can slightly detune free motion past halfway. Keeping the original velocity at contact preserves exact matches with cached MIDI strikes.
+* The pickup comb travels over 10 ms for sounding notes. Height moves both registers vertically. Distance changes the resting clearance on both sides of the reed bar. The rest capacitance and the slope used by the voice gate follow the movement.
+* For a pedal repeat, project the moving fundamental’s velocity at the hammer using the beam’s mode shape. Scale the stock hammer response by relative approach speed, limited to 0–2×. This approximation allows a chord to reuse the cache. Keep the old oscillation moving during contact, sum all seven modes in quadrature at separation, and preserve pickup charge. A repeat during an unfinished contact instead recovers its instantaneous motion and starts a live contact at first touch. Independently held MIDI and editor keys retain their own ownership.
+* The 64-key entry points ignore outside notes. Extended Notes uses the nearest end reed, transposes contact time and free motion together, and keeps the requested MIDI pitch for release, sustain and choke. The onscreen keyboard reads held and sustained notes independently.
+* The reed uses the 0.10.0 phase-aware scalar oscillators with the shared `pleasant-dsp` rotation. The old SIMD experiment remains a wrapper test fixture. Its timings and equality claims apply only to 0.9.1.
 
-- The shipping host compiles only the Fast preamp and power amplifier. The regression feature `runtime-models` compiles both upstream circuit pairs. `engine.rs` retains the
-  shared voice bank, 100 ms live-input settling and 20 ms crossfade. Each chain
-  owns its C-9 filter history; physical volume/trim coefficients are advanced
-  once per base-rate sample and shared during transitions.
-- `engine.rs` keeps explicit full-MIDI note-on/off/choke methods alongside upstream's
-  clamped methods. It tracks editor audition voices independently of host MIDI
-  and exposes held and pedal-sustained pitches for the keyboard display.
-  The host can clear the key bank when changing pianos while keeping the Wurli circuit warm.
-  The UI owns note-range selection. Buffer capacity survives
-  sample-rate changes. Reed-bar trim smoothing resets with the other controls.
-- `voice.rs` retains unity-neutral note-on Reed Decay, Hammer Hardness and Pickup
-  Drive controls. Pickup Drive now scales upstream's physical swing and the
-  corresponding air drag, rather than the removed parallel-plate displacement
-  model. Upstream calibration and build-reed entry points remain available.
-- `pickup.rs` accepts a global height trim in millimetres. Sounding voices follow the comb over 10 ms. Both
-  the overlap lookup and the resting capacitance use the new finger position.
-  The bass and treble orientations follow the existing pickup law.
+## Host and circuits
+
+The plugin requests a shared strike cache on activation. The last job owner cancels and joins the workers on deactivation. A changed sample rate or felt cannot use a mismatched cache. Automation can move the felt away from the cached setting without rebuilding on the audio thread. The upstream key tap and stage levels are available on the shipping engine and disabled in the plugin.
+
+The wrapper’s `heavy-reference` feature enables `runtime-models` for circuit comparisons. Both chains receive the same voice sum and retain separate filter histories, with 100 ms live settling and a 20 ms crossfade.
+
 - `tremolo.rs` scales the photocell time constants from ⅛× to 8× and caches the coefficients. `gen_tremolo.rs` retains reuse of an unchanged final
   transistor evaluation after early convergence. `dk_preamp/mod.rs`, `power_amp.rs` and `lib.rs` expose the
   circuit pairs for runtime selection. The generated preamp and power-amplifier
@@ -36,37 +27,9 @@ Local integration changes:
   Their test-only `reuse_tests` modules share the frozen original helper in
   `../../tests/support/bjt_reuse_cases.rs`, loaded by the wrapper integration test.
   Preserve these small local changes and test hooks when regenerating the solvers.
-  The field-solved pickup tables and learned weights are unmodified upstream source.
 
-The v0.9.1 upstream note-control APIs and hammer-contact/damper calibration
-entry points are retained. The engine combines that calibration with local
-note-on character controls; the experimental upstream multipliers stay at unity
-in the plugin. The wrapper handles wildcard note events, MIDI channel-mode
-controls and choke using those APIs, without clamping extended choke pitches.
-The hammer attack noise is removed exactly as upstream.
+## Verification
 
-The v0.7 fork's SIMD, circuit-LUT and Heavy recovery modifications are removed:
-those proofs were specific to the old physics/solver. The first fresh v0.9.1
-reed-SIMD candidate missed the performance gate. A revised implementation now
-keeps mode 0 scalar for air drag and pairs modes 1/2, 3/4 and 5/6 consistently
-through damping, oscillation and renormalization. It retains f64 precision,
-scalar exponential evaluations and the original contribution order. Exact-output
-comparisons and fresh performance gates pass; `wide` 0.7.33 is a production
-DSP dependency as well as a wrapper-test dependency. See
-`../../docs/simd-investigation-2026-11-22` for the source snapshots and evidence;
-`../../docs/optimizations-2026-11-22` retains the earlier rejected experiment.
-The previous baseline was Ferglerz/openwurli revision
-`1899523a3eb7a73a7f9c905c8c04ee04a06b415d`. Historical reports under `../../docs/`
-remain evidence for that version only.
+[Independent 0.10.0 fixtures](../../tests/fixtures/upstream-0.10.0/README.md) cover both circuit choices at 44.1, 48 and 96 kHz. Always generate references from the pinned upstream source. The wrapper tests separately cover cached and live strikes, pedal repeats, diagnostic taps, range handling and [neutral decay across registers](../../research/age-and-decay.md). Previous snapshots are retained for historical comparisons.
 
-The wrapper owns the always-on MLP, disabled hiss, stable host parameter IDs,
-linear output Volume, +14 dB alignment, and optional post-engine Extra Sag.
-Old sessions load their settings but intentionally adopt the new sound model.
-Rolling back requires restoring the pre-update wrapper, DSP and lockfile together
-and reinstalling; no saved parameter schema is destructively migrated.
-
-Verification lives in the wrapper crate, including independent upstream audio
-fixtures in `../../tests/fixtures/upstream-0.9.1`. Do not regenerate those fixtures
-from this locally adapted engine. Future refreshes should compare against the
-pinned upstream first, port these extensions, and rerun the wrapper checks and
-installer. The license remains upstream GPL-3.0-or-later.
+Plugin identifiers, parameter IDs and state format are unchanged. To restore an earlier sound, restore the corresponding wrapper, DSP and lockfile together and reinstall.

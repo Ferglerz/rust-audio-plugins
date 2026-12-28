@@ -20,16 +20,19 @@ impl Field {
     pub fn find(page: Page, engines: [Kind; 3], key: usize) -> Option<Self> {
         let mut found = None;
         knobs_for(page, engines, |i, r, _| {
-            if key == i && r.3 > 36. {
+            if key == i && (r.3 > 36. || matches!(i, 3 | 8 | 45 | PLAYBACK..=251)) {
                 found = Self::new(key, r)
             }
         });
         found
     }
+    fn is_osc_pan(self) -> bool {
+        POSITIONS.iter().any(|pos| *pos + 3 == self.key)
+    }
     fn center(self) -> (f32, f32, f32) {
         (
             self.r.0 + self.r.2 * 0.5,
-            self.r.1 + 45.,
+            self.r.1 + if self.is_osc_pan() { 36. } else { 45. },
             (self.r.2 * 0.5 - 9.).min(55.),
         )
     }
@@ -56,9 +59,12 @@ impl Field {
     }
     pub fn draw(self, d: &mut Draw, label: &str, p: &Patch, f: &Frame, c: Ink, ui: &Surface) {
         let (cx, cy, w) = self.center();
+        let paired = self.is_osc_pan();
         let n = p.knobs[self.key];
         let live = if f.voices > 0 { f.values[self.key] } else { n };
-        d.with_label_font(|d| d.text_centered(cx, self.r.1 + 14., label, 12., TEXT));
+        if !paired {
+            d.with_label_font(|d| d.text_centered(cx, self.r.1 + 14., label, 12., TEXT));
+        }
         let rect = (cx - w - 3., cy - 21., w * 2. + 6., 43.);
         d.panel(
             rect,
@@ -158,7 +164,13 @@ impl Field {
             }
         }
         let value = readout(self.key, n);
-        d.text_centered(cx, self.r.1 + 82., &value, 11.5, c);
+        if paired {
+            paint::osc_caption(d, self.r, label, &value, c);
+        } else {
+            d.text_centered(cx, self.r.1 + 82., &value, 11.5, c);
+        }
+        let dimmed = d.dimmed;
+        d.dimmed = false;
         let mut x = cx - w;
         for (s, col) in SOURCE.iter().enumerate() {
             if p.depth[s][self.key].abs() > 1e-5 {
@@ -166,71 +178,6 @@ impl Field {
                 x += 3.;
             }
         }
-    }
-}
-
-// Pitch and Fine share a display, with one parameter per half. The normal
-// vertical drag, wheel and reset gestures stay on their original targets.
-fn tuning_label(value: &str, width: f32) -> &str {
-    if width < 66. {
-        value.split_whitespace().next().unwrap_or(value)
-    } else {
-        value
-    }
-}
-
-pub(super) fn tuning(d: &mut Draw, key: usize, r: Rect, label: &str, p: &Patch, f: &Frame, c: Ink) {
-    let (x, y, w, _) = r;
-    let coarse = matches!(key, 1 | 6 | 43);
-    let mid = x + w * 0.5;
-    if coarse {
-        d.panel((x + 4., y + 23., w * 2. - 8., 44.), tint(BG, 0.60), LINE);
-        d.line(x + w, y + 31., x + w, y + 59., LINE, 1.);
-    }
-    let hover = d.is_hovered(r);
-    if hover {
-        d.panel_fill((x + 5., y + 24., w - 10., 42.), tint(c, 0.11));
-        for dir in [-1., 1.] {
-            let v = y + 45. + dir * 13.;
-            d.poly(
-                &[(mid - 4., v), (mid, v + dir * 2.5), (mid + 4., v)],
-                c,
-                1.4,
-            );
-        }
-    }
-    let n = p.knobs[key];
-    d.with_label_font(|d| d.text_centered(mid, y + 14., label, 12., TEXT));
-    let value = readout(key, n);
-    d.text_centered(
-        mid,
-        y + 50.,
-        tuning_label(&value, w),
-        if w < 66. { 11.5 } else { 13. },
-        c,
-    );
-    let routes = SOURCE
-        .iter()
-        .enumerate()
-        .filter(|&(s, _)| p.depth[s][key].abs() > 1e-5);
-    let count = routes.clone().count();
-    let step = ((w - 12.) / count.max(1) as f32).min(3.5);
-    for (j, (_, &ink)) in routes.enumerate() {
-        d.circle(
-            x + 6. + j as f32 * step,
-            y + 74.,
-            (step * 0.5).min(1.7),
-            ink,
-            true,
-        );
-    }
-    if f.voices > 0 && (n - f.values[key]).abs() > 0.001 {
-        d.text_centered(
-            mid,
-            y + 86.,
-            tuning_label(&readout(key, f.values[key]), w),
-            10.5,
-            MUTED,
-        );
+        d.dimmed = dimmed;
     }
 }

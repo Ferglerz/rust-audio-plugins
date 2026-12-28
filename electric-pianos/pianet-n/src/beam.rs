@@ -24,6 +24,8 @@ pub(crate) struct Mode {
     pub(crate) position: f64,
     // Quadrature coordinate (velocity + loss * position) / damped angular frequency.
     pub(crate) quadrature: f64,
+    stock: (f64, f64),
+    step: f64,
     pub(crate) sin: f64,
     pub(crate) cos: f64,
     pub(crate) omega: f64,
@@ -83,6 +85,8 @@ pub(crate) fn driven_mode(frequency: f64, loss: f64, pad: f64, mass: f64, step: 
     Mode {
         position: 0.0,
         quadrature: 0.0,
+        stock: (sin, cos),
+        step,
         sin,
         cos,
         omega,
@@ -95,6 +99,9 @@ pub(crate) fn driven_mode(frequency: f64, loss: f64, pad: f64, mass: f64, step: 
 }
 
 impl Mode {
+    pub(crate) fn tune(&mut self, wear: pleasant_dsp::wear::Wear) {
+        (self.sin, self.cos) = wear.mode(self.stock.0, self.stock.1, self.step, self.omega);
+    }
     pub(crate) fn free(&mut self) {
         (self.position, self.quadrature) =
             rotate(self.position, self.quadrature, self.sin, self.cos);

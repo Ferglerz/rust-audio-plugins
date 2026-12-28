@@ -113,6 +113,7 @@ struct Section {
 }
 
 pub struct Engine {
+    wear: pleasant_dsp::wear::KeyboardWear,
     keys: Vec<Key>,
     controls: Controls,
     panel: Panel,
@@ -147,6 +148,7 @@ impl Engine {
         let controls = Controls::default();
         Self {
             keys: (first..=last).map(|n| Key::new(n, internal_rate)).collect(),
+            wear: Default::default(),
             first,
             last,
             distance_mm: [0.; 3],
@@ -217,6 +219,9 @@ impl Engine {
         self.sustain_pad = catch;
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 4]) {
+        self.panel.set_eq_ratios(ratios, self.controls);
+    }
     pub fn set_controls(&mut self, controls: Controls) {
         if self.controls == controls {
             return;
@@ -229,6 +234,10 @@ impl Engine {
         self.panel.set(controls);
         self.controls = controls;
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         let mut active = self.active;
         while active != 0 {
@@ -277,7 +286,15 @@ impl Engine {
             }
         }
         self.active |= 1 << i;
-        k.strike((velocity.clamp(0., 1.) * 127.).round().max(1.) as u8);
+        // The lever is shared. The tangent and the suction cup respond separately.
+        let wear = self.wear.strike(n);
+        k.action.string.set_wear(wear);
+        k.reed.set_wear(wear);
+        k.strike(
+            (wear.velocity(velocity).clamp(0., 1.) * 127.)
+                .round()
+                .max(1.) as u8,
+        );
     }
     pub fn note_on(&mut self, n: u8, velocity: f32) {
         if !velocity.is_finite() {

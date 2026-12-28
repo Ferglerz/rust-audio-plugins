@@ -5,6 +5,7 @@ use std::f64::consts::TAU;
 
 pub struct Panel {
     instrument: Instrument,
+    eq_ratios: [f64; 1],
     rate: f64,
     filter: CrossfadingFilter<6>,
     controls: Controls,
@@ -23,6 +24,7 @@ impl Panel {
     pub fn new(instrument: Instrument, rate: f64) -> Self {
         let mut p = Self {
             instrument,
+            eq_ratios: [1.; 1],
             rate,
             filter: CrossfadingFilter::new(rate),
             controls: Controls::default(),
@@ -46,6 +48,12 @@ impl Panel {
         self.lfo_renorm = 0;
         self.depth = self.modulation().1;
         self.swell = self.controls.swell;
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.retune();
+        }
     }
     pub fn set(&mut self, c: Controls) {
         let rebuild = match self.instrument {
@@ -114,8 +122,8 @@ impl Panel {
             },
         };
         c.r(4, 5, 15e3);
-        c.c(4, 5, bypass);
-        c.c(5, 0, shunt);
+        c.c(4, 5, bypass / self.eq_ratios[0]);
+        c.c(5, 0, shunt / self.eq_ratios[0]);
         c.r(5, 6, 1000. + (1. - divider) * 47e3);
         c.r(6, 0, 47e3 * divider);
         c.c(6, 7, 220e-9);

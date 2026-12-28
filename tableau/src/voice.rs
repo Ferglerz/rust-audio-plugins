@@ -1,35 +1,45 @@
 use crate::{assets::OscRate, filters};
 use crate::{
-    modulation::{Extra, Settings},
+    modulation::{AmpRouting, Extra, Settings},
     patch::*,
-    waves::{shape, Tables, Wave},
+    waves::{shape, Symmetry, Tables, Wave},
 };
 use std::f32::consts::FRAC_PI_2;
 // Preview and playback use the same oscillator functions. Evaluate the
 // wavetable (including scene interpolation on a voice) only for Table.
 #[inline]
 pub(crate) fn engine_sample(
-    engine: usize,
+    engine: crate::assets::Kind,
     p: f32,
-    position: f32,
+    j: usize,
+    k: &[f32; N],
     table: impl FnOnce() -> f32,
 ) -> f32 {
+    use crate::assets::Kind;
     use std::f32::consts::TAU;
     let a = p * TAU;
+    let position = k[POSITIONS[j]];
     match engine {
-        1 => a.sin(),
-        2 => 2. * p - 1.,
-        3 => {
-            if p < 0.1 + 0.8 * position {
-                1.
-            } else {
-                -1.
+        Kind::Basic => {
+            // One phase even under sync and PM. Skip inactive rows so a
+            // pure saw or pulse doesn't need a sine evaluation.
+            let x = k[WAVE_X[j]];
+            let y = k[WAVE_Y[j]];
+            let mut out = 0.;
+            if y < 1. {
+                let triangle = 1. - 4. * (p - 0.5).abs();
+                out = (1. - y) * ((1. - x) * a.sin() + x * triangle);
             }
+            if y > 0. {
+                let saw = 2. * p - 1.;
+                let pulse = if p < 0.1 + 0.8 * position { 1. } else { -1. };
+                out += y * ((1. - x) * saw + x * pulse);
+            }
+            out
         }
-        4 => 1. - 4. * (p - 0.5).abs(),
-        5 => ((p * 12345.).sin() * 314.15).fract(),
-        6 => 0.6 * a.sin() + 0.25 * (2. * a).sin() + 0.15 * (3. * a).sin(),
-        7 => (a + 5. * position * (2. * a).sin()).sin(),
+        Kind::Noise => ((p * 12345.).sin() * 314.15).fract(),
+        Kind::Organ => 0.6 * a.sin() + 0.25 * (2. * a).sin() + 0.15 * (3. * a).sin(),
+        Kind::Fm => (a + 5. * position * (2. * a).sin()).sin(),
         _ => table(),
     }
 }
@@ -49,11 +59,24 @@ pub struct Channel {
 pub struct GestureState {
     pub key_x: f32,
     pub dz: f32,
+    pub glide_velocity: f32,
     pub prev_pressure: f32,
     pub gate: f32,
     pub energy: f32,
     pub touch_amp: f32,
     pub tail_silent: f32,
+}
+
+impl GestureState {
+    #[inline]
+    fn follow(&mut self, scaled: f32) {
+        let level = scaled.abs().min(1.);
+        self.energy = if level > self.energy {
+            self.energy + 0.12 * (level - self.energy)
+        } else {
+            self.energy * 0.9985
+        };
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -85,9 +108,81 @@ struct ModInput {
     ring: f32,
     tapped: bool,
 }
+impl ModInput {
+    #[inline]
+    fn matrix(&mut self, k: &[f32; N], to: usize, previous: &[Tap; 4], bypass: [bool; 3]) -> f32 {
+        let mix = k[MATRIX_MIX];
+        let mut depth = 0.;
+        for (from, tap) in previous.iter().enumerate() {
+            if from < 3 && bypass[from] {
+                continue;
+            }
+            let pm = k[matrix_key(0, to, from)];
+            let fm = k[matrix_key(1, to, from)];
+            let ring = k[matrix_key(2, to, from)];
+            let x = tap.sample * mix;
+            self.phase += x * pm * pm;
+            self.fm += 4. * x * fm * fm;
+            self.ring *= 1. + mix * ring * (tap.sample - 1.);
+            depth += pm + fm;
+        }
+        mix * depth
+    }
+}
+
+// Noise has no repeating waveform. Phase shifts its read position and FM
+// changes its playback speed. Two overlapping read heads allow either
+// direction without a discontinuity when the short history wraps.
+#[derive(Clone, Copy)]
+struct FeedModulation {
+    source: Option<crate::input::AuxSendSource>,
+    history: [[f32; 2]; 64],
+    write: usize,
+    offset: f32,
+}
+
+impl Default for FeedModulation {
+    fn default() -> Self {
+        Self {
+            source: None,
+            history: [[0.; 2]; 64],
+            write: 0,
+            offset: 0.,
+        }
+    }
+}
+
+impl FeedModulation {
+    #[inline]
+    fn tick(&mut self, raw: [f32; 2], input: ModInput, depth: f32) -> [f32; 2] {
+        self.write = (self.write + 1) & 63;
+        self.history[self.write] = raw;
+        if depth <= 0. {
+            self.offset = 0.;
+            return raw;
+        }
+        let phase = (self.offset + 8. * input.phase).rem_euclid(32.);
+        self.offset = (self.offset + input.fm).rem_euclid(32.);
+        let n = phase as usize;
+        let frac = phase - n as f32;
+        let fade = phase / 32.;
+        let wet = (depth * 8.).min(1.);
+        std::array::from_fn(|ch| {
+            let read = |head: usize| {
+                let i = (self.write + head + n) & 63;
+                let a = self.history[i][ch];
+                a + frac * (self.history[(i + 1) & 63][ch] - a)
+            };
+            let shifted = (1. - fade) * read(32) + fade * read(0);
+            raw[ch] + wet * (shifted - raw[ch])
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Oscillator {
     wave: Wave,
+    symmetry: Symmetry,
     companions: [crate::unison::Companion; 2],
     lanes: [Lane; 16],
     count: usize,
@@ -101,6 +196,15 @@ struct Oscillator {
 }
 // The third specialization produces both channels from one oscillator pass.
 pub const BOTH: usize = 2;
+
+#[inline]
+fn channels<const SIDE: usize>() -> std::ops::Range<usize> {
+    if SIDE == BOTH {
+        0..2
+    } else {
+        SIDE..SIDE + 1
+    }
+}
 
 impl Lane {
     #[inline]
@@ -125,9 +229,23 @@ impl Oscillator {
         response: crate::unison::Response,
     ) {
         let cyclic = settings.engines[osc].cyclic();
+        self.symmetry = if settings.engines[osc].supports_symmetry() {
+            Symmetry::new(k[OSC_SYMMETRY[osc]])
+        } else {
+            Symmetry::default()
+        };
         let pos = POSITIONS[osc];
         let u = stack(osc);
-        let semis = note + pitch(k[pos + 1]) + k[pos + 2] - 0.5;
+        // The input note includes bend, tuning and glide in semitones from
+        // A4. At zero tracking only the oscillator's own tuning remains.
+        let track = k[OSC_TRACK[osc]];
+        let root = if settings.engines[osc].native_c4() {
+            -9.
+        } else {
+            0.
+        };
+        let tracked = note * track + root * (1. - track);
+        let semis = tracked + pitch(k[pos + 1]);
         for (i, v) in self.companions.iter_mut().enumerate() {
             v.prepare(osc, i == 1, semis, k, rate, response.poly);
         }
@@ -141,8 +259,11 @@ impl Oscillator {
         self.varying = response.active();
         let tune_change = refresh || count != previous_count || self.last_tune != tune;
         let pan_change = refresh || count != previous_count || self.last_pan != pan_set;
+        // The shorter half-cycle reads the table faster. Select mip levels
+        // for the peak speed, including the existing phase warp.
+        let speed = self.symmetry.peak_rate() * (1. + k[u + 4] * 0.95);
         if !tune_change && !pan_change {
-            self.wave = Wave::new(0, k[pos], self.highest * (1. + k[u + 4] * 0.95), rate * 0.5);
+            self.wave = Wave::new(0, k[pos], self.highest * speed, rate * 0.5);
             return;
         }
         self.last_tune = tune;
@@ -177,17 +298,17 @@ impl Oscillator {
         if tune_change {
             self.highest = highest;
         }
-        self.wave = Wave::new(0, k[pos], self.highest * (1. + k[u + 4] * 0.95), rate * 0.5);
+        self.wave = Wave::new(0, k[pos], self.highest * speed, rate * 0.5);
     }
     // Independent oscillators can accumulate one lane at a time, keeping
     // their table selection, gains and shaper settings fixed for the block.
-    fn accumulate<const SIDE: usize>(
+    fn accumulate<const SIDE: usize, const LEN: usize>(
         &mut self,
         osc: usize,
         k: &[f32; N],
         tables: &Tables,
         library: &crate::assets::Library,
-        mix: &mut [f32; BLOCK],
+        mix: &mut [[f32; LEN]; 2],
     ) {
         let (tables, bank) = library.table(tables, osc);
         let wave = self.wave.in_bank(bank, tables);
@@ -197,10 +318,9 @@ impl Oscillator {
         let curve = k[DRIVES[osc] + 1];
         for lane in &mut self.lanes[..self.count] {
             let mut phase = lane.phase;
-            let gain = lane.gain[SIDE];
-            let mut samples = [0.; BLOCK];
+            let mut samples = [0.; LEN];
             for x in &mut samples {
-                *x = phase;
+                *x = self.symmetry.phase(phase);
                 phase += lane.step;
                 if phase >= 1. {
                     phase -= 1.;
@@ -208,7 +328,7 @@ impl Oscillator {
             }
             lane.phase = phase;
             lane.synced = phase;
-            if gain == 0. {
+            if (SIDE == BOTH && lane.gain == [0.; 2]) || (SIDE != BOTH && lane.gain[SIDE] == 0.) {
                 continue;
             }
             // Keep fixed-size, branch-free interpolation and shaping loops
@@ -222,8 +342,14 @@ impl Oscillator {
                     *x = wave.warped(tables, *x, 0., warp);
                 }
             }
-            for (dst, x) in mix.iter_mut().zip(samples) {
-                *dst += shape(x, drive, curve, k[CURVE_Y + osc]) * gain;
+            for (i, x) in samples.into_iter().enumerate() {
+                let y = shape(x, drive, curve, k[CURVE_Y + osc]);
+                if SIDE == BOTH {
+                    mix[0][i] += y * lane.gain[0];
+                    mix[1][i] += y * lane.gain[1];
+                } else {
+                    mix[SIDE][i] += y * lane.gain[SIDE];
+                }
             }
         }
     }
@@ -243,14 +369,14 @@ impl Oscillator {
         input: ModInput,
     ) -> Tap {
         let ModInput { master, tapped, .. } = input;
-        let (table, bank) = if STUDIO && banks.1.capture {
+        let (table, bank) = if STUDIO {
             banks.1.table_at(banks.0, osc, banks.2)
         } else {
             banks.1.table(banks.0, osc)
         };
         let wave = self.wave.in_bank(bank, table);
         let scale = banks.1.rates[osc].scale();
-        let engine = banks.1.engines[osc] as usize;
+        let engine = banks.1.engines[osc];
         let lane0_step = self.lanes[0].step;
         let sample = |p: f32| {
             let p = if STUDIO && input.phase != 0. {
@@ -259,23 +385,24 @@ impl Oscillator {
             } else {
                 p
             };
-            if engine == crate::assets::Kind::Dsf as usize {
+            let p = self.symmetry.phase(p);
+            if engine == crate::assets::Kind::Dsf {
                 use std::f32::consts::{PI, TAU};
                 let u = stack(osc);
-                let norm_f = (lane0_step * scale).clamp(1e-5, 0.48);
-                    let nyq = (1.0 - norm_f * 3.5).clamp(0.08, 0.90);
-                    let a = (k[POSITIONS[osc]] * 0.90).min(nyq);
-                    let ratio = 1. + 3. * k[u + 3];
-                    let theta = p * TAU;
-                    let beta = theta * ratio + k[u + 4] * PI;
-                    let denom = (1. + a * a - 2. * a * beta.cos()).max(0.06);
-                    let raw = (theta.sin() - a * (theta - beta).sin()) / denom;
-                    return (raw * (1. - a * a).sqrt()).clamp(-1., 1.);
-                }
-                engine_sample(engine, p, k[POSITIONS[osc]], || {
+                let norm_f = (lane0_step * scale * self.symmetry.peak_rate()).clamp(1e-5, 0.48);
+                let nyq = (1.0 - norm_f * 3.5).clamp(0.08, 0.90);
+                let a = (k[POSITIONS[osc]] * 0.90).min(nyq);
+                let ratio = 1. + 3. * k[u + 3];
+                let theta = p * TAU;
+                let beta = theta * ratio + k[u + 4] * PI;
+                let denom = (1. + a * a - 2. * a * beta.cos()).max(0.06);
+                let raw = (theta.sin() - a * (theta - beta).sin()) / denom;
+                return (raw * (1. - a * a).sqrt()).clamp(-1., 1.);
+            }
+            engine_sample(engine, p, osc, k, || {
                 let u = stack(osc);
                 let mut y = wave.warped(table, p, k[u + 3], k[u + 4]);
-                if STUDIO && banks.1.capture {
+                if STUDIO {
                     blend_steps(*banks.3, |i, amount| {
                         let (to, b) = banks.1.table_at(banks.0, osc, FIRST + i);
                         let end = self.wave.in_bank(b, to).warped(to, p, k[u + 3], k[u + 4]);
@@ -297,9 +424,9 @@ impl Oscillator {
             )
         };
 
-        let x = cross(osc);
+        let sync = k[SYNC_DEPTH + osc];
         // Keep the original oscillator loop for independent voices.
-        if !tapped && k[x..x + 3] == [0.; 3] {
+        if !tapped && sync == 0. {
             for lane in &mut self.lanes[..self.count] {
                 let phase = lane.phase;
                 lane.phase += lane.step * scale;
@@ -315,9 +442,8 @@ impl Oscillator {
             }
             return Tap::default();
         }
-        let fm = 1. + 4. * k[x] * k[x] * master.sample + if STUDIO { input.fm } else { 0. };
-        let ring = (1. + k[x + 1] * (master.sample - 1.)) * if STUDIO { input.ring } else { 1. };
-        let sync = k[x + 2];
+        let fm = 1. + input.fm;
+        let ring = input.ring;
         let mut tap = Tap::default();
         for (j, lane) in self.lanes[..self.count].iter_mut().enumerate() {
             let phase = lane.phase;
@@ -380,25 +506,30 @@ impl Default for Voice {
             from: 0.,
             progress: 1.,
             effective: 60.,
-            envelope: Envelope::default(),
+            envelopes: [Envelope::default(); 4],
+            amp_gate: 0.,
             weights: Default::default(),
             lfo: [0.; 2],
-            sources: Default::default(),
+            sources: [0.; SOURCES.len()],
             values: [0.; N],
             velocity: 0.,
-            speed: [0.; 3],
+            speed: [[0.; 3]; 4],
+            envelope_times: [[-1.; 3]; 4],
             taps: Default::default(),
             fast: Default::default(),
             oscillators: Default::default(),
             generators: Default::default(),
-            files: [0.; 8],
+            files: [0.; crate::patch::CUES],
             card: 0,
             cue: LIVE,
             studio: false,
             network: false,
+            noise_network: false,
+            feed_mod: Default::default(),
             free_phase: 0.,
             drift: Default::default(),
             seed: 1,
+            feed_noise: Default::default(),
             hz: 440.,
             rate: 96000.,
             output: 0.,
@@ -429,25 +560,30 @@ pub struct Voice {
     pub effective: f32,
     from: f32,
     progress: f32,
-    pub envelope: Envelope,
+    pub(crate) envelopes: [Envelope; 4],
+    pub(crate) amp_gate: f32,
     pub weights: crate::morph::Weights,
     pub lfo: [f32; 2],
     pub sources: [f32; SOURCES.len()],
     pub values: [f32; N],
     velocity: f32,
-    speed: [f32; 3],
-    taps: [Tap; 3],
+    speed: [[f32; 3]; 4],
+    envelope_times: [[f32; 3]; 4],
+    taps: [Tap; 4],
     pub fast: crate::audio_rate::Fast,
     oscillators: [Oscillator; 3],
     pub generators: [crate::generators::Generator; 3],
-    pub files: [f32; 8],
+    pub files: [f32; crate::patch::CUES],
     pub card: usize,
     pub cue: usize,
     studio: bool,
     network: bool,
+    noise_network: bool,
+    feed_mod: FeedModulation,
     pub free_phase: f32,
     drift: crate::unison::Variation,
     seed: u32,
+    feed_noise: crate::input::FeedNoise,
     hz: f32,
     rate: f32,
     output: f32,
@@ -476,6 +612,7 @@ impl Voice {
         self.from = from;
         self.played = from;
         self.progress = 0.;
+        self.gesture.glide_velocity = 0.;
         self.note = key.note;
         self.id = key.id;
         self.channel = key.channel;
@@ -487,15 +624,27 @@ impl Voice {
         self.slide = None;
         self.tuning = 0.;
     }
+    // Decide each amplitude gate independently of linked ADSR parameters.
+    // Keep the full contour state for a held attack or decay on either side.
+    pub(crate) fn overlap_envelopes(&self, p: &crate::performance::Performance) -> [Envelope; 4] {
+        use crate::performance::{Mode, Retrigger};
+        std::array::from_fn(|j| match p.retrigger[j] {
+            Retrigger::Hold => self.envelopes[j],
+            Retrigger::Follow if p.mode == Mode::Legato => self.envelopes[j],
+            _ => Envelope::default(),
+        })
+    }
     pub fn release(&mut self) {
-        self.envelope.release();
+        for env in &mut self.envelopes {
+            env.release();
+        }
         self.extra.release();
     }
     pub fn fresh(&self) -> bool {
         self.oscillators[0].count == 0
     }
     pub fn gated(&self) -> bool {
-        self.active && !matches!(self.envelope.stage, Stage::Release)
+        self.active && !matches!(self.envelopes[0].stage, Stage::Release)
     }
     pub fn sample_sources(
         &mut self,
@@ -507,15 +656,19 @@ impl Voice {
         self.sources[..5].copy_from_slice(&[
             settings.design.lfos[0].value(self.lfo[0], self.values[RATE_1 + 1], right),
             settings.design.lfos[1].value(self.lfo[1], self.values[RATE_2 + 1], right),
-            self.envelope.level,
+            self.envelopes[0].level,
             self.velocity,
             channel.wheel,
         ]);
         self.extra.write(&mut self.sources, settings.macros);
+        for (s, env) in AMP_SOURCES.into_iter().zip(self.envelopes) {
+            self.sources[s] = env.level;
+        }
         self.sources[PRESSURE] = self.pressure.unwrap_or(channel.pressure);
         self.sources[SLIDE] = self.slide.unwrap_or(channel.slide);
         self.sources[KEY_SOURCE] = self.gesture.key_x;
         self.sources[STRIKE_SOURCE] = self.gesture.dz;
+        self.sources[GLIDE_VELOCITY] = self.gesture.glide_velocity;
         self.sources[MAIN_MOD..=AUX_MOD].copy_from_slice(&input_mod);
     }
     pub fn prepare(
@@ -538,25 +691,46 @@ impl Voice {
         for (v, t) in self.values.iter_mut().zip(&target) {
             *v += (t - *v) * smooth;
         }
-        self.network = self.values[MATRIX_MIX] > 0. && self.values[NETWORK..MATRIX_MIX] != [0.; 27];
+        self.noise_network = self.values[MATRIX_MIX] > 0.
+            && (self.values[NOISE_PM..NOISE_END] != [0.; 21] || self.fast.drives_noise());
+        self.network = self.noise_network
+            || self.values[MATRIX_MIX] > 0.
+                && (self.values[NETWORK..MATRIX_MIX] != [0.; 27] || self.fast.drives_matrix());
         // A core blend only changes the filter recurrence. Independent
         // oscillators can still run a full control interval at a time.
         self.studio = self.network
             || self.fast.filter
             || self.fast.has_ext()
-            || settings.design.input.aux_send != crate::input::AuxSendSource::Noise
+            || !settings.design.input.aux_send.is_noise()
             || settings.design.input.body_excite != crate::input::BodyExciteSource::Internal
             || settings.engines.iter().any(|e| e.live())
             || settings.amp_mode != crate::performance::AmpMode::Envelope
-            || self.values[175..182] != [0.; 7]
+            || self.values[175..181] != [0.; 6]
             || LOWER
                 .iter()
                 .chain(&UPPER)
                 .any(|keys| self.values[keys[0]] > 0.)
-            || [AUX, BODY, 245, 293].iter().any(|&i| self.values[i] > 0.);
+            || [AUX, BODY]
+                .iter()
+                .chain(&WARMTH)
+                .any(|&i| self.values[i] > 0.);
+        let feed =
+            (self.values[AUX] > 0. || self.noise_network).then_some(settings.design.input.aux_send);
+        if self.feed_mod.source != feed {
+            // Never read samples from a previously selected input bus.
+            self.feed_mod = FeedModulation {
+                source: feed,
+                ..Default::default()
+            };
+            self.taps[3] = Tap::default();
+        }
+        if let Some(source) = feed {
+            self.feed_noise.prepare(source, rate_hz);
+        }
         let mut color;
         let offset;
-        let k = if self.values[238..248] == [0.; 10]
+        let k = if self.values[238..244] == [0.; 6]
+            && self.values[246..248] == [0.; 2]
             && VARIATION[1..]
                 .iter()
                 .all(|keys| keys[..6].iter().all(|&i| self.values[i] == 0.))
@@ -582,17 +756,42 @@ impl Voice {
             );
         }
         self.extra.advance(dt, k, settings, self.note);
-        self.speed = [ATTACK, DECAY, RELEASE].map(|i| (seconds(k[i]) * rate_hz).recip());
-        let duration = glide_time(k[GLIDE]);
+        // Use the smoothed times after per-voice timing offsets. Sustain is
+        // read separately on every sample and doesn't affect these speeds.
+        for (i, a) in ADSR.into_iter().enumerate() {
+            let times = [k[a], k[a + 1], k[a + 3]];
+            if self.rate != rate_hz || self.envelope_times[i] != times {
+                self.envelope_times[i] = times;
+                self.speed[i] = times.map(|t| (seconds(t) * rate_hz).recip());
+            }
+        }
+        // Rate is time per octave. Retargeting starts from the in-flight pitch.
+        let interval = self.note as f32 - self.from;
+        let duration = glide_time(k[GLIDE])
+            * match settings.glide_mode {
+                crate::performance::GlideMode::Time => 1.,
+                crate::performance::GlideMode::Rate => interval.abs() / 12.,
+            };
         self.progress = if duration <= dt {
             1.
         } else {
             (self.progress + dt / duration).min(1.)
         };
         self.played = if self.progress >= 1. {
+            self.gesture.glide_velocity = 0.;
             self.note as f32
         } else {
-            self.from + self.progress * (self.note as f32 - self.from)
+            // Measure pitch travel before bend and tuning. Stepped glides
+            // only produce velocity on ticks where the pitch actually jumps.
+            let pitch = self.from + settings.glide_curve.position(self.progress) * interval;
+            let (distance, time) = if settings.glide_curve == crate::performance::GlideCurve::Linear {
+                // Exact slope avoids quantising slow slides to the pitch's f32 precision.
+                (interval, duration)
+            } else {
+                (pitch - self.played, dt)
+            };
+            self.gesture.glide_velocity = distance / (distance.abs() + 48. * time);
+            pitch
         };
         let bend = channel.bend + self.tuning + (self.played - self.note as f32);
         self.effective = self.note as f32 + bend;
@@ -620,10 +819,7 @@ impl Voice {
         };
         self.gesture.touch_amp += (pressure - self.gesture.touch_amp) * (dt / (dt + 0.001 * t_ms));
         self.gesture.touch_amp = self.gesture.touch_amp.clamp(0., 1.);
-        if !self.held
-            && self.gesture.touch_amp <= 1e-4
-            && self.gesture.energy <= 1e-4
-        {
+        if !self.held && self.gesture.touch_amp <= 1e-4 && self.gesture.energy <= 1e-4 {
             self.gesture.tail_silent += dt;
         } else {
             self.gesture.tail_silent = 0.;
@@ -655,55 +851,108 @@ impl Voice {
         self.output = (db(k[OUT]) / 6.0206).exp2() * (k[OUT] * 50.).min(1.);
     }
 
-    // In stereo modulation each copy has its own LFOs, filters and phases,
-    // but contributes only one channel. Keep the original lane, send and
-    // voice summation order, including the unsplit direct-to-filter path.
-    pub fn render_channel<const SIDE: usize>(
+    // Independent oscillators can run lane by lane. Coupled oscillators
+    // retain their sample order. Both feed the same block filter path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_block<const SIDE: usize, const LEN: usize>(
         &mut self,
         tables: &Tables,
         library: &crate::assets::Library,
-        out: &mut [[f32; 2]],
-        mem: &mut filters::Memory,
+        out: &mut [[f32; 2]; LEN],
+        mem: &mut [filters::Memory; 2],
         tables_vary: bool,
+        settings: &Settings,
+        input_slice: &crate::input::InputSlice<'_>,
+        traces: &mut [[f32; 3]],
     ) -> bool {
-        let Ok(out): Result<&mut [[f32; 2]; BLOCK], _> = out.try_into() else {
-            return false;
-        };
+        debug_assert_eq!(traces.len() * crate::engine::OVERSAMPLE, LEN);
         let k = &self.values;
-        if self.studio
+        let coupled = self.studio
             || library.rates != [OscRate::Double; 3]
             || tables_vary
+            || ((SIDE == BOTH || LEN != BLOCK)
+                && library.engines != [crate::assets::Kind::Table; 3])
             || library
                 .engines
                 .iter()
                 .any(|&kind| kind.cyclic() && kind != crate::assets::Kind::Table)
-            || self.fast.running()
-            || (0..3).any(|j| k[cross(j)..cross(j) + 3] != [0.; 3])
+            || k[SYNC_DEPTH..EXTRA_VOICES] != [0.; 3];
+        // Coupled sources use the scalar studio path at the original input
+        // offsets. Body placement and audio-rate routes stay sample based.
+        if self.fast.running()
+            || (coupled && (LEN != BLOCK || !self.studio || k[BODY] != 0.))
+            || ((coupled || LEN != BLOCK)
+                && settings.amp_mode != crate::performance::AmpMode::Envelope)
         {
             return false;
         }
         // A release ending inside this block needs sample-accurate tail
         // bookkeeping. Fall back before changing any real voice state.
-        let mut envelope = self.envelope;
-        let mut levels = [0.; BLOCK];
-        for level in &mut levels {
-            if !envelope.advance(self.speed, k[SUSTAIN]) {
+        let mut envelopes = self.envelopes;
+        let mut gate = self.amp_gate;
+        let step = self.gate_step();
+        let mut levels = [0.; LEN];
+        let mut weights = [[0.; LEN]; 4];
+        for (frame, level) in levels.iter_mut().enumerate() {
+            if !advance_envelopes(&mut envelopes, &self.speed, k) {
                 return false;
             }
-            *level = envelope.level;
+            gate = (gate + step).clamp(0., 1.);
+            let (gain, balance) = source_gains(
+                envelopes,
+                settings.design.amp_routing,
+                gate,
+                self.velocity,
+                0.,
+            );
+            *level = gain;
+            for j in 0..4 {
+                weights[j][frame] = balance[j];
+            }
         }
-        self.envelope = envelope;
-        let mut buses = [[0.; BLOCK]; FILTERS];
-        self.taps = [Tap::default(); 3];
-        for (j, osc) in self.oscillators.iter_mut().enumerate() {
-            if self.rack.split || !library.engines[j].cyclic() {
-                let mut mix = [0.; BLOCK];
-                if library.engines[j].cyclic() {
-                    osc.accumulate::<SIDE>(j, k, tables, library, &mut mix);
+        self.envelopes = envelopes;
+        self.amp_gate = gate;
+        let mut buses = [[[0.; LEN]; FILTERS]; 2];
+        if coupled {
+            for (i, &gain) in levels.iter().enumerate() {
+                let frame = i / crate::engine::OVERSAMPLE;
+                let sample = self.source_sample::<SIDE, true>(
+                    tables,
+                    library,
+                    settings,
+                    input_slice,
+                    frame,
+                    i % crate::engine::OVERSAMPLE,
+                    &mut traces[frame],
+                    gain,
+                    std::array::from_fn(|j| weights[j][i]),
+                );
+                for ch in channels::<SIDE>() {
+                    for (dst, src) in buses[ch].iter_mut().zip(sample) {
+                        dst[i] = src[ch];
+                    }
+                }
+            }
+        } else {
+            self.taps = [Tap::default(); 4];
+            for (j, osc) in self.oscillators.iter_mut().enumerate() {
+                if SIDE == BOTH || LEN != BLOCK {
+                    // A previous single-rate block may have left a held sample.
+                    osc.held_sample = None;
+                    osc.pending_wrap = None;
+                    osc.pending_sync = None;
+                }
+                if library.bypass[j] {
+                    continue;
+                }
+                let mut mix = [[0.; LEN]; 2];
+                let file = !library.engines[j].cyclic();
+                if SIDE == BOTH || !file {
+                    osc.accumulate::<SIDE, LEN>(j, k, tables, library, &mut mix);
                 } else {
                     let drive = DRIVES[j];
                     let gain = osc.lanes[0].gain[SIDE];
-                    let samples = self.generators[j].render::<SIDE, BLOCK>(
+                    let samples = self.generators[j].render::<SIDE, LEN>(
                         j,
                         library,
                         k,
@@ -711,37 +960,62 @@ impl Voice {
                         self.rate,
                         self.files,
                     );
-                    for (x, raw) in mix.iter_mut().zip(samples) {
+                    for (x, raw) in mix[SIDE].iter_mut().zip(samples) {
                         *x = shape(raw[SIDE], k[drive], k[drive + 1], k[curve_y(drive)]) * gain;
                     }
                 }
-                for (b, bus) in buses.iter_mut().enumerate() {
-                    let gain = k[FILTER_SENDS[b] + j];
-                    if gain == 0. {
-                        continue;
+                for ch in channels::<SIDE>() {
+                    let samples = &mut mix[ch];
+                    for (sample, weight) in samples.iter_mut().zip(weights[j]) {
+                        *sample *= weight;
                     }
-                    for (dst, x) in bus.iter_mut().zip(mix) {
-                        *dst += x * gain;
+                    if self.rack.split || file {
+                        for (b, bus) in buses[ch].iter_mut().enumerate() {
+                            let gain = k[FILTER_SENDS[b] + j];
+                            if gain != 0. {
+                                for (dst, &x) in bus.iter_mut().zip(samples.iter()) {
+                                    *dst += x * gain;
+                                }
+                            }
+                        }
+                    } else {
+                        for (dst, &x) in buses[ch][0].iter_mut().zip(samples.iter()) {
+                            *dst += x;
+                        }
                     }
                 }
-            } else {
-                osc.accumulate::<SIDE>(j, k, tables, library, &mut buses[0]);
+                for (i, trace) in traces.iter_mut().enumerate() {
+                    let frame = i * crate::engine::OVERSAMPLE;
+                    let mono = if SIDE == BOTH {
+                        mix[0][frame] + mix[1][frame]
+                    } else {
+                        mix[SIDE][frame]
+                    };
+                    trace[j] += 0.5 * mono * levels[frame];
+                }
             }
         }
-        self.rack.process_channel(k, &mut buses, SIDE, mem);
-        for (level, post) in levels.iter_mut().zip(buses[0]) {
-            *level = self.output
-                * shape(
-                    post * *level * self.velocity,
-                    k[AMP],
-                    k[AMP + 1],
-                    k[curve_y(AMP)],
-                );
+        let k = &self.values;
+        for ch in channels::<SIDE>() {
+            self.rack.process_channel(k, &mut buses[ch], ch, &mut mem[ch]);
         }
-        for (pair, x) in out.iter_mut().zip(levels) {
-            pair[SIDE] += x;
+        // Preserve the scalar gesture follower for newly blocked spans.
+        // Only the original full, independent stereo blocks omit it.
+        for (i, pair) in out.iter_mut().enumerate() {
+            for ch in channels::<SIDE>() {
+                let scaled = buses[ch][0][i] * levels[i];
+                if SIDE == BOTH || coupled || LEN != BLOCK {
+                    self.gesture.follow(scaled);
+                }
+                pair[ch] += self.output * scaled;
+            }
         }
         true
+    }
+
+    // Ramp the pedal-aware gate over one millisecond to avoid clicks.
+    fn gate_step(&self) -> f32 {
+        (if self.gated() { 1000. } else { -1000. }) / self.rate
     }
 
     #[inline]
@@ -754,68 +1028,62 @@ impl Voice {
         input_slice: &crate::input::InputSlice<'_>,
         frame: usize,
         sub: usize,
+        trace: &mut [f32; 3],
     ) -> [f32; 2] {
         if self.studio
             || self.rack.extra
-            || library.capture
+            || library.snapshots.iter().any(Option::is_some)
             || library.engines != [crate::assets::Kind::Table; 3]
         {
-            self.render::<SIDE, true>(tables, library, settings, mem, input_slice, frame, sub)
+            self.render::<SIDE, true>(tables, library, settings, mem, input_slice, frame, sub, trace)
         } else {
-            self.render::<SIDE, false>(tables, library, settings, mem, input_slice, frame, sub)
+            self.render::<SIDE, false>(tables, library, settings, mem, input_slice, frame, sub, trace)
         }
     }
+    // Network, sync and file sources must see every preceding oscillator
+    // tap. They can still feed the downstream filter bank a block at a time.
     #[allow(clippy::too_many_arguments)]
-    fn render<const SIDE: usize, const STUDIO: bool>(
+    fn source_sample<const SIDE: usize, const STUDIO: bool>(
         &mut self,
         tables: &Tables,
         library: &crate::assets::Library,
         settings: &Settings,
-        mem: &mut [filters::Memory; 2],
         input_slice: &crate::input::InputSlice<'_>,
         frame: usize,
         sub: usize,
-    ) -> [f32; 2] {
-        if settings.amp_mode == crate::performance::AmpMode::Envelope {
-            if !self.envelope.advance(self.speed, self.values[SUSTAIN]) {
-                self.active = false;
-                return [0.; 2];
-            }
-        } else {
-            let env_alive = self.envelope.advance(self.speed, self.values[SUSTAIN]);
-            let touch_alive = self.held
-                || self.gesture.touch_amp > 1e-4
-                || self.gesture.tail_silent < 0.25;
-            if settings.amp_mode == crate::performance::AmpMode::Touch {
-                if !touch_alive {
-                    self.active = false;
-                    return [0.; 2];
-                }
-            } else if !env_alive && !touch_alive {
-                self.active = false;
-                return [0.; 2];
-            }
-        }
+        trace: &mut [f32; 3],
+        gain: f32,
+        balance: [f32; 4],
+    ) -> [[f32; 2]; FILTERS] {
+        let k = &self.values;
         let ext_main = input_slice.main_2x[frame][sub];
         let ext_aux = input_slice.aux_2x[frame][sub];
-        let ext_ch = if SIDE == 1 { 1 } else { 0 };
-        self.fast
-            .apply(&mut self.values, settings, SIDE == 1, ext_main[ext_ch], ext_aux[ext_ch]);
-        let k = &self.values;
         let mut buses = [[0.; 2]; FILTERS];
         // One oversampled sample of delay makes cyclic FM deterministic.
         let previous = self.taps;
         for (index, osc) in self.oscillators.iter_mut().enumerate() {
+            if library.bypass[index] {
+                self.taps[index] = Tap::default();
+                osc.held_sample = None;
+                osc.pending_wrap = None;
+                osc.pending_sync = None;
+                continue;
+            }
             let source = if STUDIO {
                 crate::studio::modulator(index, k[175 + index])
             } else {
                 (index + 1) % 3
             };
-            let master = previous[source];
-            let carrier = cross((index + 2) % 3);
+            // Ignore the last pre-bypass sync edge as well as the audio.
+            let master = if library.bypass[source] {
+                Tap::default()
+            } else {
+                previous[source]
+            };
+            let carrier = (index + 2) % 3;
             let tapped = STUDIO && (self.network || k[175..178] != [0.; 3])
                 || self.fast.active()
-                || k[carrier..carrier + 3] != [0.; 3];
+                || k[SYNC_DEPTH + carrier] != 0.;
             let mut input = ModInput {
                 master,
                 tapped,
@@ -823,14 +1091,7 @@ impl Voice {
                 ..Default::default()
             };
             if STUDIO && self.network {
-                // Use the same delayed pre-ring taps for all nine edges, including feedback.
-                for (source, tap) in previous.iter().enumerate() {
-                    let ix = NETWORK + index * 3 + source;
-                    let x = tap.sample * k[MATRIX_MIX];
-                    input.phase += x * k[ix] * k[ix];
-                    input.fm += 4. * x * k[ix + 9] * k[ix + 9];
-                    input.ring *= 1. + k[MATRIX_MIX] * k[ix + 18] * (tap.sample - 1.);
-                }
+                input.matrix(k, index, &previous, library.bypass);
             }
             // The filter buses and feedback edges run at 2×. Hold a 1×
             // source for two ticks or average two 4× samples after shaping.
@@ -867,8 +1128,11 @@ impl Voice {
                     let t = if file {
                         let kind = library.engines[index];
                         let mut raw = if kind == crate::assets::Kind::LiveIn {
-                            let bus = usize::from(library.input_bus[index] != 0);
-                            input_slice.bus_2x(bus, frame, sub)
+                            if library.input_bus[index] == 0 {
+                                ext_main
+                            } else {
+                                ext_aux
+                            }
                         } else if kind == crate::assets::Kind::LiveCloud {
                             let bus = usize::from(library.input_bus[index] != 0);
                             self.generators[index].tick_live::<SIDE>(
@@ -898,8 +1162,8 @@ impl Voice {
                                 3. / 8.,
                             );
                         }
-                        let ring = (1. + k[cross(index) + 1] * (master.sample - 1.)) * input.ring;
-                        sample = std::array::from_fn(|ch| raw[ch] * osc.lanes[0].gain[ch] * ring);
+                        sample =
+                            std::array::from_fn(|ch| raw[ch] * osc.lanes[0].gain[ch] * input.ring);
                         Tap {
                             sample: ((raw[0] + raw[1]) * 0.5).clamp(-1., 1.),
                             ..Tap::default()
@@ -942,6 +1206,28 @@ impl Voice {
                 }
             }
             self.taps[index] = tap;
+            // Warm the whole oscillator before its envelope and filter sends.
+            // The modulation tap stays independent of the audible level.
+            if STUDIO {
+                if k[LOWER[index][0]] > 0. || k[UPPER[index][0]] > 0. {
+                    for voice in &mut osc.companions {
+                        voice.add(&mut pair);
+                    }
+                }
+                let warmth = k[WARMTH[index]];
+                if warmth > 0. {
+                    pair = pair.map(|v| crate::studio::distort(k, v, warmth, 0.));
+                }
+            }
+            let pair = pair.map(|v| v * balance[index]);
+            if sub == 0 {
+                let mono = match SIDE {
+                    0 => pair[0],
+                    1 => pair[1],
+                    _ => pair[0] + pair[1],
+                };
+                trace[index] += 0.5 * mono * gain;
+            }
             if file || self.rack.split {
                 filters::send(&mut buses, pair, k, index);
             } else {
@@ -949,28 +1235,99 @@ impl Voice {
                     buses[0][ch] += pair[ch];
                 }
             }
-            if STUDIO && (k[LOWER[index][0]] > 0. || k[UPPER[index][0]] > 0.) {
-                let mut pair = [0.; 2];
-                for voice in &mut osc.companions {
-                    voice.add(&mut pair);
-                }
-                filters::send(&mut buses, pair, k, index);
-            }
         }
-        if STUDIO && k[AUX] > 0. {
+        if STUDIO && self.feed_mod.source.is_some() {
+            use crate::input::AuxSendSource::*;
             let aux_pair = match input_slice.design.aux_send {
-                crate::input::AuxSendSource::Noise => {
-                    let aux = (2. * crate::studio::random(&mut self.seed) - 1.) * k[AUX];
-                    [aux * 0.5; 2]
-                }
-                crate::input::AuxSendSource::Main => [ext_main[0] * k[AUX], ext_main[1] * k[AUX]],
-                crate::input::AuxSendSource::Aux => [ext_aux[0] * k[AUX], ext_aux[1] * k[AUX]],
-                crate::input::AuxSendSource::Both => [
-                    0.5 * (ext_main[0] + ext_aux[0]) * k[AUX],
-                    0.5 * (ext_main[1] + ext_aux[1]) * k[AUX],
-                ],
+                White | Pink | Brown => [self.feed_noise.tick(&mut self.seed); 2],
+                Main => ext_main,
+                Aux => ext_aux,
+                Both => std::array::from_fn(|ch| 0.5 * (ext_main[ch] + ext_aux[ch])),
             };
-            filters::send(&mut buses, aux_pair, k, 3);
+            let mut input = ModInput {
+                ring: 1.,
+                ..Default::default()
+            };
+            let depth = if self.noise_network {
+                input.matrix(k, 3, &previous, library.bypass)
+            } else {
+                0.
+            };
+            let pair = self.feed_mod.tick(aux_pair, input, depth);
+            self.taps[3].sample = ((pair[0] + pair[1]) * 0.5).clamp(-1., 1.);
+            if k[AUX] > 0. {
+                filters::send(
+                    &mut buses,
+                    pair.map(|v| v * input.ring * k[AUX] * balance[3]),
+                    k,
+                    3,
+                );
+            }
+        } else {
+            self.taps[3] = Tap::default();
+        }
+        buses
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render<const SIDE: usize, const STUDIO: bool>(
+        &mut self,
+        tables: &Tables,
+        library: &crate::assets::Library,
+        settings: &Settings,
+        mem: &mut [filters::Memory; 2],
+        input_slice: &crate::input::InputSlice<'_>,
+        frame: usize,
+        sub: usize,
+        trace: &mut [f32; 3],
+    ) -> [f32; 2] {
+        use crate::performance::AmpMode;
+        self.amp_gate = (self.amp_gate + self.gate_step()).clamp(0., 1.);
+        let alive = advance_envelopes(&mut self.envelopes, &self.speed, &self.values)
+            || (self.amp_gate > 0.
+                && settings.design.amp_routing.targets != crate::modulation::AmpTarget::ALL);
+        let touch_alive =
+            self.held || self.gesture.touch_amp > 1e-4 || self.gesture.tail_silent < 0.25;
+        let (velocity, touch) = match settings.amp_mode {
+            AmpMode::Envelope if alive => (self.velocity, 0.),
+            AmpMode::Touch if touch_alive => (0., self.gesture.touch_amp),
+            AmpMode::Blend if alive || touch_alive => (self.velocity, self.gesture.touch_amp),
+            _ => {
+                self.active = false;
+                return [0.; 2];
+            }
+        };
+        let (gain, balance) = source_gains(
+            self.envelopes,
+            settings.design.amp_routing,
+            self.amp_gate,
+            velocity,
+            touch,
+        );
+        let ext_main = input_slice.main_2x[frame][sub];
+        let ext_aux = input_slice.aux_2x[frame][sub];
+        let ext_ch = if SIDE == 1 { 1 } else { 0 };
+        self.fast.apply(
+            &mut self.values,
+            settings,
+            SIDE == 1,
+            ext_main[ext_ch],
+            ext_aux[ext_ch],
+        );
+        let mut buses = self.source_sample::<SIDE, STUDIO>(
+            tables,
+            library,
+            settings,
+            input_slice,
+            frame,
+            sub,
+            trace,
+            gain,
+            balance,
+        );
+        let k = &self.values;
+        if STUDIO && self.fast.filter {
+            self.rack.prepare_fast(k);
         }
         // A stereo LFO runs separate voice copies. Only process the channel
         // used by this copy, including its own filter integrators and shapers.
@@ -997,12 +1354,7 @@ impl Voice {
                 let delta = shaped - pre_body_in;
                 buses[0][ch] += delta;
             }
-            let mut post = if STUDIO && (self.rack.extra || self.fast.filter) {
-                self.rack
-                    .extended(k, buses, ch, &mut mem[ch], self.fast.filter)
-            } else {
-                self.rack.tick(k, buses, ch)
-            };
+            let mut post = self.rack.process_sample(k, buses, ch, &mut mem[ch]);
             if STUDIO {
                 post = match body_place {
                     crate::studio::BodyPlace::PostFilters => mem[ch].body.tick_expressive(
@@ -1030,34 +1382,10 @@ impl Voice {
                     }
                     _ => post,
                 };
-                post = crate::studio::distort(k, post, k[181], 3. / 8.);
-                if k[245] > 0. {
-                    post = crate::studio::distort(k, post, k[245], 0.);
-                }
-                if k[293] > 0. {
-                    let x = post * (1. + k[289] * 8.) + k[290] * 2. - 1.;
-                    let mut y = crate::studio::curve(k, x + 0.8 * k[291] * x.abs());
-                    if k[292] > 0. {
-                        let steps = (14. - 12. * k[292]).exp2();
-                        y = (y * steps).round() / steps;
-                    }
-                    post += k[293] * (y - post);
-                }
             }
-            let scaled = match settings.amp_mode {
-                crate::performance::AmpMode::Envelope => post * self.envelope.level * self.velocity,
-                crate::performance::AmpMode::Touch => post * self.gesture.touch_amp,
-                crate::performance::AmpMode::Blend => {
-                    post * (self.envelope.level * self.velocity).max(self.gesture.touch_amp)
-                }
-            };
-            let level = scaled.abs().min(1.);
-            self.gesture.energy = if level > self.gesture.energy {
-                self.gesture.energy + 0.12 * (level - self.gesture.energy)
-            } else {
-                self.gesture.energy * 0.9985
-            };
-            mix[ch] = self.output * shape(scaled, k[AMP], k[AMP + 1], k[curve_y(AMP)]);
+            let scaled = post * gain;
+            self.gesture.follow(scaled);
+            mix[ch] = self.output * scaled;
         };
         if SIDE != BOTH {
             process(SIDE);
@@ -1076,6 +1404,37 @@ pub struct Envelope {
     stage: Stage,
     release_start: f32,
 }
+fn advance_envelopes(env: &mut [Envelope; 4], speed: &[[f32; 3]; 4], k: &[f32; N]) -> bool {
+    let mut alive = false;
+    for j in 0..4 {
+        alive |= env[j].advance(speed[j], k[ADSR[j] + 2]);
+    }
+    alive
+}
+
+// Factor out the common gain so linked envelopes preserve the drive into
+// nonlinear filters and Body. Only relative differences affect source sends.
+fn source_gains(
+    env: [Envelope; 4],
+    routing: AmpRouting,
+    gate: f32,
+    velocity: f32,
+    touch: f32,
+) -> (f32, [f32; 4]) {
+    let levels = routing
+        .levels(env.map(|e| e.level), gate)
+        .map(|level| (level * velocity).max(touch));
+    let peak = levels.into_iter().fold(0., f32::max);
+    (
+        peak,
+        if peak > 0. {
+            levels.map(|x| x / peak)
+        } else {
+            [0.; 4]
+        },
+    )
+}
+
 impl Envelope {
     pub fn release(&mut self) {
         if !matches!(self.stage, Stage::Release) {
@@ -1111,6 +1470,217 @@ impl Envelope {
 mod tests {
     use super::*;
     #[test]
+    fn envelope_speeds_follow_smoothed_times_card_offsets_and_rate() {
+        let mut voice = Voice::start(60, 0.8, 0, None, 1);
+        let mut settings = Settings::default();
+        let mut k = Patch::default().knobs;
+        k[crate::unison::row_key(0, 3)] = 0.6;
+        for (rate, offset, attack) in [
+            (96000., 0., 0.),
+            (96000., 0.5, 0.),
+            (96000., 0.5, 0.9),
+            (88200., 0.5, 0.9),
+            (192000., -0.3, 0.2),
+        ] {
+            settings.design.offsets.set(0, 3, voice.card, offset);
+            k[ENV2] = attack;
+            voice.prepare(k, Channel::default(), rate, 16, &settings);
+            let mut effective = voice.values;
+            crate::unison::Variation::default().apply(
+                &mut effective,
+                &settings.design.offsets,
+                voice.card,
+                voice.age,
+                16. / rate,
+            );
+            for (i, a) in ADSR.into_iter().enumerate() {
+                let expected = [a, a + 1, a + 3].map(|j| (seconds(effective[j]) * rate).recip());
+                assert_eq!(voice.speed[i], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn noise_history_resets_when_switching_external_inputs() {
+        use crate::input::AuxSendSource;
+        let mut voice = Voice::start(60, 1., 0, None, 0);
+        let mut settings = Settings::default();
+        let mut k = Patch::default().knobs;
+        k[AUX] = 0.6;
+        settings.design.input.aux_send = AuxSendSource::Main;
+        voice.prepare(k, Channel::default(), 96000., 16, &settings);
+        let modulation = ModInput {
+            fm: -0.2,
+            phase: 0.4,
+            ..Default::default()
+        };
+        for _ in 0..128 {
+            voice.feed_mod.tick([0.5, -0.5], modulation, 1.);
+        }
+        assert_eq!(
+            voice.feed_mod.tick([0.5, -0.5], modulation, 1.),
+            [0.5, -0.5]
+        );
+        voice.taps[3].sample = 0.5;
+        settings.design.input.aux_send = AuxSendSource::Aux;
+        voice.prepare(k, Channel::default(), 96000., 16, &settings);
+        assert_eq!(voice.taps[3].sample, 0.);
+        for _ in 0..64 {
+            assert_eq!(voice.feed_mod.tick([0.; 2], modulation, 1.), [0.; 2]);
+        }
+    }
+
+    #[test]
+    fn basic_wave_corners_and_mix_share_phase_and_pwm() {
+        use crate::assets::{Kind, Library, Source};
+        let mut library = Library::default();
+        let mut k = Patch::default().knobs;
+        for j in 0..3 {
+            for width in [0., 0.5, 1.] {
+                k[POSITIONS[j]] = width;
+                for i in 0..127 {
+                    let p = i as f32 / 127.;
+                    let values = [
+                        (p * std::f32::consts::TAU).sin(),
+                        1. - 4. * (p - 0.5).abs(),
+                        2. * p - 1.,
+                        if p < 0.1 + 0.8 * width { 1. } else { -1. },
+                    ];
+                    for (index, source) in
+                        [Source::Sine, Source::Triangle, Source::Saw, Source::Pulse]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        library.set_source(&mut k, j, source);
+                        assert_eq!(library.engines[j], Kind::Basic);
+                        assert_eq!(
+                            engine_sample(Kind::Basic, p, j, &k, || unreachable!()),
+                            values[index]
+                        );
+                    }
+                    for [x, y] in [[0.5, 0.5], [0.67, 1.], [0.24, 0.81]] {
+                        k[WAVE_X[j]] = x;
+                        k[WAVE_Y[j]] = y;
+                        let expected: f32 = core_weights(x, y)
+                            .into_iter()
+                            .zip(values)
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        let actual = engine_sample(Kind::Basic, p, j, &k, || unreachable!());
+                        assert!((expected - actual).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oscillator_symmetry_changes_waveform_without_changing_pitch() {
+        use crate::assets::{Kind, Library};
+        let mut settings = Settings::default();
+        let mut library = Library::default();
+        let mut k = Patch::default().knobs;
+        let tables = crate::waves::tables();
+        let weights = &[0.; SLOTS.len()];
+        for j in 0..3 {
+            assert_eq!(k[OSC_SYMMETRY[j]], 0.5);
+            k[POSITIONS[j] + 4] = 1.;
+            k[stack(j)] = 0.;
+            for kind in [
+                Kind::Basic,
+                Kind::Table,
+                Kind::Organ,
+                Kind::Fm,
+                Kind::Dsf,
+                Kind::Noise,
+            ] {
+                settings.engines[j] = kind;
+                library.engines[j] = kind;
+                let mut osc = Oscillator::default();
+                let mut reference = [0.; BLOCK];
+                for n in [0.5, 0., 1.] {
+                    k[OSC_SYMMETRY[j]] = n;
+                    osc.prepare(j, 0., &k, 96000., &settings, Default::default());
+                    let neutral = n == 0.5 || kind == Kind::Noise;
+                    assert_eq!(osc.symmetry.phase(0.), 0.);
+                    assert_eq!(osc.symmetry.phase(1.), 1.);
+                    assert_eq!(osc.symmetry.phase(0.25) == 0.25, neutral);
+                    osc.lanes[0].phase = 0.2;
+                    let mut fast = osc;
+                    let mut accumulated = [[0.; BLOCK]; 2];
+                    if kind == Kind::Table {
+                        fast.accumulate::<0, BLOCK>(j, &k, tables, &library, &mut accumulated);
+                    }
+                    let rendered: [f32; BLOCK] = std::array::from_fn(|_| {
+                        let mut mix = [0.; 2];
+                        osc.render::<0, false>(
+                            j,
+                            &k,
+                            (tables, &library, LIVE, weights),
+                            &mut mix,
+                            ModInput::default(),
+                        );
+                        mix[0]
+                    });
+                    if kind == Kind::Table {
+                        assert_eq!(rendered, accumulated[0]);
+                    }
+                    if n == 0.5 {
+                        reference = rendered;
+                    }
+                    assert_eq!(rendered == reference, neutral);
+                    let lane = osc.lanes[0];
+                    assert!((lane.phase - (0.2 + BLOCK as f32 * lane.step).fract()).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oscillator_tracking_is_independent_of_tuning_and_filter_tracking() {
+        let mut settings = Settings::default();
+        settings.engines = [crate::assets::Kind::Basic; 3];
+        let mut k = Patch::default().knobs;
+        let mut osc = Oscillator::default();
+        for j in 0..3 {
+            assert_eq!(k[OSC_TRACK[j]], 1.);
+            k[POSITIONS[j] + 1] = 0.25;
+            for tracking in [0., 0.5, 1.] {
+                k[OSC_TRACK[j]] = tracking;
+                for note in [-12., 0., 12.] {
+                    osc.prepare(j, note, &k, 96000., &settings, Default::default());
+                    let expected = 220. * (tracking * note / 12.).exp2();
+                    assert!((osc.lanes[0].step * 96000. - expected).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oscillator_tracking_at_zero_keeps_audio_sources_at_native_speed() {
+        use crate::assets::Kind;
+        let mut settings = Settings::default();
+        let mut k = Patch::default().knobs;
+        let mut osc = Oscillator::default();
+        for kind in [
+            Kind::Sample,
+            Kind::Granular,
+            Kind::Resynthesis,
+            Kind::LiveCloud,
+        ] {
+            settings.engines[0] = kind;
+            for semis in [-21., -9., 3.] {
+                for tracking in [0., 1.] {
+                    k[OSC_TRACK[0]] = tracking;
+                    osc.prepare(0, semis, &k, 96000., &settings, Default::default());
+                    let ratio = ((semis + 9.) * tracking / 12.).exp2();
+                    assert!((osc.highest / 261.6256 - ratio).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn oscillator_rates_advance_at_the_same_pitch() {
         let settings = Settings::default();
         let mut library = crate::assets::Library::default();
@@ -1136,6 +1706,7 @@ mod tests {
                 &slice,
                 0,
                 0,
+                &mut [0.; 3],
             );
             assert!(out.iter().all(|x| x.is_finite()));
             for (j, osc) in voice.oscillators.iter().enumerate() {

@@ -43,11 +43,11 @@ impl Offsets {
 pub fn range(k: &[f32; N], osc: usize, row: usize) -> f32 {
     let v = k[row_key(osc, row)];
     match row {
-        0 => (v + k[244] * 0.25) * 0.32,
+        0 => v * 0.32,
         1 => v * 0.5,
         2 => v * 0.6,
-        3 => (v + k[244] * 0.25) * 0.12,
-        _ => (v + k[244] * 0.25) * 0.09,
+        3 => v * 0.12,
+        _ => v * 0.09,
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -66,8 +66,10 @@ impl Variation {
         let amount = |row| range(k, 0, row) * offsets.coefficient(0, row, voice);
         let timing = amount(3);
         let cutoff = amount(4);
-        for key in [ATTACK, DECAY, RELEASE] {
-            k[key] = (k[key] + timing).clamp(0., 1.);
+        for a in ADSR {
+            for key in [a, a + 1, a + 3] {
+                k[key] = (k[key] + timing).clamp(0., 1.);
+            }
         }
         for key in FILTER_KEYS {
             k[key] = (k[key] + cutoff).clamp(0., 1.);
@@ -76,7 +78,7 @@ impl Variation {
             let [depth, random, _, _, _, _, rate] = VARIATION[osc];
             self.phases[osc] = (self.phases[osc] + dt * (0.05 + k[rate] * 1.8)).fract();
             let mut response = Response {
-                motion: k[depth] * 0.4 + k[244] * 0.07,
+                motion: k[depth] * 0.4,
                 phase: self.phases[osc] * TAU,
                 scatter: k[random] * 0.35,
                 onset: age as f32 * 3.71,

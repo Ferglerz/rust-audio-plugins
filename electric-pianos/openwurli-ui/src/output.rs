@@ -38,7 +38,7 @@ pub(super) fn trim(piano: impl Into<Instrument>, grand: GrandModel) -> f32 {
         Instrument::Reed(pianet_n::Model::Cembalet) => 0.05,
         Instrument::Reed(pianet_n::Model::CembaletN) => -0.22,
         Instrument::Reed(pianet_n::Model::T) => 3.13,
-        Instrument::Piano(PianoType::Wurli) => -3.21,
+        Instrument::Piano(PianoType::Wurli) => -2.19,
         Instrument::Piano(PianoType::Stage) => -4.66,
         Instrument::Piano(PianoType::Grand) => match grand {
             GrandModel::Cp80 => 1.24,

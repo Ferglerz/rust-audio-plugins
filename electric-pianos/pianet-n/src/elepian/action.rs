@@ -43,6 +43,7 @@ fn loaded_root(order: usize, tip_mass_ratio: f64) -> f64 {
 }
 
 pub struct Key {
+    wear: pleasant_dsp::wear::Wear,
     reed: ContactReed,
     rate: f64,
     blow: f64,
@@ -133,6 +134,7 @@ impl Key {
             x: 0.,
             v: 0.,
             flux: 0.,
+            wear: Default::default(),
             observation: Observation::default(),
         };
         k.reset();
@@ -180,7 +182,7 @@ impl Key {
                 impact = self.reed.impact(
                     compression,
                     self.v - vhit,
-                    self.tip_k,
+                    self.tip_k * self.wear.stiffness(),
                     self.tip_b,
                     dt,
                     self.mass,
@@ -219,6 +221,10 @@ impl Key {
     }
 }
 impl Action for Key {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.reed.tune(wear);
+        self.wear = wear;
+    }
     type Observation = Observation;
     fn press(&mut self, v: f64) {
         if self.target > 0. || self.key > 0.12 || self.hammer != Hammer::Jack {
@@ -230,7 +236,7 @@ impl Action for Key {
     }
     fn release(&mut self) {
         self.target = 0.;
-        self.speed = 95.;
+        self.speed = 95. * (1. - 0.46 * self.wear.fatigue);
         self.pending = None;
     }
     fn reset(&mut self) {

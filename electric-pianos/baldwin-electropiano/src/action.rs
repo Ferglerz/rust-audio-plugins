@@ -104,6 +104,9 @@ impl Action {
     }
 }
 impl StruckAction for Action {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.course.set_wear(wear);
+    }
     fn strike_key(&mut self, v: f32) {
         self.course
             .strike_speed(0.32 + 3.2 * f64::from(v.clamp(0., 1.)).powf(1.4));

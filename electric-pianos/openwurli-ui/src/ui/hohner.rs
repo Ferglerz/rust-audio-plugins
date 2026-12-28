@@ -6,59 +6,25 @@ use pleasant_ui::{
     theme::{rgb, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
 };
 
-pub(super) const MENU: Rect = (574., 10., 133., 32.);
-const GROUP_HEIGHT: f32 = 21.;
-pub(super) const ROW_HEIGHT: f32 = 26.;
-pub(super) fn menu_heading(group: usize) -> Rect {
-    // Preserve a complete maker group in each column and leave the keyboard exposed.
-    let (mut column, mut height, mut here) = (0usize, 0f32, (0usize, 0f32));
-    for (i, (_, models)) in Instrument::GROUPS.iter().enumerate() {
-        let block = GROUP_HEIGHT + ROW_HEIGHT * models.len() as f32;
-        if i == 1 || (height > 0. && height + block > 350.) {
-            column += 1;
-            height = 0.;
-        }
-        if i == group {
-            here = (column, height);
-        }
-        height += block;
-    }
-    let width = MENU.2 + 37.;
-    let right = MENU.0 + MENU.2 - width;
-    (
-        right - (column - here.0) as f32 * (width + 3.),
-        MENU.1 + MENU.3 + 3. + here.1,
-        width,
-        GROUP_HEIGHT,
-    )
-}
-pub(super) fn menu_row(mut index: usize) -> Rect {
-    for (group, (_, items)) in Instrument::GROUPS.iter().enumerate() {
-        if index < items.len() {
-            let (x, y, w, h) = menu_heading(group);
-            return (x, y + h + index as f32 * ROW_HEIGHT, w, ROW_HEIGHT);
-        }
-        index -= items.len();
-    }
-    unreachable!("instrument menu row outside available models")
-}
 const TANGENT: Rect = (486., 99., 96., 69.);
-const PAD: Rect = (386., 101., 88., 59.);
-const MUTE: Rect = (421., 275., 152., 27.);
-const PHASE: Rect = (376., 330., 195., 30.);
+// Include the pad face at rest (bottom at y = 177) and throughout its lift.
+const PAD: Rect = (386., 101., 62., 78.);
+const VIBRATO: Rect = (421., 275., 152., 27.);
+const MUTE: Rect = (361., 359., 91., 28.);
+const PHASE: Rect = (458., 359., 133., 28.);
 const SOFT_PEDAL: Rect = (35., 302., 179., 29.);
 const SUSTAIN_PEDAL: Rect = (35., 350., 179., 29.);
 const EARLY_LOCAL: Rect = (33., 344., 273., 30.);
-const POWER: Rect = (590., 275., 96., 27.);
+const POWER: Rect = (597., 359., 96., 28.);
 const PLECTRUM: Rect = (383., 177., 83., 61.);
 const DAMPER: Rect = (374., 103., 77., 73.);
 const ELECTRODE: Rect = (471., 148., 118., 58.);
 
 fn selector(i: usize) -> Rect {
-    (32. + i as f32 * 82., 297., 78., 26.)
+    (361. + i as f32 * 84., 274., 80., 30.)
 }
 fn tab(i: usize) -> Rect {
-    (32. + i as f32 * 82., 354., 78., 26.)
+    (361. + i as f32 * 84., 315., 80., 30.)
 }
 
 impl PianoView {
@@ -134,7 +100,7 @@ impl PianoView {
                 return Some(Target::EarlyLocalOut);
             }
             if m != pianet_n::Model::T {
-                if m != pianet_n::Model::L && on(MUTE) {
+                if m != pianet_n::Model::L && on(VIBRATO) {
                     return Some(Target::PianetVibrato);
                 }
                 if on(super::Knob::PianetSwell.rect()) {
@@ -318,8 +284,6 @@ impl PianoView {
             d.text(506., 212., "ANVIL", 10., MUTED);
             d.text(592., 196., "YARN", 10., MUTED);
             d.panel((18., 267., 692., 131.), PANEL, LINE);
-            d.text(32., 288., "PICKUPS", 11., TEXT);
-            d.text(32., 345., "TONE TABS", 11., TEXT);
             let labels = if p.d6.invert_da.value() {
                 ["CA · Centre", "CB · Bridge", "DA · Diff", "DB · Sum"]
             } else {
@@ -334,8 +298,8 @@ impl PianoView {
                     TEAL,
                 );
             }
-            d.toggle_switch(MUTE, "MUTE BAR", p.d6.mute.value(), TEAL);
-            d.toggle_switch(PHASE, "REVERSE DA / DB", p.d6.invert_da.value(), TEAL);
+            d.button(MUTE, "Mute bar", p.d6.mute.value(), TEAL);
+            d.button(PHASE, "Reverse DA / DB", p.d6.invert_da.value(), TEAL);
             if board == ClavinetModel::E7 {
                 d.toggle_switch(POWER, "POWER", p.clavinet_e7_power.value(), TEAL);
             }
@@ -404,7 +368,7 @@ impl PianoView {
                     );
                 } else {
                     let pad_y = 177. - 30. * lift;
-                    d.line(420., 108. - 8. * lift, 420., pad_y - 12., STEEL, 6.);
+                    d.line(420., 120. - 8. * lift, 420., pad_y - 12., STEEL, 6.);
                     action::solid(
                         d,
                         [
@@ -457,7 +421,7 @@ impl PianoView {
             d.panel((18., 267., 692., 131.), PANEL, LINE);
             if !is_t {
                 if reed != pianet_n::Model::L {
-                    d.toggle_switch(MUTE, "VIBRATO", p.reed_controls().1.value(), TEAL);
+                    d.toggle_switch(VIBRATO, "VIBRATO", p.reed_controls().1.value(), TEAL);
                 }
                 self.draw_dial(d, super::Knob::PianetSwell);
             }

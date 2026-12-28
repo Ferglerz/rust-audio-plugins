@@ -1,6 +1,7 @@
 //! Native Roadmaster 64 and the independent line and soundboard observations.
 use super::{Probe, Taps, Three, HIGH, LOW};
 pub struct Engine {
+    wear: pleasant_dsp::wear::KeyboardWear,
     mechanics: Probe,
     held: u128,
     mouse: Option<u8>,
@@ -52,6 +53,7 @@ impl Engine {
             mechanics: Probe::from_scale(rate, steps, true, &(0..=127).collect::<Vec<_>>(), true),
             held: 0,
             mouse: None,
+            wear: Default::default(),
             extended: false,
             quiet: 0,
             tail: (rate * 0.6) as u32,
@@ -78,6 +80,27 @@ impl Engine {
     fn accepts(&self, n: u8) -> bool {
         n < 128 && (self.extended || (LOW..=HIGH).contains(&n))
     }
+    fn strike(&mut self, n: u8, v: f32) {
+        let wear = self.wear.strike(n);
+        let key = &mut self.mechanics.keys[usize::from(n)];
+        if key.wear.cents != wear.cents {
+            let ratio = wear.ratio();
+            let rate = 2. / self.mechanics.dt;
+            for m in &mut key.modes {
+                // Undo and reapply the live integrator's frequency correction.
+                m.omega2 = if ratio == 1. {
+                    m.nominal_omega2
+                } else {
+                    wide::f64x2::new(m.nominal_omega2.to_array().map(|stock| {
+                        (rate * (ratio * (stock.sqrt() / rate).min(1.).asin()).sin()).powi(2)
+                    }))
+                };
+            }
+        }
+        key.wear = wear;
+        self.mechanics.strike(n.into(), wear.velocity(v).into());
+    }
+
     pub fn note_on(&mut self, n: u8, v: f32) {
         if v <= 0. {
             self.note_off(n);
@@ -88,7 +111,7 @@ impl Engine {
         }
         self.held |= 1u128 << n;
         self.quiet = self.tail;
-        self.mechanics.strike(usize::from(n), v.into());
+        self.strike(n, v);
     }
     pub fn note_off(&mut self, n: u8) {
         if n < 128 {
@@ -106,7 +129,7 @@ impl Engine {
         }
         if let Some(n) = n.filter(|&n| self.accepts(n) && v > 0. && v.is_finite()) {
             self.mouse = Some(n);
-            self.mechanics.strike(n.into(), v.into());
+            self.strike(n, v);
             self.quiet = self.tail;
         }
     }
@@ -147,6 +170,10 @@ impl Engine {
     pub fn sounding(&self) -> bool {
         self.quiet > 0 || self.pressed() != 0 || self.fade_left > 0
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.held = 0;
         self.mouse = None;
@@ -161,12 +188,19 @@ impl Engine {
         p.sustain = false;
         p.decimator.reset();
         for k in &mut p.keys {
+            // Unstruck strings can also respond through the soundboard.
+            if k.wear.cents != 0. {
+                for m in &mut k.modes {
+                    m.omega2 = m.nominal_omega2;
+                }
+            }
+            k.wear = Default::default();
             k.held = false;
             k.sounding = false;
             k.choked = false;
             k.striking = false;
             k.returning = 0;
-            k.modes.zero_tail(0);
+            k.zero_tail(0);
         }
         p.participating = Probe::participants(&p.keys);
         p.inverse_mass = Probe::schur(&p.keys, p.board_mass);
@@ -233,7 +267,7 @@ mod tests {
             for i in 0..(rate * 0.1) as usize {
                 let output = engine.next_outputs();
                 assert!(output.jack_v.is_finite());
-                let x = engine.mechanics.keys[60].modes.x[0];
+                let x = engine.mechanics.keys[60].modes[0].x.to_array()[0];
                 if i > (rate * 0.01) as usize && previous < 0. && x >= 0. {
                     changes += 1;
                 }
@@ -271,7 +305,7 @@ mod tests {
             let mut prior = 0.;
             for i in 0..length {
                 assert!(e.next_outputs().jack_v.is_finite());
-                let voice = e.mechanics.keys[note as usize].modes.x[0];
+                let voice = e.mechanics.keys[note as usize].modes[0].x.to_array()[0];
                 if prior < 0. && voice >= 0. && i as f64 > 2. * period {
                     crossings.push(i as f64 - voice / (voice - prior));
                 }

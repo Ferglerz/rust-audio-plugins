@@ -7,9 +7,11 @@ mod controls;
 mod duo;
 #[path = "instruments/elepian/panel.rs"]
 mod elepian;
+mod eq;
 mod hohner;
 #[path = "instruments/mk8/panel.rs"]
 mod mk8;
+mod piano_menu;
 #[path = "instruments/road/panel.rs"]
 mod road;
 #[path = "instruments/stereovibe/panel.rs"]
@@ -24,33 +26,33 @@ mod vibanet;
 mod vivi;
 #[path = "instruments/vv64/panel.rs"]
 mod vv64;
-use crate::models::{ClavinetModel, Instrument, ModelBank, Pickup};
+use crate::models::{ClavinetModel, Instrument, Pickup};
 #[path = "instruments/neo/panel.rs"]
 mod neo;
 #[path = "instruments/wurli/panel.rs"]
 mod reed_action;
 mod regulation;
 mod slide;
+mod studio;
 
-use crate::params::{GrandModel, OpenWurliUiParams, PianoType};
+use crate::params::{GrandModel, OpenWurliUiParams, PianoType, Touch};
+use crate::studio::Rig;
 use controls::{visible, Knob};
 use cp80::{
     plugin::Brilliance,
     ui::string_action::{Part as StringPart, StringAction},
 };
 use nih_plug::prelude::*;
-use nih_plug_vizia::{
-    create_vizia_editor,
-    vizia::prelude::*,
-    ViziaTheming,
-};
+use nih_plug_vizia::{create_vizia_editor, vizia::prelude::*, ViziaTheming};
 use pleasant_ui::{
     draw::{Draw, EditorViewport, TOOLTIP_HEIGHT},
     instrument_action::StrikePreview,
     param,
     piano::Piano,
-    playable_keyboard::{self, PlayableKeyboard},
-    point_in_rect, start_frame_timer,
+    playable_keyboard::PlayableKeyboard,
+    point_in_rect,
+    preferences::Appearance,
+    start_frame_timer,
     theme::{BG, GOLD, LINE, MUTED, PANEL, TEAL, TEXT},
 };
 use slide::Slide;
@@ -62,45 +64,45 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
 pleasant_ui::appearance_store!("Electric Pianos");
 type Rect = (f32, f32, f32, f32);
-pub(crate) const WIDTH: f32 = 728.;
-pub(crate) const HEIGHT: f32 = 588.;
-const SIZE: (f32, f32) = (WIDTH, HEIGHT);
-const KEYS: Rect = (30., 470., 668., 65.);
-const EXTENDED: Rect = (385., 425., 178., 32.);
-const THEME: Rect = (608., 425., 88., 32.);
-const SAG: Rect = (512., 324., 165., 32.);
-const MODEL_SWITCH: Rect = (197., 272., 193., 28.);
-const TREMOLO: Rect = (504., 272., 176., 28.);
-const ERA: Rect = (32., 325., 147., 32.);
-const MODEL_LABELS: [&str; 3] = ["OpenWurli", "Stage 73", "Electric Grand"];
+// The action diagrams share a fixed coordinate system with Stage 73 and CP-80.
+const WIDTH: f32 = 728.;
+pub(crate) const EDITOR_WIDTH: f32 = 984.;
+pub(crate) const HEIGHT: f32 = 620.;
+const SIZE: (f32, f32) = (EDITOR_WIDTH, HEIGHT);
+const KEYS: Rect = (30., 506., EDITOR_WIDTH - 60., 62.);
+const REPLAY: Rect = (642., 68., 59., 23.);
+const EXTENDED: Rect = (407., 452., 158., 30.);
+const EQ_OVERRIDE: Rect = (603., 452., 120., 30.);
+const THEME: Rect = (EDITOR_WIDTH - 114., 10., 96., 32.);
+const SAG: Rect = (540., 274., 146., 26.);
+const MODEL_SWITCH: Rect = (512., 273., 184., 28.);
+const TREMOLO: Rect = (528., 273., 164., 28.);
+const ERA: Rect = (362., 273., 139., 28.);
 const BRILLIANCE: [Brilliance; 3] = [Brilliance::Low, Brilliance::Medium, Brilliance::High];
 
 fn slider_position(x: f32, (left, _, width, _): Rect, inset: f32) -> f32 {
     ((x - left - inset) / (width - 2. * inset)).clamp(0., 1.)
 }
 
-fn tab(i: usize) -> Rect {
-    (224. + i as f32 * 116., 10., 112., 32.)
-}
-fn era_row(i: usize) -> Rect {
-    (ERA.0, ERA.1 + ERA.3 + 4. + i as f32 * 26., ERA.2, 26.)
-}
+const ERA_MENU_HEIGHT: f32 = 8. + Era::ALL.len() as f32 * 26.;
+const ERA_MENU: Rect = (ERA.0, ERA.1 - ERA_MENU_HEIGHT - 4., ERA.2, ERA_MENU_HEIGHT);
+
 fn grand_model_button(model: GrandModel) -> Rect {
-    (30. + 78. * model.to_index() as f32, 272., 74., 28.)
+    (362. + 72. * model.to_index() as f32, 273., 68., 28.)
 }
 fn brilliance(i: usize) -> Rect {
-    (310. + i as f32 * 46., 336., 44., 28.)
+    (362. + i as f32 * 47., 343., 45., 28.)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
+    Eq(eq::Band),
     Dial(Knob),
     Reed(Knob),
     Tine(TinePart),
     String(StringPart),
-    Piano(usize),
-    HohnerMenu,
-    HohnerChoice(Instrument),
+    PianoMenu,
+    PianoChoice(Instrument),
     HohnerKey,
     Pickup(Pickup),
     ToneTab(usize),
@@ -136,12 +138,19 @@ enum Target {
     GrandModel(GrandModel),
     Brilliance(usize),
     PickupMenu,
+    StudioMenu,
+    StudioPower,
+    StudioLock,
+    StudioRig(Rig),
+    Touch(Touch),
     PickupSetting(Instrument, crate::regulation::Adjustment),
     Extended,
+    EqOverride,
     Sag,
     Tremolo,
     Peterson,
     Theme,
+    Replay,
     Keyboard,
 }
 impl Target {
@@ -155,7 +164,6 @@ impl Target {
             Self::Vv64(part) => part.slider_value(x),
             Self::StereoVibe(part) => part.slider_value(x),
             Self::Baldwin(part) => part.slider_value(x),
-            Self::Mk8(part) => part.slider_value(x),
             Self::Vibanet(part) => part.slider_value(x),
             Self::Valente(part) => part.slider_value(x),
             Self::Vivi(part) => part.slider_value(x),
@@ -205,9 +213,12 @@ struct PianoView {
     fonts: pleasant_ui::UiFonts,
     hover: Option<(f32, f32)>,
     drag: Option<Drag>,
+    eq_drag: Option<eq::Gesture>,
+    eq_cache: std::cell::RefCell<eq::Cache>,
     era_open: bool,
-    hohner_open: bool,
+    piano_menu_open: bool,
     regulation_open: bool,
+    rig_open: bool,
 }
 
 impl PianoView {
@@ -250,16 +261,11 @@ impl PianoView {
         let p = &self.params;
         let model = p.piano.value();
         let selected = p.instrument();
-        if self.hohner_open {
-            if (0..Instrument::GROUPS.len()).any(|group| on(hohner::menu_heading(group))) {
-                return None;
-            }
-            if let Some((_, model)) = Instrument::extra_models()
-                .enumerate()
-                .find(|(i, _)| on(hohner::menu_row(*i)))
-            {
-                return Some(Target::HohnerChoice(model));
-            }
+        if on(piano_menu::SELECTOR) {
+            return Some(Target::PianoMenu);
+        }
+        if self.piano_menu_open {
+            return piano_menu::hit(x, y);
         }
         if self.regulation_open && on(regulation::panel(selected)) {
             return self.regulation_hit(selected, x, y);
@@ -267,21 +273,27 @@ impl PianoView {
         if on(regulation::BUTTON) {
             return Some(Target::PickupMenu);
         }
-        if on(hohner::MENU) {
-            return Some(Target::HohnerMenu);
-        }
-        if selected == Instrument::Piano(PianoType::Stage) && self.era_open && !self.slide.moving()
+        if selected == Instrument::Piano(PianoType::Stage)
+            && self.era_open
+            && !self.slide.moving()
+            && on(ERA_MENU)
         {
-            if let Some(i) = (0..Era::ALL.len()).find(|&i| on(era_row(i))) {
-                return Some(Target::EraChoice(i));
-            }
+            return pleasant_ui::draw::dropdown_menu_hit(ERA_MENU, Era::ALL.len(), x, y)
+                .map(Target::EraChoice);
         }
-        if let Some(i) = (0..3).find(|&i| on(tab(i))) {
-            return Some(Target::Piano(i));
+        if on(studio::CARD) {
+            return self.studio_hit(x, y);
+        }
+        for touch in Touch::ALL {
+            if on(touch_rect(touch)) {
+                return Some(Target::Touch(touch));
+            }
         }
         for (r, t) in [
             (KEYS, Target::Keyboard),
             (Knob::Volume.rect(), Target::Dial(Knob::Volume)),
+            (Knob::Age.rect(), Target::Dial(Knob::Age)),
+            (EQ_OVERRIDE, Target::EqOverride),
             (EXTENDED, Target::Extended),
             (THEME, Target::Theme),
         ] {
@@ -291,6 +303,12 @@ impl PianoView {
         }
         if self.slide.moving() {
             return None;
+        }
+        if let Some(t) = self.eq_hit(x, y) {
+            return Some(t);
+        }
+        if on(REPLAY) {
+            return Some(Target::Replay);
         }
         if let Some((enabled, _)) = self.params.sustain_mod.display(selected) {
             let (switch, pedal) = sustain_rects(selected);
@@ -353,6 +371,20 @@ impl PianoView {
     }
     fn help(&self, target: Option<Target>) -> &'static str {
         match target {
+            Some(Target::Eq(band)) => band.help(self.params.eq.enabled.value()),
+            Some(Target::StudioMenu) => "Choose the recording chain for this piano. Drive sets the level into the amp or console.",
+            Some(Target::StudioPower) if self.params.studio.setup(self.studio_index()).enabled.value() =>
+                "Bypass Studio. The piano’s own electronics stay in circuit.",
+            Some(Target::StudioPower) => "Enable Studio to hear the selected recording chain.",
+            Some(Target::StudioLock) if self.params.studio.locked.value() => "Unlock and keep the current setup on this piano only.",
+            Some(Target::StudioLock) => "Keep the current Studio setup while switching pianos. Unlock to save it on the selected piano.",
+            Some(Target::StudioRig(Rig::Clean)) => "A clean amplifier with a midrange dip and a bright miked cabinet.",
+            Some(Target::StudioRig(Rig::Driven)) => "A driven amplifier with more midrange and a darker miked cabinet.",
+            Some(Target::StudioRig(Rig::Console)) => "A line input with gentle saturation and no speaker cabinet.",
+            Some(Target::Touch(_)) => "Set the strike strength for the keyboard and action diagrams. Incoming MIDI keeps its own velocity.",
+            Some(Target::Replay) if !self.params.key_range().contains(&self.strikes[self.params.instrument().index()].note()) =>
+                "That pitch is outside this keyboard. Play another note or turn on Extended Notes.",
+            Some(Target::Replay) => "Hold to replay the displayed note at the selected touch. Play another key to change the pitch.",
             Some(Target::Dial(Knob::Volume)) => match self.params.instrument() {
                 Instrument::Piano(PianoType::Grand) => "Set output level. The jack pots also change the output response and tremolo depth.",
                 Instrument::Clavinet(_) => "Set output level. The jack pot also changes the load on the Clavinet preamp.",
@@ -401,6 +433,8 @@ impl PianoView {
             Some(Target::Claviset(part)) => part.help(),
             None if matches!(self.params.instrument(), Instrument::Claviset(_)) => "Click a key to turn the cam and pluck the reed. Release it to apply the felt damper.",
             None if self.params.instrument() == Instrument::Storytone => "Strike a key to see the hammer, strings and bridge plate move. The three pedals control soft, swell and sustain.",
+            Some(Target::Duo(duo::Part::Foot)) if self.params.sustain_mod.duo.enabled.value() =>
+                "Select pedal A or B here. With Sustain Mod on, MIDI CC64 holds the Pianet pads up.",
             Some(Target::Duo(part)) => part.help(),
             None if self.params.instrument() == Instrument::Duo => "Play either action from the keyboard. The selector and footswitch route the two instruments.",
             Some(Target::E7Power) => "Switch the E7 electronics off or on. Strings continue vibrating while power is off.",
@@ -420,7 +454,7 @@ impl PianoView {
             Some(Target::String(StringPart::Strings)) if self.params.grand_model.value() == GrandModel::Cp70B =>
                 "CP-70B uses one wound string through F♯2, two wound strings through E4, then pairs of plain wires.",
             Some(Target::String(part)) => part.help(),
-            Some(Target::HohnerMenu | Target::HohnerChoice(_)) => "Choose an instrument from the available piano families.",
+            Some(Target::PianoMenu | Target::PianoChoice(_)) => "Choose a piano. Each instrument retains its own voicing and tone settings.",
             Some(Target::HohnerKey) => "Click and hold to play the displayed key. Release it to hear its mechanical damping.",
             Some(Target::Pickup(_)) => "Select the centre or bridge pickup, or combine them in phase or in opposition.",
             Some(Target::ToneTab(_)) if self.params.instrument() == Instrument::Clavinet(ClavinetModel::E7) =>
@@ -436,16 +470,16 @@ impl PianoView {
             None if matches!(self.params.instrument(), Instrument::Reed(m) if m.is_cembalet()) => "Click the plectrum or damper to play. The key releases the reed and returns its separate damper.",
             None if self.params.instrument()==Instrument::Reed(pianet_n::Model::N) => "The adhesive pad lifts the reed until it detaches. Key release brings the pad back onto the reed.",
             None if self.params.instrument()==Instrument::Reed(pianet_n::Model::T) => "The silicone pad pulls the reed by suction. A passive magnetic pickup senses each reed.",
-            Some(Target::Piano(_)) => "Select the piano to play. Each piano retains its own voicing and tone settings.",
             Some(Target::EraChoice(i)) => Era::ALL[i].help(),
             Some(Target::Peterson) => "Route the harp through the Peterson 80-watt Suitcase preamp. Switch off for the passive Stage panel.",
             Some(Target::Era) => self.params.stage.era.value().help(),
             Some(Target::Brilliance(_)) => "Switch the electric grand’s high-frequency circuit.",
+            Some(Target::EqOverride) => "Unlock fixed EQ frequencies. Drag gold points sideways to tune them. Turn off to hear the factory frequencies without losing edits.",
             Some(Target::Extended) => "Extend the selected piano from its original keyboard to all 128 MIDI pitches.",
             Some(Target::Sag) => "Add power-supply sag to soften strong Wurli attacks.",
             Some(Target::Theme) => "Cycle Dark, Light and Auto appearance.",
             Some(Target::Tremolo) => "Switch tremolo on or off. Rate and depth retain their settings.",
-            Some(Target::Keyboard) => playable_keyboard::HELP,
+            Some(Target::Keyboard) => "Click or drag to play. Gold keys are pressed. Teal marks show notes held by a pedal.",
             None => match self.params.piano.value() {
                 PianoType::Wurli => "OpenWurli DSP by HAL0ZER0 · Drag the hammer, reed or pickup to adjust its voicing.",
                 PianoType::Stage if self.params.stage.peterson.value() && self.params.stage.era.value() != Era::Sparkletop =>
@@ -458,21 +492,41 @@ impl PianoView {
     fn draw_dial(&self, d: &mut Draw, k: Knob) {
         let p = k.param(&self.params);
         let n = p.unmodulated_normalized_value();
-        let value = if k == Knob::Speed {
-            format!("{:.2} Hz", cp80::engine::tremolo_hz(p.value().into()))
-        } else if k == Knob::TremoloResponse {
-            format!(
+        use mk8::FxKnob;
+        let value = match k {
+            Knob::Speed => format!("{:.2} Hz", cp80::engine::tremolo_hz(p.value().into())),
+            Knob::TremoloResponse => format!(
                 "{:.1} ms",
                 openwurli_dsp::tremolo::release_ms(p.value().into())
-            )
-        } else {
-            p.normalized_value_to_string(n, true)
+            ),
+            Knob::Mk8Volume
+            | Knob::Mk8Drive
+            | Knob::Mk8Envelope
+            | Knob::Mk8Resonance
+            | Knob::Mk8Depth
+            | Knob::Mk8Fx(
+                FxKnob::Amount
+                | FxKnob::ChorusDepth
+                | FxKnob::PhaserDepth
+                | FxKnob::Feedback
+                | FxKnob::Mix
+                | FxKnob::Spread
+                | FxKnob::Jitter,
+            ) => format!("{:.0} %", p.value() * 100.),
+            Knob::Mk8Rate if p.value() >= 1000. => {
+                format!("{:.2} kHz", p.value() / 1000.)
+            }
+            _ => p.normalized_value_to_string(n, true),
         };
-        let label = k.label(self.params.stage.era.value());
+        let label = k.label();
+        let n = if k == Knob::Mk8Fx(mk8::FxKnob::Time) {
+            (n / mk8::TIME_LIMIT).min(1.)
+        } else {
+            n
+        };
         if let Some((x, y, w)) = k.inline() {
             let (cx, cy) = (x - 19., y - 4.);
             let angle = (135. + 270. * n).to_radians();
-            let color = if k == Knob::Volume { GOLD } else { TEAL };
             d.circle(cx, cy, 10., LINE, true);
             d.circle(cx, cy, 8., PANEL, true);
             d.line(
@@ -480,16 +534,20 @@ impl PianoView {
                 cy,
                 cx + 8. * angle.cos(),
                 cy + 8. * angle.sin(),
-                color,
+                TEAL,
                 2.2,
             );
             // Action captions and their leaders are painted by the physical diagrams.
-            if matches!(k, Knob::Volume | Knob::PickupDrive) {
-                d.text(x, y, label, 11., TEXT);
-            }
-            d.text(x + w, y, &value, 11., color);
+            d.text(x + w, y, &value, 11., TEAL);
+        } else if matches!(
+            k,
+            Knob::StudioTrim(..) | Knob::Mk8Fx(mk8::FxKnob::DriveOut | mk8::FxKnob::Send)
+        ) {
+            let bypassed = matches!(k, Knob::StudioTrim(slot, _) if !self.params.studio.setup(slot).enabled.value());
+            d.knob_bipolar(k.rect(), label, &value, n, GOLD, bypassed);
         } else {
             let inactive = match k {
+                Knob::Mk8Rate | Knob::Mk8Depth => !self.params.mk8.pan_enabled.value(),
                 Knob::TremoloResponse => self.params.tremolo_depth.value() == 0.,
                 Knob::Rate | Knob::Depth => !self.params.stage.tremolo.value(),
                 Knob::Speed | Knob::GrandDepth => !self.params.grand.tremolo.value(),
@@ -497,7 +555,9 @@ impl PianoView {
             };
             let trem = matches!(
                 k,
-                Knob::Tremolo
+                Knob::Mk8Rate
+                    | Knob::Mk8Depth
+                    | Knob::Tremolo
                     | Knob::TremoloResponse
                     | Knob::Rate
                     | Knob::Speed
@@ -521,57 +581,69 @@ impl PianoView {
             &self.params.grand.tremolo
         }
     }
-    fn paint(&self, d: &mut Draw) {
+    fn paint(&self, d: &mut Draw, appearance: Appearance) {
         let p = &self.params;
-        let model = p.piano.value();
         let target = self
             .drag
             .as_ref()
             .filter(|drag| drag.model == p.instrument())
             .map(|drag| drag.target)
+            .or_else(|| self.eq_drag.as_ref().map(|drag| Target::Eq(drag.band)))
             .or_else(|| self.hover.and_then(|(x, y)| self.hit(x, y)));
         d.hover = self.hover;
-        d.square_rect(0., 0., WIDTH, 52., PANEL);
-        d.line(0., 51., WIDTH, 51., LINE, 1.);
-        d.text(24., 34., "ELECTRIC PIANOS", 21., TEXT);
-        for (i, label) in MODEL_LABELS.iter().enumerate() {
+        d.editor_header(EDITOR_WIDTH, 52., "ELECTRIC PIANOS", 18., true);
+        piano_menu::selector(d, p.instrument(), self.piano_menu_open);
+        d.appearance_button(THEME, appearance.label());
+        self.paint_instrument(d, target);
+        self.paint_studio(d);
+        self.paint_globals(d);
+        self.paint_overlays(d, target);
+    }
+
+    fn paint_globals(&self, d: &mut Draw) {
+        let p = &self.params;
+        d.panel((18., 409., EDITOR_WIDTH - 36., 171.), PANEL, LINE);
+        for x in [178., 387., 585., 739.] {
+            d.line(x, 425., x, 486., LINE, 1.);
+        }
+        self.draw_dial(d, Knob::Volume);
+        self.draw_dial(d, Knob::Age);
+        d.text_centered(282., 438., "TOUCH", 12., TEXT);
+        for t in Touch::ALL {
             d.tab_button(
-                tab(i),
-                label,
-                p.instrument() == Instrument::Piano(PianoType::ALL[i]),
-                GOLD,
+                touch_rect(t),
+                Touch::variants()[t.to_index()],
+                t == p.touch.value(),
+                TEAL,
             );
         }
-        let extra = !matches!(p.instrument(), Instrument::Piano(_));
-        let label = match p.instrument() {
-            Instrument::Piano(_) => "More pianos",
-            Instrument::Duo => "Hohner Duo",
-            Instrument::Valente => "Valente",
-            Instrument::StereoVibe => "StereoVibe",
-            Instrument::Baldwin => "Baldwin",
-            Instrument::Vivi => "Vivi-Tone",
-            model => model.label(),
-        };
-        d.tab_button(hohner::MENU, label, extra || self.hohner_open, GOLD);
-        let (mx, my, mw, mh) = hohner::MENU;
-        d.poly(
-            &[
-                (mx + mw - 15., my + mh / 2. - 2.),
-                (mx + mw - 11., my + mh / 2. + 2.),
-                (mx + mw - 7., my + mh / 2. - 2.),
-            ],
-            MUTED,
-            1.4,
+        let range = p.key_range();
+        let compass = format!(
+            "{} – {}  ·  {} KEYS",
+            pleasant_ui::instrument_action::note_name(*range.start()),
+            pleasant_ui::instrument_action::note_name(*range.end()),
+            range.count()
         );
+        d.text_centered(486., 438., &compass, 12., TEXT);
+        d.toggle_switch(EXTENDED, "EXTENDED NOTES", p.extended_notes.value(), TEAL);
+        d.text_centered(663., 438., "EQ FREQUENCY", 12., TEXT);
+        d.toggle_switch(EQ_OVERRIDE, "OVERRIDE", p.eq.enabled.value(), GOLD);
+        d.text_centered(843., 438., self.source_label(), 12., TEXT);
+        self.paint_pickup_button(d, p.instrument());
+        self.keyboard.draw(d, self.piano());
+    }
+
+    fn paint_instrument(&self, d: &mut Draw, target: Option<Target>) {
+        let p = &self.params;
         d.c.save();
-        d.scissor(0., 52., WIDTH, 352.);
+        d.scissor(0., 53., WIDTH, 351.);
         let offset = d.offset_x;
         for (page, x) in self.slide.panels() {
             if x.abs() >= 1. {
                 continue;
             }
             d.offset_x = offset + x * WIDTH;
-            d.square_rect(0., 52., WIDTH, 352., BG);
+            d.square_rect(0., 53., WIDTH, 351., BG);
             d.hover = if self.slide.moving() {
                 None
             } else {
@@ -595,6 +667,21 @@ impl PianoView {
                 Instrument::Claviset(_) => self.paint_claviset(d),
                 other => self.paint_hohner(d, other),
             }
+            self.paint_eq(d, page, if self.slide.moving() { None } else { target });
+            let note = self.strikes[page.index()].note();
+            let active = self.keyboard.is_down(note) && page == p.instrument();
+            let replay_color = if active {
+                GOLD
+            } else if target == Some(Target::Replay) {
+                TEAL
+            } else {
+                LINE
+            };
+            d.outline(REPLAY, replay_color);
+            d.fill_poly(
+                &[(651., 75.), (658., 79.5), (651., 84.)],
+                if active { GOLD } else { MUTED },
+            );
             if let Some((enabled, held)) = p.sustain_mod.display(page) {
                 let (switch, pedal) = sustain_rects(page);
                 d.toggle_switch(switch, "SUSTAIN MOD", enabled, TEAL);
@@ -606,63 +693,45 @@ impl PianoView {
         d.offset_x = offset;
         d.hover = self.hover;
         d.c.restore();
+    }
 
-        d.panel((18., 409., 692., 139.), PANEL, LINE);
-        self.draw_dial(d, Knob::Volume);
-        d.toggle_switch(EXTENDED, "EXTENDED NOTES", p.extended_notes.value(), TEAL);
-        self.paint_pickup_button(d, p.instrument());
-        d.appearance_button(THEME, prefs().label());
-        self.keyboard.draw(d, self.piano());
-        if !extra && model == PianoType::Stage && self.era_open && !self.slide.moving() {
-            let top = era_row(0);
-            d.panel(
-                (top.0 - 2., top.1 - 2., top.2 + 4., 26. * 6. + 4.),
-                PANEL,
-                LINE,
+    fn paint_overlays(&self, d: &mut Draw, target: Option<Target>) {
+        let p = &self.params;
+        if p.instrument() == Instrument::Piano(PianoType::Stage)
+            && self.era_open
+            && !self.slide.moving()
+        {
+            d.dropdown_menu(
+                ERA_MENU,
+                Era::variants(),
+                Some(p.stage.era.value().to_index()),
+                GOLD,
             );
-            for (i, &era) in Era::ALL.iter().enumerate() {
-                d.button(
-                    era_row(i),
-                    Era::variants()[i],
-                    p.stage.era.value() == era,
-                    GOLD,
-                );
-            }
         }
         if self.regulation_open && !crate::regulation::adjustments(p.instrument()).is_empty() {
             self.paint_regulation(d, p.instrument());
         }
-        if self.hohner_open {
-            for (group, (_, models)) in Instrument::GROUPS.iter().enumerate() {
-                let (x, y, w, h) = hohner::menu_heading(group);
-                d.panel(
-                    (
-                        x - 2.,
-                        y - 2.,
-                        w + 4.,
-                        h + models.len() as f32 * hohner::ROW_HEIGHT + 4.,
-                    ),
-                    PANEL,
-                    LINE,
-                );
-            }
-            for (group, (label, _)) in Instrument::GROUPS.iter().enumerate() {
-                let (x, y, w, h) = hohner::menu_heading(group);
-                d.square_rect(x, y, w, h, PANEL);
-                d.text(x + 9., y + 15., label, 11., TEXT);
-            }
-            for (i, model) in Instrument::extra_models().enumerate() {
-                d.button(
-                    hohner::menu_row(i),
-                    model.label(),
-                    p.instrument() == model,
-                    GOLD,
-                );
-            }
+        if self.piano_menu_open {
+            piano_menu::paint(d, p.instrument());
         }
+        let unlock;
+        let help = if target == Some(Target::StudioLock) && p.studio.locked.value() {
+            unlock = format!(
+                "Unlock and replace the saved setup for {} only. All other setups stay unchanged.",
+                self.studio_name()
+            );
+            &unlock
+        } else {
+            self.help(target)
+        };
         d.bottom_tooltip(
-            (26., HEIGHT - TOOLTIP_HEIGHT, 676., TOOLTIP_HEIGHT),
-            self.help(target),
+            (
+                26.,
+                HEIGHT - TOOLTIP_HEIGHT,
+                EDITOR_WIDTH - 52.,
+                TOOLTIP_HEIGHT,
+            ),
+            help,
             MUTED,
         );
     }
@@ -687,13 +756,8 @@ impl PianoView {
             ),
         }
         d.panel((18., 267., 692., 131.), PANEL, LINE);
-        let title = match model {
-            PianoType::Wurli => "TONE & RESPONSE",
-            PianoType::Stage => "RHODES ERA",
-            PianoType::Grand => "TONE",
-        };
-        if model != PianoType::Grand {
-            d.text(32., 290., title, 12., TEXT);
+        if model == PianoType::Wurli {
+            d.text(32., 290., "TONE & RESPONSE", 12., TEXT);
         }
         match model {
             PianoType::Wurli => d.toggle_switch(SAG, "EXTRA SAG", p.rail_sag.value(), TEAL),
@@ -704,7 +768,7 @@ impl PianoView {
                     self.era_open,
                     GOLD,
                 );
-                let (x, y) = (ERA.0 + ERA.2 - 15., ERA.1 + 15.);
+                let (x, y) = (ERA.0 + ERA.2 - 12., ERA.1 + 14.);
                 d.poly(
                     &[(x - 4., y - 2.), (x, y + 2.), (x + 4., y - 2.)],
                     TEXT,
@@ -731,7 +795,7 @@ impl PianoView {
                     );
                 }
                 if p.grand_model.value() == GrandModel::Cp80 {
-                    d.text(312., 321., "BRILLIANCE", 11., TEXT);
+                    d.text(362., 330., "BRILLIANCE", 11., TEXT);
                     for (i, label) in ["Low", "Med", "High"].iter().enumerate() {
                         d.button(
                             brilliance(i),
@@ -750,6 +814,10 @@ impl PianoView {
     }
 
     fn end(&mut self, cx: &mut EventContext) {
+        if let Some(drag) = self.eq_drag.take() {
+            drag.end(cx);
+            cx.release();
+        }
         if let Some(drag) = self.drag.take() {
             param::end(cx, drag.knob.param(&self.params).as_ptr());
             cx.release();
@@ -757,70 +825,75 @@ impl PianoView {
     }
     fn press(&mut self, cx: &mut EventContext, target: Option<Target>, x: f32, y: f32) {
         self.end(cx);
+        if self.rig_open {
+            self.rig_open = false;
+            if !matches!(target, Some(Target::StudioRig(_) | Target::PianoMenu)) {
+                return;
+            }
+        }
         if !matches!(target, Some(Target::PickupSetting(..) | Target::PickupMenu)) {
             self.regulation_open = false;
         }
-        if self.hohner_open {
-            self.hohner_open = false;
-            match target {
-                Some(Target::HohnerChoice(model)) => {
-                    set(cx, &self.params.claviset_model, model.into());
-                    set(cx, &self.params.neo_enabled, model == Instrument::Neo);
-                    set(cx, &self.params.vv64_enabled, model == Instrument::Vv64);
-                    set(
-                        cx,
-                        &self.params.stereovibe_enabled,
-                        model == Instrument::StereoVibe,
-                    );
-                    set(cx, &self.params.road_enabled, model == Instrument::Road);
-                    set(
-                        cx,
-                        &self.params.baldwin_enabled,
-                        model == Instrument::Baldwin,
-                    );
-                    set(cx, &self.params.mk8_enabled, model == Instrument::Mk8);
-                    set(
-                        cx,
-                        &self.params.vibanet_enabled,
-                        model == Instrument::Vibanet,
-                    );
-                    set(
-                        cx,
-                        &self.params.valente_enabled,
-                        model == Instrument::Valente,
-                    );
-                    set(cx, &self.params.vivi_enabled, model == Instrument::Vivi);
-                    set(
-                        cx,
-                        &self.params.elepian_enabled,
-                        model == Instrument::Elepian,
-                    );
-                    set(
-                        cx,
-                        &self.params.storytone_enabled,
-                        model == Instrument::Storytone,
-                    );
-                    set(cx, &self.params.duo_enabled, model == Instrument::Duo);
-                    set(
-                        cx,
-                        &self.params.electra_enabled,
-                        model == Instrument::Electra,
-                    );
-                    if let Instrument::Clavinet(revision) = model {
-                        set(cx, &self.params.clavinet_model, revision);
-                    }
-                    if let Some(revision) = model.pianet_revision() {
-                        set(cx, &self.params.pianet_revision, revision);
-                    }
-                    if let Some(revision) = model.reed_selection() {
-                        set(cx, &self.params.reed_model, revision);
-                    }
-                    set(cx, &self.params.model_bank, model.bank());
-                    return;
+        if self.piano_menu_open {
+            self.piano_menu_open = false;
+            if let Some(Target::PianoChoice(model)) = target {
+                set(cx, &self.params.claviset_model, model.into());
+                set(cx, &self.params.neo_enabled, model == Instrument::Neo);
+                set(cx, &self.params.vv64_enabled, model == Instrument::Vv64);
+                set(
+                    cx,
+                    &self.params.stereovibe_enabled,
+                    model == Instrument::StereoVibe,
+                );
+                set(cx, &self.params.road_enabled, model == Instrument::Road);
+                set(
+                    cx,
+                    &self.params.baldwin_enabled,
+                    model == Instrument::Baldwin,
+                );
+                set(cx, &self.params.mk8_enabled, model == Instrument::Mk8);
+                set(
+                    cx,
+                    &self.params.vibanet_enabled,
+                    model == Instrument::Vibanet,
+                );
+                set(
+                    cx,
+                    &self.params.valente_enabled,
+                    model == Instrument::Valente,
+                );
+                set(cx, &self.params.vivi_enabled, model == Instrument::Vivi);
+                set(
+                    cx,
+                    &self.params.elepian_enabled,
+                    model == Instrument::Elepian,
+                );
+                set(
+                    cx,
+                    &self.params.storytone_enabled,
+                    model == Instrument::Storytone,
+                );
+                set(cx, &self.params.duo_enabled, model == Instrument::Duo);
+                set(
+                    cx,
+                    &self.params.electra_enabled,
+                    model == Instrument::Electra,
+                );
+                if let Instrument::Piano(piano) = model {
+                    set(cx, &self.params.piano, piano);
                 }
-                Some(Target::Piano(_)) => {}
-                _ => return,
+                if let Instrument::Clavinet(revision) = model {
+                    set(cx, &self.params.clavinet_model, revision);
+                }
+                if let Some(revision) = model.pianet_revision() {
+                    set(cx, &self.params.pianet_revision, revision);
+                }
+                if let Some(revision) = model.reed_selection() {
+                    set(cx, &self.params.reed_model, revision);
+                }
+                set(cx, &self.params.model_bank, model.bank());
             }
+            return;
         }
         if self.era_open {
             self.era_open = false;
@@ -828,35 +901,27 @@ impl PianoView {
                 set(cx, &self.params.stage.era, Era::ALL[i]);
                 return;
             }
-            if !matches!(target, Some(Target::Piano(_))) {
+            if !matches!(target, Some(Target::PianoMenu)) {
                 return;
             }
         }
         match target {
-            Some(Target::GrandModel(model)) => set(cx, &self.params.grand_model, model),
-            Some(Target::Piano(i)) => {
-                set(cx, &self.params.electra_enabled, false);
-                set(cx, &self.params.duo_enabled, false);
-                set(cx, &self.params.storytone_enabled, false);
-                set(cx, &self.params.neo_enabled, false);
-                set(cx, &self.params.elepian_enabled, false);
-                set(cx, &self.params.vv64_enabled, false);
-                set(cx, &self.params.stereovibe_enabled, false);
-                set(cx, &self.params.road_enabled, false);
-                set(cx, &self.params.baldwin_enabled, false);
-                set(cx, &self.params.mk8_enabled, false);
-                set(cx, &self.params.vibanet_enabled, false);
-                set(cx, &self.params.valente_enabled, false);
-                set(cx, &self.params.vivi_enabled, false);
-                set(
-                    cx,
-                    &self.params.claviset_model,
-                    crate::models::ClavisetModel::Off,
-                );
-                set(cx, &self.params.piano, PianoType::ALL[i]);
-                set(cx, &self.params.model_bank, ModelBank::Piano);
+            Some(Target::StudioMenu) => self.rig_open = true,
+            Some(Target::StudioLock) => {
+                let slot = self.params.studio_slot(self.params.instrument());
+                self.params.studio.toggle_lock(slot, |ptr, value| {
+                    param::set_normalized_once(cx, ptr, value)
+                });
             }
-            Some(Target::HohnerMenu) => self.hohner_open = true,
+            Some(Target::StudioPower) => {
+                toggle(cx, &self.params.studio.setup(self.studio_index()).enabled)
+            }
+            Some(Target::StudioRig(rig)) => {
+                set(cx, &self.params.studio.setup(self.studio_index()).rig, rig)
+            }
+            Some(Target::Touch(touch)) => set(cx, &self.params.touch, touch),
+            Some(Target::GrandModel(model)) => set(cx, &self.params.grand_model, model),
+            Some(Target::PianoMenu) => self.piano_menu_open = true,
             Some(Target::Pickup(choice)) => set(cx, &self.params.d6.pickup, choice),
             Some(Target::ToneTab(i)) => toggle(cx, self.params.d6.tabs()[i]),
             Some(Target::D6Mute) => toggle(cx, &self.params.d6.mute),
@@ -899,11 +964,16 @@ impl PianoView {
                 self.regulation_open = !self.regulation_open
                     && !crate::regulation::adjustments(self.params.instrument()).is_empty()
             }
+            Some(Target::EqOverride) => toggle(cx, &self.params.eq.enabled),
             Some(Target::Extended) => toggle(cx, &self.params.extended_notes),
             Some(Target::Sag) => toggle(cx, &self.params.rail_sag),
             Some(Target::Tremolo) => toggle(cx, self.tremolo()),
             Some(Target::Theme) => {
                 prefs().toggle();
+            }
+            Some(Target::Eq(band)) => {
+                self.eq_drag = Some(eq::Gesture::new(self, band, (x, y)));
+                cx.capture();
             }
             Some(t) if t.knob().is_some() => {
                 let knob = t.knob().unwrap();
@@ -926,6 +996,10 @@ impl PianoView {
     }
 }
 
+fn touch_rect(touch: Touch) -> Rect {
+    (191. + 62. * touch.to_index() as f32, 452., 59., 30.)
+}
+
 fn sustain_rects(model: Instrument) -> (Rect, Rect) {
     if model == Instrument::Duo {
         ((182., 217., 135., 31.), (324., 217., 123., 31.))
@@ -942,12 +1016,23 @@ fn toggle(cx: &mut EventContext, p: &BoolParam) {
 
 impl View for PianoView {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        if self
+            .eq_drag
+            .as_ref()
+            .is_some_and(|drag| !drag.valid(&self.params))
+        {
+            self.end(cx);
+        }
         if let Some(drag) = &self.drag {
             let p = &self.params;
             let model = p.piano.value();
             if drag.model != p.instrument()
+                || matches!(drag.knob, Knob::StudioTrim(slot, _) if self.studio_index() != slot)
                 || (matches!(drag.model, Instrument::Piano(_))
-                    && !matches!(drag.knob, Knob::Volume | Knob::PickupSetting(..))
+                    && !matches!(
+                        drag.knob,
+                        Knob::Volume | Knob::Age | Knob::PickupSetting(..) | Knob::StudioTrim(..)
+                    )
                     && !visible(model, p.stage.era.value(), p.stage.peterson.value())
                         .contains(&drag.knob))
             {
@@ -959,7 +1044,8 @@ impl View for PianoView {
             if self.slide.select(self.params.instrument(), now) {
                 self.end(cx);
                 self.era_open = false;
-                self.hohner_open = false;
+                self.piano_menu_open = false;
+                self.rig_open = false;
             }
             if self.slide.tick(now) {
                 cx.needs_redraw();
@@ -972,14 +1058,19 @@ impl View for PianoView {
             };
             let (x, y) = v.to_local(cx.mouse().cursorx, cx.mouse().cursory);
             let target = self.hit(x, y);
+            self.keyboard
+                .set_audition_velocity(self.params.touch.value().velocity());
             self.keyboard.event_for_note(cx, e, || {
-                if self.era_open || self.hohner_open {
+                if self.era_open || self.piano_menu_open || self.rig_open {
                     None
                 } else {
                     match target {
                         Some(Target::Keyboard) => self.piano().note_at(x, y),
                         Some(
-                            Target::HohnerKey | Target::CembaletDamper | Target::CembaletPlectrum,
+                            Target::Replay
+                            | Target::HohnerKey
+                            | Target::CembaletDamper
+                            | Target::CembaletPlectrum,
                         ) => Some(self.strikes[self.params.instrument().index()].note()),
                         Some(Target::String(StringPart::Hammer)) => {
                             Some(self.strike(PianoType::Grand).note())
@@ -994,7 +1085,10 @@ impl View for PianoView {
             match e {
                 WindowEvent::MouseDown(MouseButton::Left) => self.press(cx, target, x, y),
                 WindowEvent::MouseDoubleClick(MouseButton::Left) if !self.era_open => {
-                    if let Some(k) = target.and_then(Target::knob) {
+                    if let Some(Target::Eq(band)) = target {
+                        self.end(cx);
+                        band.reset(cx, &self.params);
+                    } else if let Some(k) = target.and_then(Target::knob) {
                         self.end(cx);
                         let p = k.param(&self.params);
                         param::set_normalized_once(cx, p.as_ptr(), p.default_normalized_value());
@@ -1002,6 +1096,9 @@ impl View for PianoView {
                 }
                 WindowEvent::MouseMove(..) => {
                     self.hover = Some((x, y));
+                    if let Some(drag) = &mut self.eq_drag {
+                        drag.update(cx, &self.params, x, y);
+                    }
                     if let Some(drag) = &self.drag {
                         let p = drag.knob.param(&self.params);
                         let value = drag.target.horizontal_slider_value(x).unwrap_or_else(|| {
@@ -1014,6 +1111,11 @@ impl View for PianoView {
                                     p.preview_plain(drag.initial)
                                         + (drag.start.1 - y) / reed_action::HEIGHT_PX_PER_MM,
                                 ),
+                                Target::Mk8(mk8::Part::Fx(mk8::FxKnob::Time)) => {
+                                    (drag.initial.min(mk8::TIME_LIMIT)
+                                        + (drag.start.1 - y) / 140. * mk8::TIME_LIMIT)
+                                        .min(mk8::TIME_LIMIT)
+                                }
                                 _ => drag.initial + (drag.start.1 - y) / 140.,
                             }
                         });
@@ -1024,11 +1126,15 @@ impl View for PianoView {
                 WindowEvent::FocusOut => {
                     self.end(cx);
                     self.era_open = false;
-                    self.hohner_open = false;
+                    self.piano_menu_open = false;
+                    self.rig_open = false;
+                    self.regulation_open = false;
                 }
                 WindowEvent::KeyDown(Code::Escape, _) => {
                     self.era_open = false;
-                    self.hohner_open = false;
+                    self.piano_menu_open = false;
+                    self.rig_open = false;
+                    self.regulation_open = false;
                 }
                 WindowEvent::MouseLeave => self.hover = None,
                 _ => return,
@@ -1039,8 +1145,15 @@ impl View for PianoView {
     fn draw(&self, cx: &mut DrawContext, c: &mut Canvas) {
         let b = cx.bounds();
         let (font, labels) = self.fonts.load(c);
-        if let Some(mut d) = Draw::new_fitted(c, prefs().light(), (b.x, b.y, b.w, b.h), SIZE, font) {
-            d.with_readable_style(labels, |d| self.paint(d));
+        let appearance = prefs().mode();
+        if let Some(mut d) = Draw::new_fitted(
+            c,
+            appearance.resolved() == Appearance::Light,
+            (b.x, b.y, b.w, b.h),
+            SIZE,
+            font,
+        ) {
+            d.with_readable_style(labels, |d| self.paint(d, appearance));
         }
     }
 }
@@ -1065,9 +1178,12 @@ pub fn create(params: Arc<OpenWurliUiParams>) -> Option<Box<dyn Editor>> {
                 fonts: pleasant_ui::UiFonts::default(),
                 hover: None,
                 drag: None,
+                eq_drag: None,
+                eq_cache: Default::default(),
                 era_open: false,
-                hohner_open: false,
+                piano_menu_open: false,
                 regulation_open: false,
+                rig_open: false,
             }
             .build(cx, |cx| {
                 start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, move |cx| {
@@ -1081,6 +1197,7 @@ pub fn create(params: Arc<OpenWurliUiParams>) -> Option<Box<dyn Editor>> {
                         poll.sustain_mod.display(inst),
                         poll.sustain_mod.pad_is_caught(strikes[inst.index()].note()),
                         poll.electra_pedal_state(),
+                        poll.display_rate.load(std::sync::atomic::Ordering::Relaxed),
                     );
                     let changed = last.replace(Some(key)) != Some(key) || watch.changed();
                     if strikes[inst.index()].poll(&keyboard) || changed {

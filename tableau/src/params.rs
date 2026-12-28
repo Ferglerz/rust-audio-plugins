@@ -3,11 +3,17 @@ use crate::patch::*;
 use nih_plug::prelude::*;
 use nih_plug_vizia::ViziaState;
 use parking_lot::RwLock;
-use std::{array, sync::Arc};
+use std::{
+    array,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 #[derive(Params)]
 pub struct Destination {
-    #[id = "t33_v"]
+    #[id = "t47_v"]
     pub knob: FloatParam,
     #[nested(array)]
     pub routes: [Depth; SOURCES.len()],
@@ -15,67 +21,104 @@ pub struct Destination {
 
 #[derive(Params)]
 pub struct Depth {
-    #[id = "t33_d"]
+    #[id = "t47_d"]
     pub amount: FloatParam,
 }
 
 #[derive(Params)]
 pub struct Morph {
-    #[id = "t33_m"]
+    #[id = "t47_m"]
     pub amount: FloatParam,
 }
 
 #[derive(Params)]
 pub struct Macro {
-    #[id = "t33_macro"]
+    #[id = "t47_macro"]
     pub amount: FloatParam,
 }
 
 #[derive(Params)]
 pub struct Controls {
+    // The two playback engines may have different snapshots after a patch
+    // handoff. Each independently observes the same live parameter edits.
+    instance: u64,
+    live_revision: Arc<AtomicU64>,
     // Editor audition only. Never serialized, automated.
     solo: std::sync::atomic::AtomicUsize,
-    #[persist = "t33_editor"]
+    // The editor publishes the revision last, after the host parameter gestures.
+    pub patch_load: RwLock<Option<i32>>,
+    #[id = "t47_patch-revision"]
+    pub patch_revision: IntParam,
+    #[persist = "t47_keep-patch-tails"]
+    pub keep_patch_tails: RwLock<bool>,
+    // Instance-level performance choice. The loaded patch keeps its own mode.
+    #[persist = "t47_voicing"]
+    pub mode_override: RwLock<Option<crate::performance::Mode>>,
+    #[persist = "t47_editor"]
     pub editor: Arc<ViziaState>,
-    #[persist = "t33_scenes"]
+    #[persist = "t47_scenes"]
     pub bank: RwLock<Bank>,
-    #[persist = "t33_performance"]
+    #[persist = "t47_performance"]
     pub setup: RwLock<crate::performance::Setup>,
-    #[persist = "t33_source-library"]
+    #[persist = "t47_source-library"]
     pub library: RwLock<crate::assets::Library>,
     // A bank-only change (for example a rename) also needs a host gesture.
-    #[id = "t33_edit"]
+    #[id = "t47_edit"]
     pub edited: BoolParam,
-    #[id = "t33_cue"]
+    #[id = "t47_cue"]
     pub cue: IntParam,
-    #[id = "t33_fade"]
+    #[id = "t47_fade"]
     pub fade: FloatParam,
     #[nested(array, group = "Morph")]
-    pub morph: [Morph; STORED_SLOTS],
+    pub morph: [Morph; SLOTS.len()],
     #[nested(array, group = "Live")]
     pub live: Box<[Destination]>,
     #[nested(array, group = "Scene routing")]
     pub connections: Box<[SceneRoute]>,
-    #[persist = "t33_modulators"]
+    #[persist = "t47_modulators"]
     pub design: RwLock<crate::modulation::Design>,
     #[nested(array, group = "Macros")]
     pub macros: [Macro; 4],
 }
 
 const UNIT: FloatRange = FloatRange::Linear { min: 0., max: 1. };
+const PATCH_REVISION_MAX: i32 = 65_535;
 
 impl Default for Controls {
     fn default() -> Self {
-        let bank = Bank::default();
-        let base = bank.base;
+        let initial = crate::program::Program::shipped(0);
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
+        let live_revision = Arc::new(AtomicU64::new(0));
+        let edited = {
+            let revision = live_revision.clone();
+            Arc::new(move |_: f32| {
+                revision.fetch_add(1, Ordering::Release);
+            })
+        };
+        let bank = *initial.bank;
+        let base = initial.live;
         let percent = || Arc::new(|v: f32| format!("{:.1}%", v * 100.));
         Self {
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            live_revision,
             solo: Default::default(),
+            patch_load: RwLock::default(),
+            patch_revision: IntParam::new(
+                "Patch revision",
+                0,
+                IntRange::Linear {
+                    min: 0,
+                    max: PATCH_REVISION_MAX,
+                },
+            )
+            .hide(),
+            keep_patch_tails: RwLock::new(true),
+            mode_override: RwLock::new(None),
             editor: ViziaState::new_screen_sized("Tableau", || {
                 (crate::ui::SIZE.0 as u32, crate::ui::SIZE.1 as u32)
             }),
             bank: RwLock::new(bank),
-            setup: RwLock::default(),
+            setup: RwLock::new(initial.setup),
             library: RwLock::default(),
             edited: BoolParam::new("Scene revision", false).hide(),
             cue: IntParam::new(
@@ -88,47 +131,33 @@ impl Default for Controls {
             )
             .with_value_to_string(Arc::new(|i| match i as usize {
                 LIVE => "Live".into(),
-                BASE => "Base".into(),
                 slot => SLOTS[slot - FIRST].into(),
             })),
             fade: FloatParam::new("Cue fade", 0.16, UNIT)
                 .with_value_to_string(Arc::new(|v| time_label(fade_ms(v)))),
             morph: array::from_fn(|i| Morph {
-                amount: if i < SLOTS.len() {
-                    FloatParam::new(format!("Morph {}", SLOTS[i]), 0., UNIT)
-                        .with_value_to_string(percent())
-                } else {
-                    FloatParam::new(format!("Reserved morph {}", i + 1), 0., UNIT).hide()
-                },
+                amount: FloatParam::new(format!("Morph {}", SLOTS[i]), 0., UNIT)
+                    .with_value_to_string(percent()),
             }),
             connections: (0..CONNECTIONS).map(SceneRoute::new).collect(),
-            design: RwLock::default(),
+            design: RwLock::new(*initial.design),
             macros: array::from_fn(|i| Macro {
                 amount: FloatParam::new(SOURCES[9 + i], 0., UNIT).with_value_to_string(percent()),
             }),
             live: DESTINATIONS
                 .into_iter()
                 .map(|i| Destination {
-                    knob: if retired(i) {
-                        FloatParam::new(NAMES[i], base.knobs[i], UNIT).hide()
-                    } else {
-                        FloatParam::new(NAMES[i], base.knobs[i], UNIT)
-                            .with_value_to_string(Arc::new(move |v| readout(i, v)))
-                    },
+                    knob: FloatParam::new(NAMES[i], base.knobs[i], UNIT)
+                        .with_callback(edited.clone())
+                        .with_value_to_string(Arc::new(move |v| readout(i, v))),
                     routes: array::from_fn(|s| Depth {
-                        amount: {
-                            let amount = FloatParam::new(
-                                format!("{} to {}", SOURCES[s], NAMES[i]),
-                                base.depth[s][i],
-                                FloatRange::Linear { min: -1., max: 1. },
-                            )
-                            .with_value_to_string(percent());
-                            if retired(i) {
-                                amount.hide()
-                            } else {
-                                amount
-                            }
-                        },
+                        amount: FloatParam::new(
+                            format!("{} to {}", SOURCES[s], NAMES[i]),
+                            base.depth[s][i],
+                            FloatRange::Linear { min: -1., max: 1. },
+                        )
+                        .with_callback(edited.clone())
+                        .with_value_to_string(percent()),
                     }),
                 })
                 .collect(),
@@ -137,6 +166,10 @@ impl Default for Controls {
 }
 
 impl Controls {
+    pub fn next_patch_revision(&self, previous: i32) -> i32 {
+        previous % PATCH_REVISION_MAX + 1
+    }
+
     pub fn solo(&self) -> Option<usize> {
         self.solo
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -159,16 +192,10 @@ impl Controls {
         );
     }
     pub fn working_into(&self, out: &mut Patch) {
-        for (i, dst) in out.knobs.iter_mut().enumerate() {
-            *dst = self.live[CHANNEL[i]].knob.value();
-        }
-        for (s, row) in out.depth.iter_mut().enumerate() {
-            for (i, dst) in row.iter_mut().enumerate() {
-                *dst = if retired(i) {
-                    0.
-                } else {
-                    self.live[CHANNEL[i]].routes[s].amount.value()
-                };
+        for (&i, param) in DESTINATIONS.iter().zip(&self.live) {
+            out.knobs[i] = param.knob.value();
+            for (depth, route) in out.depth.iter_mut().zip(&param.routes) {
+                depth[i] = route.amount.value();
             }
         }
     }
@@ -177,57 +204,63 @@ impl Controls {
         self.working_into(&mut patch);
         patch
     }
-    pub fn weights(&self) -> [f32; STORED_SLOTS] {
-        array::from_fn(|i| {
-            if i < SLOTS.len() {
+    pub fn weights(&self) -> crate::morph::Weights {
+        array::from_fn(|i| self.morph[i].amount.value())
+    }
+    pub fn scene_weights(
+        &self,
+        bank: &Bank,
+        patch: &Patch,
+        phase: f32,
+        note: u8,
+    ) -> crate::morph::Weights {
+        let enabled = array::from_fn(|i| bank.slots[i].is_some());
+        let mut weights = array::from_fn(|i| {
+            if enabled[i] {
                 self.morph[i].amount.value()
             } else {
                 0.
             }
-        })
+        });
+        self.design
+            .read()
+            .pad
+            .apply(&mut weights, enabled, &patch.knobs, phase, note);
+        weights
     }
-    pub fn sound(&self, bank: &Bank, cue: usize) -> Patch {
+
+    pub fn sound_at(&self, bank: &Bank, cue: usize, phase: f32, note: u8) -> Patch {
         if let Some(i) = self.solo_in(bank) {
-            return bank.overlay(i, &bank.base);
+            return *bank.scene(i).unwrap();
         }
-        bank.resolve(&self.working(), cue, self.weights())
+        let live = self.working();
+        bank.resolve(&live, cue, self.scene_weights(bank, &live, phase, note))
     }
 }
 
 #[derive(Params)]
 pub struct SceneRoute {
-    #[id = "t33_md"]
+    #[id = "t47_md"]
     pub depth: FloatParam,
-    #[id = "t33_mb"]
+    #[id = "t47_mb"]
     pub bypass: BoolParam,
-    #[id = "t33_mp"]
+    #[id = "t47_mp"]
     pub bipolar: BoolParam,
-    #[id = "t33_mn"]
+    #[id = "t47_mn"]
     pub per_note: BoolParam,
 }
 
 impl SceneRoute {
     fn new(index: usize) -> Self {
         let (source, slot) = pair(index);
-        let name = if slot < SLOTS.len() {
-            format!("{} to Morph {}", SOURCES[source], slot + 1)
-        } else {
-            format!("Reserved route {}", index + 1)
-        };
-        let mut route = Self {
+        let name = format!("{} to Morph {}", SOURCES[source], slot + 1);
+        Self {
             depth: FloatParam::new(&name, 0., FloatRange::Linear { min: -1., max: 1. })
                 .with_value_to_string(Arc::new(|v| format!("{:+.1}%", v * 100.))),
             bypass: BoolParam::new(format!("{name} bypass"), false),
-            bipolar: BoolParam::new(format!("{name} bipolar"), false),
+            bipolar: BoolParam::new(format!("{name} bipolar"), Route::initial(source).bipolar),
             per_note: BoolParam::new(format!("{name} per note"), false),
-        };
-        if pair(index).1 >= SLOTS.len() {
-            route.depth = route.depth.hide();
-            route.bypass = route.bypass.hide();
-            route.bipolar = route.bipolar.hide();
-            route.per_note = route.per_note.hide();
         }
-        route
     }
     pub fn value(&self) -> Route {
         Route {
@@ -259,10 +292,17 @@ impl Controls {
         array::from_fn(|k| self.scene_route(pair(k).0, pair(k).1, preview))
     }
 
+    pub fn playing_mode(&self) -> crate::performance::Mode {
+        let mode = *self.mode_override.read();
+        mode.unwrap_or_else(|| self.setup.read().mode)
+    }
+
     #[inline(never)]
     pub fn update_engine(&self, synth: &mut crate::engine::Engine, preview: Option<Preview>) {
-        if let Some(setup) = self.setup.try_read() {
-            synth.set_performance(setup.performance());
+        if let (Some(setup), Some(mode)) = (self.setup.try_read(), self.mode_override.try_read()) {
+            let mut performance = setup.performance();
+            performance.mode = mode.unwrap_or(setup.mode);
+            synth.set_performance(performance);
         }
         if let Some(design) = self.design.try_read() {
             synth.settings.design = *design;
@@ -295,7 +335,12 @@ impl Controls {
                 return;
             }
             let cue = self.cue.value() as usize;
-            self.working_into(synth.live_scratch_mut());
+            // Read the generation before copying. A concurrent edit will
+            // then always be seen on this update or on the following one.
+            let revision = (self.instance, self.live_revision.load(Ordering::Acquire));
+            if let Some(live) = synth.live_update(revision) {
+                self.working_into(live);
+            }
             synth.configure_live(&bank, cue, self.fade.value(), weights, self.routes(preview));
         }
         synth.preview = preview;
@@ -303,7 +348,7 @@ impl Controls {
 }
 
 // The solo editor reads the same structural snapshot as the audio engine.
-// Editing a scene that inherited Base detaches only that snapshot.
+// A solo edit detaches the scene from shared assets on first use.
 impl Controls {
     pub fn view_design(&self) -> crate::modulation::Design {
         let mut d = *self.design.read();
@@ -327,15 +372,12 @@ impl Controls {
     fn snapshot_mut(
         &self,
     ) -> Option<parking_lot::MappedRwLockWriteGuard<'_, crate::assets::Timbre>> {
-        let slot = self.solo()? + 1;
+        let slot = self.solo()?;
+        let design = self.design.read();
         let mut lib = self.library.write();
-        if !lib.capture {
-            return None;
-        }
         if lib.snapshots[slot].is_none() {
-            lib.snapshots[slot] = lib.snapshots[0].clone();
+            lib.store(slot, &design);
         }
-        lib.snapshots[slot].as_ref()?;
         Some(parking_lot::RwLockWriteGuard::map(lib, |lib| {
             Arc::make_mut(lib.snapshots[slot].as_mut().unwrap())
         }))

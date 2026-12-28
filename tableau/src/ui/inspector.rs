@@ -6,11 +6,10 @@ use crate::{
     timing,
 };
 use paint::{quiet, AQUA, ROSE, SCENE, SOURCE};
-use pleasant_ui::{LINE, MUTED, TEXT};
+use pleasant_ui::{with_alpha as tint, LINE, MUTED, TEXT};
 
 pub(super) const LIST: Rect = (MOD_STRIP.0, 241., MOD_STRIP.2, 405.);
 pub(super) const TRACK: Rect = (MOD_STRIP.0 + MOD_STRIP.2 - 11., 248., 11., 390.);
-pub(super) const ROWS: usize = 4;
 const X: f32 = MOD_STRIP.0 + 9.;
 const WIDTH: f32 = MOD_STRIP.2 - 18.;
 const RIGHT: f32 = X + WIDTH;
@@ -28,48 +27,87 @@ fn axes(target: Value) -> Option<[usize; 2]> {
         .iter()
         .map(|&drive| [drive + 1, curve_y(drive)])
         .chain((0..FILTERS).map(core_axes))
-        .chain([[BLEND_X, BLEND_Y]])
+        .chain((0..3).map(|j| [WAVE_X[j], WAVE_Y[j]]))
+        .chain([[BLEND_X, BLEND_Y], [196, 197]])
         .find(|pair| pair.contains(&i))
 }
 fn chip(i: usize) -> Rect {
     (X + 27. * i as f32, 175., 23., 24.)
 }
+
+pub(super) fn parameter(hit: Hit) -> Option<Value> {
+    match hit {
+        Hit::Value(value @ (Value::Macro(_) | Value::Fade)) => Some(value),
+        Hit::Value(Value::Morph(i) | Value::SceneDepth(_, i)) => Some(Value::Morph(i)),
+        Hit::Cue(c) if c >= FIRST => Some(Value::Morph(c - FIRST)),
+        Hit::EnvPoint(k, node) => Some(Value::Knob(k + [0, 1, 3][node])),
+        Hit::OrbitPad => Some(Value::Knob(196)),
+        Hit::InspectAxis(i) => Some(Value::Knob(i)),
+        Hit::Via(k)
+        | Hit::Response(k)
+        | Hit::Silence(k)
+        | Hit::Delete(k)
+        | Hit::TimingValue(k, _) => {
+            let (_, i, scene) = routing::parts(k);
+            Some(if scene { Value::Morph(i) } else { Value::Knob(i) })
+        }
+        _ => events::destination(Some(hit)).map(Value::Knob),
+    }
+}
+
+pub(super) fn has_readout(hit: Hit) -> bool {
+    matches!(hit, Hit::Speed(_) | Hit::Offset(..) | Hit::Engine(_) | Hit::OscRate(_))
+}
 pub(super) fn row(n: usize, key: Value, timing: bool) -> [(Rect, Hit); 5] {
-    let y = 249. + n as f32 * 99.;
+    let y = 246. + n as f32 * if timing { 99. } else { 57. };
     let width = TRACK.0 - X - 1.;
-    let half = (width - 4.) * 0.5;
+    let right = X + width;
+    let power = ((X, y, 19., 21.), Hit::Silence(key));
+    let remove = ((right - 16., y, 16., 21.), Hit::Delete(key));
+    if timing {
+        let half = (width - 4.) * 0.5;
+        return [
+            ((X, y + 26., width, 27.), Hit::TimingValue(key, 0)),
+            ((X, y + 56., half, 28.), Hit::TimingValue(key, 1)),
+            ((right - half, y + 56., half, 28.), Hit::TimingValue(key, 2)),
+            power,
+            remove,
+        ];
+    }
     [
-        (
-            (X, y + 25., width, 27.),
-            if timing {
-                Hit::TimingValue(key, 0)
-            } else {
-                Hit::Value(key)
-            },
-        ),
-        (
-            (X, y + 55., half, 28.),
-            if timing {
-                Hit::TimingValue(key, 1)
-            } else {
-                Hit::Via(key)
-            },
-        ),
-        (
-            (X + half + 4., y + 55., half, 28.),
-            if timing {
-                Hit::TimingValue(key, 2)
-            } else {
-                Hit::Response(key)
-            },
-        ),
-        ((X + width - 77., y - 3., 42., 27.), Hit::Silence(key)),
-        ((X + width - 23., y - 3., 23., 27.), Hit::Delete(key)),
+        ((X, y + 23., width, 23.), Hit::Value(key)),
+        ((right - 94., y, 46., 21.), Hit::Via(key)),
+        ((right - 44., y, 27., 21.), Hit::Response(key)),
+        power,
+        remove,
     ]
+}
+
+fn source_name(s: usize) -> &'static str {
+    match s {
+        MOD_WHEEL => "Mod",
+        PITCH_WHEEL => "Pitch",
+        GLIDE_VELOCITY => "Glide",
+        CHORD_SIZE => "Size",
+        CHORD_SPAN => "Span",
+        GAIN_REDUCTION => "GR",
+        7 => "Hold",
+        MAIN_MOD => "Main",
+        AUX_MOD => "Aux",
+        _ => SOURCES[s],
+    }
+}
+
+pub(super) fn dragged_depth(ui: &Surface, target: Value) -> Option<f32> {
+    match ui.drag {
+        Some(events::Drag::Adjust { key, n, .. }) if key == target => Some(2. * n - 1.),
+        _ => None,
+    }
 }
 
 pub(super) struct Inspector {
     previous: Option<(Value, usize, bool)>,
+    readout: Option<Hit>,
     pub open: bool,
     pub slide: Option<std::time::Instant>,
     pub target: Value,
@@ -81,6 +119,7 @@ impl Default for Inspector {
     fn default() -> Self {
         Self {
             previous: None,
+            readout: None,
             open: false,
             slide: None,
             target: Value::Knob(CUTOFF),
@@ -91,6 +130,14 @@ impl Default for Inspector {
     }
 }
 impl Inspector {
+    pub fn rows(&self) -> usize {
+        if self.timing {
+            4
+        } else {
+            7
+        }
+    }
+
     pub fn show(&mut self, open: bool) {
         if self.open != open {
             self.open = open;
@@ -98,7 +145,8 @@ impl Inspector {
         }
     }
     pub fn set(&mut self, key: Value) {
-        if self.target != key {
+        let had_readout = self.readout.take().is_some();
+        if self.target != key || had_readout {
             self.previous = None;
             self.first = 0;
             self.target = key;
@@ -119,10 +167,14 @@ impl Inspector {
     }
     fn keys(&self, ui: &Surface, p: &Patch, f: &Frame) -> Vec<Value> {
         let mut list = Vec::new();
+        if self.readout.is_some() {
+            return list;
+        }
         match self.target {
             Value::Knob(i) => {
                 for s in 0..SOURCES.len() {
                     if p.depth[s][i].abs() > 1e-5
+                        || dragged_depth(ui, Value::Depth(s, i)).is_some()
                         || (f.voices > 0 && f.moving && f.depth[s][i].abs() > 1e-5)
                     {
                         list.push(Value::Depth(s, i));
@@ -131,7 +183,9 @@ impl Inspector {
             }
             Value::Morph(i) if ui.controls.bank.read().slots[i].is_some() => {
                 for s in 0..SOURCES.len() {
-                    if ui.controls.connections[connection(s, i)].depth.value() != 0. {
+                    if ui.controls.connections[connection(s, i)].depth.value() != 0.
+                        || dragged_depth(ui, Value::SceneDepth(s, i)).is_some()
+                    {
                         list.push(Value::SceneDepth(s, i));
                     }
                 }
@@ -143,6 +197,25 @@ impl Inspector {
 }
 
 impl Surface {
+    pub(super) fn inspect_parameter(&mut self, hit: Hit) -> bool {
+        if let Some(target) = parameter(hit) {
+            self.inspector.set(target);
+        } else if has_readout(hit) {
+            self.inspector.readout = Some(hit);
+            self.inspector.previous = None;
+            self.inspector.first = 0;
+        } else {
+            return false;
+        }
+        // The preset filters own the rail while the browser is open.
+        if self.page == Page::Library {
+            self.open_page(Page::Library);
+        }
+        self.inspector.pinned = true;
+        self.inspector.show(true);
+        true
+    }
+
     pub(super) fn follow_parameter(&mut self, e: &WindowEvent, x: f32, hit: Option<Hit>) {
         if (self.inspector.open && x < MOD_STRIP.0 + MOD_STRIP.2)
             || self.drag.is_some() && !matches!(self.drag, Some(events::Drag::Route(_)))
@@ -159,25 +232,8 @@ impl Surface {
         {
             return;
         }
-        let target = match hit {
-            Some(Hit::Value(Value::Morph(i) | Value::SceneDepth(_, i))) => Value::Morph(i),
-            Some(Hit::Cue(c)) if c >= FIRST => Value::Morph(c - FIRST),
-            Some(Hit::EnvPoint(k, node)) => Value::Knob(k + [0, 1, 3][node]),
-            Some(Hit::Via(k) | Hit::Silence(k) | Hit::Delete(k) | Hit::TimingValue(k, _)) => {
-                let (_, i, scene) = routing::parts(k);
-                if scene {
-                    Value::Morph(i)
-                } else {
-                    Value::Knob(i)
-                }
-            }
-            _ => {
-                if let Some(i) = events::destination(hit) {
-                    Value::Knob(i)
-                } else {
-                    return;
-                }
-            }
+        let Some(target) = hit.and_then(parameter) else {
+            return;
         };
         self.inspector.set(target);
         if click || drop {
@@ -192,10 +248,20 @@ impl Surface {
         let Value::Knob(k) = self.inspector.target else {
             return [false; SLOTS.len()];
         };
+        if ORBIT_CONTROLS.contains(&k) {
+            return [false; SLOTS.len()];
+        }
         let bank = self.controls.bank.read();
+        let live = &self.controls.live[CHANNEL[k]];
         std::array::from_fn(|i| {
             bank.slots[i].as_ref().is_some_and(|slot| {
-                slot.edits.knobs[k].is_some() || slot.edits.depth.iter().any(|r| r[k].is_some())
+                slot.sound.knobs[k] != live.knob.value()
+                    || slot
+                        .sound
+                        .depth
+                        .iter()
+                        .zip(&live.routes)
+                        .any(|(row, route)| row[k] != route.amount.value())
             })
         })
     }
@@ -205,6 +271,9 @@ impl Surface {
         }
         if point_in_rect(x, y, PIN) {
             return Some(Hit::Pin);
+        }
+        if self.inspector.readout.is_some() {
+            return None;
         }
         if point_in_rect(x, y, TIMING) {
             return Some(Hit::InspectorTiming);
@@ -225,8 +294,9 @@ impl Surface {
         }
         if point_in_rect(x, y, LIST) {
             let keys = self.inspector_keys();
-            let first = self.inspector.first.min(keys.len().saturating_sub(ROWS));
-            for (n, &key) in keys.iter().skip(first).take(ROWS).enumerate() {
+            let rows = self.inspector.rows();
+            let first = self.inspector.first.min(keys.len().saturating_sub(rows));
+            for (n, &key) in keys.iter().skip(first).take(rows).enumerate() {
                 for (r, h) in row(n, key, self.inspector.timing) {
                     if point_in_rect(x, y, r) {
                         if let Value::Depth(s, i) = key {
@@ -253,14 +323,55 @@ impl Surface {
         let inspector = &self.inspector;
         let patch = self.sound();
         let keys = inspector.keys(self, &patch, f);
-        let mut weight = self.controls.weights();
+        let weight = self.scene_weights(&self.controls.bank.read(), &patch, f);
         let solo = self.controls.solo();
-        if solo.is_some() {
-            weight = [0.; 6];
-        } else if f.modulating && f.voices > 0 {
-            weight = f.weights;
-        }
         quiet(d, PIN, "Pin", AQUA, inspector.pinned);
+        if let Some(hit) = inspector.readout {
+            let (title, value) = match hit {
+                Hit::Speed(j) => {
+                    let design = self.controls.view_design();
+                    let lfo = &design.curves.shapes[j - 2];
+                    let hz = rate(design.curves.rates[j - 2]);
+                    let value = if lfo.division != 0 {
+                        DIVISIONS[lfo.division.min(8)].to_owned()
+                    } else if j >= 4 {
+                        time_label(1000. / hz)
+                    } else {
+                        format!("{hz:.2} Hz")
+                    };
+                    let label = if j >= 4 { "duration" } else { "rate" };
+                    (format!("{} {label}", SOURCES[j + 13]), value)
+                }
+                Hit::Offset(osc, row, voice) => {
+                    let n = self.controls.view_design().offsets.coefficient(osc, row, voice);
+                    let slot = if row >= 5 { "lane" } else { "voice" };
+                    (
+                        format!("{} · {slot} {}", SPREAD_LABELS[row % 5], voice + 1),
+                        format!("{:+.1}% of spread", 100. * n),
+                    )
+                }
+                Hit::Engine(j) => (
+                    format!("Osc {} engine", OSC_NAMES[j]),
+                    match self.engines()[j] {
+                        Kind::Dsf => choices::DSF_NAME,
+                        kind => kind.label(),
+                    }
+                    .into(),
+                ),
+                Hit::OscRate(j) => {
+                    let rate = self.controls.library.read().rates[j] as usize;
+                    (
+                        format!("Osc {} rate", OSC_NAMES[j]),
+                        crate::assets::OscRate::LABELS[rate].into(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            self.title(d, X, 122., &title, 13.5, AQUA);
+            d.text(X, 146., &value, 12., TEXT);
+            return;
+        }
+        let design = self.controls.view_design();
         let (title, manual, current, ink) = match inspector.target {
             Value::Knob(i) => (
                 self.destination_name(i).to_string(),
@@ -273,10 +384,24 @@ impl Surface {
                 let name = bank.slots[i].as_ref().map_or("Empty", |v| v.name.as_str());
                 (
                     format!("Morph {} · {name}", SLOTS[i]),
-                    self.controls.morph[i].amount.value(),
+                    self.controls
+                        .scene_weights(&bank, &patch, f.orbit, f.note as u8)[i],
                     weight[i],
                     SCENE[i],
                 )
+            }
+            value @ Value::Macro(i) => {
+                let manual = value.value(self);
+                let current = if i >= 2 && design.generators[i - 2].mode != 0 {
+                    f.shared[9 + i]
+                } else {
+                    manual
+                };
+                (format!("Macro {}", i + 1), manual, current, SOURCE[9 + i])
+            }
+            value @ Value::Fade => {
+                let duration = value.value(self);
+                ("Cue fade".into(), duration, duration, AQUA)
             }
             _ => unreachable!(),
         };
@@ -308,18 +433,26 @@ impl Surface {
         };
         let old_font = d.font;
         d.font = self.bold.get();
-        let name = d.fit_text(&title, available - offset, 13.5).into_owned();
-        d.text(X + offset, 122., &name, 13.5, ink);
+        let name = d.fit_text(&title, available - offset, 15.).into_owned();
+        d.text(X + offset, 122., &name, 15., ink);
         d.font = old_font;
         let label = |n: f32| match inspector.target {
             Value::Knob(i) => self.display_value(i, n.clamp(0., 1.)),
             _ => format!("{:.0}%", 100. * n),
         };
-        let a = d.fit_text(&label(manual), 70., 11.).into_owned();
-        let b = d.fit_text(&label(current), 70., 11.).into_owned();
-        d.text(X, 146., &a, 11., TEXT);
+        let (manual_text, current_text) = match inspector.target {
+            Value::Macro(i @ 2..) if design.generators[i - 2].mode != 0 => (
+                availability::macro_rate(design.generators[i - 2].sync, manual),
+                label(current),
+            ),
+            Value::Fade => (time_label(fade_ms(manual)), time_label(fade_ms(current))),
+            _ => (label(manual), label(current)),
+        };
+        let a = d.fit_text(&manual_text, 105., 13.).into_owned();
+        let b = d.fit_text(&current_text, 105., 13.).into_owned();
+        d.text(X, 146., &a, 13., TEXT);
         d.text_centered(X + WIDTH * 0.5, 146., "→", 11., MUTED);
-        d.text_right(RIGHT, 146., &b, 11., ink);
+        d.text_right(RIGHT, 146., &b, 13., ink);
         d.rounded_rect(X, 159., WIDTH, 3., 1.5, LINE);
         d.rounded_rect(X, 159., WIDTH * current.clamp(0., 1.), 3., 1.5, ink);
         d.line(
@@ -333,7 +466,6 @@ impl Surface {
         if !state.blocked() && matches!(self.drag, Some(events::Drag::Route(_))) {
             d.outline(PARAM, ink);
         }
-        let design = self.controls.view_design();
         match inspector.target {
             Value::Knob(_) => {
                 for (i, edited) in self.inspector_scenes().into_iter().enumerate() {
@@ -356,7 +488,7 @@ impl Surface {
                     "Paused in Solo".into()
                 } else if midi != 0 {
                     format!("MIDI CC {}", midi - 1)
-                } else if f.values[202] > 0. {
+                } else if design.pad.active(&patch) {
                     "Orbit".into()
                 } else {
                     "Manual".into()
@@ -377,9 +509,10 @@ impl Surface {
         if keys.is_empty() {
             d.text_centered(X + WIDTH * 0.5, 290., "No assignments", 13., MUTED);
         }
-        let first = inspector.first.min(keys.len().saturating_sub(ROWS));
-        scroll::List::Inspector.draw(d, first, keys.len(), ROWS);
-        for (j, &k) in keys.iter().skip(first).take(ROWS).enumerate() {
+        let rows = inspector.rows();
+        let first = inspector.first.min(keys.len().saturating_sub(rows));
+        scroll::List::Inspector.draw(d, first, keys.len(), rows);
+        for (j, &k) in keys.iter().skip(first).take(rows).enumerate() {
             let (s, i, scene) = routing::parts(k);
             let [(depth, _), (via_rect, _), (map, _), (mute, _), (remove, _)] =
                 row(j, k, inspector.timing);
@@ -411,7 +544,8 @@ impl Surface {
                 } else {
                     manual
                 };
-                let v = design.contribution(s, i, f.timing.feed(&f.sources), live);
+                let v =
+                    design.contribution(s, i, f.timing.feed(&f.sources), live, f.knobs[i]);
                 (
                     if manual.abs() < 1e-5 { live } else { manual },
                     code,
@@ -427,25 +561,34 @@ impl Surface {
             if j > 0 {
                 d.line(X, y - 7., RIGHT, y - 7., LINE, 1.)
             }
-            self.title(d, X, y + 18., SOURCES[s], 12., c);
-            quiet(
-                d,
-                mute,
-                if blocked {
-                    "Paused"
-                } else if silent {
-                    "Muted"
+            let drag = dragged_depth(self, k);
+            let amount = drag.unwrap_or(amount);
+            let editable = editable || drag.is_some();
+            state.draw(d, |d| {
+                d.bypass_button(mute, silent || blocked, SOURCE[s], d.is_hovered(mute), 0.);
+            });
+            let left = mute.0 + mute.2 + 4.;
+            if drag.is_some() && !inspector.timing {
+                d.text(left, y + 14.5, &format!("{:+.1}%", 100. * amount), 10., c);
+            } else {
+                let (label, right) = if inspector.timing {
+                    (SOURCES[s], remove.0)
                 } else {
-                    "On"
-                },
-                c,
-                silent,
-            );
+                    (source_name(s), via_rect.0)
+                };
+                let font = d.font;
+                d.font = self.bold.get();
+                let width = right - left - 3.;
+                let label = paint::pressure_label(d, label, width, 12.5);
+                let size = 12.5 * (width / d.text_width(label, 12.5)).min(1.);
+                d.text(left, y + if editable { 14.5 } else { 9. }, label, size, c);
+                d.font = font;
+            }
             if editable {
                 self.state(Hit::Delete(k))
                     .draw(d, |d| quiet(d, remove, "×", ROSE, false));
             } else {
-                d.text_right(X + depth.2, y + 17., "Scene", 10., MUTED);
+                d.text(left, y + 21., "Scene", 9., MUTED);
             }
             let timing = if inspector.timing {
                 self.state(Hit::TimingValue(k, 0))
@@ -479,28 +622,13 @@ impl Surface {
                     choices::select(d, via_rect, &persist, c, opt.fall != 0);
                     choices::select(d, map, &levels, c, opt.levels() != 0);
                 } else {
-                    let span = (depth.2 - 57.) / 2.;
-                    let mid = X + span;
-                    d.line(X, y + 42., X + span * 2., y + 42., LINE, 3.);
-                    d.line(mid, y + 42., mid + span * amount, y + 42., c, 3.);
-                    d.circle(mid + span * amount, y + 42., 3.3, c, true);
+                    let (x, top, w, h) = depth;
+                    let cy = top + h * 0.5;
+                    paint::slider_fill(d, (x, cy, w), 7., 0.5, 0.5 + amount * 0.5, c);
                     if f.voices > 0 && !silent && !blocked {
-                        d.line(
-                            mid + span * signal,
-                            y + 36.,
-                            mid + span * signal,
-                            y + 48.,
-                            TEXT,
-                            1.7,
-                        );
+                        let marker = x + w * (0.5 + 0.5 * signal);
+                        d.line(marker, cy - 6., marker, cy + 6., TEXT, 1.7);
                     }
-                    d.text_right(
-                        X + depth.2,
-                        y + 46.,
-                        &format!("{:+.1}%", amount * 100.),
-                        11.,
-                        c,
-                    );
                     if d.is_hovered(depth) && editable {
                         d.outline(depth, c);
                     }
@@ -508,31 +636,38 @@ impl Surface {
                         .checked_sub(1)
                         .map(usize::from)
                         .filter(|&v| v < SOURCES.len());
-                    choices::select(
+                    let via_ink = src.map_or(TEXT, |v| SOURCE[v]);
+                    let chip = |d: &mut Draw, r, ink, on| {
+                        if d.is_hovered(r) {
+                            d.panel_fill(r, tint(ink, 0.19));
+                        } else if on {
+                            d.panel_fill(r, tint(ink, 0.12));
+                        }
+                    };
+                    chip(d, via_rect, via_ink, src.is_some());
+                    d.with_label_font(|d| {
+                        d.text_centered(
+                            via_rect.0 + via_rect.2 * 0.5,
+                            y + 14.5,
+                            src.map_or("Direct", |v| SHORT[v]),
+                            12.,
+                            via_ink,
+                        );
+                    });
+                    chip(d, map, c, mode != 0);
+                    menu_icons::Icons::Response.draw(
                         d,
-                        via_rect,
-                        src.map_or("Direct", |v| match v {
-                            2 => "Amp",
-                            4 => "Wheel",
-                            7 => "Hold",
-                            _ => SOURCES[v],
-                        }),
-                        src.map_or(MUTED, |v| SOURCE[v]),
-                        src.is_some(),
+                        (map.0 + (map.2 - 22.) * 0.5, y + map.3 * 0.5),
+                        if mode == 0 && !d.is_hovered(map) {
+                            TEXT
+                        } else {
+                            c
+                        },
+                        (mode as usize).min(MAPS.len()),
+                        &patch.knobs,
                     );
                 }
             });
-            if !inspector.timing {
-                state.draw(d, |d| {
-                    choices::select(
-                        d,
-                        map,
-                        MAPS.get(mode as usize).copied().unwrap_or("Custom"),
-                        c,
-                        mode != 0,
-                    );
-                });
-            }
         }
     }
 }

@@ -34,7 +34,15 @@ The analysis measures pitch in a 500 ms held window, fundamental decay over 0.2�
 | FF, anchor pitches | 7 | 1.11 cents | 1.12 dB/s | 6.60 dB | 11.43 dB |
 | FF, reserved pitches | 10 | 1.66 cents | 2.44 dB/s | 4.56 dB | 8.76 dB |
 
-Measured from the release burst peak to a sustained 10 dB drop, A2 takes **31.4 ms on hardware and 8.5 ms in the model**, F4 takes 10.5/4.0 ms and A5 takes 4.5/3.5 ms. The files contain individually trimmed release events without matching preceding key-down times. Several different keys show energy around 440–480 Hz in these releases. A simultaneous reed displacement and jack recording would help distinguish case motion and returning-pad contact. The bass tail and the third harmonic at high velocity are the clearest discrepancies.
+The T pad now dissipates less energy on return in the lower registers. The adjustment applies during compression as the pad reseats. The opening stroke, free vibration, pickup and treble contact from A5 upward keep their earlier calibration. This effective damping curve is an estimate. It uses the earlier isolated release measurements below.
+
+| Time from release burst peak to a sustained 10 dB drop | Direct recording | Previous model | Revised model |
+| --- | ---: | ---: | ---: |
+| A2 | 31.4 ms | 8.5 ms | 30.0 ms |
+| F4 | 10.5 ms | 4.0 ms | 8.0 ms |
+| A5 | 4.5 ms | 3.5 ms | 3.5 ms |
+
+The model comparison uses 48 kHz, MIDI velocity 40 and a 1.5 s hold before release. Across 18 pitches at velocities 40 and 112, output up to key release matched the previous render sample for sample. The Duo keeps its own return loss because its shared lever drives the pad differently. The recordings contain individually trimmed release events without matching preceding key-down times. Several keys show energy around 440–480 Hz in these releases. A simultaneous reed displacement and jack recording would help distinguish case motion and returning-pad contact. High-velocity third-harmonic error remains open.
 
 ## Reproduce
 

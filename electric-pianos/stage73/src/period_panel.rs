@@ -8,6 +8,7 @@ pub const MAX_TREM_HZ: f64 = CYCLES[2].0;
 pub const ORIGINAL_GROUP_FACTOR: f64 = 1.0 / 7.0 + 11.0 / 6.0;
 
 pub struct EarlyPanel {
+    eq_ratios: [f64; 1],
     circuit: Filter<3>,
     rate: f64,
     setting: (f64, f64, f64),
@@ -16,6 +17,7 @@ impl EarlyPanel {
     pub fn new(rate: f64) -> Self {
         let mut p = Self {
             circuit: Filter::default(),
+            eq_ratios: [1.; 1],
             rate,
             setting: (-1., -1., DEFAULT_CABLE_PF),
         };
@@ -28,6 +30,14 @@ impl EarlyPanel {
     pub fn set(&mut self, volume: f64, tone: f64) {
         self.set_loaded(volume, tone, DEFAULT_CABLE_PF);
     }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            let (volume, tone, cable) = self.setting;
+            self.setting.0 = -1.;
+            self.set_loaded(volume, tone, cable);
+        }
+    }
     pub fn set_loaded(&mut self, volume: f64, tone: f64, cable_pf: f64) {
         let cable_pf = cable_pf.clamp(MIN_CABLE_PF, MAX_CABLE_PF);
         if self.setting == (volume, tone, cable_pf) {
@@ -39,7 +49,7 @@ impl EarlyPanel {
         let tone_top = 10_000. * (1.0 - (1.0 - tone).powi(3));
         net.resistor(1, 2, tone_top);
         net.resistor(2, 0, 10_000. - tone_top);
-        net.capacitor(2, 0, 1e-6);
+        net.capacitor(2, 0, 1e-6 / self.eq_ratios[0]);
         net.resistor(1, 3, 10_000. - volume_bottom);
         net.resistor(3, 0, volume_bottom);
         net.resistor(3, 0, 1e6);
@@ -57,6 +67,7 @@ impl EarlyPanel {
 }
 
 pub struct Jordan {
+    eq_ratios: [f64; 2],
     circuit: Filter<11>,
     rate: f64,
     setting: (f64, f64, f64),
@@ -70,6 +81,7 @@ impl Jordan {
     pub fn new(rate: f64) -> Self {
         let mut p = Self {
             circuit: Filter::default(),
+            eq_ratios: [1.; 2],
             rate,
             setting: (-1., -1., -1.),
             phase: 0.,
@@ -94,6 +106,14 @@ impl Jordan {
         self.step = hz / self.rate;
         self.depth = depth;
     }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            let (volume, bass, treble) = self.setting;
+            self.setting.0 = -1.;
+            self.set(volume, bass, treble);
+        }
+    }
     pub fn set(&mut self, volume: f64, bass: f64, treble: f64) {
         if self.setting == (volume, bass, treble) {
             return;
@@ -115,13 +135,13 @@ impl Jordan {
         n.resistor(5, 10, 6.8e3);
         n.resistor(4, 6, 100e3 * (1. - bass));
         n.resistor(6, 5, 100e3 * bass);
-        n.capacitor(4, 6, 0.1e-6);
-        n.capacitor(6, 5, 0.1e-6);
+        n.capacitor(4, 6, 0.1e-6 / self.eq_ratios[0]);
+        n.capacitor(6, 5, 0.1e-6 / self.eq_ratios[0]);
         n.resistor(6, 7, 22e3);
         // 100k treble wiper coupled through 5nF to the summing junction.
         n.resistor(3, 8, 6.8e3 + 100e3 * (1. - treble));
         n.resistor(8, 10, 6.8e3 + 100e3 * treble);
-        n.capacitor(8, 7, 5e-9);
+        n.capacitor(8, 7, 5e-9 / self.eq_ratios[1]);
         n.capacitor(7, 9, 47e-9);
         n.resistor(10, 11, 6.8e3);
         n.resistor(11, 12, 68e3);

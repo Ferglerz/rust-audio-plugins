@@ -14,6 +14,7 @@ pub mod struck_string;
 pub mod sympathetic;
 pub mod tempo;
 pub mod units;
+pub mod wear;
 
 pub mod struck_keys;
 

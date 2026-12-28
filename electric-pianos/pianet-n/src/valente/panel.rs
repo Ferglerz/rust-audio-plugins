@@ -21,6 +21,7 @@ impl Default for Controls {
 }
 
 pub struct Panel {
+    eq_ratios: [f64; 1],
     rate: f64,
     load: f64,
     controls: Controls,
@@ -30,6 +31,7 @@ impl Panel {
     pub fn new(rate: f64, load: f64) -> Self {
         assert!(rate.is_finite() && rate > 0. && load.is_finite() && load > 0.);
         let mut p = Self {
+            eq_ratios: [1.; 1],
             rate,
             load,
             controls: Controls::default(),
@@ -37,6 +39,12 @@ impl Panel {
         };
         p.compile();
         p
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.compile();
+        }
     }
     pub fn set(&mut self, c: Controls) {
         let c = Controls {
@@ -56,7 +64,7 @@ impl Panel {
         c.r(1, 0, 3400.);
         c.l(1, 2, 0.24);
         c.r(2, 3, 8200. + 100e3 * self.controls.brilliance);
-        c.c(3, 0, 6.8e-9);
+        c.c(3, 0, 6.8e-9 / self.eq_ratios[0]);
         c.r(2, 4, (250e3 * (1. - self.controls.volume)).max(0.001));
         c.c(2, 4, 470e-12);
         c.r(4, 0, (250e3 * self.controls.volume).max(0.001));

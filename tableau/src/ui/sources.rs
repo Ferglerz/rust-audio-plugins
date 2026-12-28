@@ -1,5 +1,5 @@
 use super::{
-    paint::{button, AQUA, IRIS, SOURCE},
+    paint::{button, SOURCE},
     *,
 };
 use crate::spectrum::{Spectrum, PAGE};
@@ -7,25 +7,62 @@ use crate::{
     assets::{Clip, Custom, Drawing},
     waves::{self, LEN},
 };
-use pleasant_ui::{theme::rgb, with_alpha as tint, LINE, MUTED, PANEL, TEXT};
+use pleasant_ui::{with_alpha as tint, BG, LINE, MUTED, PANEL, TEXT};
 use std::path::{Path, PathBuf};
 
-const INKS: [Ink; 4] = [AQUA, IRIS, rgb(185, 218, 129), rgb(247, 137, 167)];
+const INKS: [Ink; 4] = paint::LFO_COLORS;
 pub(super) const TABLE_NAMES: [&str; 3] = ["Classic", "Prism", "Glass"];
+
+// Draw the nominal DSF spectrum before the voice's pitch-dependent alias limit.
+pub(super) fn preview_sample(
+    kind: Kind,
+    j: usize,
+    k: &[f32; N],
+    phase: f32,
+    table: impl FnOnce(f32) -> f32,
+) -> f32 {
+    let pos = k[POSITIONS[j]];
+    let phase = if kind.supports_symmetry() {
+        waves::Symmetry::new(k[OSC_SYMMETRY[j]]).phase(phase)
+    } else {
+        phase
+    };
+    if kind != Kind::Dsf {
+        return crate::voice::engine_sample(kind, phase, j, k, || table(phase));
+    }
+    let a = pos * 0.9;
+    let theta = phase * std::f32::consts::TAU;
+    let beta = theta * (1. + 3. * k[stack(j) + 3]) + k[stack(j) + 4] * std::f32::consts::PI;
+    let denom = (1. + a * a - 2. * a * beta.cos()).max(0.06);
+    ((theta.sin() - a * (theta - beta).sin()) / denom * (1. - a * a).sqrt()).clamp(-1., 1.)
+}
+
+/// Nominal grain start before the randomized scatter in tick_live.
+pub(super) fn lookback(position: f32) -> f32 {
+    (position * 0.9).clamp(0.002, 0.98) * crate::input::RING_SECONDS
+}
 
 pub(super) struct TweenCache {
     osc: usize,
     count: usize,
     first: Vec<f32>,
     last: Vec<f32>,
-    frames: Vec<Vec<f32>>,
-    spectrum: Option<(usize, Spectrum)>,
+    pub frames: Vec<Vec<f32>>,
+    spectra: Vec<std::cell::OnceCell<Spectrum>>,
+}
+
+impl TweenCache {
+    // The strip and spectral editor share the same immutable preview during paint.
+    pub fn spectrum(&self, frame: usize) -> &Spectrum {
+        self.spectra[frame].get_or_init(|| Spectrum::read(&self.frames[frame]))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct AssetEditor {
     pub inspect: Option<(usize, Kind)>,
     pub frame: usize,
+    pub hovered_frame: Option<(usize, usize)>,
     pub period: usize,
     pub error: Option<&'static str>,
     pub drawing: Option<Drawing>,
@@ -150,7 +187,7 @@ impl AssetEditor {
             first: first.to_vec(),
             last: last.to_vec(),
             frames,
-            spectrum: None,
+            spectra: (0..count).map(|_| std::cell::OnceCell::new()).collect(),
         });
     }
 
@@ -160,34 +197,9 @@ impl AssetEditor {
         count: usize,
         first: &[f32],
         last: &[f32],
-    ) -> std::cell::Ref<'_, [Vec<f32>]> {
+    ) -> std::cell::Ref<'_, TweenCache> {
         self.ensure_tween_cache(osc, count, first, last);
-        std::cell::Ref::map(self.tween_cache.borrow(), |slot| {
-            slot.as_ref().map(|c| c.frames.as_slice()).unwrap_or(&[])
-        })
-    }
-
-    pub(super) fn cached_tween_spectrum(
-        &self,
-        osc: usize,
-        count: usize,
-        first: &[f32],
-        last: &[f32],
-        frame: usize,
-    ) -> std::cell::Ref<'_, Spectrum> {
-        self.ensure_tween_cache(osc, count, first, last);
-        {
-            let mut slot = self.tween_cache.borrow_mut();
-            if let Some(cache) = slot.as_mut() {
-                if cache.spectrum.as_ref().is_none_or(|(f, _)| *f != frame) {
-                    let s = Spectrum::read(&cache.frames[frame]);
-                    cache.spectrum = Some((frame, s));
-                }
-            }
-        }
-        std::cell::Ref::map(self.tween_cache.borrow(), |slot| {
-            &slot.as_ref().unwrap().spectrum.as_ref().unwrap().1
-        })
+        std::cell::Ref::map(self.tween_cache.borrow(), |slot| slot.as_ref().unwrap())
     }
 
     pub fn stroke(&mut self, from: (usize, f32), to: (usize, f32)) {
@@ -221,7 +233,14 @@ impl Surface {
             _ => {}
         }
         let mut drawing = self.table_drawing(osc);
-        let f = self.assets.frame % drawing.cycles.len();
+        let f = if matches!(tool, Copy | Paste) {
+            let Some(target) = self.overlay_target(osc, drawing.cycles.len()) else {
+                return;
+            };
+            target
+        } else {
+            self.assets.frame % drawing.cycles.len()
+        };
         match tool {
             Copy => {
                 self.assets.clipboard = Some(drawing.cycles[f].clone());
@@ -244,7 +263,7 @@ impl Surface {
                         &drawing.cycles[0],
                         &drawing.cycles[len - 1],
                     );
-                    for (dst, src) in drawing.cycles.iter_mut().zip(cached.iter()) {
+                    for (dst, src) in drawing.cycles.iter_mut().zip(cached.frames.iter()) {
                         dst.clone_from(src);
                     }
                 } else {
@@ -298,6 +317,85 @@ impl Surface {
             trim(j) + 1
         }
     }
+    pub(super) fn overlay_target(&self, osc: usize, count: usize) -> Option<usize> {
+        let (owner, index) = self.assets.hovered_frame?;
+        (owner == osc && index < count && self.drag.is_none()).then_some(index)
+    }
+
+    pub(super) fn frame_action_at(&self, osc: usize, x: f32, y: f32) -> Option<Hit> {
+        self.assets.hovered_frame?;
+        let count = self.frame_count(osc);
+        let index = self.overlay_target(osc, count)?;
+        frame_actions(index, count)
+            .into_iter()
+            .find(|&(_, r)| point_in_rect(x, y, r))
+            .map(|(hit, _)| hit)
+    }
+
+    fn frame_overlay(&self, d: &mut Draw, osc: usize, count: usize, c: Ink) {
+        let Some(index) = self.overlay_target(osc, count) else {
+            return;
+        };
+        let actions = frame_actions(index, count);
+        let (x, y, _, _) = actions[0].1;
+        let (l, t, w, h) = FRAME_STRIP;
+        let step = w / count as f32;
+        let tile = (l + index as f32 * step + 1., t, step - 2., h);
+        if !d.is_hovered(FRAME_STRIP) && !d.is_hovered((x, y, 96., 24.)) {
+            return;
+        }
+        d.outline(tile, tint(c, 0.7));
+        d.panel_fill((x - 1., y - 1., 98., 26.), BG);
+        for (hit, r) in actions {
+            self.state(hit).draw(d, |d| {
+                let hover = d.is_hovered(r);
+                let accent = if hit == Hit::DeleteFrame { INKS[3] } else { c };
+                if hover {
+                    d.panel_fill(r, tint(accent, 0.2));
+                }
+                let ink = if hover { accent } else { TEXT };
+                let (x, y) = (r.0 + 12., r.1 + 12.);
+                let mut path = |points: &[(f32, f32)]| {
+                    for pair in points.windows(2) {
+                        let [(a, b), (u, v)] = pair else { continue };
+                        d.line(x + a, y + b, x + u, y + v, ink, 1.4);
+                    }
+                };
+                match hit {
+                    Hit::Wavetable(TableTool::Copy) => {
+                        path(&[(-5., 2.), (-5., -6.), (2., -6.)]);
+                        path(&[(-2., -3.), (5., -3.), (5., 6.), (-2., 6.), (-2., -3.)]);
+                    }
+                    Hit::Wavetable(TableTool::Paste) => {
+                        path(&[
+                            (-2., -4.),
+                            (-5., -4.),
+                            (-5., 6.),
+                            (5., 6.),
+                            (5., -4.),
+                            (2., -4.),
+                        ]);
+                        path(&[(-2., -6.), (2., -6.), (2., -2.), (-2., -2.), (-2., -6.)]);
+                        path(&[(-2., 1.), (2., 1.)]);
+                    }
+                    Hit::DuplicateFrame => {
+                        path(&[(-6., 2.), (-6., -6.), (2., -6.)]);
+                        path(&[(-3., -3.), (6., -3.), (6., 6.), (-3., 6.), (-3., -3.)]);
+                        path(&[(-1., 1.5), (4., 1.5)]);
+                        path(&[(1.5, -1.), (1.5, 4.)]);
+                    }
+                    Hit::DeleteFrame => {
+                        path(&[(-6., -4.), (6., -4.)]);
+                        path(&[(-2., -6.), (2., -6.)]);
+                        path(&[(-4., -3.), (-3., 6.), (3., 6.), (4., -3.)]);
+                        path(&[(0., -2.), (0., 4.)]);
+                    }
+                    _ => unreachable!(),
+                }
+            });
+        }
+    }
+
     pub(super) fn frame_count(&self, osc: usize) -> usize {
         self.controls.view_library().tables[osc]
             .as_ref()
@@ -307,31 +405,31 @@ impl Surface {
     pub(super) fn engines(&self) -> [Kind; 3] {
         let mut kinds = self.controls.library.read().engines;
         if let Some((j, kind)) = self.assets.inspect {
-            if self.page == Page::Sources(j) {
+            if self.page == Page::Oscillators(j) {
                 kinds[j] = kind
             }
         }
         kinds
     }
-    pub(super) fn source_toolbar(&self, d: &mut Draw, osc: usize, _p: &Patch) {
+    pub(super) fn source_toolbar(&self, d: &mut Draw, osc: usize) {
         let c = INKS[osc];
         let kind = self.engines()[osc];
         if kind.file() || kind == Kind::Table {
+            let size = if kind == Kind::Table { 13. } else { 12. };
             self.state(Hit::Import).draw(d, |d| {
-                button(d, IMPORT, "Load WAV", c, false);
+                paint::button_sized(d, file_action(kind, IMPORT), "Load WAV", c, false, size);
             });
             self.state(Hit::Restore).draw(d, |d| {
-                button(
+                paint::button_sized(
                     d,
-                    RESTORE,
+                    file_action(kind, RESTORE),
                     if kind.file() { "Clear" } else { "Factory" },
                     MUTED,
                     false,
+                    size,
                 );
             });
         }
-        let active = self.controls.library.read().engines[osc];
-        choices::engine_button(d, SOURCE_ENGINE, active, c);
         if kind == Kind::Table {
             let period = PERIODS[self.assets.period];
             let label = if period == 0 {
@@ -340,7 +438,98 @@ impl Surface {
                 format!("{period} / cycle")
             };
             self.state(Hit::Period)
-                .draw(d, |d| choices::select(d, PERIOD, &label, c, false));
+                .draw(d, |d| choices::table_select(d, PERIOD, &label, c));
+        }
+    }
+
+    pub(super) fn live_toolbar(&self, d: &mut Draw, j: usize, bus: u8, c: Ink) {
+        let label = if bus == 0 { "Main" } else { "Aux" };
+        choices::select(d, osc_input_rect(j), label, c, true);
+        button(d, osc_capture_rect(j), "Capture", c, false);
+    }
+
+    fn live_plot(
+        &self,
+        d: &mut Draw,
+        f: &Frame,
+        bus: usize,
+        cloud: Option<usize>,
+        (x, y, w, h): Rect,
+        c: Ink,
+    ) {
+        use crate::input::RING_SECONDS;
+        let history = self.monitor.histories.read()[bus].clone();
+        let tiny = h < 80.;
+        let large = w > 500.;
+        let top = y + if tiny || large { 1. } else { 20. };
+        let bottom = y + h - if tiny { 1. } else { 19. };
+        let height = bottom - top;
+        let age = cloud.map(|g| lookback(f.values[g + 1]));
+        let at = |seconds: f32| x + w * (1. - (seconds / RING_SECONDS).clamp(0., 1.));
+        if !tiny {
+            let status = self.trigger_status(f);
+            let input = self.bus_status(f, bus);
+            let duration = format!("{input} · {:.2} s", f.input_seconds[bus]);
+            if large {
+                let text = format!("{status} · {duration} buffered");
+                d.text_right(x + w, y - 15., &text, 12., TEXT);
+            } else {
+                d.text(x + 5., y + 14., status, 11., TEXT);
+                d.text_right(x + w - 5., y + 14., &duration, 11., c);
+            }
+            d.text(x + 5., y + h - 4., "−2 s", 11., MUTED);
+            d.text_right(x + w - 5., y + h - 4., "Now", 11., MUTED);
+            if let Some(age) = age {
+                let label = if f.input_seconds[bus] > 0. {
+                    let ms = (age.min(f.input_seconds[bus]) * 1000.).round() as u32;
+                    format!("Age {ms} ms")
+                } else {
+                    "Age —".to_owned()
+                };
+                d.text_centered(x + w * 0.5, y + h - 4., &label, 11., c);
+            }
+        }
+        let Some(history) = history else { return };
+        let filled = at(f.input_seconds[bus]);
+        d.rect(filled, top, x + w - filled, height, tint(c, 0.055));
+        let window = cloud.map(|g| {
+            let center = lookback(f.values[g + 1]).min(f.input_seconds[bus]);
+            let half = (0.012 + f.values[g + 2].powi(2) * 0.48) * 0.5;
+            let scatter = f.values[g + 4] * RING_SECONDS * 0.2;
+            for (radius, alpha) in [(half + scatter, 0.085), (half, 0.21)] {
+                let left = at(center + radius).max(filled);
+                let right = at(center - radius);
+                d.rect(left, top, (right - left).max(0.), height, tint(c, alpha));
+            }
+            (at(center), at(center + half).max(filled), at(center - half))
+        });
+        for channel in [0.25, 0.75] {
+            let mid = top + height * channel;
+            d.line(x, mid, x + w, mid, tint(c, 0.35), 1.);
+        }
+        history.waveform(w as usize, |column, peaks| {
+            let xp = x + column as f32 + 0.5;
+            for (channel, peak) in peaks.into_iter().enumerate() {
+                if peak > 0. {
+                    let mid = top + height * (0.25 + 0.5 * channel as f32);
+                    let amplitude = (peak * (height * 0.25 - 1.)).max(0.5);
+                    d.line(xp, mid - amplitude, xp, mid + amplitude, c, 1.);
+                }
+            }
+        });
+        if let Some((xp, left, right)) = window.filter(|_| f.input_seconds[bus] > 0.) {
+            // Delimit the duration even when the waveform fills both lanes.
+            for y in [top + 1., bottom - 1.] {
+                d.line(left, y, right, y, TEXT, 1.5);
+            }
+            d.line(xp, top, xp, bottom, TEXT, 1.4);
+        }
+        if large || height > 100. {
+            for (label, lane) in [("L", 0.25), ("R", 0.75)] {
+                let mid = top + height * lane;
+                d.panel_fill((x + 3., mid - 8., 15., 16.), tint(BG, 0.88));
+                d.text_centered(x + 10.5, mid + 3.5, label, 10., TEXT);
+            }
         }
     }
 
@@ -356,10 +545,16 @@ impl Surface {
     ) {
         let k = &f.values;
         let full = w > 500.;
+        if kind.live() {
+            let bus = usize::from(lib.input_bus[j] != 0);
+            let cloud = (kind == Kind::LiveCloud).then(|| grain(j));
+            self.live_plot(d, f, bus, cloud, (x, y, w, h), c);
+            return;
+        }
         if kind.cyclic() {
             let points: [_; 401] = std::array::from_fn(|i| {
                 let t = i as f32 / 400.;
-                let a = crate::voice::engine_sample(kind as usize, t, k[POSITIONS[j]], || 0.);
+                let a = preview_sample(kind, j, k, t, |_| 0.);
                 (x + t * w, y + h * 0.5 - a * (h * 0.5 - 4.))
             });
             d.area(&points, y + h * 0.5, tint(c, 0.1));
@@ -478,31 +673,75 @@ impl Surface {
             }
             let gy = y + h + 14.;
             let c = if k[grain(j)] == 0. { tint(c, 0.72) } else { c };
-            let gx = x + w * k[grain(j) + 1];
-            d.line(x, gy, x + w, gy, LINE, 2.);
-            d.line(x, gy, gx, gy, c, 2.);
-            d.circle(gx, gy, 4., c, true)
+            paint::slider_fill(d, (x, gy, w), 8., 0., k[grain(j) + 1], c);
         }
     }
     pub(super) fn source_page(&self, d: &mut Draw, osc: usize, p: &Patch, f: &Frame) {
         let c = INKS[osc];
         let library = self.controls.view_library();
         let kind = self.engines()[osc];
-        if kind != Kind::Table {
-            let player = kind.player();
-            let r = if player { SAMPLE_WAVE } else { SCAN_PLOT };
-            d.panel_fill((16., 138., 858., r.3 + 57.), PANEL);
-            for i in (if player { 0 } else { 1 })..3 {
-                d.panel_fill(engine_row(i), PANEL)
+        d.line(282., ENGINE_PANEL.1, 830., ENGINE_PANEL.1, LINE, 1.);
+        let osc_name = ["Osc A", "Osc B", "Osc C"][osc];
+        if kind.live() {
+            let mut r = (282., 227., 548., 203.);
+            if kind == Kind::LiveIn {
+                r.3 = 407.;
             }
+            let bus = if library.input_bus[osc] == 0 {
+                "Main"
+            } else {
+                "Aux"
+            };
+            self.title(
+                d,
+                282.,
+                211.,
+                &format!("{osc_name}   {bus} · {}", kind.label()),
+                14.,
+                c,
+            );
+            plots::grid(d, r, 16);
+            self.generator_plot(d, f, &library, osc, kind, r, c);
+        } else if kind != Kind::Table {
+            let r = if kind == Kind::Dsf {
+                (282., 228., 548., 347.)
+            } else if kind == Kind::Basic {
+                let (x, y, w, h) = WAVE_PAD;
+                let weights = core_weights(f.values[WAVE_X[osc]], f.values[WAVE_Y[osc]]);
+                d.line(587., 245., 587., 631., LINE, 1.);
+                for (n, wave) in ["Sine", "Triangle", "Saw", "Pulse"].into_iter().enumerate() {
+                    let strength = weights[n];
+                    let label = format!("{wave}  {:.0}%", 100. * strength);
+                    let baseline = if n < 2 { y - 10. } else { y + h + 20. };
+                    let ink = if strength > 0.001 { c } else { MUTED };
+                    if n % 2 == 0 {
+                        d.text(x, baseline, &label, 12., ink);
+                    } else {
+                        d.text_right(x + w, baseline, &label, 12., ink);
+                    }
+                }
+                (282., 237., 294., 300.)
+            } else if kind == Kind::Fm {
+                (282., 229., 548., 335.)
+            } else if kind.player() {
+                SAMPLE_WAVE
+            } else if kind.cyclic() && kind != Kind::Dsf {
+                (282., 229., 548., 401.)
+            } else {
+                SCAN_PLOT
+            };
             let clip = library.clips[osc].as_deref();
-            let name = if kind.file() {
+            let name = if kind == Kind::Dsf {
+                choices::DSF_NAME
+            } else if kind.file() {
                 clip.map_or("No WAV", |v| v.name.as_str())
             } else {
-                kind.label()
+                kind.source(osc, &p.knobs).label()
             };
-            let label = d.fit_text(name, 440., 14.).into_owned();
-            self.title(d, 32., 168., &label, 14., c);
+            let label = d
+                .fit_text(&format!("{osc_name}   {name}"), 300., 14.)
+                .into_owned();
+            self.title(d, 282., 211., &label, 14., c);
             let status = if library.engines[osc] != kind {
                 format!("{} · inactive", kind.label())
             } else if kind.file() {
@@ -525,7 +764,13 @@ impl Surface {
             } else {
                 format!("{}× unison", self.effective_voices(osc, &f.values))
             };
-            d.text_right(857., 168., &status, 12., TEXT);
+            d.text_right(
+                830.,
+                if kind.file() { 239. } else { 211. },
+                &status,
+                12.,
+                TEXT,
+            );
             plots::grid(d, r, 16);
             let state = if kind.player() {
                 self.knob_state(trim(osc))
@@ -536,15 +781,14 @@ impl Surface {
             };
             state.draw(d, |d| self.generator_plot(d, f, &library, osc, kind, r, c));
         } else {
-            for r in [
-                (16., 138., 548., 398.),
-                (574., 138., 300., 398.),
-                engine_row(2),
+            d.line(569., 501., 569., 638., LINE, 1.);
+            for (x, y, label) in [
+                (282., 515., "Source"),
+                (578., 515., "Frame editor"),
+                (282., 591., "Transform"),
             ] {
-                d.panel_fill(r, PANEL);
+                self.title(d, x, y, label, 13., TEXT);
             }
-            d.line(29., 376., 551., 376., LINE, 1.);
-            d.line(588., 391., 860., 391., LINE, 1.);
             let c = if library.engines[osc] == kind {
                 c
             } else {
@@ -552,71 +796,49 @@ impl Surface {
             };
             let custom = library.tables[osc].as_ref();
             let name = custom.map_or(TABLE_NAMES[osc], |t| t.drawing.name.as_str());
-            let name = d.fit_text(name, 330., 13.).into_owned();
-            self.title(d, 29., 164., &name, 13., c);
-            let count = custom.map_or(5, |t| t.drawing.cycles.len());
-            let selected = self.assets.frame % count;
-            d.text_right(
-                551.,
-                164.,
-                &format!("Frame {} of {count}", selected + 1),
-                12.,
-                c,
-            );
-            let key = POSITIONS[osc];
-            let position = p.knobs[key];
-            let live = f.values[key];
-            let editing = self.source();
-            self.title(d, 29., 402., "Frames", 13., TEXT);
-            let (status, ink) = if let Some(s) = editing {
-                (
-                    format!(
-                        "{} → Position   {:+.1}%",
-                        SOURCES[s],
-                        p.depth[s][key] * 100.
-                    ),
-                    SOURCE[s],
-                )
-            } else if (live - position).abs() > 0.001 {
-                (
-                    format!(
-                        "Position   {:.1}%   →   {:.1}%",
-                        100. * position,
-                        100. * live
-                    ),
-                    c,
-                )
-            } else {
-                (format!("Position   {:.1}%", 100. * position), c)
-            };
-            let status = d.fit_text(&status, 258., 12.).into_owned();
-            d.text(98., 402., &status, 12., ink);
-            for (hit, r, label) in [
-                (Hit::DuplicateFrame, FRAME_DUPLICATE, "Duplicate"),
-                (Hit::DeleteFrame, FRAME_DELETE, "Delete"),
-            ] {
-                self.state(hit).draw(d, |d| button(d, r, label, c, false));
-            }
-            let (x, y, w, h) = DRAWING;
-            plots::grid(d, DRAWING, 16);
+            let name = d
+                .fit_text(&format!("{osc_name}   {name}"), 238., 13.)
+                .into_owned();
+            self.title(d, 282., 208., &name, 14., c);
             let cycles = self
                 .assets
                 .drawing
                 .as_ref()
                 .or_else(|| custom.map(|t| &t.drawing));
-            let tween_rect = TABLE_TOOLS
-                .iter()
-                .find(|(t, _)| *t == TableTool::Tween)
-                .map(|&(_, r)| r)
-                .unwrap_or((0., 0., 0., 0.));
-            let tween_hover = count > 2 && self.drag.is_none() && d.is_hovered(tween_rect);
+            let count = cycles.map_or(5, |t| t.cycles.len());
+            let selected = self.assets.frame % count;
+            d.text_right(749., 515., &format!("{} of {count}", selected + 1), 12., c);
+            let key = POSITIONS[osc];
+            let position = p.knobs[key];
+            let live = f.values[key];
+            let editing = self.source();
+            let (status, ink) = if let Some(s) = editing {
+                let depth = p.depth[s][key] * 100.;
+                let mut label = format!("{} → Position {depth:+.1}%", SOURCES[s]);
+                if d.text_width(&label, 12.) > 183. {
+                    label = format!("{} → Position {depth:+.1}%", SHORT[s]);
+                }
+                (label, SOURCE[s])
+            } else if (live - position).abs() > 0.001 {
+                (
+                    format!("Position {:.1}% → {:.1}%", 100. * position, 100. * live),
+                    c,
+                )
+            } else {
+                (format!("Position   {:.1}%", 100. * position), c)
+            };
+            let status = d.fit_text(&status, 212., 12.).into_owned();
+            d.text_right(DRAWING.0 + DRAWING.2, 208., &status, 12., ink);
+            let (x, y, w, h) = DRAWING;
+            plots::grid(d, DRAWING, 16);
+            let tween_hover = count > 2 && self.drag.is_none() && d.is_hovered(TABLE_TWEEN);
             let first_row =
                 cycles.map_or_else(|| waves::tables().cycle(osc, 0), |tab| &tab.cycles[0][..]);
             let last_row = cycles.map_or_else(
                 || waves::tables().cycle(osc, count - 1),
                 |tab| &tab.cycles[count - 1][..],
             );
-            let (pulse, tween_frames) = if tween_hover {
+            let (pulse, tween_preview) = if tween_hover {
                 let start = self.assets.tween_hover_since.get().unwrap_or_else(|| {
                     let now = std::time::Instant::now();
                     self.assets.tween_hover_since.set(Some(now));
@@ -635,6 +857,8 @@ impl Surface {
             };
             let (l, t, width, height) = FRAME_STRIP;
             let step = width / count as f32;
+            let wave_mid = t + (height - 17.) * 0.5;
+            let wave_scale = (height - 25.) * 0.5;
             for i in 0..count {
                 let x = l + i as f32 * step;
                 let r = (x + 1., t, step - 2., height);
@@ -664,7 +888,8 @@ impl Surface {
                             let n = j as f32 / 47.;
                             (
                                 x + 3. + (step - 6.) * n,
-                                t + 28. - 20. * row[(row.len() - 1) * j / 47].clamp(-1., 1.),
+                                wave_mid
+                                    - wave_scale * row[(row.len() - 1) * j / 47].clamp(-1., 1.),
                             )
                         });
                         d.poly(&ghost, tint(MUTED, 0.28), 0.9);
@@ -674,19 +899,23 @@ impl Surface {
                 } else {
                     d.panel_fill(r, tint(pleasant_ui::BG, 0.52));
                 }
-                let shown = tween_frames
+                let shown = tween_preview
                     .as_deref()
                     .filter(|_| !endpoint)
-                    .map_or(row, |frames| &frames[i][..]);
+                    .map_or(row, |cache| &cache.frames[i][..]);
                 let trace: [_; 48] = std::array::from_fn(|j| {
                     let n = j as f32 / 47.;
                     (
                         x + 3. + (step - 6.) * n,
-                        t + 28. - 20. * shown[(shown.len() - 1) * j / 47].clamp(-1., 1.),
+                        wave_mid - wave_scale * shown[(shown.len() - 1) * j / 47].clamp(-1., 1.),
                     )
                 });
                 let stroke = if tween_hover {
-                    if endpoint { 1.7 } else { 1.45 }
+                    if endpoint {
+                        1.7
+                    } else {
+                        1.45
+                    }
                 } else if i == selected {
                     1.7
                 } else {
@@ -699,19 +928,25 @@ impl Surface {
                     || (tween_hover && endpoint)
                     || (i + 1) % 5 == 0 && selected.abs_diff(i) > 1
                 {
-                    d.text_centered(x + step / 2., t + 65., &(i + 1).to_string(), 10.5, ink);
+                    d.text_centered(
+                        x + step / 2.,
+                        t + height - 7.,
+                        &(i + 1).to_string(),
+                        10.5,
+                        ink,
+                    );
                 }
             }
             let (start, span) = frame_span(count);
             let cy = FRAME_POSITION.1 + FRAME_POSITION.3 * 0.5;
-            d.line(start, cy, start + span, cy, LINE, 2.);
+
             let (base, pos) = if let Some(s) = editing {
                 (0.5, 0.5 + p.depth[s][key] * 0.5)
             } else {
                 (0., position)
             };
+            paint::slider_fill(d, (start, cy, span), 7.4, base, pos, ink);
             let pos = start + pos * span;
-            d.line(start + base * span, cy, pos, cy, ink, 2.5);
             if editing.is_some() {
                 d.line(
                     start + 0.5 * span,
@@ -740,21 +975,11 @@ impl Surface {
                     }
                 }
             }
-            d.circle(
-                pos,
-                cy,
-                if d.is_hovered(FRAME_POSITION) {
-                    5.
-                } else {
-                    3.7
-                },
-                ink,
-                true,
-            );
             let transform = custom.map(|t| t.drawing.transform).unwrap_or_default();
             let start = self.assets.band * PAGE;
             let band = format!("{}–{}", start + 1, start + PAGE);
             let choice = format!("Spectral   {transform:?}");
+            d.panel_fill(TABLE_MODES, tint(LINE, 0.72));
             for (tool, r) in TABLE_TOOLS {
                 use TableTool::*;
                 let label = match tool {
@@ -762,22 +987,36 @@ impl Surface {
                     Levels => "Levels",
                     Phase => "Phase",
                     Band => &band,
-                    Copy => "Copy",
-                    Paste => "Paste",
+                    Copy | Paste => unreachable!(),
                     Tween => "Tween",
                     Transform => &choice,
                     Bake => "Bake",
                 };
-                let ink = if tool == Paste && self.assets.clipboard.is_none() {
-                    MUTED
-                } else {
-                    c
-                };
                 self.state(Hit::Wavetable(tool)).draw(d, |d| {
-                    if matches!(tool, Band | Transform) {
-                        choices::select(d, r, label, ink, false)
-                    } else {
-                        button(d, r, label, ink, tool == self.assets.mode);
+                    match tool {
+                        Band | Transform => choices::table_select(d, r, label, c),
+                        Wave | Levels | Phase => {
+                            let (x, y, w, h) = r;
+                            let active = self.assets.mode == tool;
+                            if active || d.is_hovered(r) {
+                                d.panel_fill(r, tint(c, if active { 0.17 } else { 0.08 }));
+                            }
+                            if tool == Levels {
+                                for edge in [x, x + w] {
+                                    d.line(edge, y + 6., edge, y + h - 6., tint(MUTED, 0.22), 1.);
+                                }
+                            }
+                            d.with_label_font(|d| {
+                                d.text_centered(
+                                    x + w / 2.,
+                                    y + h / 2. + 4.5,
+                                    label,
+                                    13.,
+                                    if active { c } else { TEXT },
+                                );
+                            });
+                        }
+                        _ => paint::button_sized(d, r, label, c, false, 13.),
                     }
                 });
             }
@@ -789,18 +1028,15 @@ impl Surface {
                     |t| &t.cycles[frame][..],
                 );
                 let computed;
-                let cached_preview;
-                let spectrum = if tween_hover && selected_interior {
-                    cached_preview = self
-                        .assets
-                        .cached_tween_spectrum(osc, count, first_row, last_row, frame);
-                    &*cached_preview
-                } else if let Some(s) = &self.assets.spectrum {
-                    s
-                } else {
-                    computed = Spectrum::read(row);
-                    &computed
-                };
+                let spectrum =
+                    if let Some(cache) = tween_preview.as_deref().filter(|_| selected_interior) {
+                        cache.spectrum(frame)
+                    } else if let Some(s) = &self.assets.spectrum {
+                        s
+                    } else {
+                        computed = Spectrum::read(row);
+                        &computed
+                    };
                 let phase = self.assets.mode == TableTool::Phase;
                 if let Some((px, py)) = d.hover.filter(|&(a, b)| point_in_rect(a, b, DRAWING)) {
                     let (bin, _) = self.assets.coordinate(px, py);
@@ -870,8 +1106,8 @@ impl Surface {
                     if i == selected {
                         if tween_hover && selected_interior {
                             d.poly(&trace, tint(MUTED, 0.38), 1.1);
-                            if let Some(frames) = tween_frames.as_deref() {
-                                let preview = &frames[selected];
+                            if let Some(cache) = tween_preview.as_deref() {
+                                let preview = &cache.frames[selected];
                                 let ptrace: [_; LEN] = std::array::from_fn(|k| {
                                     (
                                         x + w * k as f32 / (LEN - 1) as f32,
@@ -894,53 +1130,11 @@ impl Surface {
                     }
                 }
             }
-            drop(tween_frames);
-            self.title(
-                d,
-                588.,
-                164.,
-                if self.assets.drawing.is_some() {
-                    "Frame preview"
-                } else {
-                    "Output"
-                },
-                13.,
-                TEXT,
-            );
-            let stack_size = self.effective_voices(osc, &f.values);
-            let label = if library.engines[osc] == Kind::Table {
-                format!("{stack_size}×")
-            } else {
-                "Table · inactive".into()
-            };
-            d.text_right(860., 164., &label, 12., c);
-            let (x, y, w, h) = PREVIEW;
-            plots::grid(d, PREVIEW, 8);
-            let k = &f.values;
-            let u = stack(osc);
-            let v = DRIVES[osc];
-            let points: [_; 401] = std::array::from_fn(|i| {
-                let t = i as f32 / 400.;
-                if let Some(drawing) = &self.assets.drawing {
-                    let sample = drawing.cycles[selected][(t * LEN as f32) as usize % LEN];
-                    return (
-                        x + t * w,
-                        y + h * 0.5 - sample.clamp(-1., 1.) * (h * 0.5 - 3.),
-                    );
-                }
-                let amount = library.preview(osc, k[POSITIONS[osc]], t, k[u + 3], k[u + 4]);
-                (
-                    x + t * w,
-                    y + h * 0.5
-                        - waves::shape(amount, k[v], k[v + 1], k[curve_y(v)]) * (h * 0.5 - 3.),
-                )
-            });
-            d.area(&points, y + h * 0.5, tint(c, 0.1));
-            plots::glow(d, &points, c);
+            self.frame_overlay(d, osc, count, c);
         }
         if let Some(error) = self.assets.error {
-            d.rect(22., 142., 534., 32., PANEL);
-            d.text(29., 164., error, 12., INKS[3]);
+            d.rect(22., 293., 479., 26., PANEL);
+            d.text(29., 311., error, 12., INKS[3]);
         }
     }
 }

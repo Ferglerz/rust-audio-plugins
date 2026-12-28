@@ -127,6 +127,7 @@ pub struct Panel {
     controls: Controls,
     load: Filter<2>,
     filters: [DirectForm1; 3],
+    eq_ratios: [f64; 3],
     eq: [Coeff; 3],
     env: f64,
     attack: f64,
@@ -143,6 +144,35 @@ pub struct Panel {
     wah_step: u8,
 }
 impl Panel {
+    /// EQ sections alone, at the board's internal sample rate.
+    pub fn equalizer(rate: f64, steps: [i8; 3], ratios: [f64; 3]) -> [Coeff; 3] {
+        let bands = [
+            (BiquadKind::LowShelf, 280., 0.45),
+            (BiquadKind::Bell, 1830., 0.55),
+            (BiquadKind::HighShelf, 6100., 0.73),
+        ];
+        std::array::from_fn(|i| {
+            let (kind, freq, q) = bands[i];
+            if steps[i] == 0 {
+                Coeff::IDENTITY
+            } else {
+                Coeff::design(
+                    kind,
+                    freq * ratios[i],
+                    7.5 * f64::from(steps[i].clamp(-2, 2)),
+                    q,
+                    rate,
+                )
+            }
+        })
+    }
+    fn set_eq_ratios(&mut self, ratios: [f64; 3]) {
+        if ratios != self.eq_ratios {
+            self.eq_ratios = ratios;
+            self.eq = Self::equalizer(self.rate, self.controls.eq, ratios);
+        }
+    }
+
     fn new(rate: f64) -> Self {
         let controls = Controls::default();
         let wah_g = (PI * 310. / rate).tan();
@@ -152,6 +182,7 @@ impl Panel {
             controls,
             load: Filter::default(),
             filters: [DirectForm1::default(); 3],
+            eq_ratios: [1.; 3],
             eq: [Coeff::IDENTITY; 3],
             env: 0.,
             attack: 1. - (-1. / (0.150 * rate)).exp(),
@@ -204,21 +235,8 @@ impl Panel {
         if old.pickup != c.pickup {
             self.load_coils();
         }
-        for (i, (kind, freq, q)) in [
-            (BiquadKind::LowShelf, 280., 0.45),
-            (BiquadKind::Bell, 1830., 0.55),
-            (BiquadKind::HighShelf, 6100., 0.73),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if old.eq[i] != c.eq[i] {
-                self.eq[i] = if c.eq[i] == 0 {
-                    Coeff::IDENTITY
-                } else {
-                    Coeff::design(kind, freq, 7.5 * f64::from(c.eq[i]), q, self.rate)
-                };
-            }
+        if old.eq != c.eq {
+            self.eq = Self::equalizer(self.rate, c.eq, self.eq_ratios);
         }
     }
     pub fn cutoff_hz(&self) -> f64 {
@@ -298,6 +316,9 @@ impl Engine {
         let mut instrument = Self::with_panel(rate, lo, hi, Panel::new);
         instrument.fit_gel(20_000., 170_000., 0.00035);
         instrument
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 3]) {
+        self.panel.set_eq_ratios(ratios);
     }
     pub fn set_vibanet_controls(&mut self, c: Controls) {
         self.set_mute(c.mute);

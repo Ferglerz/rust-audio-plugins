@@ -1,5 +1,6 @@
 mod assets;
 mod audio_rate;
+mod chord;
 mod effects;
 mod engine;
 mod filters;
@@ -11,6 +12,7 @@ mod morph;
 mod params;
 mod patch;
 mod performance;
+mod playback;
 mod program;
 mod spectrum;
 mod studio;
@@ -23,26 +25,18 @@ mod waves;
 use engine::Frame;
 use nih_plug::prelude::*;
 use params::Controls;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use pleasant_ui::playable_keyboard::KeyboardLink;
 use std::sync::Arc;
 
 #[derive(Default)]
-pub struct CaptureSlot {
-    pub rate: u32,
-    pub len: usize,
-    pub pcm: Vec<[i16; 2]>,
-}
-
-static EMPTY_LIBRARY: std::sync::OnceLock<assets::Library> = std::sync::OnceLock::new();
-
-#[derive(Default)]
 struct Monitor {
+    sc_listen: std::sync::atomic::AtomicBool,
     learn: std::sync::atomic::AtomicUsize,
-    capture_request: std::sync::atomic::AtomicU8,
-    capture_ready: std::sync::atomic::AtomicU8,
-    capture_slot: RwLock<CaptureSlot>,
+    histories: RwLock<[Option<Arc<input::CaptureHistory>>; 2]>,
+    retired_library: Mutex<Option<assets::Library>>,
     keyboard: Arc<KeyboardLink>,
+    wheels: Mutex<[Option<f32>; 2]>,
     frame: RwLock<Frame>,
     trace: RwLock<ui::scope::Trace>,
     preview: RwLock<Option<morph::Preview>>,
@@ -52,7 +46,7 @@ struct Monitor {
 pub struct Tableau {
     controls: Arc<Controls>,
     monitor: Arc<Monitor>,
-    synth: Option<Box<engine::Engine>>,
+    synth: Option<playback::Playback>,
 }
 
 impl Plugin for Tableau {
@@ -104,9 +98,17 @@ impl Plugin for Tableau {
     type SysExMessage = ();
     type BackgroundTask = ();
 
+    fn task_executor(&mut self) -> TaskExecutor<Self> {
+        let monitor = self.monitor.clone();
+        Box::new(move |()| {
+            let library = monitor.retired_library.lock().take();
+            drop(library);
+        })
+    }
+
     fn filter_state(state: &mut PluginState) {
         // Never apply an unrelated host layout, even on a reused instance.
-        if state.version != Self::VERSION || !state.fields.contains_key("t33_scenes") {
+        if state.version != Self::VERSION || !state.fields.contains_key("t47_scenes") {
             let clean = Controls::default();
             state.params.clear();
             for (id, ptr, _) in clean.param_map() {
@@ -144,19 +146,19 @@ impl Plugin for Tableau {
         if !config.sample_rate.is_finite() || config.sample_rate < 8000. {
             return false;
         }
-        let _ = EMPTY_LIBRARY.get_or_init(assets::Library::default);
-        let mut engine = engine::Engine::new(config.sample_rate);
-        engine.set_io_caps(
+        let mut synth = playback::Playback::new(
+            config.sample_rate,
             layout.main_input_channels.is_some(),
             !layout.aux_input_ports.is_empty(),
         );
-        let cap = engine.input.rings[0].len();
-        *self.monitor.capture_slot.write() = CaptureSlot {
-            rate: config.sample_rate.round() as u32,
-            len: 0,
-            pcm: vec![[0; 2]; cap],
-        };
-        self.synth = Some(Box::new(engine));
+        synth.publish_histories(&self.monitor);
+        {
+            let mut frame = self.monitor.frame.write();
+            frame.clear();
+            frame.has_main_input = synth.current.input.has_main;
+            frame.has_aux_input = synth.current.input.has_aux;
+        }
+        self.synth = Some(synth);
         context.set_latency_samples(engine::LATENCY as u32);
         true
     }
@@ -171,6 +173,10 @@ impl Plugin for Tableau {
         }
         if let Some(mut frame) = self.monitor.frame.try_write() {
             frame.clear();
+            if let Some(synth) = &self.synth {
+                frame.has_main_input = synth.current.input.has_main;
+                frame.has_aux_input = synth.current.input.has_aux;
+            }
         }
     }
 
@@ -186,18 +192,15 @@ impl Plugin for Tableau {
         let controls = &self.controls;
         // Never wait for an editor edit or host state save. Keep the last
         // complete target and retry on the next processing boundary.
-        let preview = self
-            .monitor
-            .preview
-            .try_read()
-            .map_or(synth.preview, |v| *v);
-        synth.settings.bpm = context
+        let bpm = context
             .transport()
             .tempo
             .map(pleasant_dsp::tempo::valid_bpm)
             .unwrap_or(120.)
             .min(999.) as f32;
-        controls.update_engine(synth, preview);
+        if synth.update(controls, &self.monitor, bpm) {
+            context.execute_background(());
+        }
         let keyboard = &self.monitor.keyboard;
 
         let aux_slices: Option<(&[f32], &[f32])> = aux.inputs.first().and_then(|b| {
@@ -211,10 +214,15 @@ impl Plugin for Tableau {
         let Some((left, other)) = buffer.as_slice().split_first_mut() else {
             return ProcessStatus::Normal;
         };
-        let library = controls.library.try_read();
-        let fallback = EMPTY_LIBRARY.get_or_init(assets::Library::default);
-        let library = library.as_deref().unwrap_or(fallback);
-        synth.select_structure(library);
+        if let Some(mut pending) = self.monitor.wheels.try_lock() {
+            let wheels = std::mem::take(&mut *pending);
+            drop(pending);
+            if wheels != [None; 2] {
+                for engine in synth.engines() {
+                    engine.play_wheels(wheels);
+                }
+            }
+        }
         keyboard.drain_auditions(0..=127, |key, velocity| {
             synth.audition(key, velocity);
         });
@@ -232,7 +240,7 @@ impl Plugin for Tableau {
                     ..
                 } if velocity > 0. => {
                     keyboard.attack(note);
-                    s.note_on(channel, note, velocity, voice_id);
+                    s.current.note_on(channel, note, velocity, voice_id);
                 }
                 NoteEvent::NoteOn {
                     note,
@@ -254,44 +262,46 @@ impl Plugin for Tableau {
                 } => s.note_off(channel, note, voice_id, true),
                 NoteEvent::MidiChannelPressure {
                     channel, pressure, ..
-                } => s.pressure(channel, pressure),
+                } => s.engines().for_each(|engine| engine.pressure(channel, pressure)),
                 NoteEvent::PolyPressure {
                     channel,
                     note,
                     voice_id,
                     pressure,
                     ..
-                } => s.expression(
+                } => s.engines().for_each(|engine| engine.expression(
                     channel,
                     note,
                     voice_id,
                     performance::Expression::Pressure(pressure),
-                ),
+                )),
                 NoteEvent::PolyBrightness {
                     channel,
                     note,
                     voice_id,
                     brightness,
                     ..
-                } => s.expression(
+                } => s.engines().for_each(|engine| engine.expression(
                     channel,
                     note,
                     voice_id,
                     performance::Expression::Slide(brightness),
-                ),
+                )),
                 NoteEvent::PolyTuning {
                     channel,
                     note,
                     voice_id,
                     tuning,
                     ..
-                } => s.expression(
+                } => s.engines().for_each(|engine| engine.expression(
                     channel,
                     note,
                     voice_id,
                     performance::Expression::Pitch(tuning),
-                ),
-                NoteEvent::MidiPitchBend { channel, value, .. } => s.bend(channel, value),
+                )),
+                NoteEvent::MidiPitchBend { channel, value, .. } => {
+                    s.engines().for_each(|engine| engine.bend(channel, value))
+                }
                 NoteEvent::MidiCC {
                     channel, cc, value, ..
                 } => {
@@ -304,12 +314,12 @@ impl Plugin for Tableau {
                             }
                         }
                     }
-                    s.cc(channel, cc, value)
+                    s.engines().for_each(|engine| engine.cc(channel, cc, value))
                 }
                 _ => (),
             },
             |s, span| {
-                let has_main = s.input.has_main;
+                let has_main = s.current.input.has_main;
                 let mut main_in = [[0.; 2]; engine::CONTROL];
                 let mut aux_in = [[0.; 2]; engine::CONTROL];
                 let mut block = [[0.; 2]; engine::CONTROL];
@@ -326,12 +336,7 @@ impl Plugin for Tableau {
                             };
                             aux_in[offset] = aux_slices.map_or([0.; 2], |(al, ar)| [al[i], ar[i]]);
                         }
-                        s.render_chunk_with_inputs(
-                            library,
-                            &main_in[..n],
-                            &aux_in[..n],
-                            &mut block[..n],
-                        );
+                        s.render(&main_in[..n], &aux_in[..n], &mut block[..n]);
                         for (offset, &pair) in block[..n].iter().enumerate() {
                             let i = start + offset;
                             [left[i], right[i]] = pair;
@@ -346,12 +351,7 @@ impl Plugin for Tableau {
                             main_in[offset] = if has_main { [left[i]; 2] } else { [0.; 2] };
                             aux_in[offset] = aux_slices.map_or([0.; 2], |(al, ar)| [al[i], ar[i]]);
                         }
-                        s.render_chunk_with_inputs(
-                            library,
-                            &main_in[..n],
-                            &aux_in[..n],
-                            &mut block[..n],
-                        );
+                        s.render(&main_in[..n], &aux_in[..n], &mut block[..n]);
                         for (offset, &[l, r]) in block[..n].iter().enumerate() {
                             left[start + offset] = 0.5 * (l + r);
                         }
@@ -360,20 +360,6 @@ impl Plugin for Tableau {
                 }
             },
         );
-        // Zero-alloc live ring capture into pre-allocated slot when requested by UI.
-        {
-            use std::sync::atomic::Ordering;
-            let req = self.monitor.capture_request.load(Ordering::Relaxed);
-            if req != 0 {
-                if let Some(mut slot) = self.monitor.capture_slot.try_write() {
-                    let bus = usize::from(req >= 2);
-                    let copied = synth.input.rings[bus].copy_recent_i16(&mut slot.pcm);
-                    slot.len = copied;
-                    self.monitor.capture_request.store(0, Ordering::Relaxed);
-                    self.monitor.capture_ready.store(req, Ordering::Release);
-                }
-            }
-        }
         keyboard.publish(|| synth.held());
         if controls.editor.is_open() {
             if let Some(mut trace) = self.monitor.trace.try_write() {
@@ -383,12 +369,12 @@ impl Plugin for Tableau {
                 }
             }
             if let Some(mut frame) = self.monitor.frame.try_write() {
-                synth.write_frame(&mut frame);
-                frame.sample_position = synth.sample_position();
+                synth.current.write_frame(&mut frame);
+                frame.sample_position = synth.current.sample_position();
             }
         }
         pleasant_plugin::output_status(
-            synth.active() || synth.settings.design.input.thru != input::ThruMode::Midi,
+            synth.active() || synth.current.settings.design.input.thru != input::ThruMode::Midi,
             0,
         )
     }

@@ -76,6 +76,7 @@ enum FrontEnd {
 }
 
 pub struct Panel {
+    eq_ratios: [f64; 3],
     front: FrontEnd,
     jack: CrossfadingFilter<5>,
     jack_volume: f64,
@@ -108,6 +109,7 @@ impl Panel {
         let total = 6e-9 + parallel(82e-9, 22e-9);
         let series = parallel(total, 100e-9);
         let mut p = Self {
+            eq_ratios: [1.; 3],
             front,
             jack: CrossfadingFilter::with_length((rate * 0.005).round().max(1.) as u32),
             jack_volume: 1.,
@@ -121,6 +123,12 @@ impl Panel {
         p.build_amplifier();
         p.build_jack();
         p
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 3]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.build_tone();
+        }
     }
     pub fn set(&mut self, c: Controls) {
         let old = self.controls;
@@ -162,8 +170,8 @@ impl Panel {
             FrontEnd::Cp80 { tone, .. } => tone,
             FrontEnd::Cp70B { tone, .. } => {
                 let mut n = Circuit::<4>::new(8, self.rate);
-                Self::tone_input(&mut n, c);
-                n.c(1, 5, 2.2e-9);
+                Self::tone_input(&mut n, c, self.eq_ratios);
+                n.c(1, 5, 2.2e-9 / self.eq_ratios[2]);
                 n.r(5, 6, 3300.);
                 n.r(6, 7, 0.1 + 10e3 * (1. - c.treble));
                 n.r(7, 3, 0.1 + 10e3 * c.treble);
@@ -174,12 +182,12 @@ impl Panel {
             }
         };
         let mut n = Circuit::<7>::new(11, self.rate);
-        Self::tone_input(&mut n, c);
+        Self::tone_input(&mut n, c, self.eq_ratios);
         let mid = taper(c.middle);
         n.r(5, 0, 0.1 + 1e3 * (1. - mid));
-        n.c(1, 6, 2.2e-9);
+        n.c(1, 6, 2.2e-9 / self.eq_ratios[2]);
         n.r(6, 7, 3300.);
-        n.c(7, 0, 470e-12);
+        n.c(7, 0, 470e-12 / self.eq_ratios[2]);
         n.r(7, 8, 0.1 + 10e3 * (1. - c.treble));
         n.r(8, 3, 0.1 + 10e3 * c.treble);
         n.r(8, 9, 47e3);
@@ -197,7 +205,7 @@ impl Panel {
         n.r(11, 0, 470e3 + parallel(47e3, 5600.));
         n.compile(11, tone.prepare());
     }
-    fn tone_input<const N: usize>(n: &mut Circuit<N>, c: Controls) {
+    fn tone_input<const N: usize>(n: &mut Circuit<N>, c: Controls, ratios: [f64; 3]) {
         // FET1 with 1k source degeneration driving R104 and the passive network.
         let gm = 0.001640590;
         let gds = 0.000009387152;
@@ -205,8 +213,8 @@ impl Panel {
         n.r(1, 0, 1. / (0.0001 + gds / deg));
         n.input(1, -gm / deg);
         n.r(1, 2, 10e3);
-        n.c(2, 3, 470e-9);
-        n.c(2, 4, 470e-9);
+        n.c(2, 3, 470e-9 / ratios[0]);
+        n.c(2, 4, 470e-9 / ratios[1]);
         n.r(4, 0, 3900.);
         n.r(3, 4, 0.1 + 50e3 * taper(c.bass));
         let mid = taper(c.middle);

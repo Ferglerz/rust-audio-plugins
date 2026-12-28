@@ -666,10 +666,12 @@ fn dk_step(
     }
 
     let mut v_nl = state.v_nl;
+    // The devices at the current Vbe pair, re-evaluated only when an update moves it: at the
+    // loop's exit they are the final currents (step 6).
+    let mut dev = [bjt(v_nl[0]), bjt(v_nl[1])];
 
     for _iter in 0..6 {
-        let (ic0, ib0, gc0, gb0) = bjt(v_nl[0]);
-        let (ic1, ib1, gc1, gb1) = bjt(v_nl[1]);
+        let [(ic0, ib0, gc0, gb0), (ic1, ib1, gc1, gb1)] = dev;
 
         let f0 = v_nl[0] - p[0] - kc[0][0] * ic0 - kc[0][1] * ic1 - kb[0][0] * ib0 - kb[0][1] * ib1;
         let f1 = v_nl[1] - p[1] - kc[1][0] * ic0 - kc[1][1] * ic1 - kb[1][0] * ib0 - kb[1][1] * ib1;
@@ -691,13 +693,12 @@ fn dk_step(
 
         v_nl[0] -= inv_det * (j11 * f0 - j01 * f1);
         v_nl[1] -= inv_det * (j00 * f1 - j10 * f0);
+        dev = [bjt(v_nl[0]), bjt(v_nl[1])];
     }
 
     // 6. Final NL currents at the converged Vbe
-    let (ic0, ib0, _, _) = bjt(v_nl[0]);
-    let (ic1, ib1, _, _) = bjt(v_nl[1]);
-    let ic_new = [ic0, ic1];
-    let ib_new = [ib0, ib1];
+    let ic_new = [dev[0].0, dev[1].0];
+    let ib_new = [dev[0].1, dev[1].1];
 
     // 7. Node voltage update
     let sfb_dot = sfb_nic[0] * ic_new[0]
@@ -874,6 +875,7 @@ fn bjt_gb(vbe: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preamp::{TR2_COLLECTOR_DC_V, TR2_EMITTER_DC_V};
     use std::f64::consts::PI;
 
     // ── Shared helpers ───────────────────────────────────────────────────────
@@ -1125,9 +1127,10 @@ mod tests {
             (BASE1, 2.651, "TR-1 base"),
             (EMIT1, 2.093, "TR-1 emitter"),
             (COLL1, 4.270, "TR-1 collector"),
-            (EMIT2, 3.602, "TR-2 emitter (emit2a)"),
+            // TR-2's two rows are the shared constants that set the preamp's full scale.
+            (EMIT2, TR2_EMITTER_DC_V, "TR-2 emitter (emit2a)"),
             (EMIT2B, 2.710, "R-7/R-8 junction (emit2b)"),
-            (COLL2, 8.561, "TR-2 collector"),
+            (COLL2, TR2_COLLECTOR_DC_V, "TR-2 collector"),
         ];
         for (node, want, what) in targets {
             let err_mv = (v[node] - want) * 1000.0;

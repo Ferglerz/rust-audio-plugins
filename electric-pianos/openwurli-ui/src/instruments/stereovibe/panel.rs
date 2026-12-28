@@ -10,8 +10,6 @@ use vintage_vibe_64::stereo::Input;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Volume,
-    Bass,
-    Treble,
     Rate,
     Depth,
     Tremolo,
@@ -20,10 +18,8 @@ pub(super) enum Part {
     Sustain,
 }
 impl Part {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 7] = [
         Self::Volume,
-        Self::Bass,
-        Self::Treble,
         Self::Rate,
         Self::Depth,
         Self::Tremolo,
@@ -33,22 +29,18 @@ impl Part {
     ];
     pub(super) fn rect(self) -> Rect {
         match self {
-            Self::Volume => (32., 281., 119., 46.),
-            Self::Bass => (169., 281., 119., 46.),
-            Self::Treble => (306., 281., 119., 46.),
-            Self::Rate => (443., 281., 119., 46.),
-            Self::Depth => (580., 281., 119., 46.),
-            Self::Tremolo => (32., 345., 134., 33.),
-            Self::Half => (180., 345., 134., 33.),
-            Self::Input => (328., 345., 184., 33.),
-            Self::Sustain => (527., 345., 170., 33.),
+            Self::Volume => (357., 277., 105., 47.),
+            Self::Rate => (469., 277., 105., 47.),
+            Self::Depth => (581., 277., 112., 47.),
+            Self::Tremolo => (359., 328., 152., 26.),
+            Self::Half => (519., 328., 173., 26.),
+            Self::Input => (359., 360., 152., 26.),
+            Self::Sustain => (519., 360., 173., 26.),
         }
     }
     pub(super) fn level(self) -> Option<Knob> {
         Some(match self {
             Self::Volume => Knob::StereoVolume,
-            Self::Bass => Knob::StereoBass,
-            Self::Treble => Knob::StereoTreble,
             Self::Rate => Knob::StereoRate,
             Self::Depth => Knob::StereoDepth,
             _ => return None,
@@ -60,12 +52,10 @@ impl Part {
     pub(super) fn help(self) -> &'static str {
         match self {
             Self::Volume => "Set the active preamplifier's output volume.",
-            Self::Bass => "Cut or boost low frequencies. The middle position is flat.",
-            Self::Treble => "Cut or boost high frequencies. The middle position is flat.",
-            Self::Rate => "Turn the inner speed control for the stereo tremolo oscillator.",
-            Self::Depth => "Turn the outer depth control to vary the balance between the dry and panned signals.",
-            Self::Tremolo => "Push the speed control to switch stereo tremolo on or off.",
-            Self::Half => "Push the tone control to halve the tremolo oscillator rate.",
+            Self::Rate => "Adjust the stereo tremolo speed.",
+            Self::Depth => "Adjust the balance between the dry and panned signals.",
+            Self::Tremolo => "Switch stereo tremolo on or off.",
+            Self::Half => "Halve the tremolo oscillator rate.",
             Self::Input => "Cycle the under-lid DIP bank through the Classic, high-impedance FET and parallel input paths.",
             Self::Sustain => "Lift the tine dampers with the pedal rod. MIDI CC64 also operates the rod.",
         }
@@ -131,18 +121,6 @@ impl PianoView {
                 "VOLUME",
                 c.volume,
                 format!("{:.0}%", 100. * c.volume),
-            ),
-            (
-                Part::Bass,
-                "BASS",
-                c.bass,
-                format!("{:+.0} dB", 24. * (c.bass - 0.5)),
-            ),
-            (
-                Part::Treble,
-                "TREBLE",
-                c.treble,
-                format!("{:+.0} dB", 24. * (c.treble - 0.5)),
             ),
             (
                 Part::Rate,

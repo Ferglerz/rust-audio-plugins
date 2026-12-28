@@ -75,18 +75,21 @@ pub fn vibration(t: f32, decay: f32) -> f32 {
     (age * 24.0).sin() * (-age / decay).exp() * fade
 }
 
-pub fn panel(d: &mut Draw, width: f32, title: &str, note: u8) {
+pub fn note_name(note: u8) -> String {
     const NAMES: [&str; 12] = [
         "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
     ];
-    d.panel((18., 62., width - 36., 194.), PANEL, LINE);
-    d.text(34., 84., title, 12., TEXT);
-    let name = format!(
+    format!(
         "{}{}",
         NAMES[usize::from(note % 12)],
         i16::from(note / 12) - 1
-    );
-    d.text_right(width - 34., 84., &name, 12., MUTED);
+    )
+}
+
+pub fn panel(d: &mut Draw, width: f32, title: &str, note: u8) {
+    d.panel((18., 62., width - 36., 194.), PANEL, LINE);
+    d.text(34., 84., title, 12., TEXT);
+    d.text_right(width - 34., 84., &note_name(note), 12., MUTED);
 }
 
 /// Keep material light and shade consistent in both editor themes.

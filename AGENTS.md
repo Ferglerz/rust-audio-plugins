@@ -1,5 +1,9 @@
 # Rust verify ladder
 
+## Backward compatibility
+
+Target the current design only. When a change breaks saved sounds, host automation or file formats, update the schema, tests and documentation together. Remove obsolete controls and storage. Do not add compatibility shims, migrations, aliases or reserved parameter slots. Reject incompatible data and tell the user what will break.
+
 ## Pull requests
 
 Do not create or submit a pull request, including a draft or an upstream PR, without the user's explicit approval. Prepare the changes and checks first, then show the target repository, branch, proposed summary, and verification before asking to open it. Discussing a possible PR or authorizing implementation does not count as approval. A direct instruction to create or submit that PR does.

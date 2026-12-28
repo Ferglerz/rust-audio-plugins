@@ -44,6 +44,16 @@ impl Panel {
         panel
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        let next = 2. * self.rate * 47e-9 / ratios[0];
+        if self.bass_g != next {
+            self.bass_history *= next / self.bass_g;
+            self.bass_g = next;
+            let (volume, bass, cable) = self.setting;
+            self.setting.0 = -1.;
+            self.set_loaded(volume, bass, cable);
+        }
+    }
     pub fn set(&mut self, volume: f64, bass: f64) {
         self.set_loaded(volume, bass, DEFAULT_CABLE_PF);
     }

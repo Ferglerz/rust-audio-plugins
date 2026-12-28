@@ -1,4 +1,5 @@
 use super::*;
+mod age;
 
 struct TestPiano(OpenWurliUi);
 
@@ -379,6 +380,181 @@ fn sustain_holds_and_releases_a_note() {
     });
 }
 
+fn each_piano(mut visit: impl FnMut(&mut TestPiano, Instrument, usize)) {
+    use stage73::era::Era;
+    let mut plugin = TestPiano::new();
+    let mut visited = [false; 32];
+    for model in PianoType::ALL
+        .into_iter()
+        .map(Instrument::Piano)
+        .chain(Instrument::extra_models())
+    {
+        let variants = match model {
+            Instrument::Piano(PianoType::Stage) => Era::ALL.len(),
+            Instrument::Piano(PianoType::Grand) => 2,
+            _ => 1,
+        };
+        for i in 0..variants {
+            let p = Arc::get_mut(&mut plugin.params).unwrap();
+            p.select_model(model);
+            if let Instrument::Piano(piano) = model {
+                p.piano = EnumParam::new("Piano", piano);
+                if piano == PianoType::Stage {
+                    p.stage.era = EnumParam::new("Era", Era::ALL[i]);
+                } else if piano == PianoType::Grand {
+                    p.grand_model = EnumParam::new("Grand", GrandModel::from_index(i));
+                }
+            }
+            let slot = p.studio_slot(model);
+            assert_eq!(p.instrument(), model);
+            assert!(!visited[slot]);
+            visited[slot] = true;
+            visit(&mut plugin, model, slot);
+        }
+    }
+    assert!(visited.into_iter().all(|x| x));
+}
+
+#[test]
+fn studio_renders_the_complete_collection_through_one_shared_chain() {
+    with_circuit_stack(|| {
+        each_piano(|plugin, model, slot| {
+            let p = Arc::get_mut(&mut plugin.params).unwrap();
+            let setup = p.studio.test_setup_mut(slot);
+            setup.enabled = BoolParam::new("Enabled", true);
+            setup.rig = EnumParam::new("Setup", studio::Rig::ALL[slot % 3]);
+            p.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
+            plugin.reset();
+            let mut notes = [note_on(256, 60), note_off(3500, 60)].into_iter();
+            let (mut l, mut r) = ([0.; 4096], [0.; 4096]);
+            plugin.render_stereo(&mut l, &mut r, || notes.next());
+            assert!(plugin.studio.tail_samples() > 0);
+            for lane in [&l, &r] {
+                assert!(
+                    lane.iter().all(|x| x.is_finite())
+                        && lane[512..].iter().any(|x| x.abs() > 1e-6),
+                    "{}",
+                    studio::name(slot)
+                );
+            }
+            if model == Instrument::Duo {
+                assert_eq!(l, r);
+            }
+        });
+    });
+}
+
+#[test]
+fn pedal_lights_follow_real_owners_releases_and_foot_switches() {
+    with_circuit_stack(|| {
+        let mut piano = TestPiano::new();
+        for model in [PianoType::Wurli, PianoType::Stage, PianoType::Grand]
+            .map(Instrument::Piano)
+            .into_iter()
+            .chain([
+                Instrument::Duo,
+                Instrument::Reed(pianet_n::Model::T),
+                Instrument::Vivi,
+            ])
+        {
+            piano.reset();
+            let p = Arc::get_mut(&mut piano.params).unwrap();
+            p.select_model(model);
+            if let Instrument::Piano(kind) = model {
+                p.piano = EnumParam::new("Piano", kind);
+            }
+            let mut down = [pedal(1.), note_on(3, 60)].into_iter();
+            let mut buf = [0.; 1024];
+            piano.render_block(&mut buf, || down.next());
+            assert_eq!(piano.display_notes(0), (1 << 60, 0), "{model:?}");
+            let mut up = Some(note_off(12, 60));
+            piano.render_block(&mut buf, || up.take());
+            let caught = if matches!(model, Instrument::Duo | Instrument::Reed(_)) {
+                0
+            } else {
+                1 << 60
+            };
+            assert_eq!(piano.display_notes(0), (0, caught), "{model:?}");
+            let mut lift = Some(pedal(0.));
+            piano.render_block(&mut buf, || lift.take());
+            assert_eq!(piano.display_notes(0), (0, 0), "{model:?}");
+        }
+        let bass = NoteEvent::MidiCC {
+            timing: 0,
+            channel: 0,
+            cc: 66,
+            value: 1.,
+        };
+        let mut events = [
+            bass,
+            note_on(10, 47),
+            note_on(10, 48),
+            note_off(500, 47),
+            note_off(500, 48),
+        ]
+        .into_iter();
+        piano.render_block(&mut [0.; 1024], || events.next());
+        assert_eq!(piano.display_notes(0), (0, 1 << 47));
+        piano.reset();
+        let mut late = pedal(1.);
+        if let NoteEvent::MidiCC { timing, .. } = &mut late {
+            *timing = 40;
+        }
+        let mut events = [note_on(0, 60), note_off(20, 60), late].into_iter();
+        piano.render_block(&mut [0.; 128], || events.next());
+        assert_eq!(piano.display_notes(0), (0, 0));
+    });
+}
+
+#[test]
+fn wurli_pedal_restrike_keeps_one_moving_reed_and_the_pickup_history() {
+    with_circuit_stack(|| {
+        let mut engine = WurliEngine::new(44100.);
+        engine.set_noise_enabled(false);
+        let render = |e: &mut WurliEngine, n| {
+            let mut pcm = vec![0.; n];
+            for chunk in pcm.chunks_mut(128) {
+                e.render(chunk);
+            }
+            assert!(pcm.iter().all(|x| x.is_finite()));
+            pcm
+        };
+        for note in [45, 60, 81] {
+            for delay in [0, 24, 1764, 4410, 8820] {
+                for (first, second) in [(0.25, 0.94), (0.94, 0.25)] {
+                    engine.reset();
+                    engine.set_sustain(true);
+                    engine.note_on(note, first);
+                    render(&mut engine, delay);
+                    engine.note_off(note);
+                    engine.note_on(note, second);
+                    assert_eq!(engine.active_voice_count(), 1);
+                    assert_eq!(engine.pressed(), 1 << note);
+                    let repeat = render(&mut engine, 2048);
+                    assert!(repeat.iter().any(|x| x.abs() > 1e-6));
+                    engine.note_off(note);
+                    assert_eq!(engine.sustained_voice_count(), 1);
+                    engine.set_sustain(false);
+                    assert_eq!(engine.sustained_voice_count(), 0);
+                    if delay == 4410 && first > second {
+                        engine.reset();
+                        engine.set_sustain(true);
+                        render(&mut engine, delay);
+                        engine.note_on(note, second);
+                        let fresh = render(&mut engine, 2048);
+                        let difference: f32 = repeat[1024..]
+                            .iter()
+                            .zip(&fresh[1024..])
+                            .map(|(a, b)| (a - b).abs())
+                            .sum();
+                        assert!(difference > 1e-4, "MIDI {note} lost its prior motion");
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn extended_reed_decay_reaches_the_audio_path() {
     with_circuit_stack(|| {
@@ -516,14 +692,14 @@ fn wurli_controls_revoice_a_pedal_held_note() {
 }
 
 #[test]
-fn default_output_uses_upstream_fourteen_db_alignment() {
+fn default_output_uses_upstream_twelve_db_alignment() {
     with_circuit_stack(|| {
         let mut plugin = TestPiano::new();
         plugin.params.volume.smoothed.reset(0.5);
         let mut output = [0.1, -0.1, 0.0];
         plugin.finish_output(&mut output);
-        assert!((output[0] - 0.5011872).abs() < 1e-6);
-        assert!((output[1] + 0.5011872).abs() < 1e-6);
+        assert!((output[0] - 0.39810717).abs() < 1e-6);
+        assert!((output[1] + 0.39810717).abs() < 1e-6);
         assert_eq!(output[2], 0.0);
     });
 }
@@ -707,9 +883,9 @@ fn restored_editor_scale_keeps_the_new_artwork_dimensions() {
     let mut fields = params.serialize_fields();
     fields.insert("editor-state".into(), r#"{"scale_factor":0.91}"#.into());
     params.deserialize_fields(&fields);
-    assert_eq!(params.editor_state.inner_logical_size(), (728, 588));
+    assert_eq!(params.editor_state.inner_logical_size(), (984, 620));
     assert_eq!(params.editor_state.user_scale_factor(), 0.91);
-    assert_eq!(params.editor_state.scaled_logical_size(), (662, 535));
+    assert_eq!(params.editor_state.scaled_logical_size(), (895, 564));
 }
 
 #[test]
@@ -769,6 +945,9 @@ fn host_parameter_ids_and_control_defaults_are_stable() {
         .map(|(id, _, _)| id)
         .collect();
     for id in [
+        "eq_override",
+        "eq_d6_hz_1",
+        "eq_mk8_hz_2",
         "volume",
         "trem_depth",
         "speaker",
@@ -788,6 +967,7 @@ fn host_parameter_ids_and_control_defaults_are_stable() {
         "grand_jack_vol",
         "d6_volume",
         "clavinet_e7_volume",
+        "duo_record",
     ] {
         assert!(!ids.iter().any(|name| name == retired), "{retired}");
     }
@@ -1254,7 +1434,7 @@ fn storytone_pedals_and_swell_reach_the_live_engine() {
 }
 
 #[test]
-fn duo_split_and_recording_jacks_route_held_notes_across_the_tap() {
+fn duo_split_keeps_both_sides_of_the_tap_centred_and_playable() {
     with_circuit_stack(|| {
         let mut piano = TestPiano::new();
         let params = Arc::get_mut(&mut piano.params).unwrap();
@@ -1263,21 +1443,22 @@ fn duo_split_and_recording_jacks_route_held_notes_across_the_tap() {
             "Duo Keyboard Selector",
             crate::duo::Registration::PianetTreble,
         );
-        params.duo.recording = BoolParam::new("Duo Separate Recording Outputs", true);
         params.volume.smoothed.reset(OUTPUT_VOLUME_REFERENCE);
         for note in [hohner_duo::LAST_BASS, hohner_duo::LAST_BASS + 1] {
             piano.reset();
             let mut key = Some(note_on(256, note));
             let (mut l, mut r) = ([0.; 4096], [0.; 4096]);
             piano.render_stereo(&mut l, &mut r, || key.take());
-            let energy = |a: &[f32]| a.iter().map(|v| v * v).sum::<f32>();
-            if note == hohner_duo::LAST_BASS {
-                assert!(energy(&l) > 4. * energy(&r));
-            } else {
-                assert!(energy(&r) > 4. * energy(&l));
-            }
+            let bass = note == hohner_duo::LAST_BASS;
+            assert_eq!(
+                piano.params.duo.display_state().selected_branches(note),
+                [bass, !bass]
+            );
+            assert!(l.iter().any(|v| v.abs() > 1e-5));
+            assert_eq!(l, r);
             let mut cc = Some(pedal(1.));
             piano.render_stereo(&mut l, &mut r, || cc.take());
+            assert_eq!(l, r);
             assert!(piano.params.duo.foot_is_b());
             assert_eq!(piano.duo.pressed(), 1 << note);
         }
@@ -1511,4 +1692,36 @@ fn sustain_mod_keeps_duo_registration_and_saved_models_independent() {
                 .is_none());
         }
     });
+}
+
+#[test]
+fn eq_override_reaches_the_audio_and_switching_off_restores_the_factory_response() {
+    with_circuit_stack(|| {
+        let mut plugin = TestPiano::new();
+        let model = Instrument::Clavinet(models::ClavinetModel::D6);
+        Arc::get_mut(&mut plugin.params)
+            .unwrap()
+            .select_model(model);
+        plugin.select(model);
+        let mut play = |enabled: bool, hz: f32| {
+            let p = Arc::get_mut(&mut plugin.params).unwrap();
+            p.eq.enabled = BoolParam::new("Override", enabled);
+            let f = &mut p.eq.d6.bands[2].hz;
+            *f = FloatParam::new("Treble", hz, f.range());
+            plugin.reset();
+            let mut event = Some(note_on(0, 60));
+            let mut samples = vec![0.; 4096];
+            plugin.render_block(&mut samples, || event.take());
+            assert!(samples.iter().all(|s| s.is_finite()));
+            samples
+        };
+        let stock = play(false, 2400.);
+        let tuned = play(true, 3450.);
+        let restored = play(false, 3450.);
+        assert!(stock.iter().zip(tuned).any(|(a, b)| (a - b).abs() > 1e-5));
+        assert!(stock
+            .iter()
+            .zip(restored)
+            .all(|(a, b)| (a - b).abs() < 1e-6));
+    })
 }

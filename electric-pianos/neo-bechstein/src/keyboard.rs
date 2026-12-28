@@ -9,6 +9,9 @@ struct Voice {
     held: bool,
 }
 impl StruckAction for Voice {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.action.course.set_wear(wear);
+    }
     fn strike_key(&mut self, velocity: f32) {
         self.held = true;
         self.action.strike(velocity);
@@ -118,6 +121,10 @@ impl Keyboard {
             }
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keys.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.set_sustain(false);
         self.set_felt(false);

@@ -14,11 +14,14 @@
 //! `1/(1-y)` — that law assumed a plate facing the reed across a gap, which the
 //! 200A does not have.
 //!
-//! The law `C(u)` (u = penetration past the near finger face, mm) is a 2D field
-//! solve of the cross-section per measured reed range (reed width and side
-//! clearance per range 1-14 | 15-20 | 21-42 | 43-64; finger thickness
-//! changes at reeds 20|21 and 42|43), compiled in as a C2 cubic spline
-//! ([`PickupLawTable`], `pickup_tables.rs`). Spec, evidence and numerics:
+//! The law `C(u)` (u = penetration past the near finger face, mm) starts from a
+//! 2D field solve of the cross-section per measured reed range (reed width and
+//! side clearance per range 1-14 | 15-20 | 21-42 | 43-64; finger thickness
+//! changes at reeds 20|21 and 42|43), with a 3D correction for the fingers'
+//! finite length, compiled in as a C2 cubic spline ([`PickupLawTable`],
+//! `pickup_tables.rs`). Each key then reads its own law ([`engine_law_for`]):
+//! with the bass fingers bent up (`pickup_voiced_tables.rs`) and the reed's
+//! solder lump (`pickup_lump_tables.rs`). Spec, evidence and numerics:
 //! docs/research/pickup-overlap-law.md.
 //!
 //! # Where the nonlinearity lives
@@ -102,9 +105,7 @@
 //! At constant treble level (anchored at 10 kHz) the corrected network passes
 //! **~+8 dB more bass below 440 Hz** than the 2312 Hz model: +8.0 dB at 55 Hz,
 //! +7.7 dB at C4 (262 Hz), +5.7 dB at 880 Hz, +1.1 dB at 3.5 kHz, ~0 above
-//! 7 kHz. That is the intended physics correction, not collateral. Downstream
-//! voicing (tables.rs, DS constants, output_scale) is deliberately NOT
-//! recalibrated here — that is a Phase-3 decision with a listening session.
+//! 7 kHz. That is the intended physics correction, not collateral.
 //!
 //! This produces:
 //! - Small-signal HPF at f_c = PICKUP_FC (880 Hz with C-2 returned to ground)
@@ -245,7 +246,8 @@ impl PickupLawTable {
     }
 
     /// Normalised capacitance at penetration `u` (mm). Outside the solved range the value is held
-    /// at the end knot; the amplitude guard keeps every note inside it.
+    /// at the end knot; every strike up to the velocity map's top stays inside it (checked by the
+    /// voice's `test_every_strike_stays_inside_the_solved_law`).
     #[inline]
     pub fn eval(&self, u: f64) -> f64 {
         let last = self.y.len() - 2;
@@ -258,6 +260,16 @@ impl PickupLawTable {
             + t * self.y[i + 1]
             + ((a * a * a - a) * self.m[i] + (t * t * t - t) * self.m[i + 1]) * h2
     }
+
+    /// The largest second derivative (its size) the law has anywhere in `from..=to` (mm). The
+    /// spline's second derivative runs straight from knot to knot, so it peaks at a knot: the knots
+    /// around the span bound it.
+    fn max_curvature(&self, from: f64, to: f64) -> f64 {
+        let last = self.m.len() - 1;
+        let knot = |u: f64| ((u - self.u0) / self.du).clamp(0.0, last as f64);
+        let (lo, hi) = (knot(from).floor() as usize, knot(to).ceil() as usize);
+        self.m[lo..=hi].iter().fold(0.0, |k, m| m.abs().max(k))
+    }
 }
 
 /// The law for a note's reed. One table per measured reed range (reed 1 = MIDI 33): reed width
@@ -267,18 +279,49 @@ impl PickupLawTable {
 /// The bass/treble solder flip at 20|21 puts the pickup ABOVE bass reeds and BELOW treble reeds.
 pub fn pickup_law_for(midi: u8) -> &'static PickupLawTable {
     use crate::pickup_tables::{R01_14, R15_20, R21_42, R43_64};
-    match midi.saturating_sub(32) {
-        0..=14 => &R01_14,
-        15..=20 => &R15_20,
-        21..=42 => &R21_42,
-        _ => &R43_64,
+    let reed = reed_number(midi);
+    if reed <= R01_14_LAST_REED {
+        &R01_14
+    } else if reed <= R15_20_LAST_REED {
+        &R15_20
+    } else if reed <= R21_42_LAST_REED {
+        &R21_42
+    } else {
+        &R43_64
     }
+}
+
+/// The last reed of each measured range below the top one (`pickup_tables`' sections).
+const R01_14_LAST_REED: u8 = 14;
+const R15_20_LAST_REED: u8 = 20;
+const R21_42_LAST_REED: u8 = 42;
+
+/// The last reed the pickup sits above: the bass/treble solder flip at reeds 20|21.
+const LAST_BASS_REED: u8 = 20;
+
+/// A key's reed number: reed 1 is the lowest key ([`crate::tables::MIDI_LO`], A1); 0 below it.
+fn reed_number(midi: u8) -> u8 {
+    midi.saturating_sub(crate::tables::MIDI_LO - 1)
+}
+
+/// The law the engine reads for a note: its law with the reed's solder lump at the pickup
+/// (`pickup_lump_tables`) where it has one, else the bass reeds' voiced law
+/// (service manual p.34's finger lift, `pickup_voiced_tables`), else its section's field-solved
+/// table.
+pub fn engine_law_for(midi: u8) -> &'static PickupLawTable {
+    crate::pickup_lump_tables::lump_law_for(midi).unwrap_or_else(|| plain_law_for(midi))
+}
+
+/// The law a note reads without a solder lump: the voiced law where it has one, else its
+/// section's table.
+pub fn plain_law_for(midi: u8) -> &'static PickupLawTable {
+    crate::pickup_voiced_tables::voiced_law_for(midi).unwrap_or_else(|| pickup_law_for(midi))
 }
 
 /// Direction from the reed's positive (hammer-side, upward) displacement toward the finger band:
 /// +1 where the pickup sits above the reed (bass, reeds 1-20), -1 where it sits below (treble).
 pub fn pickup_band_sign(midi: u8) -> f64 {
-    if midi.saturating_sub(32) <= 20 {
+    if reed_number(midi) <= LAST_BASS_REED {
         1.0
     } else {
         -1.0
@@ -291,6 +334,9 @@ pub fn pickup_band_sign(midi: u8) -> f64 {
 pub const PICKUP_REST_OFFSET_MM: f64 = 0.085;
 /// Global vertical voicing travel either side of the stock setup (model range, mm).
 pub const MAX_HEIGHT_TRIM_MM: f64 = 0.12;
+
+/// Step for the law's slope at rest by central difference, mm (inside the linear regime).
+const REST_SLOPE_STEP_MM: f64 = 1e-4;
 
 pub struct Pickup {
     /// Network state: normalized plate-node voltage perturbation `w = v / SENSITIVITY`.
@@ -311,45 +357,68 @@ pub struct Pickup {
     offset_step_mm: f64,
     ramp_length: u32,
     ramp_remaining: u32,
+
     /// Law value at rest, so the source is zero with the reed at rest.
     c_rest: f64,
+    /// The law's slope at rest (its size), per mm.
+    rest_slope: f64,
     /// Reed swing at the pickup per unit of model displacement (mm).
     amplitude_mm: f64,
 }
 
 impl Pickup {
-    /// Pickup for one note: its section's law, the side of the band it sits on, and the swing
-    /// (mm) that a unit of model displacement stands for.
+    /// Pickup for one note: the law the engine reads for it, the side of the band it sits on, and
+    /// the swing (mm) that a unit of model displacement stands for.
     pub fn new_for_note(sample_rate: f64, midi: u8, amplitude_mm: f64) -> Self {
-        Self::with_height_trim(sample_rate, midi, amplitude_mm, 0.0)
+        Self::with_law(sample_rate, midi, amplitude_mm, engine_law_for(midi))
     }
 
-    pub(crate) fn with_height_trim(sample_rate: f64, midi: u8, amplitude_mm: f64, height_mm: f64) -> Self {
+    /// [`Pickup::new_for_note`] reading a given law (the tests' synthetic ones).
+    pub(crate) fn with_law(
+        sample_rate: f64,
+        midi: u8,
+        amplitude_mm: f64,
+        law: &'static PickupLawTable,
+    ) -> Self {
         let dt = 1.0 / sample_rate;
-        let law = pickup_law_for(midi);
-        let band_sign = pickup_band_sign(midi);
-        // Raising the comb increases separation in the bass and decreases it in the treble.
-        let rest_offset_mm = PICKUP_REST_OFFSET_MM + band_sign * height_mm;
+        let e = REST_SLOPE_STEP_MM;
+        let rest_slope = (law.eval(-PICKUP_REST_OFFSET_MM + e)
+            - law.eval(-PICKUP_REST_OFFSET_MM - e))
+            / (2.0 * e);
         Self {
             w: 0.0,
             s_prev: 0.0,
             m_prev: 1.0,
             beta: dt / (2.0 * TAU),
             law,
-            band_sign,
-            rest_offset_mm,
-            target_offset_mm: rest_offset_mm,
+            band_sign: pickup_band_sign(midi),
+            rest_offset_mm: PICKUP_REST_OFFSET_MM,
+            target_offset_mm: PICKUP_REST_OFFSET_MM,
             offset_step_mm: 0.0,
             ramp_length: (0.010 * sample_rate).round().max(1.0) as u32,
             ramp_remaining: 0,
-            c_rest: law.eval(-rest_offset_mm),
+            c_rest: law.eval(-PICKUP_REST_OFFSET_MM),
+            rest_slope: rest_slope.abs(),
             amplitude_mm,
         }
     }
 
-    /// Change the swing scale (mm per unit of model displacement).
-    pub fn set_amplitude_mm(&mut self, amplitude_mm: f64) {
-        self.amplitude_mm = amplitude_mm;
+    pub(crate) fn snap_height_trim(&mut self, height_mm: f64) {
+        self.target_offset_mm = PICKUP_REST_OFFSET_MM + self.band_sign * height_mm;
+        self.ramp_remaining = 0;
+        self.move_comb(self.target_offset_mm);
+    }
+
+    fn move_comb(&mut self, offset: f64) {
+        self.rest_offset_mm = offset;
+        self.c_rest = self.law.eval(-offset);
+        let e = REST_SLOPE_STEP_MM;
+        self.rest_slope =
+            ((self.law.eval(-offset + e) - self.law.eval(-offset - e)) / (2.0 * e)).abs();
+    }
+
+    pub(crate) fn height_trim(&self) -> f64 {
+        self.band_sign * (self.target_offset_mm - PICKUP_REST_OFFSET_MM)
     }
 
     pub(crate) fn set_height_trim(&mut self, height_mm: f64) {
@@ -357,6 +426,39 @@ impl Pickup {
         self.ramp_remaining = self.ramp_length;
         self.offset_step_mm =
             (self.target_offset_mm - self.rest_offset_mm) / f64::from(self.ramp_length);
+    }
+
+    /// Change the swing scale (mm per unit of model displacement).
+    pub fn set_amplitude_mm(&mut self, amplitude_mm: f64) {
+        self.amplitude_mm = amplitude_mm;
+    }
+
+    /// Output amplitude (volts) per unit of input amplitude for a sinusoid at `freq_hz`, per unit
+    /// of the law's slope (1/mm): everything but the law. The network is a one-pole high-pass at
+    /// `PICKUP_FC` (the analog response; the trapezoidal recursion warps it by under 0.4 dB at
+    /// 10 kHz).
+    pub fn gain_per_slope(&self, freq_hz: f64) -> f64 {
+        let high_pass = freq_hz / (freq_hz * freq_hz + PICKUP_FC * PICKUP_FC).sqrt();
+        PICKUP_SENSITIVITY * self.amplitude_mm.abs() * high_pass
+    }
+
+    /// The law's slope at rest (its size), per mm: what a vanishingly small swing reads. It is
+    /// close to zero where the reed rests on the law's peak, centred on its fingers.
+    pub fn rest_slope(&self) -> f64 {
+        self.rest_slope
+    }
+
+    /// A bound on the law's slope (its size), per mm, anywhere within `reach_mm` of rest. It tends
+    /// to [`Pickup::rest_slope`] as the reach shrinks.
+    ///
+    /// Use this, not the slope at rest, to judge how loud a swing can be: a reed resting on the
+    /// law's peak has almost no slope at rest and still sounds at any real swing.
+    pub fn max_slope_within(&self, reach_mm: f64) -> f64 {
+        let reach = reach_mm.abs();
+        let curvature = self
+            .law
+            .max_curvature(-self.rest_offset_mm - reach, -self.rest_offset_mm + reach);
+        self.rest_slope + curvature * reach
     }
 
     /// Process a buffer of reed displacement samples in-place.
@@ -372,18 +474,17 @@ impl Pickup {
         let beta = self.beta;
         let scale = self.band_sign * self.amplitude_mm;
         for sample in buffer.iter_mut() {
+            // ── Source: the moving reed's capacitance to the fingers. THE nonlinearity. ──
+            // u = penetration past the near finger face; at rest the reed sits just outside the
+            // band (u = -PICKUP_REST_OFFSET_MM).
             if self.ramp_remaining > 0 {
                 self.ramp_remaining -= 1;
-                self.rest_offset_mm = if self.ramp_remaining == 0 {
+                self.move_comb(if self.ramp_remaining == 0 {
                     self.target_offset_mm
                 } else {
                     self.rest_offset_mm + self.offset_step_mm
-                };
-                // Re-reference the moving comb at each step so a resting reed stays silent.
-                self.c_rest = self.law.eval(-self.rest_offset_mm);
+                });
             }
-            // ── Source: the moving reed's capacitance to the fingers. THE nonlinearity. ──
-            // u = penetration past the near finger face at this voicing.
             let u = scale * *sample - self.rest_offset_mm;
             let s = self.law.eval(u) - self.c_rest;
 
@@ -429,6 +530,44 @@ mod tests {
     }
 
     #[test]
+    fn test_small_signal_gain_matches_the_network() {
+        // The voice gate's per-mode gain: a rendered small sine through the pickup against the
+        // slope at rest times `gain_per_slope`, within the frequency-response test's 0.6 dB.
+        let amplitude = 0.01; // 12 um at the pickup: linear regime
+        let pickup = Pickup::new_for_note(44100.0, 60, A_C4);
+        for &freq in &[100.0, 880.0, 5000.0] {
+            let buf = render(60, amplitude, freq, 0.1);
+            let measured = buf[buf.len() / 2..]
+                .iter()
+                .fold(0.0f64, |a, x| a.max(x.abs()));
+            let expected = amplitude * pickup.rest_slope() * pickup.gain_per_slope(freq);
+            let db = 20.0 * (measured / expected).log10();
+            assert!(db.abs() < 0.6, "at {freq} Hz: {db:+.2} dB");
+        }
+    }
+
+    #[test]
+    fn test_max_slope_bounds_the_law_at_every_key() {
+        // The bound holds against the law's own slope, sampled finely over the reach, on every key.
+        for midi in 33u8..=96 {
+            let pickup = Pickup::new_for_note(44100.0, midi, A_C4);
+            let law = engine_law_for(midi);
+            let e = REST_SLOPE_STEP_MM;
+            for reach in [1e-3, 0.03, 0.3, 2.0] {
+                let bound = pickup.max_slope_within(reach);
+                for i in -200..=200 {
+                    let u = -self.rest_offset_mm + reach * i as f64 / 200.0;
+                    let slope = ((law.eval(u + e) - law.eval(u - e)) / (2.0 * e)).abs();
+                    assert!(
+                        slope <= bound * 1.001 + 1e-9,
+                        "MIDI {midi}, {reach} mm: slope {slope} at {u} mm over the bound {bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_dc_equilibrium() {
         // Zero displacement should produce zero output: the source is referenced to rest.
         let peak = render(60, 0.0, 100.0, 0.05)
@@ -441,9 +580,10 @@ mod tests {
     fn test_frequency_response_matches_rc() {
         // Small-signal sweep against the pickup network: a one-pole high-pass at PICKUP_FC,
         // with the law's slope at rest as the gain. The 0.6 dB tolerance covers the bilinear
-        // warping at 44.1 kHz (~0.35 dB at 10 kHz) and fails on any real corner drift.
-        let law = pickup_law_for(60);
-        let e = 1e-4;
+        // warping at 44.1 kHz (~0.35 dB at 10 kHz) and fails on any real corner drift. The slope
+        // is the law the pickup reads (with a solder lump, not the section's table).
+        let law = engine_law_for(60);
+        let e = REST_SLOPE_STEP_MM;
         let slope = (law.eval(-PICKUP_REST_OFFSET_MM + e) - law.eval(-PICKUP_REST_OFFSET_MM - e))
             / (2.0 * e);
         let amplitude = 0.01; // 4.5 um at the pickup: linear regime
@@ -598,7 +738,10 @@ mod tests {
         };
         let hpf = |f: f64| f / (f * f + PICKUP_FC * PICKUP_FC).sqrt();
         let predicted_db = |f: f64| 20.0 * (hpf(2.0 * f) / hpf(f)).log10();
-        let (f_lo, f_hi) = (65.41, 4000.0);
+        // 64 Hz, not C2's 65.41: mag() has no window, and the steady half (0.25 s) must hold whole
+        // cycles at both frequencies, or H1 leaks into the H2 bin (16.35 cycles at 65.41 Hz; 16 at
+        // 64; 1000 at 4 kHz). Where the law's H2 sits near a null the leak would dominate.
+        let (f_lo, f_hi) = (64.0, 4000.0);
         let measured_db = 20.0 * (h2_h1_at(f_lo) / h2_h1_at(f_hi)).log10();
         let residual = measured_db - (predicted_db(f_lo) - predicted_db(f_hi));
         assert!(
@@ -734,6 +877,68 @@ mod tests {
     }
 
     #[test]
+    fn test_engine_law_voiced_on_bass_reeds_only() {
+        // Bass reeds 1-20 read their voiced law, on their section's grid; the rest read the
+        // section's table itself. The lift moves the fingers away from the reed, so at full
+        // overlap the voiced law sits below its section's.
+        const FIRST_BASS: u8 = 33;
+        const LAST_BASS: u8 = 52;
+        for midi in crate::tables::MIDI_LO..=crate::tables::MIDI_HI {
+            let (engine, section) = (plain_law_for(midi), pickup_law_for(midi));
+            if (FIRST_BASS..=LAST_BASS).contains(&midi) {
+                assert!(!std::ptr::eq(engine, section), "MIDI {midi} not voiced");
+                assert_eq!(
+                    (engine.u0, engine.du, engine.y.len(), engine.t_r, engine.t_p),
+                    (
+                        section.u0,
+                        section.du,
+                        section.y.len(),
+                        section.t_r,
+                        section.t_p
+                    ),
+                    "MIDI {midi}: voiced law off its section's grid"
+                );
+                let full = 0.5 * (section.t_r + section.t_p);
+                assert!(
+                    engine.eval(full) < section.eval(full),
+                    "MIDI {midi}: voiced law not below its section's at full overlap"
+                );
+            } else {
+                assert!(std::ptr::eq(engine, section), "MIDI {midi} voiced");
+            }
+        }
+    }
+
+    #[test]
+    fn test_engine_law_lump_on_its_plain_law() {
+        // A key with a solder lump reads its lump law: on the grid of the law it reads without
+        // it, and above that law at full overlap (the lump adds charge). Every other key reads
+        // its plain law itself.
+        for midi in crate::tables::MIDI_LO..=crate::tables::MIDI_HI {
+            let (engine, plain) = (engine_law_for(midi), plain_law_for(midi));
+            match crate::pickup_lump_tables::lump_law_for(midi) {
+                Some(lump) => {
+                    assert!(std::ptr::eq(engine, lump), "MIDI {midi}: lump law not read");
+                    assert_eq!(
+                        (engine.u0, engine.du, engine.y.len(), engine.t_r, engine.t_p),
+                        (plain.u0, plain.du, plain.y.len(), plain.t_r, plain.t_p),
+                        "MIDI {midi}: lump law off its plain law's grid"
+                    );
+                    let full = 0.5 * (plain.t_r + plain.t_p);
+                    assert!(
+                        engine.eval(full) > plain.eval(full),
+                        "MIDI {midi}: lump law not above its plain law at full overlap"
+                    );
+                }
+                None => assert!(
+                    std::ptr::eq(engine, plain),
+                    "MIDI {midi}: not its plain law"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn test_law_edge_regime_fundamental_dominates() {
         // At the factory setting (rest just outside the band) the pickup passes the fundamental
         // with a modest second harmonic and little third — the manual's "correct" voicing.
@@ -761,18 +966,33 @@ mod tests {
     }
 
     #[test]
-    fn test_law_centred_rest_is_the_fault_state() {
+    fn test_law_rest_inside_the_band_is_the_fault_state() {
         // Service manual §18: "When a reed at rest is positioned inside the pickup, a very strong
-        // undesirable harmonic will be generated." With the reed centred in the band the law is
-        // even about rest, so the fundamental vanishes and the doubled frequency takes over.
+        // undesirable harmonic will be generated." The manual names no harmonic and no point
+        // inside the pickup, and it speaks of notes as played, so the reed swings as a strike
+        // swings it: A = (t_r + t_p) / 2, the least swing that reaches both band edges from a
+        // centred rest. The fault is a contrast. Resting at the band's centre, the second
+        // harmonic outweighs the fundamental; resting where the engine rests the reed, at the
+        // same swing, it does not. No source gives a ratio (an earlier form's 10x had none), so
+        // the bar is the sign. Where the fundamental's null falls inside the band depends on
+        // what surrounds the comb: a near-mirror enclosure (a plate above, a plane below) put it
+        // within microns of the band's centre, and the open top moves it by tens of microns.
+        let engine_rest = -PICKUP_REST_OFFSET_MM;
         for (name, law) in sections() {
-            let centre = 0.5 * (law.t_r + law.t_p);
-            let h = static_harmonics(law, centre, 0.4 * law.t_r.min(law.t_p), 2);
+            let band = law.t_r + law.t_p;
+            let amp = 0.5 * band; // reaches both band edges from a centred rest
+            let centred = static_harmonics(law, 0.5 * band, amp, 2);
+            let at_rest = static_harmonics(law, engine_rest, amp, 2);
+            let (centred, at_rest) = (centred[1] / centred[0], at_rest[1] / at_rest[0]);
             assert!(
-                h[1] > 10.0 * h[0],
-                "{name}: centred rest must give 2f, got H1 {} H2 {}",
-                h[0],
-                h[1]
+                centred > 1.0,
+                "{name}: a rest at the band's centre must give H2 over H1 \
+                 (H2/H1 {centred:.3} centred, {at_rest:.3} at the engine's rest)"
+            );
+            assert!(
+                at_rest < 1.0,
+                "{name}: the engine's rest must give H2 under H1 \
+                 (H2/H1 {at_rest:.3} at the engine's rest, {centred:.3} centred)"
             );
         }
     }

@@ -204,6 +204,10 @@ impl StringVoice {
         // Sub-cell overlap preserves the strip width on different host-rate grids.
         let s = self;
         let dx = s.geometry.speaking_m / (s.tangent - 1) as f64;
+        s.mute_amount = amount;
+        // Extra friction along the speaking length, independent of the mute
+        // and the afterlength damper. Start at the original drag on every hit.
+        let string_drag = s.steel_loss + s.wear.loss_at(0.) / s.rate;
         let centre = 0.8 * s.geometry.bridge_m;
         let width = 0.016;
         for i in 2..s.tangent {
@@ -212,7 +216,7 @@ impl StringVoice {
                 - (x - 0.5 * dx).max(centre - width / 2.0))
             .max(0.0)
                 / dx;
-            s.drag[i] = s.steel_loss + amount * overlap * 2200.0 / s.rate;
+            s.drag[i] = string_drag + amount * overlap * 2200.0 / s.rate;
             s.inv[i] = 1.0 / (1.0 + s.drag[i]);
         }
     }
@@ -323,6 +327,7 @@ impl PickupBoard for Panel {
 pub type Engine = TangentKeyboard<Panel>;
 
 pub struct TangentKeyboard<P> {
+    wear: pleasant_dsp::wear::KeyboardWear,
     voices: Vec<Voice>,
     first: u8,
     last: u8,
@@ -360,6 +365,9 @@ impl Engine {
         })
     }
 
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 4]) {
+        self.panel.set_eq_ratios(ratios);
+    }
     pub fn set_board(&mut self, board: Board) {
         self.panel.select_board(board);
     }
@@ -387,6 +395,7 @@ impl<P: PickupBoard> TangentKeyboard<P> {
         let internal = rate * substeps as f64;
         Self {
             voices: (first..=last).map(|n| Voice::new(n, internal)).collect(),
+            wear: Default::default(),
             first,
             last,
             distance_mm: [0.; 2],
@@ -430,6 +439,10 @@ impl<P: PickupBoard> TangentKeyboard<P> {
         }
     }
 
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         let mut active = self.active;
         while active != 0 {
@@ -450,7 +463,11 @@ impl<P: PickupBoard> TangentKeyboard<P> {
         let v = &mut self.voices[i];
         v.string
             .set_pickup_distance_mm(self.distance_mm[0], self.distance_mm[1]);
-        let vel = (velocity.clamp(0.0, 1.0) * 127.0).round().max(1.0) as u8;
+        let wear = self.wear.strike(note);
+        v.string.set_wear(wear);
+        let vel = (wear.velocity(velocity).clamp(0.0, 1.0) * 127.0)
+            .round()
+            .max(1.0) as u8;
         self.active |= 1 << i;
         v.choke = 0;
         v.released = 0;

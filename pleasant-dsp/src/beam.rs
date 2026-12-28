@@ -26,6 +26,8 @@ pub fn step_hammer_contact(
 }
 
 pub struct BeamMode {
+    stock: (f64, f64),
+    step_s: f64,
     omega: f64,
     sin: f64,
     cos: f64,
@@ -43,6 +45,8 @@ impl BeamMode {
         let gain = 10_f64.powf(-3. / (t60 * rate));
         let (s, c) = (omega / rate).sin_cos();
         Self {
+            stock: (s * gain, c * gain),
+            step_s: rate.recip(),
             omega,
             sin: s * gain,
             cos: c * gain,
@@ -53,6 +57,9 @@ impl BeamMode {
             sensed,
             other,
         }
+    }
+    pub fn tune(&mut self, wear: crate::wear::Wear) {
+        (self.sin, self.cos) = wear.mode(self.stock.0, self.stock.1, self.step_s, self.omega);
     }
     pub fn step(&mut self, impulse: f64, damping: f64) {
         self.quadrature += self.impulse_to_quadrature * impulse;
@@ -83,6 +90,8 @@ impl BeamMode {
 
 /// Structure-of-arrays bank of `N` struck-beam modes for tight vectorizable stepping.
 pub struct BeamBank<const N: usize> {
+    stock: [(f64, f64); N],
+    step_s: [f64; N],
     omega: [f64; N],
     sin: [f64; N],
     cos: [f64; N],
@@ -97,6 +106,8 @@ pub struct BeamBank<const N: usize> {
 impl<const N: usize> BeamBank<N> {
     pub fn from_modes(modes: [BeamMode; N]) -> Self {
         Self {
+            stock: std::array::from_fn(|i| modes[i].stock),
+            step_s: std::array::from_fn(|i| modes[i].step_s),
             omega: std::array::from_fn(|i| modes[i].omega),
             sin: std::array::from_fn(|i| modes[i].sin),
             cos: std::array::from_fn(|i| modes[i].cos),
@@ -106,6 +117,12 @@ impl<const N: usize> BeamBank<N> {
             impulse_to_quadrature: std::array::from_fn(|i| modes[i].impulse_to_quadrature),
             sensed: std::array::from_fn(|i| modes[i].sensed),
             other: std::array::from_fn(|i| modes[i].other),
+        }
+    }
+
+    pub fn tune(&mut self, wear: crate::wear::Wear) {
+        for (i, &(sn, cs)) in self.stock.iter().enumerate() {
+            (self.sin[i], self.cos[i]) = wear.mode(sn, cs, self.step_s[i], self.omega[i]);
         }
     }
 

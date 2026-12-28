@@ -7,8 +7,8 @@
 //! copying voice or signal-chain code.
 //!
 //! Smoothing model: the three audio-rate user params (volume, tremolo
-//! depth, speaker character) ramp internally over `SMOOTH_SAMPLES_AT_44K1`
-//! base-rate samples after each setter call to avoid zipper noise on knob
+//! depth, speaker character) and the reed bar trim ramp internally over
+//! [`FADE_S`] after each setter call to avoid zipper noise on knob
 //! moves. Hosts can call setters at block rate without their own smoothers.
 //! Block-rate params (MLP, noise) take effect immediately.
 
@@ -17,14 +17,32 @@ use crate::dk_preamp::DkPreamp;
 use crate::oversampler::Oversampler;
 #[cfg(not(feature = "runtime-models"))]
 use crate::power_amp::PowerAmp;
+#[cfg(not(feature = "runtime-models"))]
+use crate::preamp;
 use crate::preamp::PreampModel;
 use crate::speaker::Speaker;
+use crate::strike_cache::{self, StrikeCache, StrikeCacheJob, StrikeCacheSlot};
 use crate::tables;
+#[cfg(not(feature = "runtime-models"))]
+use crate::tremolo;
 use crate::tremolo::Tremolo;
 use crate::voice::{Voice, VoiceCharacter};
+use std::sync::{Arc, OnceLock};
 
 const MAX_VOICES: usize = 64;
 const MAX_BLOCK_SIZE: usize = 8192;
+
+/// Host sample rates below this run the preamp and power amp 2x oversampled [Hz]; from 88.2 kHz up
+/// the preamp's band already sits below Nyquist, so they run at the host rate.
+pub const OVERSAMPLE_BELOW_HZ: f64 = 88_200.0;
+
+/// Length of the engine's fades and parameter ramps [s]: the voice-steal crossfade, the choke and
+/// all-sound-off fade, and the smoothed parameters. A click-free choice, not a sourced figure.
+const FADE_S: f64 = 0.005;
+
+/// Length of the silent settle in [`WurliEngine::warm_up`] [s]. Sized when the retired
+/// shadow pump lengthened the tremolo's settle; not re-derived since.
+const WARM_UP_SECONDS: f64 = 0.6;
 
 /// Voice slot lifecycle. Public for engine introspection from tests and
 /// debug tooling; not part of the realtime API surface — hosts shouldn't
@@ -133,7 +151,80 @@ impl LinearSmoother {
     }
 }
 
-/// Circuit pair selected at runtime. Both modes share voices and MIDI state.
+#[cfg(not(feature = "runtime-models"))]
+/// The key tap's own copy of the shared chain (see [`WurliEngine::set_key_tap`]):
+/// the preamp held at the vibrato-off shunt, the C-9 pole, the power amp, the
+/// decimator and the speaker. It hears the same reed sum, volume, trim and
+/// speaker setting as the main chain.
+struct KeyChain {
+    preamp: DkPreamp,
+    c9_state: f64,
+    oversampler: Oversampler,
+    power_amp: PowerAmp,
+    speaker: Speaker,
+}
+
+#[cfg(not(feature = "runtime-models"))]
+impl KeyChain {
+    fn new(sample_rate: f64, os_sample_rate: f64) -> Self {
+        let mut chain = Self {
+            preamp: DkPreamp::new(os_sample_rate),
+            c9_state: 0.0,
+            oversampler: Oversampler::new(),
+            power_amp: PowerAmp::new_at_sample_rate(os_sample_rate),
+            speaker: Speaker::new(sample_rate),
+        };
+        chain.rest();
+        chain
+    }
+
+    /// Back to rest: the preamp at its DC operating point with the vibrato
+    /// off, every other state cleared. Allocation-free; one DC solve.
+    fn rest(&mut self) {
+        // Set the shunt on both sides of the reset: the hand-written preamp's
+        // reset solves the DC point at the shunt it holds, while the melange
+        // adapter's restores its settled state at the netlist's nominal shunt
+        // (the main chain re-applies the tremolo's value at its next sample).
+        let shunt = tremolo::vibrato_off_shunt();
+        self.preamp.set_ldr_resistance(shunt);
+        self.preamp.reset();
+        self.preamp.set_ldr_resistance(shunt);
+        self.c9_state = 0.0;
+        self.oversampler.reset();
+        self.power_amp.reset();
+        self.speaker.reset();
+    }
+
+    /// One sample at the processing rate: the preamp, the C-9 pole and the power amp, at the main
+    /// chain's drive and C-9 coefficient (see [`WurliEngine::next_controls`]).
+    #[inline]
+    fn step(&mut self, x: f64, drive_gain: f64, c9_alpha: f64) -> f64 {
+        let key_pre = self.preamp.process_sample(x);
+        self.c9_state += c9_alpha * (key_pre * drive_gain - self.c9_state);
+        self.power_amp.process(self.c9_state)
+    }
+}
+
+/// Levels on two wires inside the instrument, from the last render (see
+/// [`WurliEngine::set_stage_levels`]). One value per output sample: the peak |x| over
+/// that sample (at oversampled rates, the larger of its two oversampled values) as a
+/// fraction of the stage's own full scale, so 1.0 is that stage at its limit.
+#[derive(Clone, Copy, Debug)]
+pub struct StageLevels<'a> {
+    /// Preamp output, after the tremolo and before the volume network, taken as the
+    /// open-circuit voltage at R-9, against [`crate::preamp::OUTPUT_SATURATION_SWING_V`]
+    /// (4.96 V): 1.0 is TR-2 at saturation, the preamp's first limit. The shipping
+    /// preamp solver has no saturation region, so above 1.0 it diverges instead of
+    /// clipping (docs/research/preamp-circuit.md §6.2).
+    pub preamp: &'a [f32],
+    /// Power-amp output, before the speaker, against its rail
+    /// [`crate::power_amp::HEADROOM_V`] (22 V), which is also the engine's digital full scale
+    /// (`tables::FULL_SCALE_VOLTS`): 1.0 is the amp at its clip ceiling. The opt-in
+    /// circuit amp clips at its modelled rails instead (22.5 V; with rail sag, up to
+    /// the 24.5 V idle rail), so it can read slightly above 1.0.
+    pub amp: &'a [f32],
+}
+
 #[cfg(feature = "runtime-models")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CircuitMode {
@@ -365,8 +456,26 @@ impl RuntimeCircuits {
 /// engine.render(&mut mono_out_buffer);
 /// ```
 pub struct WurliEngine {
+    wear: pleasant_dsp::wear::KeyboardWear,
     voices: Vec<VoiceSlot>,
     age_counter: u64,
+    #[cfg(not(feature = "runtime-models"))]
+    key_chain: KeyChain,
+    #[cfg(not(feature = "runtime-models"))]
+    key_tap: bool,
+    #[cfg(not(feature = "runtime-models"))]
+    key_up_buf: Vec<f64>,
+    #[cfg(not(feature = "runtime-models"))]
+    key_buf: Vec<f64>,
+    #[cfg(not(feature = "runtime-models"))]
+    levels_on: bool,
+    #[cfg(not(feature = "runtime-models"))]
+    preamp_level_buf: Vec<f32>,
+    #[cfg(not(feature = "runtime-models"))]
+    amp_level_buf: Vec<f32>,
+    #[cfg(not(feature = "runtime-models"))]
+    levels_len: usize,
+    strike_cache: StrikeCacheSlot,
 
     // Shared signal chain (mono, post voice-sum)
     #[cfg(not(feature = "runtime-models"))]
@@ -376,11 +485,9 @@ pub struct WurliEngine {
     /// host sweep does not step the drive.
     reed_bar_trim: LinearSmoother,
     /// C-9 pole at the amp input (volume network, see tables::volume_pot_pole_hz):
-    /// one-pole lowpass state and its coefficient, refreshed per base-rate sample.
+    /// one-pole lowpass state. Its coefficient is refreshed per base-rate sample.
     #[cfg(not(feature = "runtime-models"))]
     c9_state: f64,
-    #[cfg(not(feature = "runtime-models"))]
-    c9_alpha: f64,
 
     /// Test-only power-amp drive probe. Accumulates peak and mean-square of
     /// the signal actually presented to `PowerAmp::process`, i.e.
@@ -439,8 +546,11 @@ pub struct WurliEngine {
     nan_guard_fires: u64,
 }
 
-/// Safety clamp for [`WurliEngine::set_hammer_contact_scale`]: keeps the dwell filter and onset ramp
-/// inside the model's valid domain. Not a sourced range; the credible span is unmeasured.
+/// Clamp for [`WurliEngine::set_hammer_contact_scale`], a multiplier on the hammer felt's
+/// rigid-target contact time. Not a sourced range (felt hardness on a 200A is unmeasured): it is
+/// the span the knob had before the hammer contact was integrated, kept so a host's settings keep
+/// their meaning. Across it every strike on the keyboard separates inside the integration window
+/// (`hammer` tests, at the velocity ladder's speeds).
 pub const HAMMER_CONTACT_SCALE_RANGE: (f64, f64) = (0.5, 2.0);
 
 /// Safety clamp for [`WurliEngine::set_damper_scale`]: wide enough to hear the trend, no wider. The
@@ -449,23 +559,34 @@ pub const DAMPER_SCALE_RANGE: (f64, f64) = (0.25, 4.0);
 
 impl WurliEngine {
     pub fn new(sample_rate: f64) -> Self {
-        let oversample = sample_rate < 88_200.0;
-        let os_sr = if oversample {
-            sample_rate * 2.0
-        } else {
-            sample_rate
-        };
-        let ramp = ramp_samples_for_rate(sample_rate);
+        let (oversample, os_sr) = processing_rate(sample_rate);
+        let ramp = fade_samples(sample_rate);
         Self {
             voices: (0..MAX_VOICES).map(|_| VoiceSlot::default()).collect(),
             age_counter: 0,
+            #[cfg(not(feature = "runtime-models"))]
+            key_chain: KeyChain::new(sample_rate, os_sr),
+            #[cfg(not(feature = "runtime-models"))]
+            key_tap: false,
+            #[cfg(not(feature = "runtime-models"))]
+            key_up_buf: vec![0.0; MAX_BLOCK_SIZE * 2],
+            #[cfg(not(feature = "runtime-models"))]
+            key_buf: vec![0.0; MAX_BLOCK_SIZE],
+            #[cfg(not(feature = "runtime-models"))]
+            levels_on: false,
+            #[cfg(not(feature = "runtime-models"))]
+            preamp_level_buf: vec![0.0; MAX_BLOCK_SIZE],
+            #[cfg(not(feature = "runtime-models"))]
+            amp_level_buf: vec![0.0; MAX_BLOCK_SIZE],
+            #[cfg(not(feature = "runtime-models"))]
+            levels_len: 0,
+            strike_cache: StrikeCacheSlot::default(),
+            wear: Default::default(),
             #[cfg(not(feature = "runtime-models"))]
             preamp: DkPreamp::new(os_sr),
             reed_bar_trim: LinearSmoother::new(tables::R11_REED_BAR_VOLUME_DEFAULT, ramp),
             #[cfg(not(feature = "runtime-models"))]
             c9_state: 0.0,
-            #[cfg(not(feature = "runtime-models"))]
-            c9_alpha: 1.0,
             #[cfg(test)]
             drive_peak: 0.0,
             #[cfg(test)]
@@ -560,6 +681,7 @@ impl WurliEngine {
         #[cfg(not(feature = "runtime-models"))]
         {
             self.preamp.reset();
+            self.key_chain.rest();
             self.c9_state = 0.0;
             self.oversampler.reset();
             self.power_amp.reset();
@@ -594,7 +716,7 @@ impl WurliEngine {
             self.warming_circuits = true;
         }
         let mut scratch = [0.0f32; 512];
-        let total = (self.sample_rate * 0.6) as usize;
+        let total = (self.sample_rate * WARM_UP_SECONDS) as usize;
         let mut done = 0;
         while done < total {
             let len = 512.min(total - done);
@@ -605,12 +727,18 @@ impl WurliEngine {
         {
             self.warming_circuits = false;
         }
+        #[cfg(not(feature = "runtime-models"))]
+        {
+            self.levels_len = 0;
+        }
     }
 
     pub fn set_sample_rate(&mut self, sr: f64) {
+        if sr != self.sample_rate {
+            self.set_strike_cache_slot(StrikeCacheSlot::default());
+        }
         self.sample_rate = sr;
-        self.oversample = sr < 88_200.0;
-        self.os_sample_rate = if self.oversample { sr * 2.0 } else { sr };
+        (self.oversample, self.os_sample_rate) = processing_rate(sr);
         #[cfg(not(feature = "runtime-models"))]
         {
             self.preamp = DkPreamp::new(self.os_sample_rate);
@@ -632,13 +760,103 @@ impl WurliEngine {
             self.oversampler = Oversampler::new();
             self.power_amp = PowerAmp::new_at_sample_rate(self.os_sample_rate);
             self.speaker = Speaker::new(sr);
+            self.key_chain = KeyChain::new(sr, self.os_sample_rate);
         }
-        let ramp = ramp_samples_for_rate(sr);
+        let ramp = fade_samples(sr);
         self.volume.set_ramp_samples(ramp);
         self.reed_bar_trim.set_ramp_samples(ramp);
         self.tremolo_depth.set_ramp_samples(ramp);
         self.speaker_character.set_ramp_samples(ramp);
         self.warm_up();
+    }
+
+    /// The slot the engine reads precomputed strikes from (see [`crate::strike_cache`]). A host may
+    /// fill it from any thread with a [`StrikeCache`] built at [`WurliEngine::sample_rate`] and the
+    /// engine's felt; a sample-rate change replaces it with an empty one.
+    pub fn strike_cache_slot(&self) -> StrikeCacheSlot {
+        StrikeCacheSlot::clone(&self.strike_cache)
+    }
+
+    /// Read strikes from `slot` instead: one cache shared by several engines at the same sample rate
+    /// and felt. A slot built at another rate or felt never matches, so strikes then integrate live.
+    /// Not on the audio thread: the engine's previous slot may be freed here.
+    pub fn set_strike_cache_slot(&mut self, slot: StrikeCacheSlot) {
+        for voice_slot in &mut self.voices {
+            for voice in [voice_slot.voice.as_mut(), voice_slot.steal_voice.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                voice.drop_cached_strike();
+            }
+        }
+        self.strike_cache = slot;
+    }
+
+    /// Read strikes from the process's shared cache for this engine's sample rate and felt, and
+    /// start its build if no other engine has (strikes integrate live, with the same result, until
+    /// it is done). Every engine at the same rate and felt shares one cache, which is freed with the
+    /// last of them. Keep the returned job while the engine runs: dropping the last holder cancels
+    /// the build and joins its thread. `None` if the cache is already built (or no thread could
+    /// start). Call it after [`WurliEngine::set_sample_rate`] and after a
+    /// [`WurliEngine::set_hammer_contact_scale`] change; never on the audio thread, since it may
+    /// start a thread, free a cache and join a cancelled build.
+    #[must_use = "dropping the job cancels the build"]
+    pub fn use_shared_strike_cache(&mut self) -> Option<Arc<StrikeCacheJob>> {
+        let (slot, job) = strike_cache::shared(self.sample_rate, self.voicing.hammer_contact_scale);
+        if !Arc::ptr_eq(&slot, &self.strike_cache) {
+            self.set_strike_cache_slot(slot);
+        }
+        job
+    }
+
+    /// Whether the engine's cache holds this sample rate's and felt's strikes.
+    fn strike_cache_is_current(&self) -> bool {
+        self.strike_cache
+            .get()
+            .is_some_and(|cache| cache.matches(self.sample_rate, self.voicing.hammer_contact_scale))
+    }
+
+    /// Build an unshared strike cache for this sample rate and felt now, and return when it is done
+    /// (about 2.5 s of one core at 44.1 kHz, shared by this thread and up to three helpers; never on
+    /// the audio thread). Does nothing if the engine's cache is already current.
+    pub fn build_strike_cache(&mut self) {
+        if !self.strike_cache_is_current() {
+            let cache = StrikeCache::build(self.sample_rate, self.voicing.hammer_contact_scale);
+            self.set_strike_cache_slot(StrikeCacheSlot::new(OnceLock::from(cache)));
+        }
+    }
+
+    /// Build an unshared strike cache for this sample rate and felt on a background thread, into a
+    /// fresh slot. Until it is done, strikes integrate live, with the same result. Keep the job
+    /// while the engine runs: dropping it cancels the build and joins the thread. `None` if the
+    /// engine's cache is already current (or no thread could start). Never on the audio thread.
+    #[must_use = "dropping the job cancels the build"]
+    pub fn spawn_strike_cache_build(&mut self) -> Option<StrikeCacheJob> {
+        if self.strike_cache_is_current() {
+            return None;
+        }
+        self.set_strike_cache_slot(StrikeCacheSlot::default());
+        StrikeCacheJob::spawn(
+            self.strike_cache_slot(),
+            self.sample_rate,
+            self.voicing.hammer_contact_scale,
+        )
+    }
+
+    /// The host sample rate the engine runs at.
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
+    /// Whether the most recent note-on's strike plays from the cache.
+    #[doc(hidden)]
+    pub fn newest_strike_is_cached(&self) -> bool {
+        self.voices
+            .iter()
+            .filter(|slot| slot.voice.is_some())
+            .max_by_key(|slot| slot.age)
+            .and_then(|slot| slot.voice.as_ref())
+            .is_some_and(Voice::is_strike_cached)
     }
 
     pub fn ensure_buffer_capacity(&mut self, max_samples: usize) {
@@ -650,18 +868,31 @@ impl WurliEngine {
             #[cfg(feature = "runtime-models")]
             self.circuits.ensure_buffer_capacity(max_samples);
             self.out_buf.resize(max_samples, 0.0);
+            #[cfg(not(feature = "runtime-models"))]
+            {
+                self.key_up_buf.resize(max_samples * 2, 0.0);
+                self.key_buf.resize(max_samples, 0.0);
+                self.preamp_level_buf.resize(max_samples, 0.0);
+                self.amp_level_buf.resize(max_samples, 0.0);
+            }
         }
     }
 
     // ── MIDI ────────────────────────────────────────────────────────────
 
     pub fn note_on(&mut self, note: u8, velocity: f32) {
-        self.note_on_extended(note.clamp(tables::MIDI_LO, tables::MIDI_HI), velocity);
+        if (tables::MIDI_LO..=tables::MIDI_HI).contains(&note) {
+            self.note_on_extended(note, velocity);
+        }
     }
 
     /// Play a full-range MIDI pitch without folding it onto an end reed.
     pub fn note_on_extended(&mut self, note: u8, velocity: f32) {
-        self.strike(note, velocity, false);
+        if velocity.is_nan() || velocity <= 0. {
+            self.note_off_extended(note);
+            return;
+        }
+        self.strike(note, velocity.min(1.), false);
     }
 
     /// Move the editor's finger independently of host voices at the same pitch.
@@ -673,9 +904,16 @@ impl WurliEngine {
         {
             self.release_slot(idx);
         }
-        if let Some(note) = note {
-            self.strike(note, velocity, true);
+        if let Some(note) = note.filter(|_| velocity > 0. && velocity.is_finite()) {
+            self.strike(note, velocity.min(1.), true);
         }
+    }
+
+    pub fn pressed(&self) -> u128 {
+        self.voices
+            .iter()
+            .filter(|s| s.state == VoiceState::Held)
+            .fold(0, |mask, s| mask | (1 << s.midi_note))
     }
 
     pub fn playing_notes(&self) -> u128 {
@@ -690,10 +928,16 @@ impl WurliEngine {
             return;
         }
 
-        // Re-strike of a sustained note: damp the old vibration before
-        // the new attack (real 200A has one reed per pitch).
-        for slot in &mut self.voices {
+        // A pedal repeat excites the moving reed. Leave independently held
+        // MIDI / mouse keys alone, even when they have the same pitch.
+        let mut repeat = None;
+        for (idx, slot) in self.voices.iter_mut().enumerate() {
             if slot.state == VoiceState::Sustained && slot.midi_note == note {
+                if repeat.is_none() {
+                    repeat = Some(idx);
+                    continue;
+                }
+                // Multiple overlapping note-ons can have separate owners.
                 slot.state = VoiceState::Releasing;
                 if let Some(ref mut voice) = slot.voice {
                     voice.note_off();
@@ -701,38 +945,65 @@ impl WurliEngine {
             }
         }
 
-        let slot_idx = self.allocate_voice();
+        let slot_idx = repeat.unwrap_or_else(|| self.allocate_voice());
         let slot = &mut self.voices[slot_idx];
 
-        if slot.state != VoiceState::Free {
+        if repeat.is_none() && slot.state != VoiceState::Free {
             // Stealing an active voice: 5 ms linear crossfade.
-            let fade_samples = (self.sample_rate * 0.005) as u32;
+            let fade_samples = fade_samples(self.sample_rate);
             slot.steal_voice = slot.voice.take();
             slot.steal_fade = fade_samples;
             slot.steal_fade_len = fade_samples;
         }
 
         self.age_counter += 1;
-        slot.voice = Some(Voice::note_on_with_config_and_character(
+        let wear = self.wear.strike(note);
+        // Preserve exact MIDI steps for the shared hammer cache. A worn
+        // action transfers a different amount of motion to the pickup.
+        let mut strike = Voice::note_on_with_config_and_character(
             note,
-            velocity as f64,
+            velocity.into(),
             self.sample_rate,
             self.mlp_enabled,
             &self.voicing,
             VoiceCharacter {
+                wear,
+                pickup_drive: self.voice_character.pickup_drive * f64::from(wear.velocity(1.)),
                 pickup_height_mm: self.voice_character.pickup_height_mm
                     + crate::pickup::pickup_band_sign(note) * self.pickup_distance_mm,
                 ..self.voice_character
             },
-        ));
+        );
+        strike.set_damper_scale(self.voicing.damper_scale * wear.damping());
+        if let Some(i) = self.strike_cache.get().and_then(|cache| {
+            cache.index(
+                note,
+                velocity.into(),
+                self.voicing.hammer_contact_scale,
+                self.sample_rate,
+            )
+        }) {
+            strike.use_cached_strike(&self.strike_cache, i);
+        }
+        if let Some(previous) = slot.voice.take() {
+            debug_assert!(repeat.is_some());
+            strike.continue_from(previous, velocity.into());
+        }
+        slot.voice = Some(strike);
         slot.state = VoiceState::Held;
         slot.midi_note = note;
         slot.audition = audition;
         slot.age = self.age_counter;
     }
 
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn note_off(&mut self, note: u8) {
-        self.note_off_extended(note.clamp(tables::MIDI_LO, tables::MIDI_HI));
+        if (tables::MIDI_LO..=tables::MIDI_HI).contains(&note) {
+            self.note_off_extended(note);
+        }
     }
 
     /// Release the exact MIDI pitch, including notes outside the physical keyboard.
@@ -767,8 +1038,7 @@ impl WurliEngine {
     /// Pedal-Sustained voices are left to the pedal.
     ///
     /// `note_off` alone cannot do this: it releases only the oldest Held voice
-    /// of a note, and a key can hold several (re-strikes without a note-off,
-    /// and out-of-range notes clamped onto the keyboard's end keys).
+    /// of a note, and a key can hold several (re-strikes without a note-off).
     pub fn release_all_keys(&mut self) {
         let sustain = self.sustain_held;
         for slot in &mut self.voices {
@@ -806,14 +1076,16 @@ impl WurliEngine {
 
     /// Stop every voice on `note` now (a CLAP note choke): each one fades out
     /// over 5 ms instead of ringing through its damper release, whatever its
-    /// state. Out-of-range notes clamp onto the keyboard like note_on/note_off.
+    /// state. Out-of-range notes are ignored.
     pub fn choke(&mut self, note: u8) {
-        self.choke_extended(note.clamp(tables::MIDI_LO, tables::MIDI_HI));
+        if (tables::MIDI_LO..=tables::MIDI_HI).contains(&note) {
+            self.choke_extended(note);
+        }
     }
 
     /// Choke the exact MIDI pitch without folding it onto an end reed.
     pub fn choke_extended(&mut self, note: u8) {
-        let fade = self.quick_fade_samples();
+        let fade = fade_samples(self.sample_rate);
         for slot in &mut self.voices {
             if slot.state != VoiceState::Free && slot.midi_note == note {
                 Self::fade_out_slot(slot, fade);
@@ -827,17 +1099,12 @@ impl WurliEngine {
     /// signal chain keeps its state (no tremolo re-settle), and the pedal
     /// state is left as it is.
     pub fn all_sound_off(&mut self) {
-        let fade = self.quick_fade_samples();
+        let fade = fade_samples(self.sample_rate);
         for slot in &mut self.voices {
             if slot.state != VoiceState::Free {
                 Self::fade_out_slot(slot, fade);
             }
         }
-    }
-
-    /// Length of the stop fade: 5 ms, the same as the voice-steal crossfade.
-    fn quick_fade_samples(&self) -> u32 {
-        ((self.sample_rate * 0.005) as u32).max(1)
     }
 
     /// Hand a slot's voice to the steal fade and free the slot. The render
@@ -900,11 +1167,8 @@ impl WurliEngine {
         self.speaker_character.set_target(c);
     }
 
-    /// Hammer contact-time multiplier (experimental; 1.0 = shipping, clamped to
-    /// [`HAMMER_CONTACT_SCALE_RANGE`]).
-    /// Below 1.0 models a harder hammer pad: shorter contact, so the upper modes are excited
-    /// more strongly and the onset ramp is shorter. Above 1.0 models a softer pad. Latched at
-    /// note-on; the range is not sourced (see `hammer::dwell_time`).
+    /// Felt contact-time multiplier. Shorter contact excites more high modes.
+    /// Applied to new hammers only, within HAMMER_CONTACT_SCALE_RANGE.
     pub fn set_hammer_contact_scale(&mut self, scale: f64) {
         let (lo, hi) = HAMMER_CONTACT_SCALE_RANGE;
         self.voicing.hammer_contact_scale = scale.clamp(lo, hi);
@@ -943,7 +1207,8 @@ impl WurliEngine {
     }
 
     pub fn set_hammer_hardness(&mut self, multiplier: f64) {
-        self.voice_character.hammer_hardness = bounded_multiplier(multiplier);
+        // The host exposes hardness, the contact model and its cache use time.
+        self.set_hammer_contact_scale(bounded_multiplier(multiplier).recip());
     }
 
     pub fn set_pickup_drive(&mut self, multiplier: f64) {
@@ -981,7 +1246,10 @@ impl WurliEngine {
     fn sync_pickup_geometry(&mut self) {
         for slot in &mut self.voices {
             for voice in slot.voice.iter_mut().chain(&mut slot.steal_voice) {
-                voice.set_pickup_geometry(self.voice_character.pickup_height_mm, self.pickup_distance_mm);
+                voice.set_pickup_geometry(
+                    self.voice_character.pickup_height_mm,
+                    self.pickup_distance_mm,
+                );
             }
         }
     }
@@ -1061,46 +1329,69 @@ impl WurliEngine {
 
     // ── Render ───────────────────────────────────────────────────────────
 
-    /// Render `out.len()` mono samples through the full chain.
-    #[cfg(not(feature = "runtime-models"))]
-    pub fn render(&mut self, out: &mut [f32]) {
-        let len = out.len();
-        if len == 0 {
-            return;
+    fn sum_voices(&mut self, len: usize) {
+        // Sum all active voices
+        self.sum_buf[..len].fill(0.0);
+        for slot in &mut self.voices {
+            if slot.state == VoiceState::Free && slot.steal_voice.is_none() {
+                continue;
+            }
+
+            if let Some(ref mut voice) = slot.voice {
+                voice.render(&mut self.voice_buf[..len]);
+                for (sum, sample) in self.sum_buf[..len]
+                    .iter_mut()
+                    .zip(self.voice_buf[..len].iter())
+                {
+                    *sum += *sample;
+                }
+            }
+
+            if let Some(ref mut steal) = slot.steal_voice {
+                steal.render(&mut self.voice_buf[..len]);
+                let fade_len = slot.steal_fade_len as f64;
+                for (i, (sum, sample)) in self.sum_buf[..len]
+                    .iter_mut()
+                    .zip(self.voice_buf[..len].iter())
+                    .enumerate()
+                {
+                    let remaining = slot.steal_fade.saturating_sub(i as u32);
+                    *sum += *sample * (remaining as f64 / fade_len);
+                }
+                slot.steal_fade = slot.steal_fade.saturating_sub(len as u32);
+                if slot.steal_fade == 0 {
+                    slot.steal_voice = None;
+                }
+            }
         }
-        self.ensure_buffer_capacity(len);
 
-        // After this call, out_buf holds the post-power-amp signal at base rate
-        // (preamp + volume network + power amp ran inside the OS bus together).
-        self.render_voices_to_preamp_out(0, len);
-
-        for (i, sample_slot) in out.iter_mut().enumerate() {
-            let speaker_char = self.speaker_character.next();
-            self.speaker.set_character(speaker_char);
-            let shaped = self.speaker.process(self.out_buf[i]);
-            // User volume is the drawn pot between preamp and power amp and
-            // was applied in render_voices_to_preamp_out. POST_SPEAKER_GAIN is
-            // the rail-to-full-scale mapping (0 dB: ±22 V = ±1.0). No
-            // nonlinear ceiling — output peak management belongs in the host
-            // host, per the project's scope rules.
-            let post_gain = shaped * tables::POST_SPEAKER_GAIN;
-            let sample = post_gain as f32;
-            // NaN guard: non-finite samples crash PipeWire/JACK audio engines.
-            *sample_slot = if sample.is_finite() {
-                sample
-            } else {
-                self.preamp.reset();
-                self.c9_state = 0.0;
-                self.oversampler.reset();
-                self.power_amp.reset();
-                self.speaker.reset();
-                0.0f32
-            };
+        // NaN guard: catch non-finite voice output BEFORE the oversampler.
+        // Once NaN enters IIR allpass filter state, it persists and causes
+        // per-sample preamp resets (expensive full_dc_solve) → xruns → frozen audio.
+        if self.sum_buf[..len].iter().any(|s| !s.is_finite()) {
+            self.nan_guard_fires += 1;
+            self.sum_buf[..len].fill(0.0);
+            for slot in &mut self.voices {
+                if slot.state == VoiceState::Free && slot.steal_voice.is_none() {
+                    continue;
+                }
+                if let Some(ref mut voice) = slot.voice {
+                    voice.render(&mut self.voice_buf[..len]);
+                    if self.voice_buf[..len].iter().any(|s| !s.is_finite()) {
+                        slot.state = VoiceState::Free;
+                        slot.voice = None;
+                    }
+                }
+                if let Some(ref mut steal) = slot.steal_voice {
+                    steal.render(&mut self.voice_buf[..len]);
+                    if self.voice_buf[..len].iter().any(|s| !s.is_finite()) {
+                        slot.steal_voice = None;
+                        slot.steal_fade = 0;
+                    }
+                }
+            }
         }
-
-        self.cleanup_voices();
     }
-
     /// Render one circuit pair, or both during 100 ms of live-input settling
     /// followed by a 20 ms crossfade. No extra voice bank or blocking warmup.
     /// Buffers are allocated at construction/ensure_buffer_capacity, never here.
@@ -1121,7 +1412,8 @@ impl WurliEngine {
                 .min(self.sum_buf.len())
                 .min(transition_limit);
             let (fast, heavy) = self.circuits.running(self.warming_circuits);
-            self.render_voices_to_preamp_out(0, len);
+            self.sum_voices(len);
+            self.render_runtime_circuit_bus(0, len);
             for (i, sample_slot) in out[position..position + len].iter_mut().enumerate() {
                 let character = self.speaker_character.next();
                 let a = if fast {
@@ -1226,150 +1518,256 @@ impl WurliEngine {
             self.drive_n = n;
         }
     }
+}
 
-    /// Render voices through the preamp and write into `self.out_buf[offset..offset+len]`.
-    /// Pulled out so introspection tests can call it without going through the chain.
-    pub(crate) fn render_voices_to_preamp_out(&mut self, offset: usize, len: usize) {
-        // Sum all active voices
-        self.sum_buf[..len].fill(0.0);
-        for slot in &mut self.voices {
-            if slot.state == VoiceState::Free && slot.steal_voice.is_none() {
-                continue;
-            }
+#[cfg(not(feature = "runtime-models"))]
+impl WurliEngine {
+    /// Render `out.len()` mono samples through the full chain.
+    pub fn render(&mut self, out: &mut [f32]) {
+        self.render_inner(out, None);
+    }
 
-            if let Some(ref mut voice) = slot.voice {
-                voice.render(&mut self.voice_buf[..len]);
-                for (sum, sample) in self.sum_buf[..len]
-                    .iter_mut()
-                    .zip(self.voice_buf[..len].iter())
-                {
-                    *sum += *sample;
-                }
-            }
-
-            if let Some(ref mut steal) = slot.steal_voice {
-                steal.render(&mut self.voice_buf[..len]);
-                let fade_len = slot.steal_fade_len as f64;
-                for (i, (sum, sample)) in self.sum_buf[..len]
-                    .iter_mut()
-                    .zip(self.voice_buf[..len].iter())
-                    .enumerate()
-                {
-                    let remaining = slot.steal_fade.saturating_sub(i as u32);
-                    *sum += *sample * (remaining as f64 / fade_len);
-                }
-                slot.steal_fade = slot.steal_fade.saturating_sub(len as u32);
-                if slot.steal_fade == 0 {
-                    slot.steal_voice = None;
-                }
-            }
+    /// Key tap: a read-only, tremolo-free copy of the output, for hosts that
+    /// build dynamics around the instrument (a compressor's detector, a meter).
+    ///
+    /// While on, the engine runs a second copy of the shared chain (preamp,
+    /// volume network, power amp, decimator, speaker) that hears the same reeds
+    /// and settings, with its preamp held at the shunt the vibrato pot leaves at
+    /// depth 0. The tremolo acts only inside the preamp, so the key is what this
+    /// engine would play with tremolo depth 0: the same notes, bark, volume,
+    /// trim and speaker, and no tremolo. At depth 0 it matches the output.
+    ///
+    /// Off by default and free while off. On costs one more preamp and
+    /// power-amp pass per sample. Turning it on starts the copy from rest (the
+    /// preamp at its DC operating point, everything else silent), so notes
+    /// already sounding enter it abruptly: turn it on before playing. It stays
+    /// in step through [`reset`](Self::reset), [`warm_up`](Self::warm_up) and
+    /// [`set_sample_rate`](Self::set_sample_rate). Allocation-free; turning it
+    /// on runs one DC solve.
+    pub fn set_key_tap(&mut self, on: bool) {
+        if on && !self.key_tap {
+            self.key_chain.rest();
         }
+        self.key_tap = on;
+    }
 
-        // NaN guard: catch non-finite voice output BEFORE the oversampler.
-        // Once NaN enters IIR allpass filter state, it persists and causes
-        // per-sample preamp resets (expensive full_dc_solve) → xruns → frozen audio.
-        if self.sum_buf[..len].iter().any(|s| !s.is_finite()) {
-            self.nan_guard_fires += 1;
-            self.sum_buf[..len].fill(0.0);
-            for slot in &mut self.voices {
-                if slot.state == VoiceState::Free && slot.steal_voice.is_none() {
-                    continue;
-                }
-                if let Some(ref mut voice) = slot.voice {
-                    voice.render(&mut self.voice_buf[..len]);
-                    if self.voice_buf[..len].iter().any(|s| !s.is_finite()) {
-                        slot.state = VoiceState::Free;
-                        slot.voice = None;
-                    }
-                }
-                if let Some(ref mut steal) = slot.steal_voice {
-                    steal.render(&mut self.voice_buf[..len]);
-                    if self.voice_buf[..len].iter().any(|s| !s.is_finite()) {
-                        slot.steal_voice = None;
-                        slot.steal_fade = 0;
-                    }
+    /// Whether the key tap is running (see [`set_key_tap`](Self::set_key_tap)).
+    pub fn key_tap(&self) -> bool {
+        self.key_tap
+    }
+
+    /// Render `out` exactly as [`render`](Self::render) does, and the key tap
+    /// into `key` (see [`set_key_tap`](Self::set_key_tap)). The two are
+    /// sample-aligned: the key passes its own copy of the same decimator, so it
+    /// needs no delay compensation. With the tap off, `key` is zeroed.
+    ///
+    /// # Panics
+    /// If `key` and `out` differ in length.
+    pub fn render_with_key(&mut self, out: &mut [f32], key: &mut [f32]) {
+        assert_eq!(
+            key.len(),
+            out.len(),
+            "render_with_key: key and out must be the same length"
+        );
+        if !self.key_tap {
+            key.fill(0.0);
+        }
+        self.render_inner(out, Some(key));
+    }
+
+    /// Stage levels: a read-only window on the level at two wires inside the
+    /// instrument, for hosts that draw the signal chain. While on, every render
+    /// records the level at the preamp output (after the tremolo, before the
+    /// volume network) and at the power-amp output (before the speaker), per
+    /// output sample, each as a fraction of that stage's own full scale; read them
+    /// with [`stage_levels`](Self::stage_levels). The main chain is measured, so
+    /// the preamp level moves with the tremolo, as the sound does.
+    ///
+    /// The reed sum into the preamp has no level: the pickup is a passive
+    /// capacitive network with no limit of its own, and the limit it does meet,
+    /// the preamp's referred back to its input, moves with the tremolo.
+    ///
+    /// Off by default and free while off; on costs a compare per oversampled
+    /// sample and two stores per output sample. The output is bit-identical
+    /// either way. Allocation-free.
+    pub fn set_stage_levels(&mut self, on: bool) {
+        self.levels_on = on;
+        if !on {
+            self.levels_len = 0;
+        }
+    }
+
+    /// The stage levels from the last [`render`](Self::render) or
+    /// [`render_with_key`](Self::render_with_key) call, one value per output
+    /// sample (see [`set_stage_levels`](Self::set_stage_levels) and
+    /// [`StageLevels`]). Empty while off, and after a reset or rate change until
+    /// the next render.
+    pub fn stage_levels(&self) -> StageLevels<'_> {
+        StageLevels {
+            preamp: &self.preamp_level_buf[..self.levels_len],
+            amp: &self.amp_level_buf[..self.levels_len],
+        }
+    }
+
+    fn render_inner(&mut self, out: &mut [f32], mut key: Option<&mut [f32]>) {
+        let len = out.len();
+        if len == 0 {
+            return;
+        }
+        self.ensure_buffer_capacity(len);
+
+        // After this call, out_buf holds the post-power-amp signal at base rate
+        // (preamp + volume network + power amp ran inside the OS bus together),
+        // and key_buf the key chain's, when the tap is on.
+        self.render_chain(len);
+        self.levels_len = if self.levels_on { len } else { 0 };
+
+        for (i, sample_slot) in out.iter_mut().enumerate() {
+            let speaker_char = self.speaker_character.next();
+            if self.key_tap {
+                let chain = &mut self.key_chain;
+                chain.speaker.set_character(speaker_char);
+                let shaped = chain.speaker.process(self.key_buf[i]);
+                let sample = (shaped * tables::POST_SPEAKER_GAIN) as f32;
+                let sample = if sample.is_finite() {
+                    sample
+                } else {
+                    chain.rest();
+                    0.0f32
+                };
+                if let Some(key) = key.as_deref_mut() {
+                    key[i] = sample;
                 }
             }
-        }
-
-        #[cfg(feature = "runtime-models")]
-        self.render_runtime_circuit_bus(offset, len);
-        #[cfg(not(feature = "runtime-models"))]
-        {
-            if self.oversample {
-                self.oversampler
-                    .upsample_2x(&self.sum_buf[..len], &mut self.up_buf[..len * 2]);
-
-                // Per base-rate sample: advance tremolo depth + volume smoothers
-                // once. Run the preamp + power amp twice (once per OS sample) so
-                // both nonlinear stages see 88.2 kHz timestep — critical for the
-                // melange BE integrator inside the power amp not to manufacture
-                // high-order harmonics from the harmonic-rich pickup output.
-                for i in 0..len {
-                    let depth = self.tremolo_depth.next();
-                    self.tremolo.set_depth(depth);
-                    // The drawn volume network: preamp open-circuit output → R-11
-                    // → 10K pot at the user's position → amp input (loaded), with
-                    // C-9 against the wiper's source resistance as a one-pole.
-                    let vol = self.volume.next();
-                    let r11 = self.reed_bar_trim.next();
-                    let drive_gain = self.preamp.open_circuit_output_factor()
-                        * tables::volume_pot_gain(vol, r11);
-                    self.c9_alpha = Self::one_pole_alpha(
-                        tables::volume_pot_pole_hz(vol, r11),
-                        self.os_sample_rate,
-                    );
-
-                    for j in 0..2 {
-                        let idx = i * 2 + j;
-                        let r_ldr = self.tremolo.process();
-                        self.preamp.set_ldr_resistance(r_ldr);
-                        let preamp_out = self.preamp.process_sample(self.up_buf[idx]);
-                        self.c9_state += self.c9_alpha * (preamp_out * drive_gain - self.c9_state);
-                        let drive = self.c9_state;
-                        #[cfg(test)]
-                        {
-                            self.drive_peak = self.drive_peak.max(drive.abs());
-                            self.drive_sumsq += drive * drive;
-                            self.drive_n += 1;
-                        }
-                        self.up_buf[idx] = self.power_amp.process(drive);
-                    }
-                }
-
-                self.oversampler.downsample_2x(
-                    &self.up_buf[..len * 2],
-                    &mut self.out_buf[offset..offset + len],
-                );
+            self.speaker.set_character(speaker_char);
+            let shaped = self.speaker.process(self.out_buf[i]);
+            // User volume is the drawn pot between preamp and power amp and
+            // was applied in render_chain. POST_SPEAKER_GAIN is
+            // the rail-to-full-scale mapping (0 dB: ±22 V = ±1.0). No
+            // nonlinear ceiling — output peak management belongs in the host
+            // host, per the project's scope rules.
+            let post_gain = shaped * tables::POST_SPEAKER_GAIN;
+            let sample = post_gain as f32;
+            // NaN guard: non-finite samples crash PipeWire/JACK audio engines.
+            *sample_slot = if sample.is_finite() {
+                sample
             } else {
-                for i in 0..len {
-                    let depth = self.tremolo_depth.next();
-                    self.tremolo.set_depth(depth);
-                    let r_ldr = self.tremolo.process();
-                    self.preamp.set_ldr_resistance(r_ldr);
-                    let preamp_out = self.preamp.process_sample(self.sum_buf[i]);
-                    let vol = self.volume.next();
-                    let r11 = self.reed_bar_trim.next();
-                    let drive_gain = self.preamp.open_circuit_output_factor()
-                        * tables::volume_pot_gain(vol, r11);
-                    self.c9_alpha = Self::one_pole_alpha(
-                        tables::volume_pot_pole_hz(vol, r11),
-                        self.os_sample_rate,
-                    );
-                    self.c9_state += self.c9_alpha * (preamp_out * drive_gain - self.c9_state);
-                    let drive = self.c9_state;
-                    #[cfg(test)]
-                    {
-                        self.drive_peak = self.drive_peak.max(drive.abs());
-                        self.drive_sumsq += drive * drive;
-                        self.drive_n += 1;
+                self.preamp.reset();
+                self.c9_state = 0.0;
+                self.oversampler.reset();
+                self.power_amp.reset();
+                self.speaker.reset();
+                0.0f32
+            };
+        }
+
+        self.cleanup_voices();
+    }
+
+    /// Render `len` samples of the voices through the preamp, the volume network and the power
+    /// amp into `self.out_buf[..len]` (and the key chain's into `self.key_buf`), at base rate.
+    fn render_chain(&mut self, len: usize) {
+        self.sum_voices(len);
+        // Stage levels: the preamp's `out` sample re-referred to its open-circuit
+        // output, then to its full scale. The amp's output is already rail-normalised.
+        let levels_on = self.levels_on;
+        let preamp_level_scale =
+            self.preamp.open_circuit_output_factor() / preamp::OUTPUT_SATURATION_SWING_V;
+
+        if self.oversample {
+            self.oversampler
+                .upsample_2x(&self.sum_buf[..len], &mut self.up_buf[..len * 2]);
+
+            // Per base-rate sample: advance tremolo depth + volume smoothers
+            // once. Run the preamp + power amp twice (once per OS sample) so
+            // both nonlinear stages see 88.2 kHz timestep — critical for the
+            // melange BE integrator inside the power amp not to manufacture
+            // high-order harmonics from the harmonic-rich pickup output.
+            for i in 0..len {
+                let (drive_gain, c9_alpha) = self.next_controls();
+                let (mut preamp_peak, mut amp_peak) = (0.0f64, 0.0f64);
+                for j in 0..2 {
+                    let idx = i * 2 + j;
+                    let x = self.up_buf[idx];
+                    if self.key_tap {
+                        self.key_up_buf[idx] = self.key_chain.step(x, drive_gain, c9_alpha);
                     }
-                    self.out_buf[offset + i] = self.power_amp.process(drive);
+                    let (preamp_out, amp_out) = self.main_step(x, drive_gain, c9_alpha);
+                    self.up_buf[idx] = amp_out;
+                    if levels_on {
+                        preamp_peak = preamp_peak.max(preamp_out.abs());
+                        amp_peak = amp_peak.max(amp_out.abs());
+                    }
+                }
+                if levels_on {
+                    self.preamp_level_buf[i] = (preamp_peak * preamp_level_scale) as f32;
+                    self.amp_level_buf[i] = amp_peak as f32;
+                }
+            }
+
+            self.oversampler
+                .downsample_2x(&self.up_buf[..len * 2], &mut self.out_buf[..len]);
+            if self.key_tap {
+                self.key_chain
+                    .oversampler
+                    .downsample_2x(&self.key_up_buf[..len * 2], &mut self.key_buf[..len]);
+            }
+        } else {
+            for i in 0..len {
+                let (drive_gain, c9_alpha) = self.next_controls();
+                let x = self.sum_buf[i];
+                let (preamp_out, amp_out) = self.main_step(x, drive_gain, c9_alpha);
+                self.out_buf[i] = amp_out;
+                if levels_on {
+                    self.preamp_level_buf[i] = (preamp_out.abs() * preamp_level_scale) as f32;
+                    self.amp_level_buf[i] = amp_out.abs() as f32;
+                }
+                if self.key_tap {
+                    self.key_buf[i] = self.key_chain.step(x, drive_gain, c9_alpha);
                 }
             }
         }
     }
 
+    /// Advance the per-base-rate-sample controls: the tremolo depth, the volume and the trim.
+    /// Returns the drive into the volume network and the C-9 pole's coefficient. The drawn volume
+    /// network: preamp open-circuit output → R-11 → 10K pot at the user's position → amp input
+    /// (loaded), with C-9 against the wiper's source resistance as a one-pole.
+    #[inline]
+    fn next_controls(&mut self) -> (f64, f64) {
+        let depth = self.tremolo_depth.next();
+        self.tremolo.set_depth(depth);
+        let vol = self.volume.next();
+        let r11 = self.reed_bar_trim.next();
+        let drive_gain =
+            self.preamp.open_circuit_output_factor() * tables::volume_pot_gain(vol, r11);
+        #[cfg(test)]
+        let drive_gain = drive_gain * self.test_drive_scale;
+        let c9_alpha =
+            Self::one_pole_alpha(tables::volume_pot_pole_hz(vol, r11), self.os_sample_rate);
+        (drive_gain, c9_alpha)
+    }
+
+    /// One sample of the main chain at the processing rate: the tremolo's shunt, the preamp, the
+    /// C-9 pole and the power amp. Returns the preamp's output and the amp's.
+    #[inline]
+    fn main_step(&mut self, x: f64, drive_gain: f64, c9_alpha: f64) -> (f64, f64) {
+        let r_ldr = self.tremolo.process();
+        self.preamp.set_ldr_resistance(r_ldr);
+        let preamp_out = self.preamp.process_sample(x);
+        self.c9_state += c9_alpha * (preamp_out * drive_gain - self.c9_state);
+        let drive = self.c9_state;
+        #[cfg(test)]
+        {
+            self.drive_peak = self.drive_peak.max(drive.abs());
+            self.drive_sumsq += drive * drive;
+            self.drive_n += 1;
+        }
+        (preamp_out, self.power_amp.process(drive))
+    }
+}
+
+impl WurliEngine {
     fn allocate_voice(&self) -> usize {
         let mut best_idx = 0;
         let mut best_priority = u64::MAX;
@@ -1486,178 +1884,55 @@ fn bounded_multiplier(value: f64) -> f64 {
     }
 }
 
-fn ramp_samples_for_rate(sample_rate: f64) -> u32 {
-    // 5 ms equivalent at any rate.
-    ((sample_rate * 0.005) as u32).max(1)
+/// [`FADE_S`] in samples at `sample_rate`, at least one.
+fn fade_samples(sample_rate: f64) -> u32 {
+    ((sample_rate * FADE_S) as u32).max(1)
+}
+
+/// Whether the preamp and power amp run oversampled at `sample_rate`, and the rate they run at.
+fn processing_rate(sample_rate: f64) -> (bool, f64) {
+    let oversample = sample_rate < OVERSAMPLE_BELOW_HZ;
+    (
+        oversample,
+        if oversample {
+            sample_rate * 2.0
+        } else {
+            sample_rate
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "runtime-models")]
-    #[test]
-    fn runtime_model_capacity_survives_sample_rate_change() {
-        let capacity = MAX_BLOCK_SIZE + 257;
-        let mut engine = WurliEngine::new_with_circuit_mode(48_000.0, CircuitMode::Fast);
-        engine.ensure_buffer_capacity(capacity);
-        engine.set_sample_rate(44_100.0);
-        // Hosts may reserve the same block size again after initialization.
-        engine.ensure_buffer_capacity(capacity);
-        let mut output = vec![0.0; capacity];
-        engine.render(&mut output);
-        assert!(output.iter().all(|x| x.is_finite()));
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        engine.render(&mut output);
-        assert!(output.iter().all(|x| x.is_finite()));
-        assert_eq!(engine.circuit_mode(), CircuitMode::Heavy);
-    }
-
-    #[cfg(feature = "runtime-models")]
-    #[test]
-    fn runtime_model_preroll_keeps_old_audio_and_has_exact_boundaries() {
-        let mut engine = WurliEngine::new_with_circuit_mode(48_000.0, CircuitMode::Fast);
-        let mut reference = WurliEngine::new_with_circuit_mode(48_000.0, CircuitMode::Fast);
-        assert_eq!(engine.circuits.preroll_remaining, 0);
-        assert_eq!(engine.circuits.mix.samples_remaining, 0);
-        assert_eq!(engine.circuits.mix.current, 0.0);
-        engine.note_on(60, 0.8);
-        reference.note_on(60, 0.8);
-        let age = engine.age_counter;
-        let compare_old_audio = |engine: &mut WurliEngine, reference: &mut WurliEngine, len| {
-            let mut actual = vec![0.0; len];
-            let mut expected = vec![0.0; len];
-            engine.render(&mut actual);
-            reference.render(&mut expected);
-            assert_eq!(
-                actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                "settling must leave outgoing audio unchanged"
-            );
-        };
-        compare_old_audio(&mut engine, &mut reference, 128);
-        let heavy_before = engine.circuits.heavy.drive_n;
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        assert_eq!(engine.circuits.preroll_remaining, 4800);
-        compare_old_audio(&mut engine, &mut reference, 17);
-        assert_eq!(engine.circuits.heavy.drive_n - heavy_before, 34);
-        assert_eq!(engine.circuits.preroll_remaining, 4783);
-        assert_eq!(engine.circuits.mix.current, 0.0);
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        assert_eq!(
-            engine.circuits.preroll_remaining, 4783,
-            "same target must not restart settling"
-        );
-        engine.set_circuit_mode(CircuitMode::Fast);
-        assert_eq!(engine.circuits.preroll_remaining, 0);
-        assert_eq!(engine.circuits.mix.samples_remaining, 0);
-        let heavy_before = engine.circuits.heavy.drive_n;
-        compare_old_audio(&mut engine, &mut reference, 48);
-        assert_eq!(
-            engine.circuits.heavy.drive_n, heavy_before,
-            "cancelled incoming chain must stop"
-        );
-
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        compare_old_audio(&mut engine, &mut reference, 4799);
-        assert_eq!(engine.circuits.preroll_remaining, 1);
-        let heavy_before = engine.circuits.heavy.drive_n;
-        let mut edge = [0.0; 2];
-        let mut old = [0.0; 2];
-        engine.render(&mut edge);
-        reference.render(&mut old);
-        assert_eq!(
-            edge[0].to_bits(),
-            old[0].to_bits(),
-            "last settling sample stays at old endpoint"
-        );
-        assert_eq!(engine.circuits.heavy.drive_n - heavy_before, 4);
-        assert_eq!(engine.circuits.preroll_remaining, 0);
-        assert_eq!(engine.circuits.mix.samples_remaining, 959);
-        assert!(engine.circuits.mix.current > 0.0);
-        let blend = engine.circuits.mix.current;
-        engine.set_circuit_mode(CircuitMode::Fast);
-        assert_eq!(
-            engine.circuits.mix.current, blend,
-            "fade reversal must be continuous"
-        );
-        assert_eq!(
-            engine.circuits.preroll_remaining, 0,
-            "both chains are already running"
-        );
-        let heavy_before = engine.circuits.heavy.drive_n;
-        engine.render(&mut [0.0; 961]);
-        assert_eq!(
-            engine.circuits.heavy.drive_n - heavy_before,
-            1920,
-            "hidden chain stops at the fade endpoint inside the block"
-        );
-        assert_eq!(engine.circuits.mix.current, 0.0);
-        assert_eq!(engine.age_counter, age);
-        assert_eq!(engine.held_voice_count(), 1);
-
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        engine.reset();
-        assert_eq!(engine.circuits.preroll_remaining, 0);
-        assert_eq!(engine.circuits.mix.current, 1.0);
-        engine.set_circuit_mode(CircuitMode::Fast);
-        engine.set_sample_rate(96_000.0);
-        assert_eq!(engine.circuits.preroll_remaining, 0);
-        assert_eq!(engine.circuits.preroll_samples, 9600);
-        assert_eq!(engine.circuits.mix.current, 0.0);
-    }
-
-    #[cfg(feature = "runtime-models")]
-    #[test]
-    fn runtime_model_switch_preserves_notes_and_stops_hidden_chain() {
-        let mut engine = WurliEngine::new_with_circuit_mode(48_000.0, CircuitMode::Fast);
-        engine.warm_up();
-        engine.note_on(60, 0.8);
-        engine.note_on(67, 0.6);
-        let age = engine.age_counter;
-        let heavy_before = engine.circuits.heavy.drive_n;
-        engine.render(&mut [0.0; 128]);
-        assert_eq!(engine.circuits.heavy.drive_n, heavy_before);
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        let mut settling = vec![0.0; engine.circuits.preroll_samples as usize];
-        engine.render(&mut settling);
-        assert!(settling.iter().all(|x| x.is_finite()));
-        assert_eq!(engine.circuits.preroll_remaining, 0);
-        assert_eq!(engine.circuits.mix.current, 0.0);
-        let fast_before = engine.circuits.fast.drive_n;
-        let heavy_before = engine.circuits.heavy.drive_n;
-        let mut transition = [0.0; 96];
-        engine.render(&mut transition);
-        assert!(transition.iter().all(|x| x.is_finite()));
-        assert_eq!(engine.circuits.fast.drive_n - fast_before, 192);
-        assert_eq!(engine.circuits.heavy.drive_n - heavy_before, 192);
-        let mix = engine.circuits.mix.current;
-        assert!(mix > 0.0 && mix < 1.0);
-        engine.set_circuit_mode(CircuitMode::Fast);
-        assert_eq!(
-            engine.circuits.mix.current, mix,
-            "reversal must not jump the blend"
-        );
-        engine.render(&mut [0.0; 17]);
-        assert!(engine.circuits.mix.current < mix);
-        engine.set_circuit_mode(CircuitMode::Heavy);
-        let mut transition = [0.0; 1200];
-        engine.render(&mut transition);
-        assert!(transition.iter().all(|x| x.is_finite()));
-        assert_eq!(engine.circuits.mix.current, 1.0);
-        let fast_before = engine.circuits.fast.drive_n;
-        engine.render(&mut [0.0; 257]);
-        assert_eq!(engine.circuits.fast.drive_n, fast_before);
-        assert_eq!(
-            engine.age_counter, age,
-            "switching must not create/reseed voices"
-        );
-        assert_eq!(engine.held_voice_count(), 2);
-        assert_eq!(engine.active_voice_count(), 2);
-    }
-
     fn engine() -> WurliEngine {
         WurliEngine::new(44_100.0)
+    }
+
+    #[test]
+    fn test_held_keys_keep_ringing() {
+        // Every key held at once, soft and loud: none may be freed while it plainly sounds. The
+        // shortest ring here is the top key's at the soft touch, 0.41 s, so the hold is shorter.
+        const HOLD_S: f64 = 0.3;
+        let sr = 44_100.0;
+        let mut buf = [0.0f32; 256];
+        for velocity in [20.0 / 127.0, 1.0] {
+            let mut engine = WurliEngine::new(sr);
+            for note in tables::MIDI_LO..=tables::MIDI_HI {
+                engine.note_on(note, velocity);
+            }
+            for _ in 0..(HOLD_S * sr) as usize / buf.len() {
+                engine.render(&mut buf);
+            }
+            for note in tables::MIDI_LO..=tables::MIDI_HI {
+                assert_eq!(
+                    engine.count_voices_with_note_in_state(note, VoiceState::Held),
+                    1,
+                    "MIDI {note} at velocity {velocity:.2} stopped while held"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1684,9 +1959,10 @@ mod tests {
 
     #[test]
     fn test_polyphony_up_to_max_voices() {
+        // MAX_VOICES is the keyboard's 64 keys: every key down at once.
         let mut e = engine();
         for n in 0..MAX_VOICES {
-            e.note_on((36 + n) as u8, 0.8);
+            e.note_on(tables::MIDI_LO + n as u8, 0.8);
         }
         assert_eq!(e.held_voice_count(), MAX_VOICES);
     }
@@ -1695,11 +1971,25 @@ mod tests {
     fn test_voice_stealing_when_full() {
         let mut e = engine();
         for n in 0..MAX_VOICES {
-            e.note_on((36 + n) as u8, 0.8);
+            e.note_on(tables::MIDI_LO + n as u8, 0.8);
         }
-        e.note_on(96, 0.8);
+        e.note_on(96, 0.8); // a re-strike of a held key, with every slot taken
         assert_eq!(e.held_voice_count(), MAX_VOICES);
         assert!(e.has_steal_voice_for(96));
+    }
+
+    #[test]
+    fn test_steal_fade_takes_the_shared_fade_length() {
+        // The steal crossfade divides by its length, so it takes the engine's fade length, which
+        // is never shorter than one sample (a sample rate under 1 / FADE_S would otherwise give 0).
+        let mut e = engine();
+        for n in 0..MAX_VOICES {
+            e.note_on(tables::MIDI_LO + n as u8, 0.8);
+        }
+        e.note_on(96, 0.8);
+        let slot = e.voices.iter().find(|s| s.steal_voice.is_some()).unwrap();
+        assert_eq!(slot.steal_fade_len, fade_samples(e.sample_rate));
+        assert_eq!(fade_samples(0.5 / FADE_S), 1);
     }
 
     #[test]
@@ -1757,14 +2047,49 @@ mod tests {
         assert!(e.volume.current < 1.0);
     }
 
+    /// Drive multipliers for the full-scale invariant (`test_drive_scale`). 1.0 is the
+    /// circuit, where the worst case (R-11 at 0, full volume and tremolo, worst-phase ff
+    /// chord) drives the amp to 53 % of its clip input (2026-11-21), short of the rail. The
+    /// overdriven runs put it about 2x and 8x past the rail, where the invariant bites.
+    const INVARIANT_DRIVE_SCALES: [f64; 3] = [1.0, 4.0, 16.0];
+
+    /// An overdriven run must bring the power amp this close to its rail, or the stimulus
+    /// has stopped reaching it and the invariant is not being exercised.
+    const RAIL_REACHED: f64 = 0.99;
+
+    /// f32 output rounding (2^-24 relative) with room to spare: the speaker and output
+    /// mapping may not raise the peak by more than this.
+    const DOWNSTREAM_ROUNDING: f64 = 1e-6;
+
+    /// What one sweep of the invariant measured, worst case over its settings.
+    struct InvariantPeaks {
+        /// Final output peak, and the settings that produced it.
+        output: f32,
+        output_at: String,
+        /// Peak after the power amp (and, at an oversampled rate, the decimator): the
+        /// speaker's input.
+        amp: f64,
+        /// Largest output peak / amp peak of any one run: what the speaker and the output
+        /// mapping add.
+        downstream_gain: f64,
+        downstream_at: String,
+    }
+
     /// Structural invariant (2026-09-23): with the mapping FULL_SCALE_VOLTS = the
     /// amp's rail, the output cannot exceed full scale at ANY setting — the rail
     /// tanh bounds the amp and nothing downstream has gain > 1. Sweep the
     /// settings that raise the drive or add downstream stages: trim at its
     /// hottest (0 Ω) and at default, full volume, tremolo off and full, speaker
     /// bypass and authentic, MLP corrections off and on; worst-phase ff chord.
-    fn worst_peak_across_settings(sr: f64) -> (f32, String) {
-        let mut worst = (0.0f32, String::new());
+    /// `drive_scale` multiplies the amp's drive (see `INVARIANT_DRIVE_SCALES`).
+    fn worst_peak_across_settings(sr: f64, drive_scale: f64) -> InvariantPeaks {
+        let mut worst = InvariantPeaks {
+            output: 0.0,
+            output_at: String::new(),
+            amp: 0.0,
+            downstream_gain: 0.0,
+            downstream_at: String::new(),
+        };
         for &trim in &[0.0f64, tables::R11_REED_BAR_VOLUME_DEFAULT] {
             for &trem in &[0.0f64, 1.0] {
                 for &spk in &[0.0f64, 1.0] {
@@ -1777,6 +2102,7 @@ mod tests {
                         e.set_speaker_character(spk);
                         e.set_mlp_enabled(mlp);
                         e.set_noise_enabled(false);
+                        e.test_drive_scale = drive_scale;
                         e.warm_up();
                         let mut buf = vec![0.0f32; 1024];
                         for _ in 0..6 {
@@ -1793,18 +2119,29 @@ mod tests {
                         for &n in &[48u8, 55, 60, 63, 67, 70] {
                             e.note_on(n, 1.0);
                         }
-                        let mut peak = 0.0f32;
+                        let (mut out_peak, mut amp_peak) = (0.0f32, 0.0f64);
                         let mut pos2 = 0;
                         while pos2 < sr as usize {
                             let len = 1024.min(sr as usize - pos2);
                             e.render(&mut buf[..len]);
-                            for &s in &buf[..len] {
-                                peak = peak.max(s.abs());
-                            }
+                            out_peak = buf[..len].iter().fold(out_peak, |m, &s| m.max(s.abs()));
+                            amp_peak = e.out_buf[..len]
+                                .iter()
+                                .fold(amp_peak, |m, &v| m.max(v.abs()));
                             pos2 += len;
                         }
-                        if peak > worst.0 {
-                            worst = (peak, format!("trim={trim} trem={trem} spk={spk} mlp={mlp}"));
+                        let at = format!(
+                            "drive x{drive_scale} trim={trim} trem={trem} spk={spk} mlp={mlp}"
+                        );
+                        if out_peak > worst.output {
+                            worst.output = out_peak;
+                            worst.output_at = at.clone();
+                        }
+                        worst.amp = worst.amp.max(amp_peak);
+                        let gain = out_peak as f64 / amp_peak;
+                        if gain > worst.downstream_gain {
+                            worst.downstream_gain = gain;
+                            worst.downstream_at = at;
                         }
                     }
                 }
@@ -1813,51 +2150,92 @@ mod tests {
         worst
     }
 
-    /// At 44.1 kHz the output passes the 2x decimator. Its response to a rail-clipped edge
-    /// overshoots the flat top (a bandlimited clipped waveform always does; a true-peak meter
-    /// shows the same), by more the richer the clipped waveform's upper harmonics. Measured:
-    /// 1.0089 (2026-09-23), 1.0200 with the overlap pickup law and the provisional reed swing
-    /// (2026-09-26) — while the same probe without the decimator reads exactly 1.0000
-    /// (`test_output_never_exceeds_full_scale_without_decimator`), so nothing else adds level.
-    #[test]
-    fn test_output_never_exceeds_full_scale_across_settings() {
-        let worst = worst_peak_across_settings(44_100.0);
+    /// The most the 2x decimator can output for an input bounded by 1: the L1 norm of its
+    /// impulse response at the oversampled rate (an input matching the response's signs
+    /// reaches it). An impulse on an even input sample reads the even taps, on an odd one
+    /// the odd taps.
+    fn decimator_l1_gain() -> f64 {
+        /// Output samples per phase; the IIR response is far below f64 resolution by then.
+        const RESPONSE_LEN: usize = 1 << 14;
+        let mut l1 = 0.0;
+        for phase in 0..2 {
+            let mut os = Oversampler::new();
+            let mut input = vec![0.0f64; 2 * RESPONSE_LEN];
+            input[phase] = 1.0;
+            let mut response = vec![0.0f64; RESPONSE_LEN];
+            os.downsample_2x(&input, &mut response);
+            l1 += response.iter().map(|h| h.abs()).sum::<f64>();
+        }
+        l1
+    }
+
+    /// Checks shared by both rates: the speaker and the output mapping never raise the peak,
+    /// and the overdriven runs reach the rail (else nothing here is being exercised).
+    fn assert_full_scale_invariant(sr: f64, amp_bound: f64) {
+        let mut overdriven_amp = 0.0f64;
+        for drive in INVARIANT_DRIVE_SCALES {
+            let w = worst_peak_across_settings(sr, drive);
+            println!(
+                "{sr} Hz drive x{drive}: output {:.4} ({}); amp {:.4} (bound {amp_bound:.4}); \
+                 downstream gain {:.7} ({})",
+                w.output, w.output_at, w.amp, w.downstream_gain, w.downstream_at
+            );
+            assert!(
+                w.downstream_gain <= 1.0 + DOWNSTREAM_ROUNDING,
+                "{sr} Hz: the speaker or the output mapping raised the peak by {:.7}x at {} — \
+                 a stage after the power amp adds level (tables::FULL_SCALE_VOLTS)",
+                w.downstream_gain,
+                w.downstream_at
+            );
+            assert!(
+                w.amp <= amp_bound,
+                "{sr} Hz: the power amp's output peaked at {:.4}, past its bound {amp_bound:.4}",
+                w.amp
+            );
+            if drive > 1.0 {
+                overdriven_amp = overdriven_amp.max(w.amp);
+            }
+        }
         assert!(
-            worst.0 <= 1.025,
-            "output exceeded full scale beyond the decimator margin: peak {:.4} at {} — a \
-             downstream stage adds level or the mapping no longer equals the rail \
-             (tables::FULL_SCALE_VOLTS)",
-            worst.0,
-            worst.1
-        );
-        println!(
-            "worst-case peak across settings: {:.4} at {}",
-            worst.0, worst.1
+            overdriven_amp >= RAIL_REACHED,
+            "{sr} Hz: the overdriven runs drove the amp only to {overdriven_amp:.4} of its rail, \
+             so this test is not exercising it"
         );
     }
 
-    /// The strict form of the invariant: at 96 kHz the engine does not oversample, so there is
-    /// no decimator overshoot and the output must not exceed the rail at all.
+    /// At 44.1 kHz the amp's output passes the 2x decimator, whose response to a rail-clipped
+    /// edge overshoots the flat top (a bandlimited clipped waveform always does; a true-peak
+    /// meter shows the same): 1.0177 at drive x4 and 1.0877 at x16 (2026-11-21), the harder
+    /// the clipping the closer to the Gibbs 9 %. Its bound is the decimator's own worst case,
+    /// `decimator_l1_gain` (2.81), a guarantee rather than a fitted margin; the decimator's
+    /// passband and stopband are tested in `oversampler.rs`. What this test holds sharp is
+    /// everything after it: the speaker and output mapping add no level.
+    #[test]
+    fn test_output_never_exceeds_full_scale_across_settings() {
+        assert_full_scale_invariant(44_100.0, decimator_l1_gain());
+    }
+
+    /// The strict form: at 96 kHz the engine does not oversample, so the amp's output is the
+    /// rail-bounded tanh itself and may not exceed full scale at all.
     #[test]
     fn test_output_never_exceeds_full_scale_without_decimator() {
-        let worst = worst_peak_across_settings(96_000.0);
-        assert!(
-            worst.0 <= 1.001,
-            "output exceeded full scale with no decimator in the path: peak {:.4} at {} — a \
-             stage adds level (tables::FULL_SCALE_VOLTS)",
-            worst.0,
-            worst.1
-        );
+        /// The rail, with room for f32 output rounding.
+        const RAIL_BOUND: f64 = 1.001;
+        assert_full_scale_invariant(96_000.0, RAIL_BOUND);
     }
 
     /// Where does a rail-clipped chord pick up its overshoot? Compare the
     /// post-amp buffer (after the decimator, before the speaker) with the
     /// final output, at 44.1 kHz (oversampled) and 88.2 kHz (no decimator).
+    /// The drive is overdriven to the invariant's hardest setting, since no
+    /// playable chord reaches the rail since the 0.9.0 levels.
     #[test]
     #[ignore = "diagnostic probe"]
     fn full_scale_overshoot_probe() {
+        let overdrive = INVARIANT_DRIVE_SCALES[INVARIANT_DRIVE_SCALES.len() - 1];
         for &sr in &[44_100.0f64, 88_200.0] {
             let mut e = WurliEngine::new(sr);
+            e.test_drive_scale = overdrive;
             e.ensure_buffer_capacity(1024);
             e.set_volume(1.0);
             e.set_reed_bar_trim(0.0);
@@ -1973,18 +2351,31 @@ mod tests {
         );
     }
 
-    // ── Note clamping ───────────────────────────────────────────────────
+    // ── Keyboard range ──────────────────────────────────────────────────
 
     #[test]
-    fn test_note_clamps_to_valid_range() {
+    fn test_out_of_range_notes_are_ignored() {
         let mut e = engine();
-        e.note_on(0, 0.8); // below MIDI_LO
-        e.note_on(127, 0.8); // above MIDI_HI
-        assert_eq!(
-            e.held_voice_count(),
-            2,
-            "both notes clamped, both allocated"
-        );
+        for n in [0u8, 21, tables::MIDI_LO - 1, tables::MIDI_HI + 1, 108, 127] {
+            e.note_on(n, 0.8);
+        }
+        assert_eq!(e.active_voice_count(), 0, "no reed below A1 or above C7");
+        // The end keys themselves still play.
+        e.note_on(tables::MIDI_LO, 0.8);
+        e.note_on(tables::MIDI_HI, 0.8);
+        assert_eq!(e.held_voice_count(), 2);
+    }
+
+    #[test]
+    fn test_out_of_range_note_off_leaves_the_end_key_held() {
+        // On a larger keyboard E1 (MIDI 28) used to fold onto A1, so releasing E1
+        // could damp an A1 the player was still holding.
+        let mut e = engine();
+        e.note_on(tables::MIDI_LO, 0.8);
+        e.note_on(28, 0.8);
+        e.note_off(28);
+        e.choke(28);
+        assert_eq!(e.held_voice_count(), 1, "A1 must keep sounding");
     }
 
     // ── Sustain pedal ───────────────────────────────────────────────────
@@ -2038,17 +2429,17 @@ mod tests {
         let mut e = engine();
         e.set_sustain(true);
         for n in 0..(MAX_VOICES / 2) {
-            e.note_on((36 + n) as u8, 0.8);
-            e.note_off((36 + n) as u8); // → Sustained
+            e.note_on(tables::MIDI_LO + n as u8, 0.8);
+            e.note_off(tables::MIDI_LO + n as u8); // → Sustained
         }
         for n in (MAX_VOICES / 2)..MAX_VOICES {
-            e.note_on((36 + n) as u8, 0.8); // → Held
+            e.note_on(tables::MIDI_LO + n as u8, 0.8); // → Held
         }
         let sustained_before = e.sustained_voice_count();
         let held_before = e.held_voice_count();
         assert_eq!(sustained_before + held_before, MAX_VOICES);
 
-        e.note_on(127, 0.8); // forces a steal
+        e.note_on(tables::MIDI_HI, 0.8); // re-strikes a held key: forces a steal
         // The new voice replaces a Sustained slot; held count unchanged.
         assert_eq!(e.held_voice_count(), held_before + 1);
         assert_eq!(e.sustained_voice_count(), sustained_before - 1);
@@ -2142,12 +2533,12 @@ mod tests {
     }
 
     #[test]
-    fn test_all_notes_off_releases_clamped_stack() {
-        // Out-of-range notes clamp onto the end keys, so several Held voices
-        // share one note; note_off would release only the oldest of them.
+    fn test_all_notes_off_releases_restruck_stack() {
+        // Re-strikes without a note-off leave several Held voices on one key;
+        // note_off would release only the oldest of them.
         let mut e = engine();
-        for n in [21u8, 24, 28, 30] {
-            e.note_on(n, 0.8); // all clamp onto MIDI_LO
+        for _ in 0..4 {
+            e.note_on(tables::MIDI_LO, 0.8);
         }
         assert_eq!(e.held_voice_count(), 4);
         e.all_notes_off();
@@ -2191,7 +2582,7 @@ mod tests {
 
         // The 5 ms fade means the next block starts from where the notes were,
         // not from a step to zero, and the voices are gone within the fade.
-        let fade = (44_100.0f64 * 0.005) as usize;
+        let fade = (44_100.0f64 * FADE_S) as usize;
         let mut out = vec![0.0f32; 4096];
         e.render(&mut out);
         assert!(
@@ -2214,6 +2605,33 @@ mod tests {
             e.render(chunk);
         }
         out
+    }
+
+    #[test]
+    fn test_velocity_zero_is_a_note_off() {
+        // MIDI 1.0: a note-on at velocity 0 releases the note; it never strikes.
+        let mut e = engine();
+        e.ensure_buffer_capacity(512);
+        e.note_on(60, 0.0);
+        assert_eq!(e.active_voice_count(), 0, "velocity 0 strikes nothing");
+        e.note_on(60, 0.8);
+        e.note_on(60, 0.0);
+        assert_eq!(e.held_voice_count(), 0, "velocity 0 releases the held note");
+    }
+
+    #[test]
+    fn test_nan_hammer_contact_keeps_the_felt() {
+        let strike = |scale: Option<f64>| {
+            let mut e = engine();
+            e.ensure_buffer_capacity(512);
+            e.set_hammer_contact_scale(0.7);
+            if let Some(s) = scale {
+                e.set_hammer_contact_scale(s);
+            }
+            e.note_on(48, 0.8);
+            render_samples(&mut e, 4096)
+        };
+        assert_eq!(strike(Some(f64::NAN)), strike(None));
     }
 
     #[test]
@@ -2417,87 +2835,89 @@ mod tests {
     /// Power-amp drive-headroom probe (Phase-2 closing measurement).
     ///
     /// Reports peak and RMS of the signal actually presented to the power amp
-    /// (`preamp_out * volume_pot_gain(vol)`, at vol 0.5 and 1.0) so it can be
-    /// compared against the amp's linearity envelope. Reference points:
+    /// (`preamp_out * volume_pot_gain(vol)`) so it can be compared against the
+    /// amp's linearity envelope, and the engine's output peak (dBFS at the rail
+    /// reference; the plugin adds `OUTPUT_ALIGNMENT_DB`). Reference points:
     ///   * behavioural amp closed-loop gain 68.93x, rails at 22 V
     ///     => hard rail clip at 22 / 68.93 = 319 mV input
     ///   * SPICE reference: THD crosses 1% near 295-300 mV input, razor cliff above
     ///
-    /// Since 2026-09-23 the drive follows the drawn volume network, so the
-    /// probe runs at the default pot position and at full.
+    /// Shipping settings (MLP off, speaker bypassed, full tremolo depth), at
+    /// the default and full pot positions, with R-11 at its factory default and
+    /// at 0 (its hottest).
     #[test]
     #[ignore = "diagnostic probe"]
     fn power_amp_drive_headroom_probe() {
+        /// The behavioural amp's input at the rail: 22 V / 68.93.
+        const CLIP_INPUT_V: f64 = 0.319;
+        /// Strike delays sampling the tremolo phase; 162 ms is the worst for the chord.
+        const DELAYS_MS: [usize; 5] = [0, 44, 89, 133, 162];
         let sr = 44_100.0;
-        for vol in [0.8f64, 1.0] {
-            println!("  --- pot position {vol} (R-11 at its default) ---");
-            let mk = || {
-                let mut e = WurliEngine::new(sr);
-                e.ensure_buffer_capacity(1024);
-                e.set_volume(vol);
-                e.set_tremolo_depth(1.0);
-                e.set_speaker_character(0.0);
-                e.set_mlp_enabled(true);
-                e.set_noise_enabled(false);
-                e.warm_up();
-                e
-            };
-            let run = |e: &mut WurliEngine, total: usize| {
-                let mut buf = vec![0.0f32; 1024];
-                let mut pos = 0;
-                while pos < total {
-                    let len = 1024.min(total - pos);
-                    e.render(&mut buf[..len]);
-                    pos += len;
-                }
-            };
-            println!("  stimulus            peak mV    RMS mV   % of 319 mV clip");
-            // (a) single ff notes across the register
-            for note in [36u8, 48, 60, 72, 84] {
-                let mut best = (0.0f64, 0.0f64);
-                for delay_ms in [0usize, 44, 89, 133, 162] {
-                    let mut e = mk();
-                    run(&mut e, (sr as usize) * delay_ms / 1000);
-                    e.drive_peak = 0.0;
-                    e.drive_sumsq = 0.0;
-                    e.drive_n = 0;
-                    e.note_on(note, 0.95);
-                    run(&mut e, sr as usize);
-                    let rms = (e.drive_sumsq / e.drive_n as f64).sqrt();
-                    if e.drive_peak > best.0 {
-                        best = (e.drive_peak, rms);
+        for r11 in [tables::R11_REED_BAR_VOLUME_DEFAULT, 0.0] {
+            for vol in [0.8f64, 1.0] {
+                println!("  --- pot position {vol}, R-11 {r11:.0} ohm ---");
+                let mk = || {
+                    let mut e = WurliEngine::new(sr);
+                    e.ensure_buffer_capacity(1024);
+                    e.set_volume(vol);
+                    e.set_reed_bar_trim(r11);
+                    e.set_tremolo_depth(1.0);
+                    e.set_speaker_character(0.0);
+                    e.set_mlp_enabled(false);
+                    e.set_noise_enabled(false);
+                    e.warm_up();
+                    e
+                };
+                // Render `total` samples; returns the output's sample peak.
+                let run = |e: &mut WurliEngine, total: usize| {
+                    let mut buf = vec![0.0f32; 1024];
+                    let mut pos = 0;
+                    let mut peak = 0.0f32;
+                    while pos < total {
+                        let len = 1024.min(total - pos);
+                        e.render(&mut buf[..len]);
+                        peak = buf[..len].iter().fold(peak, |m, &s| m.max(s.abs()));
+                        pos += len;
                     }
+                    peak
+                };
+                // Worst case over the strike delays: (drive peak, drive RMS, output peak).
+                let measure = |notes: &[u8]| {
+                    let mut best = (0.0f64, 0.0f64, 0.0f32);
+                    for delay_ms in DELAYS_MS {
+                        let mut e = mk();
+                        run(&mut e, (sr as usize) * delay_ms / 1000);
+                        e.drive_peak = 0.0;
+                        e.drive_sumsq = 0.0;
+                        e.drive_n = 0;
+                        for &n in notes {
+                            e.note_on(n, 0.95);
+                        }
+                        let out_peak = run(&mut e, sr as usize);
+                        let rms = (e.drive_sumsq / e.drive_n as f64).sqrt();
+                        if e.drive_peak > best.0 {
+                            best = (e.drive_peak, rms, out_peak);
+                        }
+                    }
+                    best
+                };
+                println!("  stimulus           peak mV    RMS mV   % of clip   out dBFS");
+                let row = |label: &str, (pk, rms, out): (f64, f64, f32)| {
+                    println!(
+                        "  {label:<17} {:8.1}  {:8.1}   {:7.1}%   {:7.1}",
+                        pk * 1000.0,
+                        rms * 1000.0,
+                        pk / CLIP_INPUT_V * 100.0,
+                        20.0 * (out as f64).log10()
+                    );
+                };
+                // (a) single ff notes across the register
+                for note in [36u8, 48, 60, 72, 84] {
+                    row(&format!("note {note:>3} ff"), measure(&[note]));
                 }
-                println!(
-                    "  note {note:>3} ff       {:8.1}  {:8.1}   {:6.1}%",
-                    best.0 * 1000.0,
-                    best.1 * 1000.0,
-                    best.0 / 0.319 * 100.0
-                );
+                // (b) worst-phase ff chord: the same stimulus as the peak invariant
+                row("chord ff worst-ph", measure(&[48, 55, 60, 63, 67, 70]));
             }
-            // (b) worst-phase ff chord — same stimulus as the peak invariant
-            let mut best = (0.0f64, 0.0f64);
-            for delay_ms in [0usize, 44, 89, 133, 162] {
-                let mut e = mk();
-                run(&mut e, (sr as usize) * delay_ms / 1000);
-                e.drive_peak = 0.0;
-                e.drive_sumsq = 0.0;
-                e.drive_n = 0;
-                for &n in &[48u8, 55, 60, 63, 67, 70] {
-                    e.note_on(n, 0.95);
-                }
-                run(&mut e, sr as usize);
-                let rms = (e.drive_sumsq / e.drive_n as f64).sqrt();
-                if e.drive_peak > best.0 {
-                    best = (e.drive_peak, rms);
-                }
-            }
-            println!(
-                "  chord ff worst-ph  {:8.1}  {:8.1}   {:6.1}%",
-                best.0 * 1000.0,
-                best.1 * 1000.0,
-                best.0 / 0.319 * 100.0
-            );
         }
     }
 
@@ -2542,6 +2962,330 @@ mod tests {
             310.0, 319.0, 330.0,
         ] {
             println!("   {mv:8.1}  {:9.4}", thd_at(mv / 1000.0));
+        }
+    }
+
+    /// Every Speaker Character move lands exactly on its target: a move to 0 is a true bypass.
+    /// The engine feeds the speaker a 5 ms linear ramp, one value per sample. A deadband in the
+    /// speaker used to skip small changes, so a ramp could stop short of its target and stay
+    /// there, a move to 0 inside the "on" band, or a small target never reached. Every start
+    /// value on a 0.01 grid, to the endpoints, a target inside the old deadband and a mid
+    /// value, at three host rates.
+    #[test]
+    fn test_speaker_character_lands_exactly() {
+        /// 0 and 1 are the endpoints; 0.0017 sits inside the old 0.002 deadband of 0 and
+        /// above the speaker's bypass threshold; 0.5 is an ordinary mid setting.
+        const TARGETS: [f64; 4] = [0.0, 0.0017, 0.5, 1.0];
+        const GRID_STEPS: u32 = 100;
+        let mut block = [0.0f32; 1024];
+        for &sr in &[44_100.0f64, 48_000.0, 96_000.0] {
+            let mut e = WurliEngine::new(sr);
+            let mut stranded = Vec::new();
+            for step in 1..GRID_STEPS {
+                let start = f64::from(step) / f64::from(GRID_STEPS);
+                for &end in &TARGETS {
+                    e.set_speaker_character(start);
+                    e.render(&mut block);
+                    e.set_speaker_character(end);
+                    e.render(&mut block);
+                    if e.speaker.character() != end {
+                        stranded.push((start, end, e.speaker.character()));
+                    }
+                }
+            }
+            assert!(
+                stranded.is_empty(),
+                "{sr} Hz: {} of {} moves stopped short of their target, \
+                 e.g. (start, end, landed) = {:?}",
+                stranded.len(),
+                TARGETS.len() * (GRID_STEPS - 1) as usize,
+                &stranded[..stranded.len().min(4)]
+            );
+        }
+    }
+
+    /// Settings shared by the key-tap tests: full volume, a speaker setting off both ends, and
+    /// a chord struck after the chain has settled.
+    const KEY_TEST_CHORD: [u8; 4] = [41, 53, 60, 64];
+    const KEY_TEST_BLOCK: usize = 256;
+    const KEY_TEST_SECONDS: f64 = 1.5;
+
+    fn key_test_engine(sr: f64, tremolo_depth: f64) -> WurliEngine {
+        let mut e = WurliEngine::new(sr);
+        e.set_volume(1.0);
+        e.set_speaker_character(0.3);
+        e.set_tremolo_depth(tremolo_depth);
+        e
+    }
+
+    /// Strike the chord and render `KEY_TEST_SECONDS`, returning (out, key) concatenated.
+    fn key_test_play(e: &mut WurliEngine) -> (Vec<f32>, Vec<f32>) {
+        for &n in &KEY_TEST_CHORD {
+            e.note_on(n, 0.9);
+        }
+        let total = (e.sample_rate * KEY_TEST_SECONDS) as usize;
+        let (mut out, mut key) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        let mut o = [0.0f32; KEY_TEST_BLOCK];
+        let mut k = [0.0f32; KEY_TEST_BLOCK];
+        while out.len() < total {
+            e.render_with_key(&mut o, &mut k);
+            out.extend_from_slice(&o);
+            key.extend_from_slice(&k);
+        }
+        (out, key)
+    }
+
+    /// The tap is read-only: turning it on leaves the output bit-identical.
+    #[test]
+    fn test_key_tap_leaves_output_unchanged() {
+        for &sr in &[44_100.0f64, 96_000.0] {
+            let mut tapped = key_test_engine(sr, 1.0);
+            tapped.set_key_tap(true);
+            tapped.reset();
+            let mut plain = key_test_engine(sr, 1.0);
+            plain.reset();
+            let (out_tapped, _) = key_test_play(&mut tapped);
+            let (out_plain, key_plain) = key_test_play(&mut plain);
+            assert!(
+                out_tapped == out_plain,
+                "{sr} Hz: the key tap changed the output"
+            );
+            assert!(
+                key_plain.iter().all(|&s| s == 0.0),
+                "{sr} Hz: with the tap off, render_with_key must zero the key"
+            );
+        }
+    }
+
+    /// The key IS the output with tremolo depth 0: a tapped engine at full tremolo gives a
+    /// key bit-identical to the output of a second engine at depth 0, at an oversampled
+    /// rate and a native one. Both start from the same rest: the depth-0 engine renders a
+    /// block so its preamp holds the vibrato-off shunt, then both reset.
+    #[test]
+    fn test_key_is_the_output_with_tremolo_off() {
+        for &sr in &[44_100.0f64, 96_000.0] {
+            let mut tapped = key_test_engine(sr, 1.0);
+            tapped.set_key_tap(true);
+            let mut off = key_test_engine(sr, 0.0);
+            let mut block = [0.0f32; KEY_TEST_BLOCK];
+            off.render(&mut block);
+            tapped.reset();
+            off.reset();
+            let (out_tapped, key_tapped) = key_test_play(&mut tapped);
+            let (out_off, _) = key_test_play(&mut off);
+            assert!(
+                key_tapped == out_off,
+                "{sr} Hz: the key differs from the output at tremolo depth 0"
+            );
+            let peak = out_off.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let tremolo_diff = out_tapped
+                .iter()
+                .zip(&out_off)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                tremolo_diff > 0.01 * peak,
+                "{sr} Hz: full tremolo barely moved the output ({tremolo_diff} vs peak {peak}); \
+                 the comparison would not show a tremolo leak"
+            );
+        }
+    }
+
+    /// Strike the key-test chord and render `KEY_TEST_SECONDS` through `render`, calling
+    /// `check` after every block. Returns the output.
+    fn levels_test_play(e: &mut WurliEngine, mut check: impl FnMut(&WurliEngine)) -> Vec<f32> {
+        for &n in &KEY_TEST_CHORD {
+            e.note_on(n, 0.9);
+        }
+        let total = (e.sample_rate * KEY_TEST_SECONDS) as usize;
+        let mut out = Vec::with_capacity(total);
+        let mut o = [0.0f32; KEY_TEST_BLOCK];
+        while out.len() < total {
+            e.render(&mut o);
+            check(e);
+            out.extend_from_slice(&o);
+        }
+        out
+    }
+
+    /// Stage levels are read-only: turning them on leaves the output bit-identical. While
+    /// on they cover every rendered sample; while off, and after a reset, they read empty.
+    #[test]
+    fn test_stage_levels_leave_output_unchanged() {
+        for &sr in &[44_100.0f64, 96_000.0] {
+            let mut measured = key_test_engine(sr, 1.0);
+            measured.set_stage_levels(true);
+            measured.reset();
+            assert!(
+                measured.stage_levels().preamp.is_empty() && measured.stage_levels().amp.is_empty(),
+                "{sr} Hz: stage levels must read empty after a reset"
+            );
+            let mut plain = key_test_engine(sr, 1.0);
+            plain.reset();
+            let out_measured = levels_test_play(&mut measured, |e| {
+                let lv = e.stage_levels();
+                assert_eq!(lv.preamp.len(), KEY_TEST_BLOCK, "{sr} Hz: preamp levels");
+                assert_eq!(lv.amp.len(), KEY_TEST_BLOCK, "{sr} Hz: amp levels");
+            });
+            let out_plain = levels_test_play(&mut plain, |e| {
+                let lv = e.stage_levels();
+                assert!(
+                    lv.preamp.is_empty() && lv.amp.is_empty(),
+                    "{sr} Hz: stage levels must read empty while off"
+                );
+            });
+            assert!(
+                out_measured == out_plain,
+                "{sr} Hz: turning the stage levels on changed the output"
+            );
+        }
+    }
+
+    /// Each stage level is exactly its stage's output over its full scale. The preamp's
+    /// is checked against a twin preamp (and upsampler) fed the engine's reed sum; at
+    /// tremolo depth 0 the twin, held at the vibrato-off shunt from the same rest, hears
+    /// what the main preamp does (`test_key_is_the_output_with_tremolo_off`). The amp's
+    /// is checked against the amp output the engine leaves in its buffers: the
+    /// oversampled samples ahead of the decimator, or the base-rate samples.
+    #[test]
+    fn test_stage_levels_are_the_stage_outputs() {
+        for &sr in &[44_100.0f64, 96_000.0] {
+            let mut e = key_test_engine(sr, 0.0);
+            e.set_stage_levels(true);
+            // Render once so the main preamp holds the vibrato-off shunt, then rest.
+            let mut block = [0.0f32; KEY_TEST_BLOCK];
+            e.render(&mut block);
+            e.reset();
+
+            // The twin, from the same rest, through the same silent settle.
+            let mut twin = KeyChain::new(e.sample_rate, e.os_sample_rate);
+            let os_factor = if e.oversample { 2 } else { 1 };
+            for _ in 0..(e.sample_rate * WARM_UP_SECONDS) as usize * os_factor {
+                twin.preamp.process_sample(0.0);
+            }
+            let scale =
+                twin.preamp.open_circuit_output_factor() / preamp::OUTPUT_SATURATION_SWING_V;
+            let mut up = vec![0.0f64; KEY_TEST_BLOCK * 2];
+            let (mut preamp_peak, mut amp_peak) = (0.0f32, 0.0f32);
+
+            levels_test_play(&mut e, |e| {
+                let lv = e.stage_levels();
+                for i in 0..KEY_TEST_BLOCK {
+                    let (want_preamp, want_amp) = if e.oversample {
+                        if i == 0 {
+                            twin.oversampler
+                                .upsample_2x(&e.sum_buf[..KEY_TEST_BLOCK], &mut up);
+                        }
+                        let a = twin.preamp.process_sample(up[2 * i]).abs();
+                        let b = twin.preamp.process_sample(up[2 * i + 1]).abs();
+                        let amp = e.up_buf[2 * i].abs().max(e.up_buf[2 * i + 1].abs());
+                        ((a.max(b) * scale) as f32, amp as f32)
+                    } else {
+                        let p = twin.preamp.process_sample(e.sum_buf[i]).abs();
+                        ((p * scale) as f32, e.out_buf[i].abs() as f32)
+                    };
+                    assert!(
+                        lv.preamp[i] == want_preamp,
+                        "{sr} Hz: preamp level {} != {want_preamp} at sample {i}",
+                        lv.preamp[i]
+                    );
+                    assert!(
+                        lv.amp[i] == want_amp,
+                        "{sr} Hz: amp level {} != {want_amp} at sample {i}",
+                        lv.amp[i]
+                    );
+                    preamp_peak = preamp_peak.max(lv.preamp[i]);
+                    amp_peak = amp_peak.max(lv.amp[i]);
+                }
+            });
+            // The chord must register, or the equalities above prove nothing.
+            assert!(
+                preamp_peak > 1e-3 && amp_peak > 1e-2,
+                "{sr} Hz: the chord barely registered (preamp {preamp_peak}, amp {amp_peak})"
+            );
+        }
+    }
+
+    /// Stage levels at the playing extremes, in dB re each stage's full scale: the preamp
+    /// against TR-2's saturation swing, the amp against its rail. The preamp's level
+    /// depends only on the reeds and the tremolo; the amp's also on the pot and R-11, so
+    /// it is shown at the plugin default (pot 0.8, factory R-11) and at the hottest
+    /// setting (pot 1.0, R-11 at 0). Worst case over strike delays that sample one
+    /// tremolo period. MLP off, speaker bypassed, velocity 1.0.
+    #[test]
+    #[ignore = "diagnostic probe"]
+    fn stage_levels_probe() {
+        /// Strike delays sampling the tremolo phase (one period is about 175 ms).
+        const DELAYS_MS: [usize; 5] = [0, 44, 89, 133, 162];
+        /// Rendered after the strike: past every register's envelope peak.
+        const AFTER_STRIKE_S: f64 = 1.0;
+        let sr = 44_100.0;
+        let db = |x: f32| 20.0 * (x as f64).log10();
+        // Worst-phase (preamp peak, amp peak) for one stimulus and setting.
+        let measure = |notes: &[u8], depth: f64, vol: f64, r11: f64| {
+            let mut worst = (0.0f32, 0.0f32);
+            for delay_ms in DELAYS_MS {
+                let mut e = WurliEngine::new(sr);
+                e.ensure_buffer_capacity(1024);
+                e.set_volume(vol);
+                e.set_reed_bar_trim(r11);
+                e.set_tremolo_depth(depth);
+                e.set_speaker_character(0.0);
+                e.set_mlp_enabled(false);
+                e.set_noise_enabled(false);
+                e.warm_up();
+                e.set_stage_levels(true);
+                let mut buf = vec![0.0f32; 1024];
+                let mut run = |e: &mut WurliEngine, total: usize, track: bool| {
+                    let mut pos = 0;
+                    while pos < total {
+                        let len = 1024.min(total - pos);
+                        e.render(&mut buf[..len]);
+                        if track {
+                            let lv = e.stage_levels();
+                            worst.0 = lv.preamp.iter().fold(worst.0, |m, &x| m.max(x));
+                            worst.1 = lv.amp.iter().fold(worst.1, |m, &x| m.max(x));
+                        }
+                        pos += len;
+                    }
+                };
+                run(&mut e, (sr as usize) * delay_ms / 1000, false);
+                for &n in notes {
+                    e.note_on(n, 1.0);
+                }
+                run(&mut e, (sr * AFTER_STRIKE_S) as usize, true);
+            }
+            worst
+        };
+        let stimuli: [(&str, &[u8]); 8] = [
+            ("note 36", &[36]),
+            ("note 48", &[48]),
+            ("note 60", &[60]),
+            ("note 72", &[72]),
+            ("note 84", &[84]),
+            ("chord 6", &[48, 55, 60, 63, 67, 70]),
+            ("two hands 10", &[36, 43, 48, 52, 55, 60, 64, 67, 72, 76]),
+            (
+                "cluster 24",
+                &[
+                    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+                    68, 69, 70, 71,
+                ],
+            ),
+        ];
+        for depth in [0.0f64, 0.5, 1.0] {
+            println!("  --- tremolo depth {depth} (dB re full scale, velocity 1.0) ---");
+            println!("  stimulus       preamp   amp@default   amp@hottest");
+            for (label, notes) in stimuli {
+                let (pre, amp_default) =
+                    measure(notes, depth, 0.8, tables::R11_REED_BAR_VOLUME_DEFAULT);
+                let (_, amp_hot) = measure(notes, depth, 1.0, 0.0);
+                println!(
+                    "  {label:<13} {:7.1}   {:11.1}   {:11.1}",
+                    db(pre),
+                    db(amp_default),
+                    db(amp_hot)
+                );
+            }
         }
     }
 }

@@ -33,6 +33,7 @@ pub struct Observation {
     pub pickup_v: f64,
 }
 pub struct Key {
+    wear: pleasant_dsp::wear::Wear,
     reed: ContactReed,
     rate: f64,
     mass: f64,
@@ -106,6 +107,7 @@ impl Key {
             gap,
             edge_offset: neutral_offset(n),
             flux: 0.,
+            wear: Default::default(),
             observation: Default::default(),
         };
         k.reset();
@@ -143,9 +145,14 @@ impl Key {
             self.v -= 20. * dt;
             self.x += self.v * dt;
             if self.x > pos {
-                impact =
-                    self.reed
-                        .impact(self.x - pos, self.v - vel, self.tip_k, 0.085, dt, self.mass);
+                impact = self.reed.impact(
+                    self.x - pos,
+                    self.v - vel,
+                    self.tip_k * self.wear.stiffness(),
+                    0.085,
+                    dt,
+                    self.mass,
+                );
                 self.v -= impact * dt / self.mass;
                 self.x -= impact * dt * dt / self.mass;
             }
@@ -180,6 +187,10 @@ impl Key {
     }
 }
 impl Action for Key {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.reed.tune(wear);
+        self.wear = wear;
+    }
     type Observation = Observation;
     fn reset(&mut self) {
         self.reed.reset();
@@ -208,7 +219,7 @@ impl Action for Key {
     }
     fn release(&mut self) {
         self.target = 0.;
-        self.speed = 105.;
+        self.speed = 105. * (1. - 0.46 * self.wear.fatigue);
         self.pending = None;
     }
     fn set_pickup_distance_mm(&mut self, offset: f32) {

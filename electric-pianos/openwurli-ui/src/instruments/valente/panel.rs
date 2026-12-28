@@ -9,21 +9,18 @@ use pleasant_ui::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Volume,
-    Brilliance,
     Sustain,
 }
 impl Part {
     pub(super) fn rect(self) -> Rect {
         match self {
-            Self::Volume => (38., 293., 196., 57.),
-            Self::Brilliance => (264., 293., 196., 57.),
-            Self::Sustain => (501., 305., 175., 35.),
+            Self::Volume => (377., 289., 301., 46.),
+            Self::Sustain => (382., 343., 290., 34.),
         }
     }
     pub(super) fn level(self) -> Option<Knob> {
         match self {
             Self::Volume => Some(Knob::ValenteVolume),
-            Self::Brilliance => Some(Knob::ValenteBrilliance),
             Self::Sustain => None,
         }
     }
@@ -31,7 +28,7 @@ impl Part {
         super::slider_position(x, self.rect(), 6.)
     }
     pub(super) fn help(self) -> &'static str {
-        match self{Self::Volume=>"Move the passive volume wiper. A treble bypass changes the balance as the volume falls.",Self::Brilliance=>"Change the passive treble cut at the output jack.",Self::Sustain=>"Pull the shared damper rail to let neighboring reeds resonate. MIDI CC64 also operates the rail."}
+        match self{Self::Volume=>"Move the passive volume wiper. A treble bypass changes the balance as the volume falls.",Self::Sustain=>"Pull the shared damper rail to let neighboring reeds resonate. MIDI CC64 also operates the rail."}
     }
 }
 impl PianoView {
@@ -39,7 +36,7 @@ impl PianoView {
         if point_in_rect(x, y, (36., 100., 395., 138.)) {
             return Some(Target::HohnerKey);
         }
-        [Part::Volume, Part::Brilliance, Part::Sustain]
+        [Part::Volume, Part::Sustain]
             .into_iter()
             .find(|p| point_in_rect(x, y, p.rect()))
             .map(Target::Valente)
@@ -117,18 +114,13 @@ impl PianoView {
         d.text(452., 177., "Passive volume / brilliance", 12., TEXT);
         d.text(452., 202., "Damper pull", 11., MUTED);
         d.panel((18., 264., 692., 134.), PANEL, LINE);
-        for (p, label, v) in [
-            (Part::Volume, "VOLUME", c.volume),
-            (Part::Brilliance, "BRILLIANCE", c.brilliance),
-        ] {
-            d.horizontal_slider(
-                p.rect(),
-                label,
-                &format!("{:.0}%", v * 100.),
-                v as f32,
-                TEAL,
-            );
-        }
+        d.horizontal_slider(
+            Part::Volume.rect(),
+            "VOLUME",
+            &format!("{:.0}%", c.volume * 100.),
+            c.volume as f32,
+            TEAL,
+        );
         d.button(Part::Sustain.rect(), "Damper pedal", pedal, GOLD);
     }
 }

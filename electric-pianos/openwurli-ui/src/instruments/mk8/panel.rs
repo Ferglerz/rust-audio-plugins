@@ -1,6 +1,5 @@
 //! MK8 tine-to-pole voicing and the standard stereo control panel.
 use super::{set, toggle, EventContext, Instrument, Knob, PianoView, Rect, Target, WIDTH};
-use nih_plug::prelude::Param;
 use pleasant_ui::{
     draw::Draw,
     instrument_action::{self as action, CASTING, FELT, RUBBER, STEEL, WOOD},
@@ -13,10 +12,6 @@ pub(super) enum Part {
     Volume,
     Drive,
     Envelope,
-    Low,
-    Mid,
-    High,
-    Frequency,
     Resonance,
     Enable,
     Wave,
@@ -79,19 +74,19 @@ impl FxKnob {
         match self {
             Self::Amount => "AMOUNT",
             Self::Makeup => "MAKEUP",
-            Self::ChorusRate => "CHORUS RATE",
-            Self::ChorusDepth => "CHORUS DEPTH",
-            Self::PhaserRate => "PHASER RATE",
-            Self::PhaserDepth => "PHASER DEPTH",
-            Self::Time => "DELAY TIME",
+            Self::ChorusRate => "RATE",
+            Self::ChorusDepth => "DEPTH",
+            Self::PhaserRate => "RATE",
+            Self::PhaserDepth => "DEPTH",
+            Self::Time => "TIME",
             Self::Feedback => "FEEDBACK",
-            Self::Mix => "DELAY MIX",
+            Self::Mix => "MIX",
             Self::Ratio => "COMP RATIO",
             Self::ChorusTime => "CHORUS TIME",
             Self::PhaserFreq => "PHASER FREQ",
             Self::Spread => "DELAY SPREAD",
             Self::Jitter => "DELAY JITTER",
-            Self::DriveOut => "DRIVE OUTPUT",
+            Self::DriveOut => "DRIVE OUT",
             Self::Send => "FX SEND",
         }
     }
@@ -103,7 +98,7 @@ impl FxKnob {
             Self::ChorusDepth => "Adjust the excursion of the chorus delay clocks.",
             Self::PhaserRate => "Adjust the speed of the four-stage phaser sweep.",
             Self::PhaserDepth => "Adjust the excursion of the two swept phaser notches.",
-            Self::Time => "Set the bucket-brigade delay from 60 to 800 ms. Moving this slider replaces the tapped time.",
+            Self::Time => "Set the bucket-brigade delay from 60 to 800 ms. Turning this knob replaces the tapped time.",
             Self::Feedback => "Return part of each delayed signal to its input. High settings sustain the echoes.",
             Self::Mix => "Blend the direct and delayed stereo signals.",
             Self::Ratio => "Change the compressor gain reduction above the threshold.",
@@ -115,47 +110,21 @@ impl FxKnob {
             Self::Send => "Adjust the level from the equalizer into the onboard effects.",}
     }
     pub(super) fn rect(self) -> Rect {
-        fx_rect(match self {
-            Self::Amount => 1,
-            Self::Makeup => 2,
-            Self::ChorusRate => 4,
-            Self::ChorusDepth => 5,
-            Self::PhaserRate => 8,
-            Self::PhaserDepth => 9,
-            Self::Time => 11,
-            Self::Feedback => 12,
-            Self::Mix => 13,
-            Self::Ratio => 0,
-            Self::ChorusTime => 1,
-            Self::PhaserFreq => 2,
-            Self::Spread => 3,
-            Self::Jitter => 4,
-            Self::DriveOut => 5,
-            Self::Send => 6,
-        })
+        Part::Fx(self).rect()
     }
 }
-fn fx_rect(i: usize) -> Rect {
-    (
-        28. + (i % 7) as f32 * 97.,
-        276. + (i / 7) as f32 * 59.,
-        91.,
-        46.,
-    )
-}
+
+// The delay pot stops at 800 ms. Tap tempo shares its host parameter up to 2 s.
+pub(super) const TIME_LIMIT: f32 = (800. - 60.) / (2000. - 60.);
+
 use FxKnob::*;
-const EFFECTS: [Part; 14] = [
-    Part::Comp,
+const EFFECTS: [Part; 9] = [
     Part::Fx(Amount),
     Part::Fx(Makeup),
-    Part::Chorus,
     Part::Fx(ChorusRate),
     Part::Fx(ChorusDepth),
-    Part::Tap,
-    Part::Phaser,
     Part::Fx(PhaserRate),
     Part::Fx(PhaserDepth),
-    Part::Delay,
     Part::Fx(Time),
     Part::Fx(Feedback),
     Part::Fx(Mix),
@@ -171,20 +140,13 @@ const ALTERNATE: [Part; 7] = [
 ];
 const TABS: [Part; 3] = [Part::Preamp, Part::Effects, Part::Alternate];
 
-const PARTS: [Part; 13] = [
+const PREAMP: [Part; 6] = [
     Part::Volume,
     Part::Drive,
     Part::Envelope,
-    Part::Low,
-    Part::Mid,
-    Part::High,
-    Part::Frequency,
     Part::Resonance,
-    Part::Enable,
-    Part::Wave,
     Part::Rate,
     Part::Depth,
-    Part::Sustain,
 ];
 impl Part {
     pub(super) fn rect(self) -> Rect {
@@ -194,21 +156,27 @@ impl Part {
             Self::Preamp => return (455., 152., 68., 27.),
             Self::Effects => return (526., 152., 65., 27.),
             Self::Alternate => return (594., 152., 67., 27.),
-            Self::Fx(k) => return k.rect(),
-            Self::Comp => return fx_rect(0),
-            Self::Chorus => return fx_rect(3),
-            Self::Tap => return fx_rect(6),
-            Self::Phaser => return fx_rect(7),
-            Self::Delay => return fx_rect(10),
+            Self::Enable => return (470., 271., 122., 28.),
+            Self::Wave => return (602., 271., 94., 28.),
+            Self::Comp => return (31., 271., 140., 28.),
+            Self::Chorus => return (180., 271., 140., 28.),
+            Self::Phaser => return (329., 271., 140., 28.),
+            Self::Delay => return (478., 271., 110., 28.),
+            Self::Tap => return (594., 271., 100., 28.),
             _ => {}
         }
-        let i = PARTS.iter().position(|p| *p == self).unwrap();
-        (
-            30. + (i % 6) as f32 * 113.,
-            276. + (i / 6) as f32 * 59.,
-            104.,
-            46.,
-        )
+        for row in [&PREAMP[..], &EFFECTS[..], &ALTERNATE[..]] {
+            if let Some(i) = row.iter().position(|p| *p == self) {
+                let (left, width) = if row.len() == PREAMP.len() {
+                    (357., 342.)
+                } else {
+                    (29., 670.)
+                };
+                let w = width / row.len() as f32;
+                return (left + i as f32 * w, 305., w, 84.);
+            }
+        }
+        unreachable!("missing MK8 knob")
     }
     pub(super) fn level(self) -> Option<Knob> {
         Some(match self {
@@ -216,23 +184,11 @@ impl Part {
             Self::Volume => Knob::Mk8Volume,
             Self::Drive => Knob::Mk8Drive,
             Self::Envelope => Knob::Mk8Envelope,
-            Self::Low => Knob::Mk8Low,
-            Self::Mid => Knob::Mk8Mid,
-            Self::High => Knob::Mk8High,
-            Self::Frequency => Knob::Mk8Frequency,
             Self::Resonance => Knob::Mk8Resonance,
             Self::Rate => Knob::Mk8Rate,
             Self::Depth => Knob::Mk8Depth,
             _ => return None,
         })
-    }
-    pub(super) fn slider_value(self, x: f32) -> f32 {
-        let v = super::slider_position(x, self.rect(), 5.);
-        if self == Self::Fx(Time) {
-            v * (800. - 60.) / (2000. - 60.)
-        } else {
-            v
-        }
     }
     pub(super) fn help(self) -> &'static str {
         match self {
@@ -255,10 +211,6 @@ impl Part {
             Self::Envelope => {
                 "Sweep the resonant mid band with the level of the keys. Raise Mid for touch wah."
             }
-            Self::Low => "Boost or cut the band centered at 75 Hz.",
-            Self::Mid => "Boost or cut the voltage-controlled mid band.",
-            Self::High => "Boost or cut the band centered at 3 kHz.",
-            Self::Frequency => "Set the frequency of the mid band from 100 Hz to 2 kHz.",
             Self::Resonance => "Adjust the bandwidth of the swept midrange filter.",
             Self::Enable => "Switch the stereo Vari-Pan circuit on or off.",
             Self::Wave => {
@@ -270,21 +222,35 @@ impl Part {
         }
     }
 }
+fn panel_rows(page: u8) -> (&'static [Part], &'static [Part]) {
+    match page {
+        1 => (
+            &[
+                Part::Comp,
+                Part::Chorus,
+                Part::Phaser,
+                Part::Delay,
+                Part::Tap,
+            ],
+            &EFFECTS,
+        ),
+        2 => (&[], &ALTERNATE),
+        _ => (&[Part::Enable, Part::Wave], &PREAMP),
+    }
+}
+
 impl PianoView {
     pub(super) fn mk8_hit(&self, x: f32, y: f32) -> Option<Target> {
         if point_in_rect(x, y, (36., 101., 396., 134.)) {
             return Some(Target::HohnerKey);
         }
         let fx = &self.params.mk8.fx;
-        let controls = match fx.page() {
-            1 => &EFFECTS[..],
-            2 => &ALTERNATE[..],
-            _ => &PARTS[..],
-        };
+        let (buttons, controls) = panel_rows(fx.page());
         let tabs = if fx.fitted.value() { &TABS[..] } else { &[] };
         [Part::Board, Part::Sustain]
             .into_iter()
             .chain(tabs.iter().copied())
+            .chain(buttons.iter().copied())
             .chain(controls.iter().copied())
             .find(|p| point_in_rect(x, y, p.rect()))
             .map(Target::Mk8)
@@ -414,84 +380,44 @@ impl PianoView {
         );
         if fx.fitted {
             for ((part, label), i) in TABS.into_iter().zip(["Preamp", "Effects", "Alt"]).zip(0..) {
-                d.button(part.rect(), label, i == page, TEAL);
+                d.tab_button(part.rect(), label, i == page, TEAL);
             }
         } else {
             d.text(460., 166., &format!("SETBACK   {gap:+0.2} mm"), 11., TEXT);
         }
         d.button(Part::Sustain.rect(), "Damper pedal", pedal, GOLD);
         d.panel((18., 264., 692., 134.), PANEL, LINE);
-        if page > 0 {
-            let parts = if page == 1 {
-                &EFFECTS[..]
-            } else {
-                &ALTERNATE[..]
-            };
-            for &part in parts {
-                if let Part::Fx(k) = part {
-                    let knob = k.param(&p.fx);
-                    let v = knob.unmodulated_normalized_value();
-                    let handle = if k == Time {
-                        (v * (2000. - 60.) / (800. - 60.)).min(1.)
-                    } else {
-                        v
-                    };
-                    draw_slider(
-                        d,
-                        part.rect(),
-                        k.label(),
-                        &knob.normalized_value_to_string(v, true),
-                        handle,
-                    );
-                } else {
-                    let (label, on) = match part {
-                        Part::Comp => ("Comp", fx.compressor),
-                        Part::Chorus => ("Chorus", fx.chorus),
-                        Part::Phaser => ("Phaser", fx.phaser),
-                        Part::Delay => ("Delay", fx.delay),
-                        Part::Tap => ("Tap tempo", p.fx.tap_active()),
-                        _ => unreachable!(),
-                    };
-                    d.button(part.rect(), label, on, GOLD);
-                }
-            }
-            return;
-        }
-        for (part, label, knob) in [
-            (Part::Volume, "VOLUME", &p.volume),
-            (Part::Drive, "DRIVE", &p.drive),
-            (Part::Envelope, "ENVELOPE", &p.envelope),
-            (Part::Low, "LOW", &p.low),
-            (Part::Mid, "MID", &p.mid),
-            (Part::High, "HIGH", &p.high),
-            (Part::Frequency, "MID FREQ", &p.frequency),
-            (Part::Resonance, "MID RES", &p.resonance),
-            (Part::Rate, "PAN RATE", &p.rate),
-            (Part::Depth, "DEPTH", &p.depth),
-        ] {
-            let v = knob.unmodulated_normalized_value();
-            draw_slider(
-                d,
-                part.rect(),
-                label,
-                &knob.normalized_value_to_string(v, true),
-                v,
+        let (buttons, controls) = panel_rows(page);
+        if page != 1 {
+            d.text(
+                if page == 2 { 32. } else { 363. },
+                290.,
+                if page == 2 { "FX ALTERNATE" } else { "PREAMP" },
+                12.,
+                TEXT,
             );
         }
-        d.button(Part::Enable.rect(), "Vari-Pan", c.pan_enabled, GOLD);
-        d.button(
-            Part::Wave.rect(),
-            ["Square", "Ramp", "Triangle", "Sine"][p.wave.value() as usize],
-            false,
-            TEAL,
-        )
+        for &part in buttons {
+            let (label, on) = match part {
+                Part::Comp => ("Compressor", fx.compressor),
+                Part::Chorus => ("Chorus", fx.chorus),
+                Part::Phaser => ("Phaser", fx.phaser),
+                Part::Delay => ("Delay", fx.delay),
+                Part::Tap => ("Tap tempo", p.fx.tap_active()),
+                Part::Enable => {
+                    d.toggle_switch(part.rect(), "VARI-PAN", c.pan_enabled, TEAL);
+                    continue;
+                }
+                Part::Wave => (
+                    ["Square", "Ramp", "Triangle", "Sine"][p.wave.value() as usize],
+                    false,
+                ),
+                _ => unreachable!(),
+            };
+            d.button(part.rect(), label, on, GOLD);
+        }
+        for part in controls {
+            self.draw_dial(d, part.level().unwrap());
+        }
     }
-}
-
-fn draw_slider(d: &mut Draw, rect: Rect, label: &str, value: &str, handle: f32) {
-    let (x, y, w, _) = rect;
-    d.text(x + 5., y + 9., label, 10., TEAL);
-    d.text(x + 5., y + 25., value, 10., TEXT);
-    d.line(x + 5., y + 37., x + w - 5., y + 37., LINE, 3.);
-    d.square_rect(x + 3. + (w - 10.) * handle, y + 31., 4., 12., TEAL);
 }

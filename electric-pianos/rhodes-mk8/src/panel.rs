@@ -84,6 +84,7 @@ pub struct Panel {
     ramp: pleasant_dsp::interpolation::ControlRamp,
     rate: f64,
     source: Filter<2>,
+    eq_ratios: [f64; 2],
     low: Coeff,
     mid: Coeff,
     high: Coeff,
@@ -97,6 +98,37 @@ pub struct Panel {
     fx: crate::fx::Board,
 }
 impl Panel {
+    /// Static EQ for the editor, before the key envelope sweeps the mid band.
+    pub fn resting_eq(rate: f64, controls: Controls, ratios: [f64; 2]) -> [Coeff; 3] {
+        let c = controls.bounded(Controls::default());
+        [
+            Self::low_eq(rate, c.low_db, ratios[0]),
+            Self::mid_eq(rate, c, 0.),
+            Self::high_eq(rate, c.high_db, ratios[1]),
+        ]
+    }
+
+    fn low_eq(rate: f64, gain: f64, ratio: f64) -> Coeff {
+        Coeff::design(BiquadKind::Bell, 75. * ratio, gain, 0.75, rate)
+    }
+
+    fn high_eq(rate: f64, gain: f64, ratio: f64) -> Coeff {
+        Coeff::design(BiquadKind::Bell, 3000. * ratio, gain, 0.78, rate)
+    }
+
+    fn mid_eq(rate: f64, c: Controls, envelope: f64) -> Coeff {
+        // An envelope scales the control voltage on the resonant mid circuit.
+        let sweep = 1. + c.envelope * (envelope / 0.20).min(1.) * 7.;
+        let f = (c.mid_hz * sweep).min(2000.);
+        Coeff::design(
+            BiquadKind::Bell,
+            f,
+            c.mid_db,
+            0.5 + 4. * c.resonance.powi(2),
+            rate,
+        )
+    }
+
     /// Supply is 15 V externally. The published manual specifies the functional
     /// blocks; actual rail conversion, component Q values and coil impedance need measurement.
     pub fn new(rate: f64, c: Controls) -> Self {
@@ -140,6 +172,7 @@ impl Panel {
             ramp: pleasant_dsp::interpolation::ControlRamp::new(rate),
             rate,
             source,
+            eq_ratios: [1.; 2],
             low: Coeff::IDENTITY,
             mid: Coeff::IDENTITY,
             high: Coeff::IDENTITY,
@@ -154,6 +187,13 @@ impl Panel {
         };
         p.set_controls(c);
         p
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.low = Self::low_eq(self.rate, self.c.low_db, ratios[0]);
+            self.high = Self::high_eq(self.rate, self.c.high_db, ratios[1]);
+        }
     }
     pub fn set_fx_controls(&mut self, c: crate::fx::Controls) {
         self.fx.set(c);
@@ -175,10 +215,10 @@ impl Panel {
     }
     fn apply(&mut self, c: Controls) {
         if self.c.low_db != c.low_db {
-            self.low = Coeff::design(BiquadKind::Bell, 75., c.low_db, 0.75, self.rate);
+            self.low = Self::low_eq(self.rate, c.low_db, self.eq_ratios[0]);
         }
         if self.c.high_db != c.high_db {
-            self.high = Coeff::design(BiquadKind::Bell, 3000., c.high_db, 0.78, self.rate);
+            self.high = Self::high_eq(self.rate, c.high_db, self.eq_ratios[1]);
         }
         let changed = (
             self.c.envelope,
@@ -192,16 +232,7 @@ impl Panel {
         }
     }
     fn update_mid(&mut self) {
-        // An envelope scales the control voltage on the resonant mid circuit.
-        let sweep = 1. + self.c.envelope * (self.envelope / 0.20).min(1.) * 7.;
-        let f = (self.c.mid_hz * sweep).min(2000.);
-        self.mid = Coeff::design(
-            BiquadKind::Bell,
-            f,
-            self.c.mid_db,
-            0.5 + 4. * self.c.resonance.powi(2),
-            self.rate,
-        );
+        self.mid = Self::mid_eq(self.rate, self.c, self.envelope);
     }
     pub fn reset(&mut self) {
         self.fx.clear();

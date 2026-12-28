@@ -1,6 +1,7 @@
 //! Shared key ownership, damper pedal and click-free voice retirement for struck actions.
 /// A physical action owns resonator state; the keyboard only controls excitation and release.
 pub trait StruckAction {
+    fn apply_wear(&mut self, _wear: crate::wear::Wear) {}
     fn strike_key(&mut self, velocity: f32);
     fn release(&mut self);
     fn sustain(&mut self, down: bool);
@@ -14,6 +15,7 @@ struct Voice<A> {
     fade: u32,
 }
 pub struct StrikeKeys<A> {
+    wear: crate::wear::KeyboardWear,
     voices: Vec<Voice<A>>,
     low: u8,
     high: u8,
@@ -37,6 +39,7 @@ impl<A: StruckAction> StrikeKeys<A> {
             .collect();
         Self {
             voices,
+            wear: Default::default(),
             active: 0,
             held: 0,
             audition: None,
@@ -85,6 +88,10 @@ impl<A: StruckAction> StrikeKeys<A> {
             }
         }
     }
+    pub fn set_age(&mut self, age: crate::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         for v in &mut self.voices {
             v.action.clear();
@@ -96,24 +103,28 @@ impl<A: StruckAction> StrikeKeys<A> {
         self.audition = None;
         self.phase = 0;
     }
-    fn strike(&mut self, n: u8, v: f32) {
+    fn strike(&mut self, n: u8, v: f32) -> crate::wear::Wear {
         let voice = &mut self.voices[usize::from(n)];
         voice.action.reposition(self.gap);
         voice.action.sustain(self.sustain);
-        voice.action.strike_key(v);
+        let wear = self.wear.strike(n);
+        voice.action.apply_wear(wear);
+        voice.action.strike_key(wear.velocity(v));
         voice.fade = 0;
         self.active |= 1 << n;
+        wear
     }
-    pub fn note_on(&mut self, n: u8, v: f32) {
+    /// Return the accepted strike for a coupled resonator outside the action.
+    pub fn note_on(&mut self, n: u8, v: f32) -> Option<crate::wear::Wear> {
         if !self.accepts(n) || !v.is_finite() {
-            return;
+            return None;
         }
         if v <= 0. {
             self.note_off(n);
-            return;
+            return None;
         }
         self.held |= 1 << n;
-        self.strike(n, v);
+        Some(self.strike(n, v))
     }
     pub fn note_off(&mut self, n: u8) {
         if n >= 128 {
@@ -124,13 +135,13 @@ impl<A: StruckAction> StrikeKeys<A> {
             self.voices[usize::from(n)].action.release();
         }
     }
-    pub fn audition(&mut self, n: u8, v: f32) {
+    pub fn audition(&mut self, n: u8, v: f32) -> Option<crate::wear::Wear> {
         if !self.accepts(n) || !v.is_finite() || v <= 0. {
-            return;
+            return None;
         }
         self.audition_off();
         self.audition = Some(n);
-        self.strike(n, v);
+        Some(self.strike(n, v))
     }
     pub fn audition_off(&mut self) {
         if let Some(n) = self.audition.take() {

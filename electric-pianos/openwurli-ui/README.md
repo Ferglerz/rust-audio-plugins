@@ -1,6 +1,6 @@
 # Electric Pianos
 
-Electric Pianos is a stereo CLAP and VST3 instrument. The header selects OpenWurli, Stage 73 and Electric Grand directly. The **More pianos** menu groups additional instruments by family. Its Hohner section selects Clavinet D6 and E7, Pianet/Clavinet Duo, Pianet C, L, N and T, Cembalet and Cembalet N, and Electra-Piano. The Electric Grand panel offers CP-80 and CP-70B with shared EQ and tremolo settings. The bottom panel contains master volume, extended note range, appearance and the playable keyboard.
+Electric Pianos is a stereo CLAP and VST3 instrument. Click the current instrument name in the header to choose from all 26 pianos, grouped by maker and family. The Hohner section includes Clavinet D6 and E7, Pianet/Clavinet Duo, Pianet C, L, N and T, Cembalet and Cembalet N, and Electra-Piano. The Electric Grand panel offers CP-80 and CP-70B with shared EQ and tremolo settings. The theme switch is at the top right. Master volume and extended note range sit above the playable keyboard.
 
 Stage 73 shows **Panel Volume** and **Cable Load** when the passive jack is selected. Enable **Peterson Suitcase** to use the preamp’s **Volume**, **Bass**, **Treble**, **Speed** and **Intensity** controls. The Electric Grand tremolo speed readout shows cycles per second. On CP-80, CP-70B, Clavinet D6 and Clavinet E7, **Master Volume** also moves the modeled jack pots through their full travel. The master supplies the output gain once, with the original wiper loading preserved.
 
@@ -9,6 +9,28 @@ On **CP-80 and CP-70B**, moving Master Volume changes both the jack-buffer respo
 The instrument uses the previous OpenWurli UI host IDs. Existing OpenWurli sessions open on the reed model and use its Fast circuit, including sessions saved with Heavy. Existing standalone Stage 73 and Electric Grand installations have separate host IDs and can still recall their original sessions.
 
 The [Electric Pianos directory](../) contains the wrapper and the instrument crates. The wrapper's [instrument modules](src/instruments/) pair model panels with their host parameters where applicable. The [OpenWurli engine](vendor/openwurli-dsp/) is vendored with the wrapper. Shared instrument primitives live in the root [Pleasant DSP crate](../../pleasant-dsp/).
+
+## Age and instrument voicing · 0.6.1
+
+**Age** sits beside **Master** above the keyboard. It starts at 0% and follows you across all 32 piano and era choices, including every instrument in the piano menu. Each instance saves one automatable setting. Studio recall and Lock Studio leave it alone. Older sessions start at 0%.
+
+Play across the keyboard while turning Age up. A compacted tip gives a sharper attack. A yielding contact or a Pianet pad that lets go early gives a softer one. Shifts in pickup alignment change the harmonic balance. A worn mounting loses energy faster while a tired damper can take longer to stop the note. Each key keeps its own character with small changes from strike to strike. The Duo applies wear to both actions and keeps its mono output.
+
+Saved Age values now give a stronger effect. A good comparison is the same key at 0%, 50% and 100% with Studio bypassed. Listen separately to the attack, the held note and the release.
+
+Through 50%, each instrument keeps its original tuning. Above 50%, new strikes also get a repeatable offset of at most two cents in either direction at 100%. Turning the control leaves held notes and pedal tails at their current pitch.
+
+At 0%, the Wurli follows OpenWurli 0.10.0’s original decay across the keyboard. The extra register adjustment is gone. Reed Decay remains available. The CP-70B still uses neighbouring plain strings to estimate decay at B♭5 and B6. [Hardware sources, measurements and listening notes](research/age-and-decay.md)
+
+## Studio and audition controls · 0.4.0
+
+**Studio** stays on the right as you change instruments, Stage 73 eras or Electric Grand models. The power icon enables or bypasses the recording chain. New setups start bypassed. Choose a chain from the menu under the cabinet or console.
+
+**Studio** follows the piano’s own electronics and calibrated output trim, before final volume. It uses one shared processor with independent left and right paths. The Peterson, StereoVibe and MK8 retain their stereo motion. **Clean combo** has a midrange dip and a brighter cabinet. **Driven combo** pushes a more pronounced midrange into saturation and rolls off the top earlier. **Console** adds a gentle high shelf and saturation at line level. These are generic recording chains. **Drive** sets the input trim and **Output Trim** matches playback level. Each has a ±12 dB range. [Signal path and filters](src/studio/processor.rs)
+
+**Recall** is per plugin instance, with 32 setups. Each remembers bypass, chain and both trims. Switching the Peterson preamp or the MK8 FX board preserves the same setup. **Lock Studio** copies the current setup for comparison. You can switch pianos, edit the comparison and save the project while locked. **Unlock Studio** immediately replaces the selected model’s saved setup with the comparison. The other 31 stay as they were. Missing or invalid setups open bypassed. The comparison lock is an editor gesture. The individual settings support automation. [Setup identities and host parameters](src/studio.rs)
+
+**Touch** sets Soft, Medium or Hard for the playable keyboard and cutaway auditions, equivalent to MIDI velocities 32, 80 and 120. Incoming MIDI keeps its own velocity. Hold the play icon beside the pitch in a cutaway to repeat that note. Gold shows a pressed key. A teal bar marks a released note retained by a pedal.
 
 **Extended Notes** makes MIDI 0–127 playable on every model. Notes beyond the factory compass take their pitch from MIDI and use the closest native key for mechanical and pickup regulation. Disabling the switch limits new strikes. Held notes still accept releases.
 
@@ -28,7 +50,7 @@ The [Electric Pianos directory](../) contains the wrapper and the instrument cra
 
 **Pianet C and Pianet L** use adhesive pads and electrostatic reeds. The C panel offers the external amplifier DIN, headphone DIN, a knee swell and vibrato. The L panel offers the external amplifier DIN or the voltage across its two series speakers. Its knee lever switches the power off at zero. The plugin aligns the output levels before its four-millisecond monitor crossfade. The modeling probe preserves the electrical voltages at both terminals. [C and L boards](../pianet-n/src/early.rs)
 
-**Pianet/Clavinet Duo** drives both actions from each of its 60 keys. The pickup-bank split falls between MIDI 48 and 49. The two tabs set the footswitch registrations, and MIDI CC64 selects the foot contact. The sliders can reveal a branch that is already sounding. The normal jack combines both instruments. Separate Recording Outputs sends Clavinet to the left channel and Pianet to the right with the same conversion from volts. [Duo registrations and 20/40 pickup banks](../hohner-duo/src/lib.rs)
+**Pianet/Clavinet Duo** drives both actions from each of its 60 keys. The pickup-bank split falls between MIDI 48 and 49. The two tabs set the footswitch registrations, and MIDI CC64 selects the foot contact with Sustain Mod off. The sliders can reveal a branch that is already sounding. Both parts feed the centred mono mixer, alone, layered or split. **Breaking change in 0.4.0** — the separate recording outputs and their automation parameter `duo_record` have been removed. Projects using that split now hear the combined mix on both channels. [Duo registrations and 20/40 pickup banks](../hohner-duo/src/lib.rs)
 
 **Pianet N** uses adhesive pads and an electrostatic pickup. The panel has swell and optical modulation controls. **Pianet T** uses silicone suction pads and individual magnetic pickups into a passive output. Click the pad to play the displayed reed. Both use native ranges and release through pad contact. The instrument-family parameter defaults to the original Piano selector on old sessions. [Pianet reference and comparison](../pianet-n/README.md)
 
@@ -38,7 +60,7 @@ The Weltmeister Claviset 200 and Selmer Pianotron use a rotating cam to pluck ea
 
 ## Electric uprights
 
-Choose **More pianos → Electric Uprights → Storytone** for the 88-key electric upright. The diagram follows the hammer, strings and pickup plates. The soft pedal shortens hammer travel, the swell pedal raises the manual volume toward the optimum setting, and the damper pedal sustains the strings. MIDI CC67, CC11 and CC64 operate those pedals respectively. The mono output uses the amplifier's auxiliary tap. [Storytone mechanics, amplifier and reference limits](../storytone/README.md)
+Choose **Electric Uprights → Storytone** in the piano menu for the 88-key electric upright. The diagram follows the hammer, strings and pickup plates. The soft pedal shortens hammer travel, the swell pedal raises the manual volume toward the optimum setting, and the damper pedal sustains the strings. MIDI CC67, CC11 and CC64 operate those pedals respectively. The mono output uses the amplifier's auxiliary tap. [Storytone mechanics, amplifier and reference limits](../storytone/README.md)
 
 ## Columbia
 
@@ -68,7 +90,7 @@ The fixed trims target a −1 dBFS sample peak at the default 50% master volume.
 
 | Piano | Highest performance peak before trim | Applied trim |
 | --- | ---: | ---: |
-| OpenWurli | +2.21 dBFS | −3.21 dB |
+| OpenWurli | +1.19 dBFS | −2.19 dB |
 | Stage 73 | +3.66 dBFS | −4.66 dB |
 | Electric Grand 80 | −2.27 dBFS | +1.24 dB |
 | Electric Grand CP-70B | −1.88 dBFS | +0.88 dB |
@@ -77,7 +99,7 @@ The fixed trims target a −1 dBFS sample peak at the default 50% master volume.
 | Cembalet | −1.05 dBFS | +0.05 dB |
 | Cembalet N | −0.78 dBFS | −0.22 dB |
 | Electra-Piano | −26.41 dBFS | +25.40 dB |
-| Pianet/Clavinet Duo, common conversion for all jacks | +9.96 dBFS | −10.97 dB |
+| Pianet/Clavinet Duo, mono mixer | +9.96 dBFS | −10.97 dB |
 | Pianet C, external amplifier DIN | −18.76 dBFS | +17.75 dB |
 | Pianet C, headphone DIN | −0.61 dBFS | −0.40 dB |
 | Pianet L, external amplifier DIN | −22.10 dBFS | +21.09 dB |
@@ -113,31 +135,43 @@ At 48 kHz and MIDI velocity 96, the pedal-down difference measured **−18.58 dB
 
 For a hardware comparison, use tremolo off, fixed recording gain and the same direct output throughout. Strike the chord at 0.05 s, lower the pedal at 0.35 s on the second take, lift it at 1.15 s and release all three keys at 1.50 s. Pass the aligned takes with `--hardware up.wav down.wav` to compare pitch levels. Separate repeated strikes vary in phase and touch, so the hardware analysis reports each take’s spectrum. Isolated note-offs with known release times would further constrain the damper model.
 
-## Upstream update (0.2.1)
+## OpenWurli 0.10.0 in Electric Pianos 0.6.0
 
-The DSP tracks upstream **v0.9.1 “RestlessHeart”**, revision [`c05403b9b60f95b4908ae19727682e81803a7351`](https://github.com/hal0zer0/openwurli/commit/c05403b9b60f95b4908ae19727682e81803a7351), checked against upstream `main` on November 22, 2026. This brings upstream's removal of the hammer attack noise burst, retired engine cleanup, and MIDI/CLAP note-control fixes. The 0.2.1 wrapper introduced the character controls, extended notes, linear Volume and Extra Sag used here.
+The [upstream engine](https://github.com/hal0zer0/openwurli/commit/a8db517f5dd73d0bb2442df0bdb981b0abf3ab37) computes the contact between the felt and the moving reed. Seven modes carry that motion through the rest of the note. The 200A pickup model now includes the tuning solder, shield and raised bass fingers. The middle keys respond more to a change of touch in tone than in level. The top octave can be very quiet under a light touch. [Upstream release notes and limitations](https://github.com/hal0zer0/openwurli/blob/a8db517f5dd73d0bb2442df0bdb981b0abf3ab37/CHANGELOG.md#0100-itgetswurlier---2026-12-21)
 
-Wildcard note-on is ignored; wildcard note-off and CC 123/124–127 release every key while respecting sustain. CC 121 lifts sustain. CC 120 and CLAP choke fade the affected voices over 5 ms without resetting the circuit. Individual choke targets the exact pitch, including extended notes held after Extended Notes is disabled.
+Existing sessions keep their settings and automation. The attack, velocity response, sustain and level change with the engine. Bounce a track with the previous build if exact recall of that sound matters. The [register measurements](research/age-and-decay.md) document the earlier tail comparison.
 
-Existing Wurli voicing and volume automation retain their parameter IDs. The v0.9.1 attack differs slightly because the old noise burst is gone. Sessions originating before wrapper 0.2.0 also adopt the v0.9 physical model and its output level. Restore the previous source/build for exact older playback.
+At activation, instances at the same sample rate and hammer hardness share a background calculation of 64 keys × 127 velocities. Notes play immediately. A strike uses live contact during startup, for extended notes, for velocities between MIDI steps, while hardness differs from the cached value, or if two hammer contacts overlap. Dense high chords can take more CPU in these cases.
 
-See [local DSP changes](vendor/openwurli-dsp/LOCAL_CHANGES.md) for the integration boundaries. The earlier [CPU report](docs/cpu-optimization-results.md), [runtime-mode report](docs/runtime-modes.md), and [Heavy recovery proof](docs/heavy-recovery-shortcut-2026-10-03.md) describe the previous v0.7 engine; their performance and bit-equivalence claims do not apply to this version. The old SIMD reed/transistor paths, experimental circuit tables, shared shadow-preamp solve, and Heavy recovery shortcut are superseded by the v0.9 source. Generated preamp and power-amplifier circuit equations remain unchanged; their transistor helpers reuse an unchanged final evaluation, as the local tremolo solver already did.
+Out-of-range events leave the end reeds alone. A zero-velocity note-on releases that pitch. Wildcard note-off and CC 123–127 respect sustain. CC 121 lifts sustain. CC 120 and CLAP choke fade voices over 5 ms. A specific choke still reaches an extended key after Extended Notes has been turned off.
 
-The [first v0.9.1 optimization pass](docs/optimizations-2026-11-22/README.md) rejected a reed SIMD candidate with a release regression. The [SIMD follow-up](docs/simd-investigation-2026-11-22/README.md) keeps the fundamental scalar for air drag and uses consistent upper-mode pairs through damping, oscillation and renormalization. This revised implementation matches the scalar output bit for bit and passes the performance gates. In the measured 32/64-voice cases, isolated reeds use about 19% less time while held and 10–11% less while releasing; complete Fast rendering improves by about 2.8/3.9% for held notes. Heavy gains are under 1%. The original rejected implementation and scalar reference remain in the wrapper tests.
+[Local DSP changes](vendor/openwurli-dsp/LOCAL_CHANGES.md) document the build and integration. The [v0.9.1 optimisation results](docs/optimizations-2026-11-22/README.md) and earlier circuit reports describe older engines.
 
 ## Controls
 
 The Reed Action cutaway shows a felt hammer striking a steel reed between the fingers of a capacitive pickup. Play a MIDI note or click the on-screen keyboard to see the strike in slow motion. Drag the hammer, reed or pickup vertically to adjust Hammer Hardness, Reed Decay or Pickup Height. Double-click a part to restore its default.
 
-The 728 × 588 editor puts the component knobs beside their diagram labels. Stage 73 has a Rhodes era dropdown and draggable tine and pickup adjustments. The Electric Grand cutaway follows the sounding key’s string course and its hammer can audition that pitch. The shared range switch selects the physical compass of the current piano or the full MIDI keyboard.
+The 984 × 620 editor has a Dark, Light and Auto appearance switch at the top right. The bottom panel groups **Master**, **Age**, **Touch**, **Extended Notes** and the pickup settings above the playable keyboard. Drag a knob vertically to adjust it or double-click to reset it. **Pickup Drive** is in the Wurli’s **Tone & Response** panel.
+
+The EQ graph shows the tone controls’ combined response relative to factory settings. Drag a point or its readout vertically to adjust a continuous control. Vibanet retains five positions per band, spaced 7.5 dB apart. The MK8 Mid point moves horizontally from 100 Hz to 2 kHz even with the override off. Mid Res adjusts the width. Its curve shows the resting shape before the envelope sweep.
+
+On the D6, E7 and Duo, the graph compares the selected tone tabs with all four tabs engaged. Switching every tab off silences the Clavinet branch. On the Duo the Pianet remains independent. The Claviset 200 shows each register relative to Piano / Vibes. CP-80 Brilliance stays on its switch and is included in the trace.
+
+Turn on **EQ Frequency → Override** in the bottom Master panel to move fixed bands sideways. Gold points show the available adjustments. A switched section moves horizontally only, and its original button still selects it. Double-click a point to reset its editable axes. Turn Override off to hear the original frequencies while keeping your edits. The host saves the switch and the individual frequencies, including a separate setting for each Claviset register.
+
+Each band has a bounded frequency range. On modeled analog networks the frequency marks are nominal. Moving a point changes the circuit’s component values, and neighboring sections can shift the actual peaks and dips. The graph follows the resulting response.
+
+Stage 73 has a Rhodes era dropdown and draggable tine and pickup adjustments. The Electric Grand cutaway follows the sounding key’s string course and its hammer can audition that pitch. The shared range switch selects the physical compass of the current piano or the full MIDI keyboard.
 
 Pickup Height moves all pickup fingers up or down by up to 0.120 mm from their stock positions. Sounding reeds follow a height change over 10 ms, including notes held by the sustain pedal. Raising the fingers moves them farther from the resting bass reeds and closer to the treble reeds. The range is a plugin design choice. Wurlitzer describes voicing individual reeds by adjusting their pickup fingers vertically. [Series 200 service manual, figure O](https://www.jupitervintagepianos.com/wp-content/uploads/2023/10/Wurlitzer-Series-200-Service-Manual.pdf#page=16)
 
 Reed Decay spans 0.5–20×, Hammer Hardness spans 0.5–2× and Pickup Drive spans 0.5–1.04×. All multipliers are neutral at 1×. Reed and hammer settings affect newly started notes. Pickup Drive scales the physical swing in millimetres, including the associated air-drag loss. Cell Response shows the recovery time of the tremolo photocell, from 4.4 to 280 ms. At the stock 35 ms setting its attack is 2.5 ms. The two times scale together. Existing saved multipliers keep their timing. Host automation stored as normalized knob positions spans the wider range, with the stock cell at the same one-third position. With Tremolo Depth above zero, shorter recovery sharpens the pulse and longer recovery smooths it.
 
-Learned voicing is always active, now using upstream's corrected-pitch training and its tuning/decay corrections. The retired MLP pickup-displacement correction is no longer applied. The retired `mlp` and noise IDs are ignored when loading old state. Hiss stays disabled in both native preamps.
+With sustain down, repeating a released OpenWurli note carries its reed motion and pickup charge into the next strike. The speed of the reed at the felt changes how much of the next strike reaches the pickup. The two motions combine into one vibrating reed when the hammer leaves. The same-pitch comparison covers both strike orders at different repeat intervals. Independently held mouse and MIDI notes keep their own key ownership.
 
-Volume retains its existing linear output behavior and 50% default. Internally the v0.9 physical volume network stays at upstream's nominal 80% position and factory reed-bar trim. The +14 dB alignment follows the circuit/speaker chain, then Extra Sag applies optional level-dependent compression with the existing 8 ms attack, 150 ms release and strength of 12. Volume follows these stages, so changing it does not change tone or sag. Extra Sag defaults off and saved settings survive.
+The wrapper keeps learned voicing enabled. Its retrained corrections apply to the frequencies and decay of modes 2–6. The separate fundamental decay curve still needs pitch-verified reference recordings. The retired MLP pickup-displacement correction is no longer applied. The retired `mlp` and noise IDs are ignored when loading old state. Hiss stays disabled in both native preamps.
+
+Volume retains its existing linear output behavior and 50% default. Internally the v0.10 physical volume network stays at upstream's nominal 80% position and factory reed-bar trim. The +12 dB alignment follows the circuit/speaker chain, then Extra Sag applies optional level-dependent compression with the existing 8 ms attack, 150 ms release and strength of 12. Volume follows these stages, so changing it does not change tone or sag. Extra Sag defaults off and saved settings survive.
 
 The shipping Wurli uses the handwritten preamp and behavioral power amplifier. The optional `heavy-reference` Cargo feature preserves access to the original dual-circuit DSP regression tests. The installed plugin exposes one circuit.
 
@@ -149,13 +183,15 @@ From the workspace root:
 
 ```sh
 cargo check -p openwurli-ui
-cargo test -p openwurli-ui --release --quiet
+cargo test -p openwurli-ui --lib wurli --quiet
+cargo test -p openwurli-ui --test upstream_audio --quiet -- --include-ignored
+cargo test -p openwurli-ui --features heavy-reference --test upstream_audio --quiet
 ./electric-pianos/openwurli-ui/scripts/install.sh
 ```
 
 The installer rebuilds from the current source, verifies the bundled executables, installs both formats, and verifies the signed installed bundles. Reload the plugin in the host after replacing a loaded bundle.
 
-Release tests cover the model switch, MIDI timing, range changes, voicing, stereo tremolo, master volume, sag and the saved parameter schema. The fixture comparisons use independent upstream renders. [Audio fixtures](tests/fixtures/upstream-0.9.1/README.md)
+Release tests cover the model switch, MIDI timing, range changes, voicing, stereo tremolo, master volume, sag and the saved parameter schema. The fixture comparisons use independent upstream renders. [Audio fixtures](tests/fixtures/upstream-0.10.0/README.md)
 
 ## License and attribution
 

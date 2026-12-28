@@ -45,6 +45,9 @@ use pleasant_dsp::filters::{BiquadCoefficients, TransposedDirectForm2};
 use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
 
 impl StruckAction for Fork {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.wear(wear);
+    }
     fn strike_key(&mut self, v: f32) {
         self.strike(hammer_speed(v));
     }
@@ -100,6 +103,10 @@ impl Engine {
             tail: false,
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keys.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.keys.reset();
         self.filters = Default::default();

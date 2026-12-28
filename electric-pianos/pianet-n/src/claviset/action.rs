@@ -15,6 +15,7 @@ pub struct Observation {
 }
 
 pub struct Key {
+    wear: pleasant_dsp::wear::Wear,
     modes: Vec<beam::Mode>,
     damper_ratio: Vec<f64>,
     rate: f64,
@@ -104,6 +105,7 @@ impl Key {
         // These are unmeasured effective lip dimensions projected into the reed plane.
         let radius = s.pluck / (38f64.to_radians().sin() - (-4f64).to_radians().sin());
         let mut k = Self {
+            wear: Default::default(),
             modes,
             damper_ratio,
             rate,
@@ -164,6 +166,13 @@ impl Key {
             ..Default::default()
         };
     }
+    pub fn set_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        for mode in &mut self.modes {
+            mode.tune(wear);
+        }
+        self.wear = wear;
+    }
+
     pub fn press(&mut self, velocity: f64) {
         if self.goal > 0. || self.travel > 0.12 || !self.armed {
             self.release();
@@ -180,7 +189,7 @@ impl Key {
         self.goal = fraction.clamp(0., 1.);
         // Fixed escapement sets pluck displacement. Attack speed varies slightly.
         self.speed = if self.goal < self.travel {
-            96.
+            96. * (1. - 0.42 * self.wear.fatigue)
         } else {
             73. + 8. * velocity.clamp(0., 1.)
         };
@@ -209,7 +218,8 @@ impl Key {
             v_felt += r * m.pad * m.velocity();
         }
         let lip = if self.armed && self.goal > 0. && self.goal >= self.travel && overlap > 0. {
-            (self.lip_k * (height - x_pick) / (1. + self.lip_k * self.lip_response)).max(0.)
+            let lip_k = self.lip_k * (1. - 0.54 * self.wear.fatigue);
+            (lip_k * (height - x_pick) / (1. + lip_k * self.lip_response)).max(0.)
         } else {
             0.
         };

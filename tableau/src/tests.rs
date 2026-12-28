@@ -2,86 +2,156 @@ use super::{engine::*, params::Controls, patch::*, waves};
 use nih_plug::prelude::Params;
 use std::collections::HashSet;
 
-#[test]
-fn captures_only_moves_and_inherits_later_base_edits() {
-    let mut b = Bank::default();
-    let mut p = b.base;
-    p.knobs[RES] = 0.82;
-    p.depth[0][POS_A] = 0.;
-    p.depth[4][OUT] = -0.2;
-    b.save(2, &p);
-    assert_eq!(b.slots[2].as_ref().unwrap().edits.count(), 3);
-    b.base.knobs[CUTOFF] = 0.1;
-    b.base.knobs[RES] = 0.4;
-    b.base.depth[0][POS_A] = 0.9;
-    b.base.depth[1][POS_B] = 0.7;
-    let heard = b.resolve(&p, FIRST + 2, [0.; 6]);
-    assert_eq!(heard.knobs[CUTOFF], 0.1);
-    assert_eq!(heard.knobs[RES], 0.82);
-    assert_eq!(heard.depth[0][POS_A], 0.);
-    assert_eq!(heard.depth[1][POS_B], 0.7);
-    assert_eq!(heard.depth[4][OUT], -0.2);
+fn first_mut(bank: &mut Bank) -> &mut Patch {
+    &mut bank.slots[0].as_mut().unwrap().sound
 }
 
 #[test]
-fn armed_copy_keeps_other_moves_and_leaves_source_unchanged() {
+fn five_scenes_keep_independent_sounds_and_routes() {
     let mut b = Bank::default();
-    let mut take = b.base;
-    take.knobs[OUT] = 0.3;
-    let original = b.overlay(1, &b.base);
-    take = b.overlay(1, &take);
-    take.knobs[RELEASE] = 0.99;
-    b.save(3, &take);
-    let saved = b.overlay(3, &b.base);
-    assert_eq!(saved.knobs[OUT], 0.3);
-    assert_eq!(saved.knobs[RELEASE], 0.99);
-    assert_eq!(saved.knobs[MIX], original.knobs[MIX]);
-    assert_eq!(saved.depth, original.depth);
-    assert_eq!(original, b.overlay(1, &b.base));
+    let mut p = Patch::default();
+    p.knobs[RES] = 0.82;
+    p.depth[0][POS_A] = 0.;
+    p.depth[4][OUT] = -0.2;
+    b.save(4, &p);
+    first_mut(&mut b).knobs[CUTOFF] = 0.1;
+    first_mut(&mut b).depth[1][POS_B] = 0.7;
+    let live = Patch::default();
+    assert_eq!(b.resolve(&live, FIRST + 4, [0.; SLOTS.len()]), p);
+    b.slots[0] = None;
+    assert_eq!(b.resolve(&live, FIRST, [0.; SLOTS.len()]), live);
+    assert_eq!(b.resolve(&live, LIVE, [0., 0., 0., 0., 1.]), p);
+}
+
+#[test]
+fn orbit_and_scene_amounts_share_centre_spokes_edges_and_endpoints() {
+    let pad = crate::studio::Pad::default();
+    assert_eq!(pad.weights_at([0.5; 2]), [0.; SLOTS.len()]);
+    for (i, node) in pad.nodes.iter().enumerate() {
+        let next = (i + 1) % SLOTS.len();
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let mut expected = [0.; SLOTS.len()];
+            expected[i] = t;
+            for other in [0., 1. - t] {
+                expected[next] = other;
+                let pos = pad.point(expected);
+                let actual = pad.weights_at(pos);
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert!((a - e).abs() < 1e-5, "{actual:?} vs {expected:?}");
+                }
+            }
+        }
+        assert_eq!(pad.weights_at(*node)[i], 1.);
+    }
+}
+
+#[test]
+fn orbit_reaches_the_same_sound_and_depths_as_the_manual_blend() {
+    let bank = Bank::default();
+    let mut engine = Engine::new(48000.);
+    let mut live = Patch::default();
+    let pad = engine.settings.design.pad;
+    let expected = [0., 0., 0., 0.25, 0.5];
+    live.knobs[196..198].copy_from_slice(&pad.point(expected));
+    engine.configure(
+        &bank,
+        live,
+        LIVE,
+        0.,
+        Default::default(),
+        [Route::default(); CONNECTIONS],
+    );
+    engine.note_on(0, 60, 0.8, None);
+    for _ in 0..512 {
+        engine.tick();
+    }
+    let frame = engine.frame();
+    let manual = bank.resolve(&live, LIVE, expected);
+    for (a, b) in frame.weights.into_iter().zip(expected) {
+        assert!((a - b).abs() < 1e-5);
+    }
+    for i in DESTINATIONS {
+        assert!((frame.knobs[i] - manual.knobs[i]).abs() < 1e-5);
+        for s in 0..SOURCES.len() {
+            assert!((frame.depth[s][i] - manual.depth[s][i]).abs() < 1e-5);
+        }
+    }
 }
 
 #[test]
 fn morph_endpoints_and_overlapping_weights_include_routing() {
     let b = Bank::default();
     let live = Patch::default();
-    let a = b.overlay(0, &b.base);
-    let c = b.overlay(2, &b.base);
-    let mix = |x, y| b.resolve(&live, FIRST, [x, 0., y, 0., 1., 0.]);
+    let a = *b.scene(0).unwrap();
+    let c = *b.scene(3).unwrap();
+    let mix = |x, y| b.resolve(&live, FIRST, [x, 0., 0., y, 0.]);
     assert_eq!(mix(0., 0.), a);
     assert_eq!(mix(0., 1.), c);
     assert_eq!(mix(1., 1.), a.lerp(&c, 0.5));
     let half = mix(0., 0.5);
     assert_eq!(half, a.lerp(&c, 0.5));
     assert!((half.depth[1][CUTOFF] - 0.1).abs() < 1e-6);
-    assert_eq!(b.resolve(&live, BASE, [0.; 6]), b.base);
+    assert_eq!(
+        b.resolve(&live, FIRST, [0.; SLOTS.len()]),
+        *b.scene(0).unwrap()
+    );
 }
 
 #[test]
 fn host_ids_are_unique_and_scenes_round_trip_including_names() {
-    assert_eq!(NAMES.into_iter().collect::<HashSet<_>>().len(), N);
+    assert_eq!(
+        DESTINATIONS
+            .map(|i| NAMES[i])
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .len(),
+        DESTINATIONS.len()
+    );
     let controls = Controls::default();
     let ids: HashSet<_> = controls.param_map().into_iter().map(|p| p.0).collect();
+    assert!(ids.contains(&format!("t47_d_{}_{}", GLIDE_VELOCITY + 1, CHANNEL[CUTOFF] + 1)));
+    assert!(controls.scene_route(GLIDE_VELOCITY, 0, None).bipolar);
+    for source in [CHORD_SIZE, CHORD_SPAN, GAIN_REDUCTION] {
+        assert!(ids.contains(&format!("t47_d_{}_{}", source + 1, CHANNEL[RES] + 1)));
+        assert!(!controls.scene_route(source, 4, None).bipolar);
+    }
     assert_eq!(
         ids.len(),
-        7 + 4 * crate::morph::CONNECTIONS + STORED_SLOTS + N * (1 + SOURCES.len())
+        8 + 4 * crate::morph::CONNECTIONS + SLOTS.len() + DESTINATIONS.len() * (1 + SOURCES.len())
     );
     let mut edit = controls.working();
+    for key in NOISE_PM..NOISE_END {
+        assert!(ids.contains(&format!("t47_v_{}", CHANNEL[key] + 1)));
+        assert!(ids.contains(&format!("t47_d_4_{}", CHANNEL[key] + 1)));
+        edit.knobs[key] = (key - NOISE_PM + 1) as f32 / 21.;
+        edit.depth[3][key] = -0.42;
+    }
+    for (osc, key) in WARMTH.into_iter().enumerate() {
+        edit.knobs[key] = 0.2 * (osc + 1) as f32;
+        edit.depth[osc][key] = -0.34;
+    }
     edit.knobs[RELEASE] = 0.17;
     edit.knobs[CUT3] = 0.37;
     edit.knobs[CHAIN_ORDER] = 1.;
     edit.depth[0][BLEND_X] = 0.15;
     edit.depth[1][BLEND_Y] = -0.3;
     edit.depth[20][core_axes(2)[1]] = -0.53;
+    edit.depth[GLIDE_VELOCITY][CUTOFF] = 0.35;
+    edit.depth[CHORD_SIZE][CUTOFF] = -0.15;
+    edit.depth[CHORD_SPAN][POS_B] = 0.28;
+    edit.depth[GAIN_REDUCTION][RES] = -0.25;
     edit.depth[0][DRIVE_B] = -0.4;
     controls.bank.write().save(3, &edit);
     controls.bank.write().slots[3].as_mut().unwrap().name = "Glint".into();
-    controls.bank.write().base.knobs[CUTOFF] = 0.91;
+    first_mut(&mut controls.bank.write()).knobs[CUTOFF] = 0.91;
+    assert!(*controls.keep_patch_tails.read());
+    *controls.keep_patch_tails.write() = false;
     let load = Controls::default();
     load.deserialize_fields(&controls.serialize_fields());
+    assert!(!*load.keep_patch_tails.read());
     let bank = load.bank.read();
     assert_eq!(bank.slots[3].as_ref().unwrap().name, "Glint");
-    edit.knobs[CUTOFF] = 0.91;
-    assert_eq!(bank.overlay(3, &bank.base), edit);
+    assert_eq!(*bank.scene(3).unwrap(), edit);
 }
 
 #[test]
@@ -91,13 +161,13 @@ fn fade_interrupts_from_the_current_position() {
     let mut b = a;
     a.knobs[CUTOFF] = 0.;
     b.knobs[CUTOFF] = 1.;
-    e.target(a, BASE, 0.);
-    e.target(b, FIRST, 0.25);
+    e.target(a, FIRST, 0.);
+    e.target(b, FIRST + 1, 0.25);
     for _ in 0..6000 {
         e.tick();
     }
     assert!((e.frame().knobs[CUTOFF] - 0.5).abs() < 0.001);
-    e.target(a, BASE, 0.25);
+    e.target(a, FIRST, 0.25);
     e.tick();
     assert!((e.frame().knobs[CUTOFF] - 0.5).abs() < 0.001);
     for _ in 1..12000 {
@@ -108,7 +178,7 @@ fn fade_interrupts_from_the_current_position() {
 }
 
 #[test]
-fn all_five_shapers_are_independent_and_bypass_exactly() {
+fn voice_shapers_are_independent_and_bypass_exactly() {
     for x in [-1.25, -0.5, 0., 0.3, 0.9, 1.2] {
         assert_eq!(waves::shape(x, 0., 0.81, 0.), x);
     }
@@ -119,11 +189,11 @@ fn all_five_shapers_are_independent_and_bypass_exactly() {
         (0..4000).map(|_| e.tick()[0]).collect::<Vec<_>>()
     };
     let mut p = Patch::default();
-    for k in [DRIVE_A, DRIVE_B, MIX, FILTER, AMP] {
+    for k in [DRIVE_A, DRIVE_B, MIX, FILTER] {
         p.knobs[k] = 0.;
     }
     let dry = render(p);
-    for k in [DRIVE_A, DRIVE_B, MIX, FILTER, AMP] {
+    for k in [DRIVE_A, DRIVE_B, MIX, FILTER] {
         let mut wet = p;
         wet.knobs[k] = 0.67;
         let delta: f32 = render(wet)
@@ -145,6 +215,7 @@ fn pitch_stereo_note_ids_and_sustain_are_audible() {
         p.knobs[i] = 0.;
     }
     p.knobs[SUSTAIN] = 1.;
+    link_adsr(&mut p.knobs);
     e.target(p, LIVE, 0.);
     e.note_on(1, 69, 0.85, Some(12));
     e.note_off(1, 69, Some(10), false);
@@ -181,8 +252,14 @@ fn pitch_stereo_note_ids_and_sustain_are_audible() {
 fn extreme_polyphony_and_feedback_routes_stay_bounded() {
     let mut p = Patch::default();
     p.knobs.fill(1.);
-    p.depth.fill([1.; N]);
-    p.depth[1].fill(-1.);
+    for row in &mut p.depth {
+        for i in DESTINATIONS {
+            row[i] = 1.;
+        }
+    }
+    for i in DESTINATIONS {
+        p.depth[1][i] = -1.;
+    }
     for rate in [22050., 48000., 96000.] {
         let mut e = Engine::new(rate);
         e.target(p, LIVE, 0.);
@@ -196,7 +273,7 @@ fn extreme_polyphony_and_feedback_routes_stay_bounded() {
                 e.cc(3, 1, 0.58);
             }
             if i == 4000 {
-                e.target(Patch::default(), BASE, 0.1);
+                e.target(Patch::default(), FIRST, 0.1);
             }
             assert!(e.tick().iter().all(|x| x.is_finite() && x.abs() <= 1.));
         }
@@ -216,19 +293,18 @@ fn scene_sources_sum_before_clamping_and_normalize_across_slots() {
     let mut mix = Mixer::default();
     let mut routes = [Route::default(); CONNECTIONS];
     routes[connection(0, 2)].depth = scene_drop(0.);
-    routes[connection(4, 5)].depth = 1.;
-    mix.update(&bank, [0.; 6], routes);
+    mix.update(&bank, [0.; SLOTS.len()], routes);
     let weight = |lfo| {
-        let mut values = Sources::default();
+        let mut values = [0.; SOURCES.len()];
         values[0] = lfo;
         values[4] = 1.;
         mix.weights(values, None)
     };
-    assert_eq!(weight(-1.), [0.; 6]);
+    assert_eq!(weight(-1.), [0.; SLOTS.len()]);
     assert_eq!(weight(0.)[2], 0.5);
     assert_eq!(
-        mix.blend(&bank.base, weight(1.)),
-        bank.overlay(2, &bank.base)
+        mix.blend(bank.scene(0).unwrap(), weight(1.)),
+        *bank.scene(2).unwrap()
     );
     routes[connection(0, 0)].depth = 1.;
     routes[connection(2, 2)] = Route {
@@ -236,22 +312,21 @@ fn scene_sources_sum_before_clamping_and_normalize_across_slots() {
         depth: -0.5,
         ..Route::default()
     };
-    mix.update(&bank, [0., 0., 0.25, 0., 0., 0.], routes);
+    mix.update(&bank, [0., 0., 0.25, 0., 0.], routes);
     let weights = mix.weights([1.; SOURCES.len()], Some([1.; SOURCES.len()]));
     assert_eq!(weights[2], 0.75);
     let weights = mix.weights([1.; SOURCES.len()], Some([0.; SOURCES.len()]));
     assert_eq!(
-        mix.blend(&bank.base, weights),
-        bank.overlay(0, &bank.base)
-            .lerp(&bank.overlay(2, &bank.base), 0.5)
+        mix.blend(bank.scene(0).unwrap(), weights),
+        bank.scene(0).unwrap().lerp(&*bank.scene(2).unwrap(), 0.5)
     );
     routes[connection(0, 0)].bipolar = true;
     routes[connection(0, 2)].bypass = true;
     routes[connection(2, 2)].bipolar = true;
-    mix.update(&bank, [0.5, 0., 0.25, 0., 0., 0.], routes);
+    mix.update(&bank, [0.5, 0., 0.25, 0., 0.], routes);
     assert_eq!(
         mix.weights([-0.25; SOURCES.len()], Some([0.; SOURCES.len()])),
-        [0.25, 0., 0.75, 0., 0., 0.]
+        [0.25, 0., 0.75, 0., 0.]
     );
     assert_eq!(scene_drop(0.8), -0.8);
 }
@@ -260,8 +335,8 @@ fn scene_sources_sum_before_clamping_and_normalize_across_slots() {
 fn global_chord_gate_and_per_note_sources_follow_sustain() {
     let mut engine = Engine::new(48000.);
     let mut bank = Bank::default();
-    bank.base.knobs[SUSTAIN] = 1.;
-    bank.base.knobs[ATTACK] = 0.28;
+    first_mut(&mut bank).knobs[SUSTAIN] = 1.;
+    first_mut(&mut bank).knobs[ATTACK] = 0.28;
     let mut routes = [Route::default(); CONNECTIONS];
     for (s, i, per_note) in [(0, 0, false), (2, 1, false), (2, 2, true), (3, 3, true)] {
         routes[connection(s, i)] = Route {
@@ -270,7 +345,7 @@ fn global_chord_gate_and_per_note_sources_follow_sustain() {
             ..Route::default()
         };
     }
-    engine.configure(&bank, bank.base, BASE, 0., [0.; 6], routes);
+    engine.configure(&bank, *bank.scene(0).unwrap(), FIRST, 0., [0.; SLOTS.len()], routes);
     engine.note_on(0, 52, 0.7, None);
     for _ in 0..2048 {
         engine.tick();
@@ -308,40 +383,44 @@ fn scene_preview_does_not_interrupt_a_cue_fade_or_change_the_saved_route() {
     let set = |e: &mut Engine, cue, preview| {
         e.configure(
             &bank,
-            bank.base,
+            *bank.scene(0).unwrap(),
             cue,
             0.25,
-            [0., 0.2, 0., 0., 0., 0.],
+            [0., 0.2, 0., 0., 0.],
             c.routes(preview),
         );
     };
-    set(&mut e, BASE, None);
-    e.note_on(0, 60, 0.9, None);
     set(&mut e, FIRST, None);
+    e.note_on(0, 60, 0.9, None);
+    set(&mut e, FIRST + 1, None);
     for _ in 0..6000 {
         e.tick();
     }
     let previous = e.frame();
-    set(&mut e, FIRST, Some(Preview::Scene(0, 2, None)));
+    set(&mut e, FIRST + 1, Some(Preview::Scene(0, 2, None)));
     e.tick();
     assert!(e.frame().modulating);
     assert_ne!(e.frame().knobs, previous.knobs);
-    set(&mut e, FIRST, None);
+    set(&mut e, FIRST + 1, None);
     for _ in 0..8 {
         e.tick();
     }
     assert!(!e.frame().modulating);
     assert!((e.frame().knobs[POS_A] - previous.knobs[POS_A]).abs() < 0.002);
-    assert_eq!(c.routes(None), [Route::default(); CONNECTIONS]);
+    assert_eq!(c.routes(None), std::array::from_fn(|i| Route::initial(pair(i).0)));
 }
 
 #[test]
 fn full_scene_matrix_and_self_modulation_are_bounded_and_allocation_free() {
     let mut e = Engine::new(48000.);
     let mut bank = Bank::default();
-    let mut extreme = bank.base;
+    let mut extreme = *bank.scene(0).unwrap();
     extreme.knobs.fill(1.);
-    extreme.depth.fill([1.; N]);
+    for row in &mut extreme.depth {
+        for i in DESTINATIONS {
+            row[i] = 1.;
+        }
+    }
     bank.save(2, &extreme);
     bank.save(3, &extreme);
     let routes = std::array::from_fn(|i| Route {
@@ -357,10 +436,10 @@ fn full_scene_matrix_and_self_modulation_are_bounded_and_allocation_free() {
         for block in 0..32 {
             e.configure(
                 &bank,
-                bank.base,
+                *bank.scene(0).unwrap(),
                 FIRST + block % SLOTS.len(),
                 0.4,
-                [0.5; 6],
+                [0.5; SLOTS.len()],
                 routes,
             );
             for _ in 0..128 {
@@ -377,10 +456,10 @@ fn velocity_can_reach_the_entire_patch_at_a_mid_block_note_on() {
     let bank = Bank::default();
     let mut routes = [Route::default(); CONNECTIONS];
     routes[connection(3, 2)].depth = 1.;
-    engine.configure(&bank, bank.base, BASE, 0., [0.; 6], routes);
+    engine.configure(&bank, *bank.scene(0).unwrap(), FIRST, 0., [0.; SLOTS.len()], routes);
     engine.tick();
     engine.note_on(0, 57, 1., None);
-    let target = bank.overlay(2, &bank.base);
+    let target = *bank.scene(2).unwrap();
     let f = engine.frame();
     assert_eq!(f.weights[2], 1.);
     assert_eq!(f.knobs, target.knobs);
@@ -439,7 +518,7 @@ fn modulation_curves_timing_and_depth_maps() {
     d.cycle(9, MIX, false);
     let mut patch = Patch::default();
     patch.depth[9][MIX] = 1.;
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     src[9] = 0.5;
     assert_eq!(
         d.modulate(&patch, (&src).into())[MIX],
@@ -455,12 +534,17 @@ fn modulation_curves_timing_and_depth_maps() {
 #[test]
 fn all_new_sources_reach_every_scene_and_sound_route() {
     let mut b = Bank::default();
-    let mut p = b.base;
+    let mut p = *b.scene(0).unwrap();
     p.knobs[ENV2] = 0.6;
     p.depth[11][ENV2] = 0.3;
     b.save(2, &p);
     b.save(3, &p);
-    assert_eq!(b.overlay(2, &b.base), p);
+    assert_eq!(*b.scene(2).unwrap(), p);
+    for scene in b.slots.iter_mut().flatten() {
+        scene.sound.knobs[GLIDE] = 0.25;
+        let comp = effect(crate::effects::COMP);
+        scene.sound.knobs[comp..comp + STRIDE].copy_from_slice(&[0.1, 0.8, 0.1, 0.5, 0., 0.5, 1.]);
+    }
     let mut engine = Engine::new(48000.);
     for s in 5..SOURCES.len() {
         if matches!(s, STRIKE_SOURCE | MAIN_MOD | AUX_MOD) {
@@ -475,10 +559,15 @@ fn all_new_sources_reach_every_scene_and_sound_route() {
             };
             engine.reset();
             engine.settings.macros = [0.65; 4];
-            engine.configure(&b, b.base, BASE, 0., [0.; 6], routes);
+            engine.configure(&b, *b.scene(0).unwrap(), FIRST, 0., [0.; SLOTS.len()], routes);
             engine.note_on(0, 57, 0.8, None);
             engine.pressure(0, 0.6);
             engine.cc(0, 74, 0.5);
+            if s == PITCH_WHEEL {
+                engine.bend(0, 0.75);
+            } else if matches!(s, GLIDE_VELOCITY | CHORD_SPAN) {
+                engine.note_on(0, 69, 0.8, None);
+            }
             for _ in 0..1600 {
                 engine.tick();
             }
@@ -488,13 +577,13 @@ fn all_new_sources_reach_every_scene_and_sound_route() {
             } else {
                 frame.shared[s]
             };
-            let n = if is_lfo(s) { (1. + n) * 0.5 } else { n };
+            let n = if bipolar_source(s) { (1. + n) * 0.5 } else { n };
             assert!(n > 0. && n <= 1.);
             assert_eq!(frame.weights[i], n);
             assert_eq!(pair(connection(s, i)), (s, i));
-            let mut sound = b.base;
+            let mut sound = *b.scene(0).unwrap();
             sound.depth[s][OUT] = -0.5;
-            assert!(sound.modulate(frame.sources)[OUT] < b.base.knobs[OUT]);
+            assert!(sound.modulate(frame.sources)[OUT] < b.scene(0).unwrap().knobs[OUT]);
         }
     }
 }
@@ -503,15 +592,15 @@ fn all_new_sources_reach_every_scene_and_sound_route() {
 fn extra_envelopes_have_distinct_timing_gates_and_pedal_release() {
     let mut e = Engine::new(48000.);
     let mut b = Bank::default();
-    b.base.knobs[32] = 0.01;
-    b.base.knobs[35] = 0.05;
-    b.base.knobs[36] = 0.8;
+    first_mut(&mut b).knobs[32] = 0.01;
+    first_mut(&mut b).knobs[35] = 0.05;
+    first_mut(&mut b).knobs[36] = 0.8;
     e.configure(
         &b,
-        b.base,
-        BASE,
+        *b.scene(0).unwrap(),
+        FIRST,
         0.,
-        [0.; 6],
+        [0.; SLOTS.len()],
         [Route::default(); CONNECTIONS],
     );
     e.note_on(0, 50, 1., None);
@@ -548,7 +637,7 @@ fn stereo_phase_changes_right_lane_and_keeps_left_exact() {
         let mut routes = [Route::default(); CONNECTIONS];
         routes[connection(0, 2)].depth = 1.;
         e.settings.design.lfos[0].stereo = offset;
-        e.configure(&b, b.base, BASE, 0., [0.; 6], routes);
+        e.configure(&b, *b.scene(0).unwrap(), FIRST, 0., [0.; SLOTS.len()], routes);
         e.note_on(0, 60, 1., None);
         let mut data = [[0.; 2]; 2048];
         pleasant_test::assert_no_allocations_or_frees(|| {
@@ -562,6 +651,36 @@ fn stereo_phase_changes_right_lane_and_keeps_left_exact() {
     let b = render(2);
     assert!(a.iter().zip(b).all(|(x, y)| x[0] == y[0]));
     assert!(a.iter().zip(b).any(|(x, y)| (x[1] - y[1]).abs() > 0.001));
+}
+
+#[test]
+fn oscillator_history_tracks_each_source_before_sends_and_clears_on_bypass() {
+    for stereo in [0, 2] {
+        let mut engine = Engine::new(48000.);
+        let mut library = crate::assets::Library::default();
+        let mut patch = Patch::default();
+        patch.depth.fill([0.; N]);
+        for pos in POSITIONS {
+            patch.knobs[pos + 4] = 0.6;
+        }
+        for send in FILTER_SENDS {
+            patch.knobs[send..send + 4].fill(0.);
+        }
+        engine.settings.design.lfos[0].stereo = stereo;
+        engine.configure(&Bank::default(), patch, LIVE, 0., [0.; SLOTS.len()], [Route::default(); CONNECTIONS]);
+        engine.note_on(0, 60, 1., None);
+        for bypass in [None, Some(0), Some(1), Some(2)] {
+            library.bypass = std::array::from_fn(|i| bypass == Some(i));
+            pleasant_test::assert_no_allocations_or_frees(|| {
+                engine.render(&library, 0..2048, |_, _| {});
+            });
+            let history = engine.frame().osc_history;
+            for i in 0..3 {
+                let live = (0..OSC_HISTORY).any(|n| history.sample(n, i).abs() > 0.001);
+                assert_eq!(live, bypass != Some(i), "oscillator {i}, stereo {stereo}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -598,7 +717,7 @@ fn oscillator_c_unison_and_warps_are_independent() {
     p.depth[6][stack(2) + 3] = 0.43;
     p.knobs[grain(2)] = 0.3;
     b.save(3, &p);
-    assert_eq!(b.overlay(3, &b.base), p);
+    assert_eq!(*b.scene(3).unwrap(), p);
 }
 
 #[test]
@@ -626,7 +745,7 @@ fn pcm_import_loop_pitch_and_table_persistence() {
     let mut player = crate::generators::Generator::default();
     let mut k = Patch::default().knobs;
     let step = |player: &mut crate::generators::Generator, k: &[f32; N], hz| {
-        player.tick::<2>(0, &lib, k, hz, 48000., [1., 0., 0., 0., 0., 0., 0., 0.])
+        player.tick::<2>(0, &lib, k, hz, 48000., [1., 0., 0., 0., 0., 0.])
     };
     for _ in 0..32 {
         step(&mut player, &k, 523.2512);
@@ -681,7 +800,10 @@ fn pcm_import_loop_pitch_and_table_persistence() {
 #[test]
 fn oscillator_schema_rejects_earlier_patches() {
     let mut v = serde_json::to_value(Bank::default()).unwrap();
-    v["base"]["knobs"].as_array_mut().unwrap().truncate(366);
+    v["slots"][0]["sound"]["knobs"]
+        .as_array_mut()
+        .unwrap()
+        .resize(494, serde_json::json!(0.5));
     assert!(serde_json::from_value::<Bank>(v).is_err());
     for (n, key) in DESTINATIONS.into_iter().enumerate() {
         assert_eq!(CHANNEL[key], n)
@@ -699,30 +821,39 @@ fn compact_mixing_matches_full_matrix_through_fades_and_overlaps() {
     };
     let mut design = crate::modulation::Design::default();
     design.cycle(0, POS_A, false);
-    let mut start = b.base;
+    let mut start = *b.scene(0).unwrap();
     start.depth[1][69] = 0.84;
-    let mut end = b.overlay(1, &b.base);
+    let mut end = *b.scene(1).unwrap();
     end.depth[10][CUTOFF] = -0.75;
     for dense in [false, true] {
         if dense {
-            b.base.depth.fill([0.1; N]);
+            for row in &mut first_mut(&mut b).depth {
+                for i in DESTINATIONS {
+                    row[i] = 0.1;
+                }
+            }
         }
-        m.update(&b, [0.; 6], routes);
+        m.update(&b, [0.; SLOTS.len()], routes);
         let mut routing = SoundRoutes::default();
         routing.collect(&m, &start, &end);
+        let mut buffer = Box::<SceneMix>::default();
         for step in 0..=32 {
             let t = step as f32 / 32.;
             let cue = start.lerp(&end, t);
+            buffer.cue_changed();
             let sources = std::array::from_fn(|s| if s < 2 { 2. * t - 1. } else { t });
-            for weights in [[t, 0., 0., 0., 0., 0.], [t, 1. - t, 0.6, 0.8, 0., 0.]] {
+            for weights in [[t, 0., 0., 0., 0.], [t, 1. - t, 0.6, 0.8, 0.]] {
                 let mixed = m.blend(&cue, weights);
                 assert_eq!(
                     routing.apply_shared(&mixed, (&sources).into(), &design),
                     design.modulate(&mixed, (&sources).into())
                 );
+                let sound = buffer.mix(&routing, &m, &cue, weights);
+                assert_eq!(sound.knobs, mixed.knobs);
+                assert!(sound.depth == mixed.depth);
                 assert_eq!(
-                    routing.target(&m, &cue, weights, (&sources).into(), &design),
-                    design.modulate(&m.blend(&cue, weights), (&sources).into())
+                    routing.apply_shared(sound, (&sources).into(), &design),
+                    design.modulate(&mixed, (&sources).into())
                 );
             }
         }
@@ -730,9 +861,84 @@ fn compact_mixing_matches_full_matrix_through_fades_and_overlaps() {
 }
 
 #[test]
+fn per_note_mix_invalidates_removed_routes_and_keeps_each_voice_independent() {
+    let mut mix = Box::<SceneMix>::default();
+    let mut routes = SoundRoutes::default();
+    let mut mixer = Mixer::default();
+    let mut bank = Bank::empty();
+    let mut cue = Patch::default();
+    cue.depth.fill([0.; N]);
+    let mut design = crate::modulation::Design::default();
+    design.cycle(0, CUTOFF, false);
+    let mut connections = [Route::default(); CONNECTIONS];
+    connections[connection(VELOCITY, 0)].depth = 0.75;
+    connections[connection(VELOCITY, 0)].per_note = true;
+    let weights = [0.37, 0., 0., 0., 0.];
+    let keys: Vec<_> = DESTINATIONS
+        .into_iter()
+        .filter(|i| !ORBIT_CONTROLS.contains(i))
+        .collect();
+    for count in [95, 96, 1023, 1024, 1500, 1, 0] {
+        let mut destination = cue;
+        for j in 0..count {
+            destination.depth[j / keys.len()][keys[j % keys.len()]] = 0.23;
+        }
+        bank.save(0, &destination);
+        mixer.update(&bank, [0.; SLOTS.len()], connections);
+        routes.collect(&mixer, &cue, &cue);
+        mix.invalidate();
+        let expected = mixer.blend(&cue, weights);
+        for v in [0.4, -0.8] {
+            let sources = [v; SOURCES.len()];
+            let reference = design.modulate(&expected, (&sources).into());
+            pleasant_test::assert_no_allocations_or_frees(|| {
+                let sound = mix.mix(&routes, &mixer, &cue, weights);
+                assert!(sound.depth == expected.depth);
+                let actual = routes.apply_shared(sound, (&sources).into(), &design);
+                assert_eq!(actual.map(f32::to_bits), reference.map(f32::to_bits));
+            });
+        }
+    }
+}
+
+#[test]
+fn dense_direct_routes_match_full_modulation_and_reject_conditioning() {
+    let mut patch = Patch::default();
+    patch.depth.fill([0.; N]);
+    for s in 0..16 {
+        for &i in &DESTINATIONS[..32] {
+            patch.depth[s][i] = (s as f32 - 7.5) * 0.017;
+        }
+    }
+    let mut routes = SoundRoutes::default();
+    let mut design = crate::modulation::Design::default();
+    let mixer = Mixer::default();
+    routes.collect(&mixer, &patch, &patch);
+    assert!(routes.direct(&design));
+    let sources = std::array::from_fn(|i| (i as f32 * 0.31).sin());
+    let expected = design.modulate(&patch, (&sources).into());
+    pleasant_test::assert_no_allocations_or_frees(|| {
+        let actual = routes.apply_direct(&patch, &sources);
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+    });
+    design.timing.0[0].key = crate::timing::id(0, POS_A);
+    assert!(!routes.direct(&design));
+    design.timing = Default::default();
+    *design.modifiers.get_mut(1, POS_A) = crate::modulation::MUTE;
+    assert!(!routes.direct(&design));
+    *design.modifiers.get_mut(1, POS_A) = 0;
+    *design.map_mut(2, POS_A, false) = 1;
+    assert!(!routes.direct(&design));
+    *design.map_mut(2, POS_A, false) = 0;
+    patch.depth[GAIN_REDUCTION][effect(crate::effects::COMP) + 5] = 1.;
+    routes.collect(&mixer, &patch, &patch);
+    assert!(!routes.direct(&design));
+}
+
+#[test]
 fn oscillator_sends_and_filter_scene_moves_are_independent() {
     let mut bank = Bank::default();
-    let mut p = bank.base;
+    let mut p = *bank.scene(0).unwrap();
     for (filter, &send) in FILTER_SENDS.iter().enumerate() {
         for osc in 0..3 {
             assert_eq!(p.knobs[send + osc], if filter == osc { 1. } else { 0. });
@@ -778,7 +984,7 @@ fn oscillator_sends_and_filter_scene_moves_are_independent() {
     p.depth[0][CUT2] = 0.25;
     bank.save(3, &p);
     let saved: Bank = serde_json::from_str(&serde_json::to_string(&bank).unwrap()).unwrap();
-    assert_eq!(saved.overlay(3, &saved.base), p);
+    assert_eq!(*saved.scene(3).unwrap(), p);
 }
 
 #[test]
@@ -786,20 +992,20 @@ fn enabling_and_disabling_unrouted_stereo_lfo_preserves_filter_history() {
     let render = |offset| {
         let mut e = Engine::new(48000.);
         let mut b = Bank::default();
-        b.base.depth.fill([0.; N]);
-        b.base.knobs[SERIES] = 0.5;
-        b.base.knobs[SEND + 4] = 0.3;
-        b.base.knobs[MODEL + 1] = 1. / 3.;
+        first_mut(&mut b).depth.fill([0.; N]);
+        first_mut(&mut b).knobs[SERIES] = 0.5;
+        first_mut(&mut b).knobs[SEND + 4] = 0.3;
+        first_mut(&mut b).knobs[MODEL + 1] = 1. / 3.;
         let mut data = [[0.; 2]; 3072];
         pleasant_test::assert_no_allocations_or_frees(|| {
             for (i, part) in data.chunks_mut(1024).enumerate() {
                 e.settings.design.lfos[0].stereo = if i == 1 { offset } else { 0 };
                 e.configure(
                     &b,
-                    b.base,
-                    BASE,
+                    *b.scene(0).unwrap(),
+                    FIRST,
                     0.,
-                    [0.; 6],
+                    [0.; SLOTS.len()],
                     [Route::default(); CONNECTIONS],
                 );
                 if i == 0 {
@@ -821,9 +1027,10 @@ fn enabling_and_disabling_unrouted_stereo_lfo_preserves_filter_history() {
 fn effects_follow_scene_weights_and_keep_playing_after_note_off() {
     let mut b = Bank::default();
     let d = effect(crate::effects::DELAY);
-    b.base.knobs[RELEASE] = 0.;
-    b.base.knobs[ATTACK] = 0.;
-    let mut wet = b.base;
+    first_mut(&mut b).knobs[RELEASE] = 0.;
+    first_mut(&mut b).knobs[ATTACK] = 0.;
+    link_adsr(&mut first_mut(&mut b).knobs);
+    let mut wet = *b.scene(0).unwrap();
     wet.knobs[d] = 0.47;
     wet.knobs[d + 1] = 0.1;
     wet.knobs[d + 5] = 1.;
@@ -838,7 +1045,7 @@ fn effects_follow_scene_weights_and_keep_playing_after_note_off() {
         depth: 1.,
         ..Default::default()
     };
-    e.configure(&b, b.base, BASE, 0., [0.; 6], routes);
+    e.configure(&b, *b.scene(0).unwrap(), FIRST, 0., [0.; SLOTS.len()], routes);
     e.note_on(0, 52, 0.5, None);
     for _ in 0..100 {
         e.tick();
@@ -852,7 +1059,7 @@ fn effects_follow_scene_weights_and_keep_playing_after_note_off() {
     assert_eq!(f.values[d + 6], 1.);
     assert!((f.values[d + 1] - 0.3).abs() < 1e-5);
     // Cue the same delay so that it stays on when the per-note route releases.
-    e.configure(&b, b.base, FIRST + 3, 0., [0.; 6], routes);
+    e.configure(&b, *b.scene(0).unwrap(), FIRST + 3, 0., [0.; SLOTS.len()], routes);
     e.note_off(0, 52, None, false);
     e.note_off(0, 60, None, false);
     let mut peak = 0f32;
@@ -887,14 +1094,14 @@ fn independent_mpe_expression_pitch_and_master_pedal() {
         .performance(),
     );
     let mut routes = [Route::default(); CONNECTIONS];
-    for (s, i) in [(PRESSURE, 0), (SLIDE, 1)] {
+    for (s, i) in [(PRESSURE, 1), (SLIDE, 2)] {
         routes[connection(s, i)] = Route {
             depth: 1.,
             per_note: true,
             ..Default::default()
         };
     }
-    e.configure(&b, b.base, BASE, 0., [0.; 6], routes);
+    e.configure(&b, *b.scene(0).unwrap(), FIRST, 0., [0.; SLOTS.len()], routes);
     e.note_on(1, 58, 0.9, Some(10));
     e.note_on(2, 60, 0.7, Some(11));
     e.pressure(1, 0.66);
@@ -906,8 +1113,8 @@ fn independent_mpe_expression_pitch_and_master_pedal() {
     }
     let f = e.frame();
     assert_eq!(f.note, 86.);
-    assert_eq!(&f.dots[0][..2], &[0.66, 0.]);
-    assert_eq!(&f.dots[1][..2], &[0., 0.35]);
+    assert_eq!(&f.dots[0][1..3], &[0.66, 0.]);
+    assert_eq!(&f.dots[1][1..3], &[0., 0.35]);
     e.expression(2, 60, Some(11), Expression::Pressure(0.4));
     e.expression(2, 60, Some(11), Expression::Slide(0.8));
     e.expression(2, 60, Some(11), Expression::Pitch(-0.5));
@@ -916,7 +1123,7 @@ fn independent_mpe_expression_pitch_and_master_pedal() {
         e.tick();
     }
     assert_eq!(e.frame().note, 85.5);
-    assert_eq!(&e.frame().dots[1][..2], &[0.4, 0.8]);
+    assert_eq!(&e.frame().dots[1][1..3], &[0.4, 0.8]);
     e.cc(0, 64, 1.);
     e.note_off(1, 58, None, false);
     e.note_off(2, 60, None, false);
@@ -924,8 +1131,8 @@ fn independent_mpe_expression_pitch_and_master_pedal() {
         e.tick();
     }
     assert_eq!(e.frame().voices, 2);
-    // The first note has morphed toward Aurora's longer release.
-    let patch = b.resolve(&b.base, BASE, e.frame().dots[0]);
+    // The first note has morphed toward the second scene's longer release.
+    let patch = b.resolve(b.scene(0).unwrap(), FIRST, e.frame().dots[0]);
     let release = (seconds(patch.knobs[RELEASE]) * 48000.) as usize;
     e.cc(0, 64, 0.);
     for _ in 0..release / 2 {
@@ -1040,6 +1247,57 @@ fn independent_mpe_takeover_requires_current_settings() {
 }
 
 #[test]
+fn source_retrigger_overrides_linked_envelopes_on_overlap_and_key_return() {
+    use crate::performance::{Mode, Retrigger::*, Setup};
+    let mut e = Engine::new(48000.);
+    let mut p = Patch::default();
+    p.knobs[ATTACK] = 0.35;
+    p.knobs[SUSTAIN] = 1.;
+    link_adsr(&mut p.knobs);
+    let levels = |engine: &Engine| {
+        let f = engine.frame();
+        AMP_SOURCES.map(|i| f.sources[i] > 0.5)
+    };
+    for mode in [Mode::Mono, Mode::Legato] {
+        e.reset();
+        let setup = Setup {
+            mode,
+            retrigger: [Follow, Always, Hold, Always],
+            ..Default::default()
+        };
+        e.set_performance(setup.performance());
+        e.target(p, LIVE, 0.);
+        let expected = [mode == Mode::Legato, false, true, false];
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            e.note_on(0, 60, 1., None);
+            for _ in 0..4099 {
+                e.tick();
+            }
+            assert_eq!(levels(&e), [true; 4]);
+            e.note_on(0, 67, 1., None);
+            for _ in 0..32 {
+                e.tick();
+            }
+            assert_eq!(levels(&e), expected);
+            for _ in 0..4096 {
+                e.tick();
+            }
+            e.note_off(0, 67, None, false);
+            for _ in 0..32 {
+                e.tick();
+            }
+            assert_eq!(levels(&e), expected);
+            e.note_off(0, 60, None, false);
+            e.note_on(0, 62, 1., None);
+            for _ in 0..32 {
+                e.tick();
+            }
+            assert_eq!(levels(&e), [false; 4]);
+        });
+    }
+}
+
+#[test]
 fn legato_glide_return_and_mono_retrigger() {
     use crate::performance::*;
     let mut e = Engine::new(48000.);
@@ -1082,6 +1340,232 @@ fn legato_glide_return_and_mono_retrigger() {
             assert_eq!(e.frame().note, 60.);
             assert_eq!(e.held(), 1 << 60);
         });
+    }
+}
+
+#[test]
+fn mono_priority_holds_skipped_keys_and_resumes_across_channels() {
+    use crate::performance::*;
+    let mut e = Engine::new(48000.);
+    let mut p = Patch::default();
+    p.knobs[ATTACK] = 0.32;
+    for mode in [Mode::Mono, Mode::Legato] {
+        e.reset();
+        let mut setup = Setup {
+            mode,
+            priority: Priority::Low,
+            ..Default::default()
+        };
+        e.set_performance(setup.performance());
+        e.target(p, LIVE, 0.);
+        let advance = |e: &mut Engine| {
+            for _ in 0..16 {
+                e.tick();
+            }
+            e.frame().note
+        };
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            e.note_on(0, 55, 1., Some(1));
+            for _ in 0..4096 {
+                e.tick();
+            }
+            e.note_on(1, 67, 0.8, Some(2));
+            assert_eq!(advance(&mut e), 55.);
+            assert!(e.frame().sources[2] > 0.5);
+            assert_eq!(e.held(), (1 << 55) | (1 << 67));
+            e.note_on(2, 49, 0.7, Some(3));
+            assert_eq!(advance(&mut e), 49.);
+            e.note_off(0, 55, Some(1), false);
+            assert_eq!(advance(&mut e), 49.);
+            e.note_off(2, 49, Some(3), false);
+            assert_eq!(advance(&mut e), 67.);
+            e.note_on(0, 60, 0.5, Some(4));
+            assert_eq!(advance(&mut e), 60.);
+            setup.priority = Priority::High;
+            e.set_performance(setup.performance());
+            assert_eq!(advance(&mut e), 67.);
+            e.audition(Some(79), 0.9);
+            assert_eq!(advance(&mut e), 79.);
+            e.audition(Some(54), 0.9);
+            assert_eq!(advance(&mut e), 67.);
+            e.audition(None, 0.);
+            e.note_on(3, 67, 0.6, Some(5));
+            advance(&mut e);
+            assert_eq!(e.frame().channel_voices[3], [1, 0]);
+            e.note_off(3, 67, Some(5), false);
+            advance(&mut e);
+            assert_eq!(e.frame().channel_voices[1], [1, 0]);
+            e.cc(1, 123, 0.);
+            assert_eq!(advance(&mut e), 60.);
+            e.note_off(0, 60, Some(4), false);
+            assert_eq!(e.held(), 0);
+        });
+    }
+}
+
+#[test]
+fn glide_rate_tracks_octave_distance_and_mid_slide_reversals() {
+    use crate::performance::*;
+    let mut e = Engine::new(48000.);
+    let mut p = Patch::default();
+    p.knobs[GLIDE] = 0.25; // 125 ms or 125 ms/octave.
+    for mode in [Mode::Mono, Mode::Legato, Mode::Poly] {
+        for glide_mode in GlideMode::ALL {
+            e.reset();
+            e.set_performance(
+                Setup {
+                    mode,
+                    glide_mode,
+                    ..Default::default()
+                }
+                .performance(),
+            );
+            e.target(p, LIVE, 0.);
+            e.note_on(0, 48, 0.9, None);
+            for _ in 0..32 {
+                e.tick();
+            }
+            assert_eq!(e.frame().note, 48.);
+            assert_eq!(e.frame().sources[GLIDE_VELOCITY], 0.);
+            e.note_on(0, 72, 0.9, None);
+            for _ in 0..3000 {
+                e.tick();
+            }
+            let rate = glide_mode == GlideMode::Rate;
+            let halfway = if rate { 54. } else { 60. };
+            assert!((e.frame().note - halfway).abs() < 0.03);
+            let rising = if rate { 2. / 3. } else { 4. / 5. };
+            assert!((e.frame().sources[GLIDE_VELOCITY] - rising).abs() < 1e-5);
+            e.note_on(0, 45, 0.9, None);
+            for _ in 0..3000 {
+                e.tick();
+            }
+            let back = if rate { 48. } else { 52.5 };
+            assert!((e.frame().note - back).abs() < 0.03);
+            let falling = if rate { -2. / 3. } else { -5. / 7. };
+            assert!((e.frame().sources[GLIDE_VELOCITY] - falling).abs() < 1e-4);
+            for _ in 0..3200 {
+                e.tick();
+            }
+            assert_eq!(e.frame().note, 45.);
+            assert_eq!(e.frame().sources[GLIDE_VELOCITY], 0.);
+            assert_eq!(e.frame().shared[GLIDE_VELOCITY], 0.);
+        }
+    }
+}
+
+#[test]
+fn glide_curves_shape_pitch_and_velocity_without_changing_duration() {
+    use crate::performance::{GlideCurve, GlideMode, Mode, Setup};
+    let mut e = Engine::new(48000.);
+    let mut patch = Patch::default();
+    patch.knobs[GLIDE] = 0.25;
+    for (curve, quarter) in GlideCurve::ALL
+        .into_iter()
+        .zip([0.25, 0.0625, 0.4375, 0.15625, 0.25])
+    {
+        for mode in GlideMode::ALL {
+            let duration = if mode == GlideMode::Rate { 12000 } else { 6000 };
+            e.reset();
+            e.set_performance(
+                Setup {
+                    mode: Mode::Legato,
+                    glide_curve: curve,
+                    glide_mode: mode,
+                    ..Default::default()
+                }
+                .performance(),
+            );
+            e.target(patch, LIVE, 0.);
+            e.note_on(0, 48, 1., None);
+            for _ in 0..32 {
+                e.tick();
+            }
+            e.note_on(0, 72, 1., None);
+            let mut steps = 0;
+            let mut previous = 48.;
+            for sample in 1..=duration + CONTROL * 2 {
+                e.tick();
+                if sample == duration / 4 {
+                    assert!(
+                        (e.frame().note - (48. + quarter * 24.)).abs() < 0.1,
+                        "{curve:?}"
+                    );
+                }
+                if sample % CONTROL == 0 {
+                    let f = e.frame();
+                    assert!((previous..=72.).contains(&f.note));
+                    if curve == GlideCurve::Steps && f.note != previous {
+                        assert_eq!(f.note - previous, 6.);
+                        steps += 1;
+                    }
+                    previous = f.note;
+                }
+            }
+            if curve == GlideCurve::Steps {
+                assert_eq!(steps, 4);
+            }
+            assert_eq!(e.frame().note, 72.);
+            assert_eq!(e.frame().sources[GLIDE_VELOCITY], 0.);
+            e.note_on(0, 48, 1., None);
+            for _ in 0..duration / 4 {
+                e.tick();
+            }
+            let f = e.frame();
+            assert!((f.note - (72. - quarter * 24.)).abs() < 0.1);
+            if curve == GlideCurve::Steps {
+                assert_eq!(f.sources[GLIDE_VELOCITY], 0.);
+            } else {
+                assert!(f.sources[GLIDE_VELOCITY] < 0.);
+            }
+            // A reversal starts from the moving pitch, even on a stepped curve.
+            e.note_on(0, 84, 1., None);
+            e.tick();
+            assert!((e.frame().note - f.note).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn glide_velocity_drives_sound_and_global_and_per_note_morphs() {
+    let mut e = Engine::new(48000.);
+    let mut p = Patch::default();
+    p.knobs[RES] = 0.5;
+    p.depth[GLIDE_VELOCITY][RES] = 0.4;
+    let mut routes = [Route::default(); CONNECTIONS];
+    for i in 0..2 {
+        routes[connection(GLIDE_VELOCITY, i)] = Route {
+            depth: 0.4,
+            per_note: i == 1,
+            ..Route::initial(GLIDE_VELOCITY)
+        };
+    }
+    for (time, note, expected) in [(0., 72, 0.), (0.25, 60, 0.), (0.25, 66, 0.5), (0.25, 54, -0.5)] {
+        e.reset();
+        p.knobs[GLIDE] = time;
+        let mut bank = Bank::empty();
+        bank.save(0, &p);
+        bank.save(1, &p);
+        e.configure(&bank, p, LIVE, 0., [0.5, 0.5, 0., 0., 0.], routes);
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            e.note_on(0, 60, 1., Some(1));
+            for _ in 0..17 {
+                e.tick();
+            }
+            e.note_on(0, note, 0.2, Some(2));
+            e.bend(0, 1.);
+            e.expression(0, note, Some(2), crate::performance::Expression::Pitch(-9.));
+            for _ in 0..512 {
+                e.tick();
+            }
+        });
+        let f = e.frame();
+        assert_eq!(f.sources[GLIDE_VELOCITY], expected);
+        assert_eq!(f.shared[GLIDE_VELOCITY], expected);
+        let target = 0.5 + 0.4 * expected;
+        assert!((f.values[RES] - target).abs() < 0.001);
+        assert_eq!(&f.dots[0][..2], &[target, 0.5]);
+        assert_eq!(&f.dots[1][..2], &[target, target]);
     }
 }
 
@@ -1130,9 +1614,14 @@ fn portable_preset_and_saved_sources_round_trip() {
             .as_nanos()
     ));
     let mut p = Box::new(Program::shipped(5));
+    p.setup.glide_curve = GlideCurve::EaseOut;
     p.live.depth[SLIDE][GLIDE] = 0.42;
+    p.live.depth[GLIDE_VELOCITY][POS_A] = -0.25;
+    p.routes[connection(GLIDE_VELOCITY, 4)].depth = 0.6;
     p.bank.save(3, &p.live);
     p.design.cycle(PRESSURE, GLIDE, false);
+    p.design.amp_routing.targets.fill(crate::modulation::AmpTarget::OscA);
+    p.design.amp_routing.ops[3] = crate::modulation::AmpOp::Multiply;
     p.setup.scale = Some(Scale::parse("Scale\n2\n3/2\n2/1").unwrap());
     p.library.clips[0] = Some(
         Clip {
@@ -1197,7 +1686,7 @@ fn via_scales_signed_depth_in_dense_and_sparse_paths() {
     let mut p = Patch::default();
     p.depth[15][RES] = -0.2;
     let mut design = Design::default();
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     src[15] = 1.;
     src[9] = 0.5;
     *design.modifiers.get_mut(15, RES) = 10;
@@ -1212,7 +1701,11 @@ fn via_scales_signed_depth_in_dense_and_sparse_paths() {
         assert_eq!(values[RES], p.knobs[RES] - if muted { 0. } else { 0.1 });
         assert_eq!(routes.apply_shared(&p, (&src).into(), &design), values);
         assert_eq!(
-            routes.target(&mixer, &p, [0.; 6], (&src).into(), &design),
+            routes.apply_shared(
+                SceneMix::default().mix(&routes, &mixer, &p, [0.; SLOTS.len()]),
+                (&src).into(),
+                &design,
+            ),
             values
         );
     }
@@ -1225,9 +1718,9 @@ fn fast_clock_tracks_oversampled_time_and_restores_base() {
     let mut p = Patch::default();
     p.knobs[AUDIO] = 0.5;
     p.knobs[RATE_1 + 1] = 0.;
-    p.knobs[CROSS] = 0.5;
-    p.depth[0][CROSS] = 0.4;
-    *settings.design.modifiers.get_mut(0, CROSS) = 10;
+    p.knobs[MATRIX_FM + 1] = 0.5;
+    p.depth[0][MATRIX_FM + 1] = 0.4;
+    *settings.design.modifiers.get_mut(0, MATRIX_FM + 1) = 10;
     let mut sources = [0.; SOURCES.len()];
     sources[9] = 0.5;
     let mut k = p.knobs;
@@ -1236,9 +1729,9 @@ fn fast_clock_tracks_oversampled_time_and_restores_base() {
         fast.apply(&mut k, &settings, false, 0., 0.);
         let expected = 0.5 + 0.2 * (i as f32 * std::f32::consts::TAU * 320. / 96000.).sin();
         assert!(
-            (k[CROSS] - expected).abs() < 1e-5,
+            (k[MATRIX_FM + 1] - expected).abs() < 1e-5,
             "{} vs {}",
-            k[CROSS],
+            k[MATRIX_FM + 1],
             expected
         );
         fast.restore(&mut k);
@@ -1249,11 +1742,12 @@ fn fast_clock_tracks_oversampled_time_and_restores_base() {
 fn full_unison_feedback_is_bounded_without_allocations() {
     let mut e = Engine::new(48000.);
     let mut p = Patch::default();
-    p.knobs[CROSS..TONE].fill(1.);
+    p.knobs[SYNC_DEPTH..TONE].fill(1.);
+    p.knobs[MATRIX_FM..MATRIX_MIX].fill(1.);
     for i in 0..3 {
         p.knobs[stack(i)] = 1.;
         assert_eq!(voice_count(i, &p.knobs), 16);
-        p.depth[i % 2][cross(i)] = 1.;
+        p.depth[i % 2][MATRIX_FM + i * 3 + (i + 1) % 3] = 1.;
     }
     e.target(p, LIVE, 0.);
     pleasant_test::assert_no_allocations_or_frees(|| {
@@ -1278,10 +1772,10 @@ fn studio_filter_families_and_feedback_remain_finite() {
     let mut p = Patch::default();
     let k = &mut p.knobs;
     let mut energies = Vec::new();
-    for model in 1..13 {
+    for model in 1..crate::studio::CORES.len() {
         let mut rack = Rack::default();
         mem.reset();
-        k[TONE] = model as f32 / 12.;
+        k[TONE] = crate::studio::core_value(model);
         k[155] = 1.;
         k[RES] = 0.93;
         k[158] = 0.83;
@@ -1291,12 +1785,11 @@ fn studio_filter_families_and_feedback_remain_finite() {
         let mut energy = 0.;
         pleasant_test::assert_no_allocations_or_frees(|| {
             for n in 0..4800 {
-                let y = rack.extended(
+                let y = rack.process_sample(
                     k,
                     [[if n == 0 { 0.4 } else { 0. }; 2], [0.; 2], [0.; 2]],
                     0,
                     &mut mem,
-                    false,
                 );
                 assert!(y.is_finite() && y.abs() < 20.);
                 energy += y * y;
@@ -1317,7 +1810,7 @@ fn studio_math_and_orbit_control_scene_depth() {
     k[MATH] = 2. / 12.;
     k[183] = 3. / (SOURCES.len() - 1) as f32;
     k[184] = 4. / (SOURCES.len() - 1) as f32;
-    let mut s = Sources::default();
+    let mut s = [0.; SOURCES.len()];
     s[3] = 0.8;
     s[4] = 0.5;
     crate::studio::Processor::default().process(k, &mut s, 0.001, false);
@@ -1329,10 +1822,9 @@ fn studio_math_and_orbit_control_scene_depth() {
     d.responses.0[id].fill(51);
     mixer.maps = d.scene;
     mixer.responses = d.responses;
-    mixer.update(&Bank::default(), [0.; 6], routes);
+    mixer.update(&Bank::default(), [0.; SLOTS.len()], routes);
     let mut w = mixer.weights(s, None);
     assert!((w[0] - 0.2).abs() < 1e-5);
-    k[202] = 1.;
     k[196] = d.pad.nodes[2][0];
     k[197] = d.pad.nodes[2][1];
     d.pad.apply(&mut w, mixer.enabled, k, 0., 60);
@@ -1389,7 +1881,6 @@ fn studio_extended_wavetable_reaches_last_frame() {
 fn timbre_capture_morphs_tables_and_restores_curves() {
     use crate::{assets::*, program::Program};
     let mut p = Program::shipped(0);
-    p.library.capture = true;
     p.library.store(0, &p.design);
     let mut shape = Drawing::factory(0);
     for row in &mut shape.cycles {
@@ -1402,17 +1893,17 @@ fn timbre_capture_morphs_tables_and_restores_curves() {
     p.library.store(1, &p.design);
     p.live.knobs[9] = 0.;
     p.live.knobs[MIX] = 0.;
-    p.bank.base = *p.live;
     p.bank.save(0, &p.live);
+    p.bank.save(1, &p.live);
     let mut e = Engine::new(48000.);
     for weight in [0., 0.5, 1.] {
         e.reset();
         e.configure(
             &p.bank,
             *p.live,
-            BASE,
+            FIRST,
             0.,
-            [weight, 0., 0., 0., 0., 0.],
+            [0., weight, 0., 0., 0.],
             [Route::default(); CONNECTIONS],
         );
         e.select_structure(&p.library);
@@ -1437,13 +1928,58 @@ fn generator_clock() {
     let mut settings = crate::modulation::Settings::default();
     settings.design.generators[0].mode = 2;
     let mut processor = crate::studio::Processor::default();
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     for level in [0., 1., 0., 0.] {
         src[11] = 0.;
         processor.generate(&settings, &mut src, 10., true);
         assert!((src[11] - level).abs() < 0.001);
     }
 }
+#[test]
+fn audio_rate_preview_matches_saved_route_in_shared_and_per_note_scenes() {
+    let render = |per_note, preview, depth| {
+        let mut e = Engine::new(48000.);
+        e.settings.design.filter_fm = true;
+        let mut p = Patch::default();
+        p.knobs[AUDIO] = 0.37;
+        if preview {
+            e.preview = Some(Preview::Sound(0, CUTOFF, Some(depth)));
+        } else {
+            p.depth[0][CUTOFF] = depth;
+        }
+        let mut bank = Bank::default();
+        let mut routes = [Route::default(); CONNECTIONS];
+        if per_note {
+            let mut other = p;
+            other.knobs[CUTOFF] = 0.31;
+            bank.save(0, &other);
+            routes[connection(3, 0)] = Route {
+                per_note: true,
+                depth: 1.,
+                ..Default::default()
+            };
+        }
+        e.configure(&bank, p, LIVE, 0., [0.; SLOTS.len()], routes);
+        let mut audio = [[0u32; 2]; 512];
+        let library = crate::assets::Library::default();
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            e.note_on(0, 53, 0.3, None);
+            for (i, frame) in audio.iter_mut().enumerate() {
+                if i == 67 {
+                    e.note_on(0, 65, 0.9, None);
+                }
+                *frame = e.tick_with(&library).map(f32::to_bits);
+            }
+        });
+        audio
+    };
+    for per_note in [false, true] {
+        let reference = render(per_note, false, 0.42);
+        assert!(reference != render(per_note, false, 0.));
+        assert!(reference == render(per_note, true, 0.42));
+    }
+}
+
 #[test]
 fn fast_filter_routing_is_opt_in() {
     let mut p = Patch::default();
@@ -1454,7 +1990,7 @@ fn fast_filter_routing_is_opt_in() {
     let mut k = p.knobs;
     for enable in [false, true, false] {
         settings.design.filter_fm = enable;
-        fast.prepare(&p, (&Sources::default()).into(), &settings, &mut k, 96000.);
+        fast.prepare(&p, (&[0.; SOURCES.len()]).into(), &settings, &mut k, 96000.);
         assert_eq!(fast.filter, enable);
     }
 }
@@ -1463,7 +1999,7 @@ fn fast_filter_routing_is_opt_in() {
 fn expression_sources_and_scene_depths() {
     use crate::formula::Formula;
     let mut settings = crate::modulation::Settings::default();
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     src[3] = 0.8;
     src[9] = 0.25;
     let g = &mut settings.design.generators[0];
@@ -1491,7 +2027,7 @@ fn expression_sources_and_scene_depths() {
     routes[connection(11, 0)].depth = 1.;
     let mut bank = Bank::default();
     bank.save(0, &Patch::default());
-    mixer.update(&bank, [0.; 6], routes);
+    mixer.update(&bank, [0.; SLOTS.len()], routes);
     pleasant_test::assert_no_allocations_or_frees(|| {
         processor.generate(&settings, &mut src, 0.01, true);
         assert_eq!(src[11], 0.2);
@@ -1538,13 +2074,18 @@ fn steps_and_smoothing_are_independent_per_route_and_per_note() {
     let mut timing = Timing::default();
     let mut shared = State::default();
     let mut local = State::default();
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     for (key, time, steps) in [
         (id(19, CUTOFF), 0, 2),
         (id(19, N), 7, 0),
         (id(19, N + 1), 0, 1),
     ] {
-        assert!(timing.set(Setting { key, time, steps, fall: 0 }));
+        assert!(timing.set(Setting {
+            key,
+            time,
+            steps,
+            fall: 0
+        }));
     }
     shared.advance(&timing, &src, 0.1);
     src[19] = 0.65;
@@ -1561,12 +2102,12 @@ fn steps_and_smoothing_are_independent_per_route_and_per_note() {
     for i in 0..2 {
         routes[connection(19, i)].depth = 1.;
     }
-    mixer.update(&Bank::default(), [0.; 6], routes);
-    assert_eq!(&mixer.mix_feeds(a, None)[..2], &[0.325, 1.]);
+    mixer.update(&Bank::default(), [0.; SLOTS.len()], routes);
+    assert_eq!(&mixer.mix_feeds(mixer.manual, a, None)[..2], &[0.325, 1.]);
 }
 
 #[test]
-fn release_follows_drawn_stages_on_six_and_seven() {
+fn release_follows_drawn_stages_on_seven_and_eight() {
     use crate::modulation::*;
     let mut settings = Settings::default();
     let curves = &mut settings.design.curves;
@@ -1576,7 +2117,7 @@ fn release_follows_drawn_stages_on_six_and_seven() {
     curves.shapes[5].division = 5;
     let mut x = Extra::start(44);
     let k = Patch::default().knobs;
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     x.advance(0.6, &k, &settings, 60);
     x.write(&mut src, [0.; 4]);
     assert_eq!(src[19], 1.);
@@ -1588,6 +2129,228 @@ fn release_follows_drawn_stages_on_six_and_seven() {
     x.advance(1., &k, &settings, 60);
     x.write(&mut src, [0.; 4]);
     assert_eq!(&src[19..21], &[0., 0.]);
+}
+
+#[test]
+fn amp_routing_all_destination_combinations() {
+    use crate::modulation::AmpTarget;
+    for mask in 0..16 {
+        let mut targets = AmpTarget::Off;
+        for source in 0..4 {
+            if mask & (1 << source) != 0 {
+                targets.toggle(source);
+            }
+        }
+        let saved = serde_json::to_string(&targets).unwrap();
+        let restored: AmpTarget = serde_json::from_str(&saved).unwrap();
+        for source in 0..4 {
+            assert_eq!(restored.includes(source), mask & (1 << source) != 0);
+            let mut changed = restored;
+            changed.toggle(source);
+            assert_ne!(changed.includes(source), restored.includes(source));
+            changed.toggle(source);
+            assert_eq!(changed, restored);
+        }
+    }
+}
+
+#[test]
+fn amp_routing_combines_before_velocity_and_gates_unassigned_sources() {
+    use crate::modulation::{AmpOp::*, AmpRouting, AmpTarget::*};
+    let mut routing = AmpRouting::default();
+    let env = [0.25, 0.5, 0.5, 0.5];
+    assert_eq!(routing.levels(env, 0.), env);
+    routing.targets = [OscA; 4];
+    assert_eq!(routing.levels(env, 1.), [1.; 4]);
+    routing.ops = [Add, Add, Multiply, Multiply];
+    assert_eq!(routing.levels(env, 0.), [0.1875, 0., 0., 0.]);
+    routing.ops = [Multiply; 4];
+    assert_eq!(routing.levels(env, 0.), [0.03125, 0., 0., 0.]);
+    routing.targets = [OscABCFeed, OscAB, OscB, Off];
+    routing.ops = [Add, Multiply, Add, Add];
+    assert_eq!(routing.levels(env, 1.), [0.125, 0.375, 0.25, 0.25]);
+    routing.targets = [Feed, OscC, OscB, OscA];
+    assert_eq!(routing.levels(env, 0.), [0.5, 0.5, 0.5, 0.25]);
+}
+
+#[test]
+fn amp_routing_changes_audio_in_both_render_paths() {
+    use crate::modulation::{AmpOp, AmpTarget};
+    let render = |osc: usize, op, block| {
+        let lib = crate::assets::Library::default();
+        let mut synth = Engine::new(48000.);
+        synth.settings.design.lfos[0].stereo = 2;
+        synth.settings.design.amp_routing.targets = [AmpTarget::OscA; 4];
+        synth.settings.design.amp_routing.ops = [op; 4];
+        let mut patch = Patch::default();
+        patch.depth.fill([0.; N]);
+        for (j, pos) in POSITIONS.into_iter().enumerate() {
+            patch.knobs[pos + 4] = if osc == j { 0.65 } else { 0. };
+        }
+        for a in ADSR {
+            patch.knobs[a..a + 4].copy_from_slice(&[0., 0., 0.5, 0.55]);
+        }
+        patch.knobs[AUX] = 0.;
+        synth.configure(
+            &Bank::default(),
+            patch,
+            LIVE,
+            0.,
+            [0.; SLOTS.len()],
+            [crate::morph::Route::default(); crate::morph::CONNECTIONS],
+        );
+        synth.note_on(0, 60, 0.7, None);
+        let mut audio = vec![[0.; 2]; 4096];
+        for (part, frames) in audio.chunks_mut(2048).enumerate() {
+            if part == 1 {
+                synth.note_off(0, 60, None, false);
+            }
+            pleasant_test::assert_no_allocations_or_frees(|| {
+                for group in frames.chunks_mut(if block { CONTROL } else { 1 }) {
+                    synth.render_chunk(&lib, group);
+                }
+            });
+        }
+        audio
+    };
+    let peak = |x: &[[f32; 2]]| x.iter().flatten().map(|s| s.abs()).fold(0., f32::max);
+    let sum = render(0, AmpOp::Add, true);
+    let product = render(0, AmpOp::Multiply, true);
+    let free = render(1, AmpOp::Add, true);
+    assert!(peak(&sum[1024..2048]) > 4. * peak(&product[1024..2048]));
+    assert!(peak(&sum[3072..]) > 0.001);
+    assert!(peak(&free[1024..2048]) > 0.001);
+    assert!(peak(&free[3072..]) < 0.0001);
+    for (osc, op, audio) in [(0, AmpOp::Add, sum), (0, AmpOp::Multiply, product), (1, AmpOp::Add, free)] {
+        let reference = render(osc, op, false);
+        assert!(audio == reference);
+    }
+}
+
+#[test]
+fn source_envelopes_have_independent_releases_and_free_modulators_start_empty() {
+    let initial = crate::program::Program::shipped(0);
+    for src in 17..=20 {
+        assert!(initial.live.depth[src].iter().all(|&v| v == 0.));
+        assert!(
+            (0..SLOTS.len()).all(|i| initial.routes[crate::morph::connection(src, i)].depth == 0.)
+        );
+    }
+    for (j, a) in ADSR.into_iter().enumerate() {
+        let mut engine = Engine::new(48000.);
+        let mut p = Patch::default();
+        for (row, key) in ADSR.into_iter().enumerate() {
+            p.knobs[key..key + 4].copy_from_slice(&[0., 0., 1., 0.]);
+            if row < 3 {
+                p.knobs[POSITIONS[row] + 4] = if row == j { 0.7 } else { 0. };
+            }
+        }
+        p.knobs[AUX] = if j == 3 { 0.7 } else { 0. };
+        p.knobs[a + 3] = 0.52;
+        engine.settings.design.split_envelopes = true;
+        engine.target(p, LIVE, 0.);
+        engine.note_on(0, 60, 1., None);
+        for _ in 0..512 {
+            engine.tick();
+        }
+        engine.note_off(0, 60, None, false);
+        for _ in 0..512 {
+            engine.tick();
+        }
+        let f = engine.frame();
+        for (row, s) in AMP_SOURCES.into_iter().enumerate() {
+            assert_eq!(f.sources[s] > 0.1, row == j, "row {row}, long release {j}");
+        }
+        let peak = (0..1024).map(|_| engine.tick()[0].abs()).fold(0., f32::max);
+        assert!(peak > 0.001, "silent release {j}");
+    }
+}
+
+#[test]
+fn matrix_audio_rate_drives_zero_depth_and_respects_mix() {
+    let render = |p| {
+        let mut engine = Engine::new(48000.);
+        engine.target(p, LIVE, 0.);
+        engine.note_on(0, 48, 1., None);
+        (0..2048).map(|_| engine.tick()[0]).collect::<Vec<_>>()
+    };
+    for (lfo, key) in [
+        (0, MATRIX_FM + 1),
+        (1, MATRIX_RING + 1),
+        (0, NOISE_FM),
+        (1, NOISE_RING),
+    ] {
+        let mut p = Patch::default();
+        p.knobs[AUDIO + lfo] = 0.5;
+        let dry = render(p);
+        p.depth[lfo][key] = 0.75;
+        assert_ne!(render(p), dry);
+        p.knobs[MATRIX_MIX] = 0.;
+        assert_eq!(render(p), dry);
+    }
+}
+
+#[test]
+fn noise_matrix_routes_work_in_both_directions_before_level() {
+    let render = |p| {
+        let mut engine = Engine::new(48000.);
+        engine.target(p, LIVE, 0.);
+        engine.note_on(0, 52, 1., None);
+        (0..768).map(|_| engine.tick()[0]).collect::<Vec<_>>()
+    };
+    for key in NOISE_PM..NOISE_END {
+        let (group, to, from) = matrix_address(key).unwrap();
+        assert_eq!(matrix_key(group, to, from), key);
+        let mut p = Patch::default();
+        for (j, pos) in POSITIONS.into_iter().enumerate() {
+            p.knobs[pos + 4] = if j == to { 0.7 } else { 0. };
+        }
+        p.knobs[AUX] = if to == 3 { 0.7 } else { 0. };
+        let dry = render(p);
+        assert!(dry.iter().any(|v| v.abs() > 0.0001), "{}", NAMES[key]);
+        p.knobs[key] = 0.75;
+        let wet = render(p);
+        assert!(
+            wet.iter().zip(&dry).any(|(a, b)| (a - b).abs() > 0.0001),
+            "{}",
+            NAMES[key]
+        );
+        p.knobs[MATRIX_MIX] = 0.;
+        assert!(render(p) == dry, "{}", NAMES[key]);
+    }
+}
+
+#[test]
+fn noise_matrix_respects_oscillator_bypass_and_zero_feed_level() {
+    let mut library = crate::assets::Library::default();
+    library.bypass[0] = true;
+    let render = |patch| {
+        let mut engine = Engine::new(48000.);
+        engine.target(patch, LIVE, 0.);
+        engine.note_on(0, 52, 1., None);
+        let mut audio = [[0.; 2]; 512];
+        engine.render_with_inputs(
+            &library,
+            0..512,
+            |_, _| ([0.; 2], [0.; 2]),
+            |i, pair| audio[i] = pair,
+        );
+        audio
+    };
+    let mut patch = Patch::default();
+    for pos in POSITIONS {
+        patch.knobs[pos + 4] = 0.;
+    }
+    patch.knobs[AUX] = 0.5;
+    let dry = render(patch);
+    assert!(dry.iter().any(|v| v[0].abs() > 0.001));
+    for group in 0..3 {
+        patch.knobs[matrix_key(group, 3, 0)] = 1.;
+    }
+    assert!(render(patch) == dry);
+    patch.knobs[AUX] = 0.;
+    patch.knobs[NOISE_PM..NOISE_END].fill(0.75);
+    assert!(render(patch).iter().all(|v| *v == [0.; 2]));
 }
 
 #[test]
@@ -1609,6 +2372,7 @@ fn matrix_mutes_and_feedback_stay_bounded() {
     };
     let dry = render(p);
     p.knobs[NETWORK..MATRIX_MIX].fill(0.85);
+    p.knobs[NOISE_PM..NOISE_END].fill(0.85);
     assert!(dry != render(p));
     p.knobs[MATRIX_MIX] = 0.;
     assert!(dry == render(p));
@@ -1628,7 +2392,6 @@ fn solo_ignores_all_morph_inputs_but_keeps_the_notes_sound_routes() {
     r.depth = FloatParam::new("Env", 1., FloatRange::Linear { min: -1., max: 1. });
     r.per_note = BoolParam::new("voice", true);
     let mut solo = c.working();
-    solo.knobs[202] = 1.;
     solo.knobs[196..198].copy_from_slice(&c.design.read().pad.nodes[0]);
     solo.knobs[POS_A] = 0.26;
     solo.depth[3][POS_A] = 0.3;
@@ -1652,7 +2415,7 @@ fn solo_ignores_all_morph_inputs_but_keeps_the_notes_sound_routes() {
     });
     let f = e.frame();
     assert!(!f.modulating);
-    assert_eq!(f.weights, [0.; 6]);
+    assert_eq!(f.weights, [0.; SLOTS.len()]);
     assert_eq!(f.knobs, solo.knobs);
     assert!((f.values[POS_A] - 0.5).abs() < 0.001);
     c.set_solo(None);
@@ -1661,6 +2424,119 @@ fn solo_ignores_all_morph_inputs_but_keeps_the_notes_sound_routes() {
     let after = e.frame();
     assert_eq!(after.weights[..2], [0.4, 0.7]);
     assert!(after.weights[2] > 0.);
+}
+
+#[test]
+fn shared_table_blocks_match_sample_rendering_across_scene_and_rate_changes() {
+    use crate::assets::{Library, OscRate};
+    let mut lib = Library::default();
+    let mut p = Patch::default();
+    p.knobs[stack(0)] = 0.85;
+    p.knobs[stack(0) + 3] = 0.27;
+    p.knobs[OSC_SYMMETRY[1]] = 0.33;
+    p.knobs[POS_C + 4] = 0.57;
+    p.knobs[RELEASE] = 0.;
+    link_adsr(&mut p.knobs);
+    let mut scene = p;
+    scene.knobs[CUTOFF] = 1.;
+    scene.knobs[SEND + 5] = 0.7;
+    scene.knobs[SERIES] = 0.32;
+    scene.knobs[PATHS + 2] = 0.42;
+    for (key, kind) in core_corners(0).into_iter().zip([13, 14, 10, 16]) {
+        scene.knobs[key] = crate::studio::core_value(kind);
+    }
+    let [x, y] = core_axes(0);
+    scene.knobs[x] = 0.56;
+    scene.knobs[y] = 0.42;
+    scene.knobs[TONE + 1] = 0.57;
+    scene.knobs[TONE + 4] = 0.33;
+    scene.depth[0][x] = 0.4;
+    let mut bank = Bank::empty();
+    bank.save(0, &scene);
+    let mut routes = [Route::default(); CONNECTIONS];
+    routes[connection(VELOCITY, 0)] = Route {
+        depth: 1.,
+        per_note: true,
+        ..Default::default()
+    };
+    let mut block = Engine::new(48000.);
+    let mut single = Engine::new(48000.);
+    let mut pos = 0;
+    for end in [91, 335, 466, 888, 1773, 1827, 2407, 3679] {
+        lib.rates[0] = if end == 466 { OscRate::Single } else { OscRate::Double };
+        lib.bypass[2] = end == 888;
+        for engine in [&mut block, &mut single] {
+            let cue = if (888..=1773).contains(&end) { FIRST } else { LIVE };
+            engine.configure(&bank, p, cue, 0.13, [0.; SLOTS.len()], routes);
+            match end {
+                91 => engine.note_on(0, 52, 0.5, None),
+                335 => engine.note_on(0, 73, 0.89, None),
+                1773 => engine.preview = Some(Preview::Sound(1, RES, Some(0.27))),
+                1827 => engine.preview = None,
+                3679 => {
+                    engine.note_off(0, 52, None, false);
+                    engine.note_off(0, 73, None, false);
+                }
+                _ => (),
+            }
+        }
+        pleasant_test::assert_no_allocations_or_frees(|| {
+            block.render(&lib, pos..end, |i, actual| {
+                let expected = single.tick_with(&lib);
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits), "frame {i}");
+            });
+        });
+        let a = block.frame().osc_history;
+        let b = single.frame().osc_history;
+        for i in 0..OSC_HISTORY {
+            for j in 0..3 {
+                assert_eq!(a.sample(i, j).to_bits(), b.sample(i, j).to_bits());
+            }
+        }
+        pos = end;
+    }
+}
+
+#[test]
+fn coupled_oscillators_preserve_scalar_feedback_across_event_splits() {
+    use crate::assets::Library;
+    let library = Library::default();
+    let mut patch = Patch::default();
+    patch.knobs[SYNC_DEPTH] = 0.47;
+    patch.knobs[MATRIX_MIX] = 0.6;
+    patch.knobs[matrix_key(0, 0, 1)] = 0.42;
+    patch.knobs[matrix_key(1, 1, 0)] = 0.12;
+    patch.knobs[TONE + 1] = 0.57;
+    patch.knobs[TONE + 4] = 0.28;
+    patch.knobs[RELEASE] = 0.;
+    link_adsr(&mut patch.knobs);
+    for stereo in [0, 2] {
+        let mut block = Engine::new(48000.);
+        let mut scalar = Engine::new(48000.);
+        for engine in [&mut block, &mut scalar] {
+            engine.settings.design.lfos[0].stereo = stereo;
+            engine.target(patch, LIVE, 0.);
+            engine.note_on(0, 58, 0.79, None);
+        }
+        let mut start = 0;
+        for end in [31, 257, 393, 652, 1265, 2801] {
+            if start == 652 {
+                block.note_off(0, 58, None, false);
+                scalar.note_off(0, 58, None, false);
+            }
+            pleasant_test::assert_no_allocations_or_frees(|| {
+                block.render(&library, start..end, |i, actual| {
+                    let expected = scalar.tick_with(&library);
+                    assert_eq!(
+                        actual.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "frame {i}"
+                    );
+                });
+            });
+            start = end;
+        }
+    }
 }
 
 #[test]
@@ -1687,10 +2563,11 @@ fn stereo_blocks_match_single_samples_through_modulation_and_release() {
         let mut patch = Patch::default();
         let k = &mut patch.knobs;
         k[RELEASE] = 0.;
+        link_adsr(k);
         k[DRIVE_A + 1] = 0.86;
         k[POS_C + 4] = 0.37;
         k[stack(2)] = 1.;
-        k[cross(2) + 3] = 1.; // all 16 unison lanes
+        k[EXTRA_VOICES + 2] = 1.; // all 16 unison lanes
         k[stack(2) + 3] = 0.65;
         k[stack(2) + 4] = 0.72;
         k[9] = 0.32;
@@ -1729,12 +2606,12 @@ fn stereo_blocks_match_single_samples_through_modulation_and_release() {
             }
             // Move between independent and sample-coupled paths mid-note.
             if end == 931 {
-                patch.knobs[CROSS] = 0.43;
+                patch.knobs[MATRIX_FM + 1] = 0.43;
                 patch.knobs[AUDIO] = 0.34;
                 patch.depth[0][DRIVE_A] = 0.2;
             }
             if end == 1591 {
-                patch.knobs[CROSS] = 0.;
+                patch.knobs[MATRIX_FM + 1] = 0.;
                 patch.knobs[AUDIO] = 0.;
             }
             synth.configure(
@@ -1742,7 +2619,7 @@ fn stereo_blocks_match_single_samples_through_modulation_and_release() {
                 patch,
                 LIVE,
                 0.,
-                [0.; 6],
+                [0.; SLOTS.len()],
                 [Route::default(); CONNECTIONS],
             );
             if start == 0 {
@@ -1821,7 +2698,7 @@ fn pad_blends_mix_four_independent_cores_without_allocations() {
         pleasant_test::assert_no_allocations_or_frees(|| {
             for (i, z) in out.iter_mut().enumerate() {
                 let sample = (i as f32 * 0.07).sin() * 0.24;
-                *z = rack.extended(&k, [[sample; 2], [0.; 2], [0.; 2]], 0, &mut mem, false);
+                *z = rack.process_sample(&k, [[sample; 2], [0.; 2], [0.; 2]], 0, &mut mem);
             }
         });
         out
@@ -1847,28 +2724,23 @@ fn pad_blends_mix_four_independent_cores_without_allocations() {
 fn pad_blends_extend_timing_ids_and_preserve_scene_modulation() {
     let mut ids = HashSet::new();
     for s in 0..SOURCES.len() {
-        for k in 0..N + 6 {
+        for k in DESTINATIONS.into_iter().chain(N..N + SLOTS.len()) {
             let key = crate::timing::id(s, k);
             assert!(ids.insert(key));
             assert_eq!(
                 key as usize,
-                1 + s * (N + STORED_SLOTS)
-                    + if k < N {
-                        CHANNEL[k]
-                    } else {
-                        N + (k - N)
-                    }
+                1 + s * (DESTINATIONS.len() + SLOTS.len()) + if k < N { CHANNEL[k] } else { DESTINATIONS.len() + (k - N) }
             );
         }
     }
     let mut bank = Bank::default();
-    let mut patch = bank.base;
+    let mut patch = *bank.scene(0).unwrap();
     patch.knobs[CURVE_Y] = 0.8;
     patch.knobs[N - 1] = 0.55;
     patch.depth[20][N - 1] = 0.23;
     bank.save(3, &patch);
     let loaded: Bank = serde_json::from_slice(&serde_json::to_vec(&bank).unwrap()).unwrap();
-    let dest = loaded.overlay(3, &loaded.base);
+    let dest = *loaded.scene(3).unwrap();
     assert_eq!(dest, patch);
     let mut design = crate::modulation::Design::default();
     *design.map_mut(20, N - 1, false) = 1;
@@ -1900,13 +2772,12 @@ fn oscillator_engine_held_wav_morph_follows_scene_routes_solo_and_capture() {
     };
     let mut library = Library::default();
     library.engines[0] = Kind::Sample;
-    library.capture = true;
     library.clips[0] = Some(tone(0));
-    library.store(0, &Default::default());
+    library.store(2, &Default::default());
     library.clips[0] = Some(tone(1));
     library.store(1, &Default::default());
-    library.store(2, &Default::default());
-    library.clips[0] = library.snapshots[0].as_ref().unwrap().clips[0].clone();
+    library.store(0, &Default::default());
+    library.clips[0] = library.snapshots[2].as_ref().unwrap().clips[0].clone();
     let data = serde_json::to_value(&library).unwrap();
     assert_eq!(data["pool"].as_array().unwrap().len(), 2);
     let mut lib: Library = serde_json::from_value(data).unwrap();
@@ -1922,7 +2793,6 @@ fn oscillator_engine_held_wav_morph_follows_scene_routes_solo_and_capture() {
     patch.knobs[ATTACK] = 0.;
     patch.knobs[SUSTAIN] = 1.;
     let mut bank = Bank::default();
-    bank.base = patch;
     bank.save(0, &patch);
     let mut synth = Engine::new(48000.);
     let mut routes = [Route::default(); CONNECTIONS];
@@ -1940,12 +2810,12 @@ fn oscillator_engine_held_wav_morph_follows_scene_routes_solo_and_capture() {
         });
         energy
     };
-    synth.configure(&bank, patch, LIVE, 0., [0.; 6], routes);
+    synth.configure(&bank, patch, LIVE, 0., [0.; SLOTS.len()], routes);
     synth.select_structure(&lib);
     synth.note_on(0, 60, 0.9, None);
     let left = energy(&mut synth, &lib);
     assert!(left[0] > 0.01 && left[1] < 0.00001, "{left:?}");
-    let mut halfway = [0.; 6];
+    let mut halfway = [0.; SLOTS.len()];
     halfway[0] = 0.5;
     synth.configure(&bank, patch, LIVE, 0., halfway, routes);
     let middle = energy(&mut synth, &lib);
@@ -1955,13 +2825,13 @@ fn oscillator_engine_held_wav_morph_follows_scene_routes_solo_and_capture() {
     );
     routes[connection(9, 0)].depth = 1.;
     synth.settings.macros[0] = 1.;
-    synth.configure(&bank, patch, LIVE, 0., [0.; 6], routes);
+    synth.configure(&bank, patch, LIVE, 0., [0.; SLOTS.len()], routes);
     let right = energy(&mut synth, &lib);
     assert!(right[1] > 0.01 && right[0] < 0.00001, "{right:?}");
     synth.isolate(&bank, 0);
     let solo = energy(&mut synth, &lib);
     assert!(solo[1] > 0.01 && solo[0] < 0.00001, "{solo:?}");
-    lib.capture = false;
+    lib.snapshots.fill(None);
     let shared = energy(&mut synth, &lib);
     assert!(shared[0] > 0.01 && shared[1] < 0.00001, "{shared:?}");
 }
@@ -1986,16 +2856,23 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
         lib.engines = [Kind::LiveIn, Kind::Table, Kind::Table];
         lib.input_bus[0] = 0;
         let mut b = Bank::default();
-        b.base.knobs[4] = 1.0;
-        b.base.knobs[9] = 0.0;
-        b.base.knobs[46] = 0.0;
-        b.base.knobs[CUTOFF] = 1.0;
-        b.base.knobs[ATTACK] = 0.0;
-        b.base.knobs[SUSTAIN] = 1.0;
-        b.base.knobs[OUT] = 0.875;
+        first_mut(&mut b).knobs[4] = 1.0;
+        first_mut(&mut b).knobs[9] = 0.0;
+        first_mut(&mut b).knobs[46] = 0.0;
+        first_mut(&mut b).knobs[CUTOFF] = 1.0;
+        first_mut(&mut b).knobs[ATTACK] = 0.0;
+        first_mut(&mut b).knobs[SUSTAIN] = 1.0;
+        first_mut(&mut b).knobs[OUT] = 0.875;
         engine.set_io_caps(true, true);
         engine.select_structure(&lib);
-        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
         engine.note_on(0, 60, 1.0, None);
         let mut peak = 0f32;
         engine.render_with_inputs(
@@ -2019,20 +2896,27 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
         lib.engines = [Kind::LiveCloud, Kind::Table, Kind::Table];
         lib.input_bus[0] = 0;
         let mut b = Bank::default();
-        b.base.knobs[4] = 1.0;
-        b.base.knobs[9] = 0.0;
-        b.base.knobs[46] = 0.0;
-        b.base.knobs[CUTOFF] = 1.0;
-        b.base.knobs[ATTACK] = 0.0;
-        b.base.knobs[SUSTAIN] = 1.0;
-        b.base.knobs[grain(0)] = 1.0;
-        b.base.knobs[grain(0) + 1] = 0.15;
-        b.base.knobs[grain(0) + 2] = 0.45;
-        b.base.knobs[grain(0) + 3] = 0.7;
-        b.base.knobs[OUT] = 0.875;
+        first_mut(&mut b).knobs[4] = 1.0;
+        first_mut(&mut b).knobs[9] = 0.0;
+        first_mut(&mut b).knobs[46] = 0.0;
+        first_mut(&mut b).knobs[CUTOFF] = 1.0;
+        first_mut(&mut b).knobs[ATTACK] = 0.0;
+        first_mut(&mut b).knobs[SUSTAIN] = 1.0;
+        first_mut(&mut b).knobs[grain(0)] = 1.0;
+        first_mut(&mut b).knobs[grain(0) + 1] = 0.15;
+        first_mut(&mut b).knobs[grain(0) + 2] = 0.45;
+        first_mut(&mut b).knobs[grain(0) + 3] = 0.7;
+        first_mut(&mut b).knobs[OUT] = 0.875;
         engine.set_io_caps(true, true);
         engine.select_structure(&lib);
-        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
         engine.note_on(0, 60, 1.0, None);
         let mut peak = 0f32;
         engine.render_with_inputs(
@@ -2049,16 +2933,23 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
         assert!(peak > 0.001, "LiveCloud peak={peak}");
     }
 
-    // 3. RackThru passes Main stereo audio through the effects rack with zero notes held.
+    // 3. Direct send passes Main stereo audio through the effects rack with zero notes held.
     {
         let mut engine = Engine::new(sr);
         let lib = Library::default();
         let mut b = Bank::default();
-        b.base.knobs[IN_THRU_LEVEL] = 0.8;
-        b.base.knobs[OUT] = 0.875;
+        first_mut(&mut b).knobs[IN_THRU_LEVEL] = 0.8;
+        first_mut(&mut b).knobs[OUT] = 0.875;
         engine.set_io_caps(true, true);
-        engine.settings.design.input.thru = ThruMode::RackThru;
-        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.settings.design.input.thru = ThruMode::Midi;
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
         let mut peak = 0f32;
         engine.render_with_inputs(
             &lib,
@@ -2071,7 +2962,7 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
                 }
             },
         );
-        assert!(peak > 0.05, "RackThru peak={peak}");
+        assert!(peak > 0.05, "Direct send peak={peak}");
     }
 
     // 4. AudioGate opens the virtual voice on loud Main input and releases when silent.
@@ -2079,11 +2970,19 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
         let mut engine = Engine::new(sr);
         let lib = Library::default();
         let mut b = Bank::default();
-        b.base.knobs[IN_GATE_THRESH] = 0.6;
-        b.base.knobs[RELEASE] = 0.05;
+        first_mut(&mut b).knobs[IN_GATE_THRESH] = 0.6;
+        first_mut(&mut b).knobs[RELEASE] = 0.05;
+        link_adsr(&mut first_mut(&mut b).knobs);
         engine.set_io_caps(true, true);
         engine.settings.design.input.thru = ThruMode::AudioGate;
-        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
         engine.render_with_inputs(
             &lib,
             0..2048,
@@ -2114,19 +3013,26 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
         let mut engine = Engine::new(sr);
         let lib = Library::default();
         let mut b = Bank::default();
-        b.base.knobs[4] = 0.0;
-        b.base.knobs[9] = 0.0;
-        b.base.knobs[46] = 0.0;
-        b.base.knobs[BODY] = 1.0;
-        b.base.knobs[BODY_EXT_EXCITE] = 1.0;
-        b.base.knobs[225] = 2. / 6.;
-        b.base.knobs[228] = 0.7;
-        b.base.knobs[ATTACK] = 0.0;
-        b.base.knobs[SUSTAIN] = 1.0;
-        b.base.knobs[OUT] = 0.875;
+        first_mut(&mut b).knobs[4] = 0.0;
+        first_mut(&mut b).knobs[9] = 0.0;
+        first_mut(&mut b).knobs[46] = 0.0;
+        first_mut(&mut b).knobs[BODY] = 1.0;
+        first_mut(&mut b).knobs[BODY_EXT_EXCITE] = 1.0;
+        first_mut(&mut b).knobs[225] = 2. / 6.;
+        first_mut(&mut b).knobs[228] = 0.7;
+        first_mut(&mut b).knobs[ATTACK] = 0.0;
+        first_mut(&mut b).knobs[SUSTAIN] = 1.0;
+        first_mut(&mut b).knobs[OUT] = 0.875;
         engine.set_io_caps(true, true);
         engine.settings.design.input.body_excite = BodyExciteSource::Aux;
-        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
         engine.note_on(0, 60, 1.0, None);
         let mut ring_peak = 0f32;
         engine.render_with_inputs(
@@ -2151,10 +3057,17 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
         let mut engine = Engine::new(sr);
         let lib = Library::default();
         let mut b = Bank::default();
-        b.base.depth[MAIN_MOD][CUTOFF] = 0.5;
-        b.base.depth[AUX_MOD][OUT] = 0.3;
+        first_mut(&mut b).depth[MAIN_MOD][CUTOFF] = 0.5;
+        first_mut(&mut b).depth[AUX_MOD][OUT] = 0.3;
         engine.set_io_caps(true, true);
-        engine.configure(&b, b.base, BASE, 0., [0.; 6], [Route::default(); CONNECTIONS]);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
         engine.render_with_inputs(
             &lib,
             0..2048,
@@ -2164,8 +3077,16 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
             },
         );
         let frame = engine.frame();
-        assert!(frame.shared[MAIN_MOD] > 0.1, "MAIN_MOD={}", frame.shared[MAIN_MOD]);
-        assert!(frame.shared[AUX_MOD] > 0.1, "AUX_MOD={}", frame.shared[AUX_MOD]);
+        assert!(
+            frame.shared[MAIN_MOD] > 0.1,
+            "MAIN_MOD={}",
+            frame.shared[MAIN_MOD]
+        );
+        assert!(
+            frame.shared[AUX_MOD] > 0.1,
+            "AUX_MOD={}",
+            frame.shared[AUX_MOD]
+        );
         let f_in = crate::formula::Formula::compile("in").unwrap();
         let f_ax = crate::formula::Formula::compile("ax").unwrap();
         assert!(f_in.evaluate(0., 0., &frame.shared) > 0.1);
@@ -2173,7 +3094,7 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
     }
 
     // 7. All 5 shipped Audio Input presets render finite, audible stereo with live inputs.
-    for index in 104..SHIPPED.len() {
+    for index in 104..crate::program::PAD_START {
         let preset = Program::shipped(index);
         let name = SHIPPED[index].name;
         let mut engine = Engine::new(sr);
@@ -2195,7 +3116,10 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
             0..8192,
             |i, _| (sine(i, 220., 0.5), sine(i, 330., 0.6)),
             |_, pair| {
-                assert!(pair[0].is_finite() && pair[1].is_finite(), "{name} non-finite");
+                assert!(
+                    pair[0].is_finite() && pair[1].is_finite(),
+                    "{name} non-finite"
+                );
                 peak = peak.max(pair[0].abs()).max(pair[1].abs());
             },
         );
@@ -2204,34 +3128,24 @@ fn audio_input_engines_thru_gate_body_and_presets_work() {
 }
 
 #[test]
-fn legacy_scene_bank_drops_retired_slots_and_frees_timing_capacity() {
-    let original = Bank::default();
-    let mut data = serde_json::to_value(&original).unwrap();
-    let slots = data["slots"].as_array_mut().unwrap();
-    slots.push(slots[0].clone());
-    slots.push(slots[1].clone());
-    let bank: Bank = serde_json::from_value(data).unwrap();
-    assert!(bank == original);
+fn scenes_and_routes_reject_incompatible_layouts() {
+    let mut bank = Bank::default();
+    let mut data = serde_json::to_value(&bank).unwrap();
+    data["slots"].as_array_mut().unwrap().pop();
+    assert!(serde_json::from_value::<Bank>(data).is_err());
+    bank.slots[4] = None;
     let mut mixer = Mixer::default();
     let mut routes = [Route::default(); CONNECTIONS];
     routes[connection(0, 4)].depth = 1.;
-    mixer.update(&bank, [0., 0., 0., 0., 1., 1.], routes);
+    mixer.update(&bank, [0., 0., 0., 0., 1.], routes);
     assert!(!mixer.active);
-    assert_eq!(mixer.manual, [0.; 6]);
-    use crate::timing::{id, Setting, Timing};
-    let mut timing = Timing::default();
-    for key in [N + 5, 267, 207, N + 3, CUTOFF] {
-        assert!(timing.set(Setting {
-            key: id(2, key),
-            time: 1,
-            steps: 0,
-            fall: 0,
-        }));
-    }
-    let restored: Timing = serde_json::from_value(serde_json::to_value(timing).unwrap()).unwrap();
-    assert_eq!(restored.get(id(2, N + 3)), Some(0));
-    assert_eq!(restored.get(id(2, CUTOFF)), Some(1));
-    assert_eq!(restored.0[2].key, 0);
+    assert_eq!(mixer.manual, [0.; SLOTS.len()]);
+    let mut timing = crate::timing::Timing::default();
+    timing.0[0].key = u16::MAX;
+    assert!(
+        serde_json::from_value::<crate::timing::Timing>(serde_json::to_value(timing).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
@@ -2261,7 +3175,10 @@ fn asymmetric_timing_rises_fast_and_persists_slow() {
         f.tick(opt, 0., false, dt);
     }
     let lingering = f.tick(opt, 0., false, dt);
-    assert!(lingering > 0.9, "expected slow persistence, got {lingering}");
+    assert!(
+        lingering > 0.9,
+        "expected slow persistence, got {lingering}"
+    );
 }
 
 #[test]
@@ -2306,9 +3223,20 @@ fn touch_and_blend_amp_modes_swell_from_zero_velocity() {
 fn formula_tokens_and_all_gesture_recipes_are_finite_unit() {
     use crate::formula::{Context, Formula};
     use crate::studio::{GestureGenerator, GESTURE_RECIPES};
-    let mut src = Sources::default();
+    let mut src = [0.; SOURCES.len()];
     src[PRESSURE] = 0.7;
     src[SLIDE] = 0.4;
+    src[PITCH_WHEEL] = -0.5;
+    let wheel = Formula::compile("0.5+0.5*bend").unwrap();
+    assert_eq!(wheel.evaluate(0., 0., &src), 0.25);
+    for (name, index) in [("size", CHORD_SIZE), ("span", CHORD_SPAN), ("gr", GAIN_REDUCTION)] {
+        src[index] = 0.375;
+        assert_eq!(Formula::compile(name).unwrap().evaluate(0., 0., &src), 0.375);
+        src[index] = 0.;
+    }
+    src[GLIDE_VELOCITY] = -0.6;
+    let speed = Formula::compile("abs(glide)").unwrap();
+    assert_eq!(speed.evaluate(0., 0., &src), 0.6);
     src[0] = 0.6;
     src[2] = 0.5;
     src[3] = 0.8;
@@ -2318,11 +3246,16 @@ fn formula_tokens_and_all_gesture_recipes_are_finite_unit() {
         gate: 1.0,
         env: 0.35,
     };
+    for (j, index) in AMP_SOURCES.into_iter().chain(17..=20).enumerate() {
+        src[index] = (j + 1) as f32 / 10.;
+        let f = Formula::compile(&format!("e{}", j + 1)).unwrap();
+        assert_eq!(f.evaluate_with(0.25, 0.5, &src, ctx), src[index]);
+    }
     for expr in [
         "pow(z,2)*mix(1,key,.5)",
         "ease(s)*gate+dz*(1-env)",
         "clamp(z*2,0.1,0.9)",
-        "g1*0.5+g2*0.5",
+        "z*0.5+s*0.5",
     ] {
         let f = Formula::compile(expr).unwrap();
         let v = f.evaluate_with(0.25, 0.5, &src, ctx);
@@ -2333,9 +3266,15 @@ fn formula_tokens_and_all_gesture_recipes_are_finite_unit() {
         gen.apply_recipe(i);
         assert!(gen.valid());
         let v = gen.evaluate_raw(0.25, &src, ctx);
-        assert!(v.is_finite() && (0. ..=1.).contains(&v), "recipe {i} -> {v}");
+        assert!(
+            v.is_finite() && (0. ..=1.).contains(&v),
+            "recipe {i} -> {v}"
+        );
         let f_expr = gen.spec.to_formula_string();
-        assert!(Formula::compile(&f_expr).is_ok(), "recipe {i} formula failed: {f_expr}");
+        assert!(
+            Formula::compile(&f_expr).is_ok(),
+            "recipe {i} formula failed: {f_expr}"
+        );
     }
 }
 
@@ -2357,7 +3296,10 @@ fn body_stick_slip_bow_and_material_morph_and_placements_work() {
         assert!(y.is_finite());
         peak = peak.max(y.abs());
     }
-    assert!(peak > 0.01, "stick-slip bow produced too little energy: {peak}");
+    assert!(
+        peak > 0.01,
+        "stick-slip bow produced too little energy: {peak}"
+    );
     // Verify PreFilters and Parallel placements produce finite audio in Engine.
     for place in BodyPlace::ALL {
         let mut engine = Engine::new(48000.);
@@ -2443,43 +3385,554 @@ fn expressive_presets_are_valid_and_audible() {
 }
 
 #[test]
-fn legacy_032_21_source_preset_loads_into_033() {
+fn presets_reject_unexpected_fields_and_wrong_dimensions() {
     use crate::program::Program;
-    let p = Program::shipped(0);
-    let mut v = serde_json::to_value(&p).unwrap();
-    v["format"] = serde_json::json!(2);
-    if let Some(arr) = v["routes"].as_array_mut() {
-        arr.truncate(21 * STORED_SLOTS);
-    }
-    for patch_key in ["live"] {
-        if let Some(depth) = v[patch_key]["depth"].as_array_mut() {
-            depth.truncate(21);
+    let mut v = serde_json::to_value(Program::shipped(0)).unwrap();
+    assert!(v.get("format").is_none());
+    let mut old = v.clone();
+    old["setup"].as_object_mut().unwrap().remove("glide_curve");
+    assert!(serde_json::from_value::<Program>(old).is_err());
+    let mut old = v.clone();
+    old["design"].as_object_mut().unwrap().remove("amp_routing");
+    assert!(serde_json::from_value::<Program>(old).is_err());
+    let mut old = v.clone();
+    old["live"]["depth"].as_array_mut().unwrap().pop();
+    assert!(serde_json::from_value::<Program>(old).is_err());
+    let mut old = v.clone();
+    old["live"]["depth"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(PITCH_WHEEL);
+    assert!(serde_json::from_value::<Program>(old).is_err());
+    let mut invalid = v.clone();
+    invalid["design"]["amp_routing"]["targets"][0] = serde_json::json!("OscD");
+    assert!(serde_json::from_value::<Program>(invalid).is_err());
+    v["extra"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<Program>(v.clone()).is_err());
+    v.as_object_mut().unwrap().remove("extra");
+    v["live"]["knobs"].as_array_mut().unwrap().pop();
+    assert!(serde_json::from_value::<Program>(v).is_err());
+}
+
+#[test]
+fn audio_workflow_direct_level_and_analysis_are_independent_of_notes() {
+    use crate::assets::Library;
+    use crate::input::ThruMode;
+    let lib = Library::default();
+    for mode in [ThruMode::Midi, ThruMode::AudioGate] {
+        for level in [0., 0.5, 1.] {
+            let mut engine = Engine::new(48000.);
+            let mut bank = Bank::default();
+            first_mut(&mut bank).knobs[IN_THRU_LEVEL] = level;
+            first_mut(&mut bank).knobs[OUT] = 0.875;
+            engine.set_io_caps(true, true);
+            engine.select_structure(&lib);
+            engine.settings.design.input.thru = mode;
+            // Trigger from silent Aux so only the direct Main send reaches the output.
+            engine.settings.design.input.gate_source = 1;
+            engine.configure(
+                &bank,
+                *bank.scene(0).unwrap(),
+                FIRST,
+                0.,
+                [0.; SLOTS.len()],
+                [Route::default(); CONNECTIONS],
+            );
+            let mut peak = 0_f32;
+            pleasant_test::assert_no_allocations_or_frees(|| {
+                engine.render_with_inputs(
+                    &lib,
+                    0..4096,
+                    |i, _| {
+                        (
+                            [(i as f32 * std::f32::consts::TAU / 48.).sin() * 0.5; 2],
+                            [0.; 2],
+                        )
+                    },
+                    |i, pair| {
+                        if i >= 2048 {
+                            peak = peak.max(pair[0].abs());
+                        }
+                    },
+                );
+            });
+            assert!(
+                (peak - level * 0.5).abs() < 0.001,
+                "{mode:?} {level} peak {peak}"
+            );
+            let mut f = Frame::default();
+            engine.write_frame(&mut f);
+            assert_eq!(f.voices, 0);
+            assert!(f.input_peaks[0][0] > 0.45 && f.shared[MAIN_MOD] > 0.1);
         }
     }
-    if let Some(depth) = v["bank"]["base"]["depth"].as_array_mut() {
-        depth.truncate(21);
+}
+
+#[test]
+fn audio_workflow_external_audio_rate_runs_with_both_lfos_off() {
+    use crate::assets::Library;
+    let render = |bus: usize, polarity: f32, key: usize| {
+        let mut engine = Engine::new(48000.);
+        let lib = Library::default();
+        let mut b = Bank::default();
+        first_mut(&mut b).knobs[AUDIO..AUDIO + 2].fill(0.);
+        first_mut(&mut b).knobs[AUDIO_EXT_MAIN + bus] = 1.;
+        first_mut(&mut b).knobs[key] = if key == DRIVE_A { 0.5 } else { 0. };
+        first_mut(&mut b).depth[MAIN_MOD + bus][key] = 0.8;
+        engine.set_io_caps(true, true);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
+        engine.note_on(0, 60, 1., None);
+        let mut result = vec![0.; 2048];
+        engine.render_with_inputs(
+            &lib,
+            0..2048,
+            |i, _| {
+                let sample = [(i as f32 * std::f32::consts::TAU / 48.).sin() * polarity; 2];
+                if bus == 0 {
+                    (sample, [0.; 2])
+                } else {
+                    ([0.; 2], sample)
+                }
+            },
+            |i, pair| result[i] = pair[0],
+        );
+        result
+    };
+    // An envelope follower cannot distinguish these two signals.
+    for bus in 0..2 {
+        for key in [
+            DRIVE_A,
+            MATRIX_FM + 1,
+            MATRIX_RING + 1,
+            NOISE_FM,
+            NOISE_RING,
+        ] {
+            let a = render(bus, 1., key);
+            let b = render(bus, -1., key);
+            assert!(
+                a.iter().zip(b).any(|(a, b)| (a - b).abs() > 0.001),
+                "bus {bus}, key {key}"
+            );
+        }
     }
-    if let Some(slots) = v["bank"]["slots"].as_array_mut() {
-        for slot in slots.iter_mut().filter(|s| !s.is_null()) {
-            if let Some(depth) = slot["edits"]["depth"].as_array_mut() {
-                depth.truncate(21);
+}
+
+#[test]
+fn earlier_host_layout_resets_to_current_defaults() {
+    use crate::Tableau;
+    use nih_plug::prelude::{Plugin, PluginState};
+    let mut state = PluginState {
+        version: "0.46.0".into(),
+        params: Default::default(),
+        fields: Default::default(),
+    };
+    state.fields.insert("t47_scenes".into(), "obsolete".into());
+    Tableau::filter_state(&mut state);
+    assert_eq!(state.version, Tableau::VERSION);
+    assert_ne!(state.fields["t47_scenes"], "obsolete");
+    assert!(state.fields.contains_key("t47_scenes"));
+    assert!(state
+        .params
+        .contains_key(&format!("t47_v_{}", CHANNEL[IN_THRU_LEVEL] + 1)));
+}
+
+#[test]
+fn audio_workflow_main_drives_delay_with_no_notes_and_aux_does_not_leak() {
+    use crate::effects::{DELAY, POWER};
+    let lib = crate::assets::Library::default();
+    for send in [0., 1.] {
+        let mut engine = Engine::new(48000.);
+        let mut b = Bank::default();
+        let d = effect(DELAY);
+        first_mut(&mut b).knobs[d] = 0.;
+        first_mut(&mut b).knobs[d + 5] = 1.;
+        first_mut(&mut b).knobs[d + POWER] = 1.;
+        first_mut(&mut b).knobs[IN_THRU_LEVEL] = send;
+        first_mut(&mut b).knobs[OUT] = 0.875;
+        engine.set_io_caps(true, true);
+        engine.configure(
+            &b,
+            *b.scene(0).unwrap(),
+            FIRST,
+            0.,
+            [0.; SLOTS.len()],
+            [Route::default(); CONNECTIONS],
+        );
+        let mut peak = 0_f32;
+        engine.render_with_inputs(
+            &lib,
+            0..1024,
+            |i, _| ([if i == 0 { 0.5 } else { 0. }; 2], [0.4; 2]),
+            |i, pair| {
+                if i < 480 {
+                    assert_eq!(pair, [0.; 2]);
+                }
+                peak = peak.max(pair[0].abs());
+            },
+        );
+        if send == 0. {
+            assert_eq!(peak, 0.);
+        } else {
+            assert!(peak > 0.1);
+        }
+        let f = engine.frame();
+        assert_eq!(f.voices, 0);
+        assert!(f.input_peaks[0][0] > 0.3 && f.input_peaks[1][0] > 0.3);
+    }
+}
+
+#[test]
+fn oscillator_bypass_silences_each_source_in_both_render_paths() {
+    for (j, pos) in POSITIONS.into_iter().enumerate() {
+        for chunk in [1, CONTROL] {
+            let mut library = crate::assets::Library::default();
+            let mut synth = Engine::new(48000.);
+            synth.settings.design.lfos[0].stereo = 2;
+            let mut patch = Patch::default();
+            patch.depth.fill([0.; N]);
+            for key in POSITIONS {
+                patch.knobs[key + 4] = if key == pos { 0.7 } else { 0. };
+            }
+            patch.knobs[pos + 3] = 0.5;
+            patch.depth[PITCH_WHEEL][pos + 3] = 0.4;
+            patch.knobs[AUX] = 0.;
+            synth.target(patch, LIVE, 0.);
+            synth.note_on(0, 60, 0.9, None);
+            for bypass in [true, false] {
+                library.bypass[j] = bypass;
+                synth.bend(0, if bypass { 0.75 } else { 0.25 });
+                let mut audio = [[0.; 2]; 1024];
+                for group in audio.chunks_mut(chunk) {
+                    synth.render_chunk(&library, group);
+                }
+                let peak = audio.iter().flatten().map(|x| x.abs()).fold(0., f32::max);
+                assert_eq!(peak > 0.001, !bypass, "{j} {chunk} {peak}");
+                let pan = synth.frame().values[pos + 3];
+                assert!((pan - if bypass { 0.7 } else { 0.3 }).abs() < 0.001);
             }
         }
     }
-    for key in ["modifiers", "scene_via", "scene"] {
-        if let Some(rows) = v["design"][key].as_array_mut() {
-            rows.truncate(21);
+}
+
+#[test]
+fn performance_wheels_reach_host_and_audition_voices() {
+    for audition in [false, true] {
+        let mut synth = Engine::new(48000.);
+        let mut p = Patch::default();
+        let pan = POS_A + 3;
+        p.knobs[pan] = 0.5;
+        p.depth[PITCH_WHEEL][pan] = 0.25;
+        synth.target(p, LIVE, 0.);
+        if audition {
+            synth.audition(Some(60), 0.8);
+        } else {
+            synth.note_on(0, 60, 0.8, None);
+        }
+        for (bend, expected) in [(1., 62.), (0.5, 60.), (0., 58.)] {
+            synth.play_wheels([Some(bend), Some(0.75)]);
+            for _ in 0..512 {
+                synth.tick();
+            }
+            let frame = synth.frame();
+            assert!((frame.note - expected).abs() < 0.001, "{}", frame.note);
+            let travel = 2. * bend - 1.;
+            assert_eq!(frame.sources[MOD_WHEEL], 0.75);
+            assert_eq!(frame.sources[PITCH_WHEEL], travel);
+            assert_eq!(frame.shared[PITCH_WHEEL], travel);
+            assert_eq!(frame.wheels[0], bend);
+            assert!((frame.values[pan] - (0.5 + travel * 0.25)).abs() < 0.001);
         }
     }
-    let dir = std::env::temp_dir().join(format!(
-        "tableau-legacy-test-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("legacy032.tableau");
-    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
-    let loaded = Program::load(&path).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(loaded.valid());
-    assert_eq!(loaded.routes.len(), CONNECTIONS);
+}
+
+#[test]
+fn pitch_wheel_separates_global_and_member_travel_from_note_tuning() {
+    use crate::performance::{Expression, Setup, Zone};
+    let mut engine = Engine::new(48000.);
+    let setup = Setup {
+        zone: Zone::Lower,
+        ..Default::default()
+    };
+    engine.set_performance(setup.performance());
+    let bank = Bank::default();
+    let mut routes = [Route::default(); CONNECTIONS];
+    let controls = Controls::default();
+    for i in 0..2 {
+        let route = controls.scene_route(PITCH_WHEEL, i, None);
+        assert!(route.bipolar);
+        routes[connection(PITCH_WHEEL, i)] = Route {
+            depth: 0.5,
+            per_note: i == 1,
+            ..route
+        };
+    }
+    engine.configure(
+        &bank,
+        Patch::default(),
+        LIVE,
+        0.,
+        [0.5, 0.5, 0., 0., 0.],
+        routes,
+    );
+    engine.note_on(1, 60, 1., Some(11));
+    engine.note_on(2, 64, 1., Some(12));
+    engine.bend(0, 0.625);
+    engine.bend(2, 0.125);
+    engine.expression(2, 64, Some(12), Expression::Pitch(3.));
+    for _ in 0..128 {
+        engine.tick();
+    }
+    let f = engine.frame();
+    assert_eq!(f.shared[PITCH_WHEEL], 0.25);
+    assert_eq!(f.sources[PITCH_WHEEL], -0.5);
+    assert_eq!(&f.dots[0][..2], &[0.625, 0.625]);
+    assert_eq!(&f.dots[1][..2], &[0.625, 0.25]);
+}
+
+fn chord_test_patch() -> Patch {
+    let mut p = Patch::default();
+    p.depth.fill([0.; N]);
+    for a in ADSR {
+        p.knobs[a..a + 4].copy_from_slice(&[0., 0., 1., 0.25]);
+    }
+    p
+}
+
+#[test]
+fn weighted_chords_include_pedal_release_and_unique_pitches_in_all_modes() {
+    use crate::performance::{Mode, Priority, Setup, Zone};
+    let mut e = Engine::new(48000.);
+    let library = crate::assets::Library::default();
+    let advance = |e: &mut Engine, frames| {
+        e.render(&library, 0..frames, |_, _| {});
+        let frame = e.frame();
+        [frame.shared[CHORD_SIZE], frame.shared[CHORD_SPAN]]
+    };
+    for mode in [Mode::Poly, Mode::Mono, Mode::Legato] {
+        e.reset();
+        e.set_performance(Setup {
+            mode, priority: Priority::Low, zone: Zone::Lower, ..Default::default()
+        }.performance());
+        e.target(chord_test_patch(), LIVE, 0.);
+        e.note_on(1, 48, 0.15, Some(1));
+        e.note_on(2, 72, 1., Some(2));
+        e.note_on(3, 72, 0.5, Some(3));
+        e.pressure(1, 0.35);
+        e.bend(2, 1.);
+        assert_eq!(advance(&mut e, 2048), [0.25, 0.5]);
+        e.cc(0, 64, 1.);
+        e.note_off(2, 72, Some(2), false);
+        e.note_off(3, 72, Some(3), false);
+        assert_eq!(advance(&mut e, 2048), [0.25, 0.5]);
+        let bracket = e.frame().chord;
+        assert_eq!((bracket.low, bracket.high, bracket.count), (48, 72, 2));
+        assert!((bracket.opacity - 1.).abs() < 1e-5);
+        e.cc(0, 64, 0.);
+        let [size, span] = advance(&mut e, 384);
+        assert!(e.frame().chord.opacity > 0. && e.frame().chord.opacity < bracket.opacity);
+        assert!(size > 0.125 && size < 0.25 && span > 0. && span < 0.5);
+        assert_eq!(advance(&mut e, 4096), [0.125, 0.]);
+        e.cc(0, 120, 0.);
+        assert_eq!(advance(&mut e, 4096), [0., 0.]);
+        assert_eq!(e.frame().chord.opacity, 0.);
+    }
+}
+
+#[test]
+fn weighted_chords_use_combined_envelopes_and_skip_bypassed_oscillators() {
+    let mut e = Engine::new(48000.);
+    let mut library = crate::assets::Library::default();
+    let mut p = chord_test_patch();
+    for (a, sustain) in ADSR.into_iter().zip([0.25, 0.75, 0.5, 1.]) {
+        p.knobs[a + 2] = sustain;
+    }
+    p.knobs[AUX] = 0.;
+    p.knobs[RES] = 0.25;
+    p.depth[CHORD_SIZE][RES] = 0.8;
+    e.settings.design.lfos[0].stereo = 1;
+    e.configure(&Bank::empty(), p, LIVE, 0., [0.; 5], [Route::default(); CONNECTIONS]);
+    e.note_on(0, 48, 0.1, None);
+    e.note_on(0, 72, 1., None);
+    for (bypass, peak) in [
+        ([false; 3], 0.75), ([false, true, false], 0.5),
+        ([false, true, true], 0.25), ([true; 3], 0.),
+    ] {
+        library.bypass = bypass;
+        e.render(&library, 0..4096, |_, _| {});
+        let f = e.frame();
+        assert!((f.shared[CHORD_SIZE] - peak * 0.25).abs() < 1e-5);
+        assert!((f.sources[CHORD_SPAN] - peak * 0.5).abs() < 1e-5);
+        assert!((f.values[RES] - (0.25 + 0.2 * peak)).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn gain_reduction_feedback_is_delayed_bounded_and_clears_with_bypass() {
+    use crate::effects::{COMP, POWER};
+    let mut e = Engine::new(48000.);
+    let mut p = chord_test_patch();
+    let comp = effect(COMP);
+    p.knobs[comp..comp + STRIDE].copy_from_slice(&[0.1, 0.8, 0.1, 0.2, 0., 0.5, 1.]);
+    let library = crate::assets::Library::default();
+    let render = |e: &mut Engine, frames| {
+        e.render(&library, 0..frames, |_, pair| assert!(pair.into_iter().all(f32::is_finite)));
+    };
+    for sign in [-1., 1.] {
+        e.reset();
+        p.depth[GAIN_REDUCTION][comp] = sign;
+        p.depth[GAIN_REDUCTION][comp + 1] = -sign;
+        p.depth[GAIN_REDUCTION][CUTOFF] = sign;
+        p.depth[GAIN_REDUCTION][comp + POWER] = 1.;
+        p.knobs[comp + POWER] = 1.;
+        let configure = |e: &mut Engine, p| {
+            e.configure(&Bank::empty(), p, LIVE, 0., [0.; 5], [Route::default(); CONNECTIONS]);
+        };
+        configure(&mut e, p);
+        e.note_on(0, 48, 1., None);
+        e.note_on(0, 64, 0.9, None);
+        let mut peak = 0f32;
+        for _ in 0..512 {
+            let expected = (e.frame().effects.reduction / 24.).min(1.);
+            render(&mut e, CONTROL);
+            let frame = e.frame();
+            let gr = frame.shared[GAIN_REDUCTION];
+            assert_eq!(gr, expected);
+            assert_eq!(gr, frame.sources[GAIN_REDUCTION]);
+            assert!((0.0..=1.).contains(&gr));
+            peak = peak.max(gr);
+        }
+        assert!(peak > 0.);
+        p.knobs[comp + POWER] = 0.;
+        configure(&mut e, p);
+        render(&mut e, 8192);
+        assert_eq!(e.frame().shared[GAIN_REDUCTION], 0.);
+        assert_eq!(e.frame().effects.reduction, 0.);
+        e.reset();
+        assert_eq!(e.frame().shared[GAIN_REDUCTION], 0.);
+    }
+}
+
+#[test]
+fn weighted_chords_and_gain_reduction_drive_tableau_factory_scenes() {
+    use crate::program::{Program, SHIPPED};
+    for (name, expected) in [
+        ("Glass current", [true, true, false]),
+        ("Copper keys", [true, false, false]),
+        ("Tidal air", [false, true, false]),
+        ("Velvet choir", [true; 3]),
+        ("Felt upright", [false, false, true]),
+        ("Wurli bark", [false, false, true]),
+    ] {
+        let index = SHIPPED.iter().position(|p| p.bank == "Tableau" && p.name == name).unwrap();
+        let preset = Program::shipped(index);
+        let mut engine = Engine::new(48000.);
+        engine.set_performance(preset.setup.performance());
+        engine.settings.design = *preset.design;
+        engine.settings.macros = preset.macros;
+        engine.configure(&preset.bank, *preset.live, preset.cue, 0., preset.morph,
+            std::array::from_fn(|i| preset.routes[i]));
+        engine.select_structure(&preset.library);
+        for note in [48, 55, 64, 72] {
+            engine.note_on(0, note, 0.9, None);
+        }
+        let mut peak = [0f32; 3];
+        for _ in 0..48 {
+            engine.render(&preset.library, 0..512, |_, pair| {
+                assert!(pair.into_iter().all(f32::is_finite), "{name}");
+            });
+            let f = engine.frame();
+            for (i, value) in peak.iter_mut().enumerate() {
+                *value = value.max(f.shared[CHORD_SIZE + i]);
+            }
+        }
+        for (i, active) in expected.into_iter().enumerate() {
+            let s = CHORD_SIZE + i;
+            let routed = |patch: &Patch| patch.depth[s].iter().any(|d| *d != 0.);
+            assert_eq!(routed(&preset.live), active, "{name} {}", SOURCES[s]);
+            for slot in 0..5 {
+                assert_eq!(routed(preset.bank.scene(slot).unwrap()), active, "{name} {slot}");
+            }
+            if active {
+                assert!(peak[i] > 0.001, "{name} {} has no activity", SOURCES[s]);
+            }
+        }
+    }
+}
+
+#[test]
+fn gain_reduction_cannot_latch_or_disable_its_own_detector() {
+    let mut p = chord_test_patch();
+    let mut src = [0.; SOURCES.len()];
+    src[GAIN_REDUCTION] = 1.;
+    for key in [effect(crate::effects::COMP) + 5, effect(crate::effects::COMP) + crate::effects::POWER] {
+        p.depth[GAIN_REDUCTION][key] = 1.;
+        p.knobs[key] = 0.;
+        assert_eq!(p.modulate(src)[key], 0.);
+        p.knobs[key] = 0.3;
+        p.depth[GAIN_REDUCTION][key] = -1.;
+        assert!((p.modulate(src)[key] - 0.015).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn weighted_chords_keep_stolen_keys_and_drop_choked_notes_without_allocating() {
+    let mut e = Engine::new(48000.);
+    e.target(chord_test_patch(), LIVE, 0.);
+    let lib = crate::assets::Library::default();
+    pleasant_test::assert_no_allocations_or_frees(|| {
+        for note in 48..=64 {
+            e.note_on(0, note, 0.8, Some(note as i32));
+        }
+        e.render(&lib, 0..2048, |_, _| {});
+        assert!(e.holds(0, 48, Some(48)));
+        assert!((e.frame().shared[CHORD_SPAN] - 16. / 48.).abs() < 1e-5);
+        e.note_off(0, 48, Some(48), true);
+        e.render(&lib, 0..4096, |_, _| {});
+        assert!(!e.holds(0, 48, Some(48)));
+        assert!((e.frame().shared[CHORD_SPAN] - 15. / 48.).abs() < 1e-5);
+    });
+}
+
+#[test]
+fn expression_modes_process_one_input_frame_and_direct_bypasses_smoothing() {
+    use crate::studio::{ExpressionMode, Processor};
+    let mut processor = Processor::default();
+    let mut settings = crate::modulation::Settings::default();
+    let mut raw = [0.; SOURCES.len()];
+    raw[VELOCITY] = 0.8;
+    raw[PRESSURE] = 0.25;
+    raw[SLIDE] = 0.5;
+    let mut frame = raw;
+    let ctx = crate::formula::Context::default();
+    processor.evaluate_gestures(&settings, &mut frame, ctx, 0.001);
+    assert_eq!(frame, raw);
+    let [pressure, slide, velocity] = &mut settings.design.gestures;
+    pressure.apply_recipe(3);
+    pressure.spec.curve = 0.5;
+    pressure.spec.rise = 0;
+    pressure.spec.persist = 0;
+    slide.mode = ExpressionMode::Formula;
+    slide.formula = crate::formula::Formula::compile("z*v").unwrap();
+    slide.spec.rise = 0;
+    slide.spec.persist = 0;
+    velocity.apply_recipe(crate::studio::VELOCITY_CURVE);
+    processor.evaluate_gestures(&settings, &mut frame, ctx, 0.001);
+    assert_eq!(frame[PRESSURE], 0.125);
+    assert_eq!(frame[SLIDE], 0.2);
+    assert!(frame[VELOCITY] < raw[VELOCITY] && frame[VELOCITY] > 0.);
+    for g in &mut settings.design.gestures {
+        g.mode = ExpressionMode::Direct;
+        g.spec.rise = 12;
+        g.spec.persist = 12;
+    }
+    frame = raw;
+    processor.evaluate_gestures(&settings, &mut frame, ctx, 0.001);
+    assert_eq!(frame, raw);
 }

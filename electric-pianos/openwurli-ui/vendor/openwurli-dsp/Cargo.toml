@@ -1,7 +1,8 @@
 [package]
 name = "openwurli-dsp"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/hal0zer0/openwurli"
 authors = ["hal0zer0"]
@@ -35,7 +36,6 @@ unnecessary_cast = "allow"
 
 [dependencies]
 pleasant-dsp = { path = "../../../../pleasant-dsp" }
-wide = "=0.7.33"
 melange-primitives = { git = "https://github.com/hal0zer0/melange", rev = "7ecb36c" }
 
 [dev-dependencies]

@@ -16,7 +16,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const TAGS: [&str; 12] = [
+mod brass;
+mod classics;
+mod ensemble;
+mod envelopes;
+mod oberheim;
+mod pads;
+mod percussion;
+mod plucks;
+mod solo;
+mod struck;
+
+pub const TAGS: [&str; 15] = [
     "Bass",
     "Lead",
     "Pad",
@@ -29,6 +40,9 @@ pub const TAGS: [&str; 12] = [
     "Texture",
     "Hybrid",
     "Expressive",
+    "Deep",
+    "Percussion",
+    "Cosmic",
 ];
 
 pub fn tag_mask(tags: &[&str]) -> u16 {
@@ -49,9 +63,12 @@ pub fn tags_from_mask(mask: u16) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
 pub struct ShippedPreset {
+    pub bank: &'static str,
     pub name: &'static str,
     pub tags: &'static [&'static str],
+    scenes: [&'static str; SLOTS.len()],
 }
 
 pub fn shipped_tags(name: &str) -> u16 {
@@ -61,133 +78,172 @@ pub fn shipped_tags(name: &str) -> u16 {
         .map_or(0, |p| tag_mask(p.tags))
 }
 
-pub const SHIPPED: [ShippedPreset; 109] = [
-    ShippedPreset { name: "Initial sound", tags: &["Keys"] },
-    ShippedPreset { name: "Glass current", tags: &["Pad", "Texture"] },
-    ShippedPreset { name: "Velvet bass", tags: &["Bass", "Expressive"] },
-    ShippedPreset { name: "Copper keys", tags: &["Keys"] },
-    ShippedPreset { name: "Tidal air", tags: &["Pad", "Texture"] },
-    ShippedPreset { name: "Pressure bloom", tags: &["Pad", "Expressive"] },
-    ShippedPreset { name: "Orbit lead", tags: &["Lead", "Expressive"] },
-    ShippedPreset { name: "Low orbit", tags: &["Bass"] },
-    ShippedPreset { name: "Felt sub", tags: &["Bass"] },
-    ShippedPreset { name: "Rubber cable", tags: &["Bass"] },
-    ShippedPreset { name: "Deep brass", tags: &["Bass", "Brass"] },
-    ShippedPreset { name: "Reed bass", tags: &["Bass"] },
-    ShippedPreset { name: "After dark", tags: &["Bass", "Texture"] },
-    ShippedPreset { name: "Neon thread", tags: &["Lead"] },
-    ShippedPreset { name: "Silver reed", tags: &["Lead"] },
-    ShippedPreset { name: "Arc runner", tags: &["Lead"] },
-    ShippedPreset { name: "Violet bend", tags: &["Lead", "Expressive"] },
-    ShippedPreset { name: "Narrow fifth", tags: &["Lead"] },
-    ShippedPreset { name: "Glass siren", tags: &["Lead", "FX"] },
-    ShippedPreset { name: "Frost canopy", tags: &["Pad", "Texture"] },
-    ShippedPreset { name: "Quiet weather", tags: &["Pad"] },
-    ShippedPreset { name: "Solar veil", tags: &["Pad"] },
-    ShippedPreset { name: "Choral haze", tags: &["Pad", "Texture"] },
-    ShippedPreset { name: "North window", tags: &["Pad"] },
-    ShippedPreset { name: "Night ferry", tags: &["Pad", "Texture"] },
-    ShippedPreset { name: "Willow keys", tags: &["Keys"] },
-    ShippedPreset { name: "Muted copper", tags: &["Keys"] },
-    ShippedPreset { name: "Salt piano", tags: &["Keys"] },
-    ShippedPreset { name: "Prism tine", tags: &["Keys", "Bell"] },
-    ShippedPreset { name: "Soft mallets", tags: &["Keys", "Bell"] },
-    ShippedPreset { name: "Velour chords", tags: &["Keys", "Pad"] },
-    ShippedPreset { name: "Pine needles", tags: &["Pluck"] },
-    ShippedPreset { name: "Crystal rain", tags: &["Pluck", "Bell"] },
-    ShippedPreset { name: "Bright nylon", tags: &["Pluck"] },
-    ShippedPreset { name: "Sand harp", tags: &["Pluck"] },
-    ShippedPreset { name: "Tuned drops", tags: &["Pluck", "Bell"] },
-    ShippedPreset { name: "Clockwork", tags: &["Pluck", "Seq"] },
-    ShippedPreset { name: "Shifting gears", tags: &["FX", "Seq"] },
-    ShippedPreset { name: "Radio stars", tags: &["FX", "Texture"] },
-    ShippedPreset { name: "Distant bells", tags: &["Bell", "FX"] },
-    ShippedPreset { name: "Wire choir", tags: &["FX", "Texture"] },
-    ShippedPreset { name: "Pulse train", tags: &["FX", "Seq"] },
-    ShippedPreset { name: "Ice tunnel", tags: &["FX", "Texture"] },
-    ShippedPreset { name: "Copper sampler", tags: &["Hybrid", "Pluck"] },
-    ShippedPreset { name: "Granular halo", tags: &["Hybrid", "Pad", "Texture"] },
-    ShippedPreset { name: "Sine lattice", tags: &["Hybrid", "Keys"] },
-    ShippedPreset { name: "Spectral copper", tags: &["Hybrid", "Texture"] },
-    ShippedPreset { name: "Three engines", tags: &["Hybrid", "Pad", "Texture"] },
+const fn preset(
+    name: &'static str,
+    tags: &'static [&'static str],
+    scenes: [&'static str; SLOTS.len()],
+) -> ShippedPreset {
+    ShippedPreset { bank: "Tableau", name, tags, scenes }
+}
+
+#[rustfmt::skip]
+const ORIGINAL: [ShippedPreset; 109] = [
+    preset("Initial sound", &["Keys"], ["Keys", "Air", "Tine", "Ripple", "Strike"]),
+    preset("Glass current", &["Pad", "Texture"], ["Glass", "Halo", "Prism", "Current", "Shard"]),
+    preset("Velvet bass", &["Bass", "Expressive"], ["Velvet", "Plush", "Pile", "Fold", "Thud"]),
+    preset("Copper keys", &["Keys"], ["Copper", "Shine", "Alloy", "Patina", "Tap"]),
+    preset("Tidal air", &["Pad", "Texture"], ["Tide", "Spray", "Crest", "Swell", "Ebb"]),
+    preset("Pressure bloom", &["Pad", "Expressive"], ["Bud", "Bloom", "Petal", "Sway", "Seed"]),
+    preset("Orbit lead", &["Lead", "Expressive"], ["Orbit", "Halo", "Comet", "Spin", "Pulse"]),
+    preset("Low orbit", &["Bass"], ["Earth", "Lift", "Moon", "Drift", "Stone"]),
+    preset("Felt sub", &["Bass"], ["Felt", "Soft", "Grain", "Roll", "Knock"]),
+    preset("Rubber cable", &["Bass"], ["Cable", "Stretch", "Twist", "Wobble", "Snap"]),
+    preset("Deep brass", &["Bass", "Brass"], ["Horn", "Air", "Roar", "Flutter", "Mute"]),
+    preset("Reed bass", &["Bass"], ["Reed", "Breath", "Growl", "Bend", "Bark"]),
+    preset("After dark", &["Bass", "Texture"], ["Dusk", "Haze", "Neon", "Shadow", "Night"]),
+    preset("Neon thread", &["Lead"], ["Thread", "Glow", "Flare", "Weave", "Spark"]),
+    preset("Silver reed", &["Lead"], ["Silver", "Mist", "Gleam", "Ripple", "Clink"]),
+    preset("Arc runner", &["Lead"], ["Arc", "Rise", "Surge", "Run", "Flash"]),
+    preset("Violet bend", &["Lead", "Expressive"], ["Violet", "Bloom", "Glow", "Bend", "Thorn"]),
+    preset("Narrow fifth", &["Lead"], ["Fifth", "Choir", "Octave", "Swing", "Pluck"]),
+    preset("Glass siren", &["Lead", "FX"], ["Siren", "Halo", "Alarm", "Sweep", "Shard"]),
+    preset("Frost canopy", &["Pad", "Texture"], ["Canopy", "Snow", "Ice", "Drift", "Thaw"]),
+    preset("Quiet weather", &["Pad"], ["Calm", "Mist", "Cloud", "Breeze", "Rain"]),
+    preset("Solar veil", &["Pad"], ["Sun", "Halo", "Flare", "Wind", "Eclipse"]),
+    preset("Choral haze", &["Pad", "Texture"], ["Choir", "Haze", "Hymn", "Hum", "Breath"]),
+    preset("North window", &["Pad"], ["North", "Sky", "Glass", "Wind", "Frost"]),
+    preset("Night ferry", &["Pad", "Texture"], ["Ferry", "Fog", "Horn", "Wake", "Dock"]),
+    preset("Willow keys", &["Keys"], ["Willow", "Leaf", "Bark", "Sway", "Twig"]),
+    preset("Muted copper", &["Keys"], ["Copper", "Felt", "Ring", "Rust", "Tap"]),
+    preset("Salt piano", &["Keys"], ["Salt", "Foam", "Crystal", "Tide", "Grain"]),
+    preset("Prism tine", &["Keys", "Bell"], ["Prism", "Light", "Tine", "Colour", "Glint"]),
+    preset("Soft mallets", &["Keys", "Bell"], ["Mallet", "Felt", "Brass", "Roll", "Tap"]),
+    preset("Velour chords", &["Keys", "Pad"], ["Velour", "Plush", "Chord", "Sway", "Touch"]),
+    preset("Pine needles", &["Pluck"], ["Pine", "Mist", "Bough", "Sway", "Needle"]),
+    preset("Crystal rain", &["Pluck", "Bell"], ["Rain", "Cloud", "Crystal", "Ripple", "Drop"]),
+    preset("Bright nylon", &["Pluck"], ["Nylon", "Air", "String", "Slide", "Pick"]),
+    preset("Sand harp", &["Pluck"], ["Sand", "Haze", "Harp", "Wave", "Grain"]),
+    preset("Tuned drops", &["Pluck", "Bell"], ["Drop", "Mist", "Bell", "Ripple", "Drip"]),
+    preset("Clockwork", &["Pluck", "Seq"], ["Clock", "Spring", "Gear", "Swing", "Tick"]),
+    preset("Shifting gears", &["FX", "Seq"], ["Gear", "Idle", "Drive", "Shift", "Click"]),
+    preset("Radio stars", &["FX", "Texture"], ["Radio", "Sky", "Star", "Orbit", "Static"]),
+    preset("Distant bells", &["Bell", "FX"], ["Bells", "Air", "Tower", "Echo", "Chime"]),
+    preset("Wire choir", &["FX", "Texture"], ["Wire", "Choir", "Metal", "Hum", "Pluck"]),
+    preset("Pulse train", &["FX", "Seq"], ["Pulse", "Steam", "Horn", "Roll", "Rail"]),
+    preset("Ice tunnel", &["FX", "Texture"], ["Ice", "Mist", "Tunnel", "Echo", "Crack"]),
+    preset("Copper sampler", &["Hybrid", "Pluck"], ["Copper", "Air", "Alloy", "Warp", "Strike"]),
+    preset("Granular halo", &["Hybrid", "Pad", "Texture"], ["Grain", "Halo", "Glow", "Orbit", "Dust"]),
+    preset("Sine lattice", &["Hybrid", "Keys"], ["Sine", "Air", "Chord", "Phase", "Point"]),
+    preset("Spectral copper", &["Hybrid", "Texture"], ["Copper", "Haze", "Shine", "Sweep", "Speck"]),
+    preset("Three engines", &["Hybrid", "Pad", "Texture"], ["Trio", "Lift", "Power", "Cycle", "Spark"]),
     // 48..53 Analog & Acid Basses
-    ShippedPreset { name: "Acid diode", tags: &["Bass", "Seq"] },
-    ShippedPreset { name: "Sub tectonic", tags: &["Bass"] },
-    ShippedPreset { name: "Hollow reese", tags: &["Bass", "Texture"] },
-    ShippedPreset { name: "FM growl", tags: &["Bass", "Expressive"] },
-    ShippedPreset { name: "Rubber acid", tags: &["Bass", "Seq"] },
+    preset("Acid diode", &["Bass", "Seq"], ["Acid", "Fizz", "Diode", "Sweep", "Bite"]),
+    preset("Sub tectonic", &["Bass"], ["Earth", "Uplift", "Fault", "Quake", "Rock"]),
+    preset("Hollow reese", &["Bass", "Texture"], ["Hollow", "Air", "Roar", "Beat", "Edge"]),
+    preset("FM growl", &["Bass", "Expressive"], ["FM", "Air", "Growl", "Bend", "Grit"]),
+    preset("Rubber acid", &["Bass", "Seq"], ["Rubber", "Foam", "Acid", "Stretch", "Snap"]),
     // 53..58 Expressive & Vintage Leads
-    ShippedPreset { name: "Mono saw lead", tags: &["Lead", "Expressive"] },
-    ShippedPreset { name: "Sync scream", tags: &["Lead"] },
-    ShippedPreset { name: "Harmonic flute", tags: &["Lead", "Hybrid"] },
-    ShippedPreset { name: "Glass theremin", tags: &["Lead", "Expressive"] },
-    ShippedPreset { name: "Comb solo", tags: &["Lead", "FX"] },
+    preset("Mono saw lead", &["Lead", "Expressive"], ["Saw", "Air", "Teeth", "Slide", "Cut"]),
+    preset("Sync scream", &["Lead"], ["Sync", "Rise", "Scream", "Sweep", "Gasp"]),
+    preset("Harmonic flute", &["Lead", "Hybrid"], ["Flute", "Breath", "Pipe", "Trill", "Tongue"]),
+    preset("Glass theremin", &["Lead", "Expressive"], ["Glass", "Halo", "Voice", "Glide", "Ping"]),
+    preset("Comb solo", &["Lead", "FX"], ["Comb", "Air", "Teeth", "Ripple", "Pluck"]),
     // 58..63 Cinematic & Evolving Pads
-    ShippedPreset { name: "Velvet choir", tags: &["Pad", "Texture"] },
-    ShippedPreset { name: "Drift horizon", tags: &["Pad", "Expressive"] },
-    ShippedPreset { name: "Hollow cathedral", tags: &["Pad", "Hybrid"] },
-    ShippedPreset { name: "Amber swell", tags: &["Pad", "Brass"] },
-    ShippedPreset { name: "Glacier mist", tags: &["Pad", "Texture", "Hybrid"] },
+    preset("Velvet choir", &["Pad", "Texture"], ["Choir", "Breath", "Vowel", "Vibrato", "Hum"]),
+    preset("Drift horizon", &["Pad", "Expressive"], ["Line", "Sky", "Sun", "Drift", "Dusk"]),
+    preset("Hollow cathedral", &["Pad", "Hybrid"], ["Nave", "Air", "Organ", "Echo", "Bell"]),
+    preset("Amber swell", &["Pad", "Brass"], ["Amber", "Honey", "Gold", "Swell", "Resin"]),
+    preset("Glacier mist", &["Pad", "Texture", "Hybrid"], ["Glacier", "Mist", "Ice", "Drift", "Melt"]),
     // 63..68 Keys, Organs & E-Pianos
-    ShippedPreset { name: "Drawbar organ", tags: &["Keys"] },
-    ShippedPreset { name: "Warm tine", tags: &["Keys", "Bell"] },
-    ShippedPreset { name: "Felt upright", tags: &["Keys"] },
-    ShippedPreset { name: "Clavinet snap", tags: &["Keys", "Pluck"] },
-    ShippedPreset { name: "Wurli bark", tags: &["Keys", "Expressive"] },
+    preset("Drawbar organ", &["Keys"], ["Organ", "Flute", "Reed", "Rotary", "Click"]),
+    preset("Warm tine", &["Keys", "Bell"], ["Tine", "Warm", "Bell", "Tremolo", "Tap"]),
+    preset("Felt upright", &["Keys"], ["Felt", "Soft", "String", "Pedal", "Hammer"]),
+    preset("Clavinet snap", &["Keys", "Pluck"], ["Clav", "Air", "Wire", "Wah", "Snap"]),
+    preset("Wurli bark", &["Keys", "Expressive"], ["Reed", "Felt", "Bark", "Tremolo", "Bite"]),
     // 68..73 Plucks, Strings & Acoustic Resonators
-    ShippedPreset { name: "Koto string", tags: &["Pluck"] },
-    ShippedPreset { name: "Marimba wood", tags: &["Pluck", "Bell"] },
-    ShippedPreset { name: "Glass harp", tags: &["Pluck", "Bell", "Hybrid"] },
-    ShippedPreset { name: "Bowed cello", tags: &["Texture", "Expressive"] },
-    ShippedPreset { name: "Ceramic kalimba", tags: &["Pluck", "Bell"] },
+    preset("Koto string", &["Pluck"], ["Koto", "Air", "String", "Bend", "Pick"]),
+    preset("Marimba wood", &["Pluck", "Bell"], ["Wood", "Air", "Bar", "Roll", "Mallet"]),
+    preset("Glass harp", &["Pluck", "Bell", "Hybrid"], ["Harp", "Halo", "Glass", "Ripple", "Pluck"]),
+    preset("Bowed cello", &["Texture", "Expressive"], ["Cello", "Air", "Bow", "Vibrato", "Pizz"]),
+    preset("Ceramic kalimba", &["Pluck", "Bell"], ["Clay", "Glaze", "Tine", "Waver", "Thumb"]),
     // 73..78 Brass & Horns
-    ShippedPreset { name: "Analog brass", tags: &["Brass"] },
-    ShippedPreset { name: "Horn section", tags: &["Brass", "Pad"] },
-    ShippedPreset { name: "Muted trumpet", tags: &["Brass", "Lead", "Expressive"] },
-    ShippedPreset { name: "Synth fanfare", tags: &["Brass", "Keys"] },
-    ShippedPreset { name: "Dark trombones", tags: &["Brass", "Bass"] },
+    preset("Analog brass", &["Brass"], ["Brass", "Breath", "Horn", "Swell", "Mute"]),
+    preset("Horn section", &["Brass", "Pad"], ["Horns", "Air", "Unison", "Swell", "Call"]),
+    preset("Muted trumpet", &["Brass", "Lead", "Expressive"], ["Trumpet", "Air", "Brass", "Wah", "Mute"]),
+    preset("Synth fanfare", &["Brass", "Keys"], ["Fanfare", "Rise", "Blaze", "March", "Call"]),
+    preset("Dark trombones", &["Brass", "Bass"], ["Slide", "Breath", "Roar", "Bend", "Mute"]),
     // 78..83 Bells, Chimes & Metallic
-    ShippedPreset { name: "FM tubular", tags: &["Bell"] },
-    ShippedPreset { name: "Steel chimes", tags: &["Bell", "Pluck"] },
-    ShippedPreset { name: "Crystal glock", tags: &["Bell", "Keys"] },
-    ShippedPreset { name: "Bronze gong", tags: &["Bell", "FX", "Texture"] },
-    ShippedPreset { name: "Orbit bells", tags: &["Bell", "Expressive"] },
+    preset("FM tubular", &["Bell"], ["Tube", "Air", "Chime", "Beat", "Strike"]),
+    preset("Steel chimes", &["Bell", "Pluck"], ["Steel", "Wind", "Alloy", "Sway", "Ping"]),
+    preset("Crystal glock", &["Bell", "Keys"], ["Glass", "Halo", "Crystal", "Ring", "Tap"]),
+    preset("Bronze gong", &["Bell", "FX", "Texture"], ["Bronze", "Bloom", "Gong", "Swell", "Strike"]),
+    preset("Orbit bells", &["Bell", "Expressive"], ["Bell", "Halo", "Chime", "Orbit", "Tick"]),
     // 83..88 Rhythmic Sequences & Arps
-    ShippedPreset { name: "Step ladder", tags: &["Seq", "Bass"] },
-    ShippedPreset { name: "Pulsing fifths", tags: &["Seq", "Keys"] },
-    ShippedPreset { name: "Formula pulse", tags: &["Seq", "FX"] },
-    ShippedPreset { name: "Trance gate", tags: &["Seq", "Pad"] },
-    ShippedPreset { name: "Polyrhythm tap", tags: &["Seq", "Pluck"] },
+    preset("Step ladder", &["Seq", "Bass"], ["Step", "Rise", "Rung", "Swing", "Tap"]),
+    preset("Pulsing fifths", &["Seq", "Keys"], ["Fifth", "Chord", "Pulse", "Roll", "Gate"]),
+    preset("Formula pulse", &["Seq", "FX"], ["Pulse", "Rise", "Peak", "Cycle", "Step"]),
+    preset("Trance gate", &["Seq", "Pad"], ["Gate", "Air", "Rush", "Pulse", "Chop"]),
+    preset("Polyrhythm tap", &["Seq", "Pluck"], ["Time", "Float", "Accent", "Swing", "Tap"]),
     // 88..93 Hybrid Engines
-    ShippedPreset { name: "Cloud shimmer", tags: &["Hybrid", "Pad", "Texture"] },
-    ShippedPreset { name: "Spectral choir", tags: &["Hybrid", "Pad"] },
-    ShippedPreset { name: "Additive organ", tags: &["Hybrid", "Keys"] },
-    ShippedPreset { name: "Frozen grain", tags: &["Hybrid", "Texture", "FX"] },
-    ShippedPreset { name: "Morphing strike", tags: &["Hybrid", "Pluck", "Expressive"] },
+    preset("Cloud shimmer", &["Hybrid", "Pad", "Texture"], ["Cloud", "Mist", "Shimmer", "Drift", "Drop"]),
+    preset("Spectral choir", &["Hybrid", "Pad"], ["Choir", "Haze", "Vowel", "Sweep", "Breath"]),
+    preset("Additive organ", &["Hybrid", "Keys"], ["Organ", "Flute", "Reed", "Rotary", "Click"]),
+    preset("Frozen grain", &["Hybrid", "Texture", "FX"], ["Frost", "Mist", "Ice", "Drift", "Grain"]),
+    preset("Morphing strike", &["Hybrid", "Pluck", "Expressive"], ["Strike", "Air", "Metal", "Sweep", "Hit"]),
     // 93..98 Atmospheric FX & Drones
-    ShippedPreset { name: "Solar drone", tags: &["Texture", "FX", "Pad"] },
-    ShippedPreset { name: "Bit crush storm", tags: &["FX"] },
-    ShippedPreset { name: "Feedback cave", tags: &["FX", "Texture"] },
-    ShippedPreset { name: "Laser sweep", tags: &["FX", "Lead"] },
-    ShippedPreset { name: "Tape warp", tags: &["FX", "Texture", "Expressive"] },
+    preset("Solar drone", &["Texture", "FX", "Pad"], ["Sun", "Halo", "Flare", "Orbit", "Eclipse"]),
+    preset("Bit crush storm", &["FX"], ["Storm", "Cloud", "Crush", "Thunder", "Bolt"]),
+    preset("Feedback cave", &["FX", "Texture"], ["Cave", "Air", "Howl", "Echo", "Stone"]),
+    preset("Laser sweep", &["FX", "Lead"], ["Beam", "Haze", "Flare", "Sweep", "Zap"]),
+    preset("Tape warp", &["FX", "Texture", "Expressive"], ["Tape", "Hiss", "Drive", "Warp", "Stop"]),
     // 98..104 EaganMatrix-Inspired Expressive & Physical Models
-    ShippedPreset { name: "Touch cello", tags: &["Expressive", "Hybrid", "Pad"] },
-    ShippedPreset { name: "Strike and bow", tags: &["Expressive", "Hybrid", "Pluck"] },
-    ShippedPreset { name: "Bamboo breath", tags: &["Expressive", "Lead", "Hybrid"] },
-    ShippedPreset { name: "Pluck to glass", tags: &["Expressive", "Pluck", "Bell"] },
-    ShippedPreset { name: "DSF brass swell", tags: &["Expressive", "Brass", "Pad"] },
-    ShippedPreset { name: "Continuum choir", tags: &["Expressive", "Pad", "Texture"] },
+    preset("Touch cello", &["Expressive", "Hybrid", "Pad"], ["Cello", "Air", "Bow", "Vibrato", "Touch"]),
+    preset("Strike and bow", &["Expressive", "Hybrid", "Pluck"], ["Bow", "Breath", "String", "Sway", "Strike"]),
+    preset("Bamboo breath", &["Expressive", "Lead", "Hybrid"], ["Bamboo", "Breath", "Pipe", "Trill", "Tap"]),
+    preset("Pluck to glass", &["Expressive", "Pluck", "Bell"], ["String", "Air", "Glass", "Ring", "Pluck"]),
+    preset("DSF brass swell", &["Expressive", "Brass", "Pad"], ["Horn", "Air", "Brass", "Swell", "Mute"]),
+    preset("Continuum choir", &["Expressive", "Pad", "Texture"], ["Choir", "Breath", "Voice", "Slide", "Hum"]),
     // 104..109 Audio Input Presets
-    ShippedPreset { name: "Sidechain Pad", tags: &["Pad", "FX"] },
-    ShippedPreset { name: "Stereo Vocoder", tags: &["FX", "Lead"] },
-    ShippedPreset { name: "Live Granular Halo", tags: &["Texture", "FX", "Hybrid"] },
-    ShippedPreset { name: "Modal Drum Resonator", tags: &["FX", "Pluck", "Hybrid"] },
-    ShippedPreset { name: "Dual-Input Orbit", tags: &["FX", "Pad", "Hybrid"] },
+    preset("Sidechain Pad", &["Pad", "FX"], ["Pad", "Air", "Lift", "Pump", "Duck"]),
+    preset("Stereo Vocoder", &["FX", "Lead"], ["Voice", "Air", "Choir", "Pan", "Speak"]),
+    preset("Live Granular Halo", &["Texture", "FX", "Hybrid"], ["Grain", "Halo", "Glow", "Orbit", "Dust"]),
+    preset("Modal Drum Resonator", &["FX", "Pluck", "Hybrid"], ["Drum", "Air", "Shell", "Roll", "Strike"]),
+    preset("Dual-Input Orbit", &["FX", "Pad", "Hybrid"], ["Duo", "Ring", "Cross", "Orbit", "Pulse"]),
 ];
 
+pub const PAD_START: usize = ORIGINAL.len();
+const SOLO_START: usize = PAD_START + pads::COUNT;
+const ENSEMBLE_START: usize = SOLO_START + solo::PRESETS.len();
+const STRUCK_START: usize = ENSEMBLE_START + ensemble::PRESETS.len();
+const OB_START: usize = STRUCK_START + struck::PRESETS.len();
+const PERCUSSION_START: usize = OB_START + classics::COUNT;
+const PLUCK_START: usize = PERCUSSION_START + percussion::COUNT;
+const BRASS_START: usize = PLUCK_START + plucks::COUNT;
+const COUNT: usize = BRASS_START + brass::COUNT;
+
+pub static SHIPPED: [ShippedPreset; COUNT] = {
+    let mut bank = [ORIGINAL[0]; COUNT];
+    let mut i = 0;
+    while i < bank.len() {
+        bank[i] = match i {
+            0..PAD_START => ORIGINAL[i],
+            PAD_START..SOLO_START => pads::entry(i - PAD_START),
+            SOLO_START..ENSEMBLE_START => solo::PRESETS[i - SOLO_START],
+            ENSEMBLE_START..STRUCK_START => ensemble::PRESETS[i - ENSEMBLE_START],
+            STRUCK_START..OB_START => struck::PRESETS[i - STRUCK_START],
+            OB_START..PERCUSSION_START => classics::entry(i - OB_START),
+            PERCUSSION_START..PLUCK_START => percussion::entry(i - PERCUSSION_START),
+            PLUCK_START..BRASS_START => plucks::entry(i - PLUCK_START),
+            _ => brass::entry(i - BRASS_START),
+        };
+        i += 1;
+    }
+    bank
+};
+
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Program {
-    format: u8,
     pub setup: Setup,
     pub live: Box<Patch>,
     pub bank: Box<Bank>,
@@ -196,7 +252,7 @@ pub struct Program {
     pub routes: Vec<Route>,
     pub cue: usize,
     pub fade: f32,
-    pub morph: [f32; 6],
+    pub morph: crate::morph::Weights,
     pub macros: [f32; 4],
 }
 impl Program {
@@ -219,7 +275,6 @@ impl Program {
             })
             .collect();
         Self {
-            format: 3,
             setup: c.setup.read().clone(),
             live: Box::new(live),
             bank: Box::new(c.bank.read().clone()),
@@ -233,38 +288,51 @@ impl Program {
         }
     }
     pub fn shipped(index: usize) -> Self {
+        let mut p = Self::build_shipped(index);
+        p.design.split_envelopes = envelopes::needs_split(&p);
+        p
+    }
+
+    fn build_shipped(index: usize) -> Self {
         let mut p = Self {
-            format: 3,
             setup: Setup {
                 name: SHIPPED[index].name.into(),
                 ..Default::default()
             },
-            bank: Default::default(),
+            bank: Box::new(Bank::empty()),
             live: Default::default(),
             library: Default::default(),
-            design: Default::default(),
-            routes: vec![Route::default(); CONNECTIONS],
+            design: envelopes::design(),
+            routes: (0..CONNECTIONS)
+                .map(|i| Route::initial(crate::morph::pair(i).0))
+                .collect(),
             cue: LIVE,
             fade: 0.16,
-            morph: [0.; 6],
+            morph: [0.; SLOTS.len()],
             macros: [0.; 4],
         };
+        for (g, recipe) in p.design.gestures.iter_mut().zip([
+            0, crate::studio::SLIDE_SWEEP, crate::studio::VELOCITY_CURVE,
+        ]) {
+            g.apply_recipe(recipe);
+            g.mode = crate::studio::ExpressionMode::Direct;
+        }
+        p.setup.zone = crate::performance::Zone::Lower;
+        if SHIPPED[index].tags.contains(&"Pluck") {
+            p.fade = 0.04;
+            p.routes[connection(4, 3)].depth = 1.;
+        }
+        if index >= PAD_START {
+            p.instrument(index);
+            return p;
+        }
         if index >= 104 {
             p.audio_input_shipped(index - 104);
-            p.bank.base = *p.live;
-            return p;
-        }
-        if index >= 98 {
+        } else if index >= 98 {
             p.expressive_shipped(index - 98);
-            p.bank.base = *p.live;
-            return p;
-        }
-        if index >= 48 {
+        } else if index >= 48 {
             p.extended_shipped(index - 48);
-            p.bank.base = *p.live;
-            return p;
-        }
-        if index >= 43 {
+        } else if index >= 43 {
             use crate::assets::{Clip, Kind::*};
             p.library.engines = match index {
                 43 => [Sample, Table, Table],
@@ -307,7 +375,7 @@ impl Program {
         let k = &mut p.live.knobs;
         let set = match index {
             1 => {
-                p.routes[connection(0, 2)].depth = 0.52;
+                p.routes[connection(0, 3)].depth = 0.52;
                 &[
                     (POS_A, 0.62),
                     (6, 0.75),
@@ -353,7 +421,7 @@ impl Program {
             }
             4 => {
                 p.design.lfos[0].division = 7;
-                p.routes[connection(0, 2)].depth = 0.9;
+                p.routes[connection(0, 3)].depth = 0.9;
                 &[
                     (ATTACK, 0.63),
                     (RELEASE, 0.76),
@@ -367,7 +435,7 @@ impl Program {
                 ]
             }
             5 => {
-                p.routes[connection(PRESSURE, 1)] = Route {
+                p.routes[connection(PRESSURE, 2)] = Route {
                     depth: 1.,
                     per_note: true,
                     ..Default::default()
@@ -384,7 +452,7 @@ impl Program {
             }
             6 => {
                 p.setup.mode = Mode::Legato;
-                p.routes[connection(SLIDE, 2)] = Route {
+                p.routes[connection(SLIDE, 3)] = Route {
                     depth: 0.92,
                     per_note: true,
                     ..Default::default()
@@ -406,9 +474,266 @@ impl Program {
         for &(i, n) in set {
             k[i] = n;
         }
-        p.bank.base = *p.live;
+        p.balance_oscillators(index);
+        p.voice_expression(index);
+        // Author these on the live sound before building its five variations.
+        // The dynamics routes use the compressors already active in the bank.
+        use crate::effects::{DELAY, REVERB};
+        match index {
+            1 => { // Glass current
+                p.live.depth[CHORD_SIZE][effect(DELAY) + 5] = -0.18;
+                p.live.depth[CHORD_SPAN][POS_A] = 0.23;
+            }
+            3 => p.live.depth[CHORD_SIZE][RES] = -0.18, // Copper keys
+            4 => p.live.depth[CHORD_SPAN][effect(REVERB) + 5] = 0.24, // Tidal air
+            58 => { // Velvet choir
+                p.live.depth[CHORD_SIZE][stack(0) + 1] = -0.2;
+                p.live.depth[CHORD_SPAN][3] = -0.23;
+                p.live.depth[CHORD_SPAN][8] = 0.23;
+                p.live.depth[GAIN_REDUCTION][effect(REVERB) + 5] = -0.28;
+            }
+            65 => p.live.depth[GAIN_REDUCTION][effect(REVERB) + 5] = -0.2, // Felt upright
+            67 => p.live.depth[GAIN_REDUCTION][DRIVE_A] = -0.22, // Wurli bark
+            _ => {}
+        }
+        if index != 0 {
+            envelopes::layers(&mut p.live.knobs, SHIPPED[index]);
+        }
+        if SHIPPED[index].tags.contains(&"Pluck") {
+            plucks::original(&mut p, index);
+        } else {
+            *p.bank = Bank::factory(&p.live, SHIPPED[index].scenes);
+        }
+        // Orbit bells has two custom variations on its recorded path.
+        if index == 82 {
+            for (slot, changes) in [
+                (1, [(CUTOFF, 0.42), (MATRIX_FM + 1, 0.62)]),
+                (
+                    2,
+                    [(POS_A, 0.85), (effect(crate::effects::REVERB) + 5, 0.62)],
+                ),
+            ] {
+                let mut scene = *p.live;
+                for (key, value) in changes {
+                    scene.knobs[key] = value;
+                }
+                p.bank.save(slot, &scene);
+            }
+        }
+        p.active_positions();
         p
     }
+
+    fn instrument(&mut self, index: usize) {
+        let k = &mut self.live.knobs;
+        self.live.depth.fill([0.; N]);
+        for (pos, drive) in POSITIONS.into_iter().zip(DRIVES) {
+            k[pos + 4] = 0.;
+            k[drive] = 0.;
+        }
+        k[MIX] = 0.;
+        for (j, send) in FILTER_SENDS.into_iter().enumerate() {
+            k[send..send + 4].fill(if j == 0 { 1. } else { 0. });
+        }
+        match index {
+            PAD_START..SOLO_START => return pads::build(self, index - PAD_START),
+            SOLO_START..ENSEMBLE_START => solo::build(self, index - SOLO_START),
+            ENSEMBLE_START..STRUCK_START => ensemble::build(self, index - ENSEMBLE_START),
+            STRUCK_START..OB_START => struck::build(self, index - STRUCK_START),
+            OB_START..PERCUSSION_START => classics::build(self, index - OB_START),
+            PERCUSSION_START..PLUCK_START => percussion::build(self, index - PERCUSSION_START),
+            PLUCK_START..BRASS_START => plucks::build(self, index - PLUCK_START),
+            _ => brass::build(self, index - BRASS_START),
+        }
+        self.active_positions();
+    }
+
+    fn trim_layers(&mut self, gain: f32) {
+        Self::trim_patch(&mut self.live, gain);
+    }
+
+    // Keep level modulation proportional to the calibrated starting levels.
+    fn trim_patch(patch: &mut Patch, gain: f32) {
+        for level in POSITIONS.map(|i| i + 4) {
+            patch.knobs[level] = (patch.knobs[level] * gain).min(1.);
+            for row in &mut patch.depth {
+                row[level] *= gain;
+            }
+        }
+    }
+
+    fn balance_oscillators(&mut self, index: usize) {
+        // Linear A/B/C trims in SHIPPED order. Calibrated on the strongest
+        // 50 ms of C3, C4 and C5 at velocity 0.85 to include short plucks.
+        #[rustfmt::skip]
+        const GAIN: [f32; PAD_START] = [
+            0.425, 1.316, 0.208, 1.176, 1.316, 0.876, 1.316, 0.440, 0.368, 0.528,
+            0.253, 0.296, 0.331, 1.289, 1.316, 1.316, 1.316, 0.954, 1.202, 1.316,
+            1.316, 1.277, 1.316, 1.316, 1.144, 0.955, 0.797, 0.706, 0.728, 0.697,
+            0.445, 1.316, 1.316, 1.316, 1.316, 1.316, 1.316, 1.316, 1.316, 1.316,
+            1.316, 1.316, 1.316, 1.209, 1.389, 1.389, 1.232, 1.389, 1.177, 0.591,
+            0.221, 0.450, 1.040, 1.060, 0.716, 1.282, 1.263, 0.561, 0.903, 0.800,
+            0.749, 0.695, 1.666, 1.041, 0.845, 0.951, 1.351, 0.575, 1.389, 1.267,
+            0.885, 0.380, 0.700, 0.295, 0.463, 0.302, 0.762, 0.264, 1.195, 0.684,
+            0.650, 0.600, 0.550, 1.041, 0.815, 1.168, 0.947, 1.052, 1.389, 1.389,
+            0.903, 1.389, 1.389, 1.309, 1.515, 1.515, 0.795, 1.515, 0.320, 0.320,
+            1.923, 0.400, 0.548, 1.027, 0.832, 1.136, 1.150, 0.450, 0.779,
+        ];
+        self.trim_layers(GAIN[index]);
+        let p = &mut self.live;
+        // Quiet voices at full level can use the oscillator shaper's
+        // pre-gain. Stay on the clip edge to keep small signals linear.
+        let drive = match index {
+            37..=42 | 91 | 97 => 0.52,
+            19 | 31..=36 | 44 | 48 | 66 | 68 | 94 | 96 => 0.38,
+            _ => return,
+        };
+        for (pos, drive_key) in POSITIONS.into_iter().zip(DRIVES) {
+            if p.knobs[pos + 4] > 0. {
+                p.knobs[drive_key] = drive;
+                p.knobs[drive_key + 1] = 0.5;
+                p.knobs[curve_y(drive_key)] = 0.;
+            }
+        }
+    }
+
+    // Keep default LFO and scene routes only on engines with a Position parameter.
+    fn active_positions(&mut self) {
+        use crate::assets::Kind;
+        for (j, (pos, engine)) in POSITIONS.into_iter().zip(self.library.engines).enumerate() {
+            // Keep PWM available through scene blends, even when the live
+            // sound starts in a different corner of the wave pad.
+            let has_pulse = || {
+                [WAVE_X[j], WAVE_Y[j]].into_iter().all(|key| {
+                    std::iter::once(&*self.live)
+                        .chain(self.bank.slots.iter().flatten().map(|s| &s.sound))
+                        .any(|p| p.knobs[key] > 0. || p.depth.iter().any(|row| row[key] != 0.))
+                })
+            };
+            if matches!(engine, Kind::Table | Kind::Fm | Kind::Dsf)
+                || (engine == Kind::Basic && has_pulse())
+            {
+                continue;
+            }
+            for row in &mut self.live.depth {
+                row[pos] = 0.;
+            }
+            for scene in self.bank.slots.iter_mut().flatten() {
+                scene.sound.knobs[pos] = self.live.knobs[pos];
+                for row in &mut scene.sound.depth {
+                    row[pos] = 0.;
+                }
+            }
+        }
+    }
+
+    // Env 5 carries a pluck or swell independently of the linked source amplitudes.
+    const TIMBRE_ENV: usize = 17;
+
+    fn timbre_envelope(curves: &mut crate::modulation::Curves, adsr: [f32; 4]) {
+        use crate::modulation::Point;
+        let [a, d, sustain, r] = adsr;
+        let duration = (seconds(a) + seconds(d) + seconds(r)).max(1. / rate(1.));
+        let peak = (seconds(a) / duration).max(0.01);
+        let hold = (peak + seconds(d) / duration).min(0.99);
+        // Use a knee one time constant into the decay to follow the exponential ADSR.
+        let knee = peak + 0.2 * (hold - peak);
+        let shape = &mut curves.shapes[2];
+        shape.count = 5;
+        for (point, (x, level, bend)) in shape.points.iter_mut().zip([
+            (0., 0., 0.),
+            (peak, 1., -0.5),
+            (knee, sustain + (1. - sustain) * (-1_f32).exp(), -1.),
+            (hold, sustain, 0.),
+            (1., 0., 0.),
+        ]) {
+            *point = Point { x, y: 2. * level - 1., bend };
+        }
+        curves.rates[2] = ((1. / (duration * rate(0.))).log2() / (rate(1.) / rate(0.)).log2())
+            .clamp(0., 1.);
+    }
+
+    fn core(index: usize) -> f32 {
+        crate::studio::core_value(index)
+    }
+
+    // Keep performance on the voice side of the rack. Preserve authored
+    // gestures and scene routes, including Pressure bloom and Orbit lead.
+    fn voice_expression(&mut self, index: usize) {
+        let p = &mut self.live;
+        let [pressure, slide] = p.depth.get_disjoint_mut([PRESSURE, SLIDE]).unwrap();
+        match index {
+            5 | 98..=100 | 102..=103 => return,
+            101 => {
+                pressure[232] = 0.35; // Glass brightness, even with slide at zero
+                return;
+            }
+            68..=72 | 78..=82 | 107 => {
+                pressure[232] = 0.32;
+                pressure[229] = -0.18;
+                pressure[235] = 0.28;
+                pressure[226] = 0.22;
+                if index == 107 {
+                    pressure[BODY] = 0.09;
+                }
+                slide[235] = 0.48; // Move the pickup along the resonator
+                slide[233] = 0.24;
+                return;
+            }
+            _ => {}
+        }
+
+        // Open dark filters. On already bright sounds lean into saturation.
+        if pressure[CUTOFF] == 0. {
+            pressure[CUTOFF] = (0.86 - p.knobs[CUTOFF]).clamp(0., 0.24);
+        }
+        if pressure[CUTOFF] < 0.14
+            || matches!(index, 37..=47 | 53..=57 | 63..=67 | 73..=77 | 87..=90 | 97 | 106)
+        {
+            pressure[MIX] = 0.32;
+        }
+        match index {
+            6 => {} // Slide already sweeps scene 4
+            2 | 7..=12 | 48..=52 | 83..=87 => {
+                slide[RES] = if p.knobs[RES] > 0.55 { -0.32 } else { 0.28 };
+                slide[POS_A] = 0.26;
+                if index == 87 {
+                    slide[MODE] = 0.22;
+                }
+            }
+            1 | 4 | 19..=24 | 58..=62 | 93..=97 | 104 | 108 => {
+                // Counter-motion keeps the two layers distinct.
+                slide[POS_A] = if p.knobs[POS_A] > 0.5 { -0.42 } else { 0.42 };
+                slide[POS_B] = if p.knobs[POS_B] > 0.5 { -0.35 } else { 0.35 };
+                slide[3] = 0.28;
+                slide[8] = -0.28;
+            }
+            43 | 92 => slide[CUTOFF] = -0.38,
+            106 => {
+                slide[grain(0) + 1] = -0.15;
+                slide[grain(0) + 2] = -0.3;
+                slide[POS_B] = 0.36;
+                pressure[grain(0) + 3] = 0.28;
+            }
+            44 | 88 | 91 => {
+                slide[grain(0) + 5] = 0.21;
+                slide[grain(0) + 2] = 0.32;
+            }
+            45 | 90 => slide[additive(0) + 3] = 0.48,
+            46 | 89 => slide[scan(0)] = -0.35,
+            47 => slide[additive(1) + 1] = 0.4,
+            13..=18 | 53..=57 | 73..=77 | 105 => {
+                slide[MODE] = 0.31;
+                slide[DRIVE_B] = 0.32;
+            }
+            _ => {
+                slide[POS_A] = if p.knobs[POS_A] > 0.5 { -0.4 } else { 0.4 };
+                slide[4] = -0.24;
+                slide[9] = 0.23;
+            }
+        }
+    }
+
     // Six families with individual oscillator voicings, articulation and motion.
     // Keep the original seven indices stable for automation and examples.
     fn voicing(&mut self, index: usize) {
@@ -480,8 +805,8 @@ impl Program {
         k[CUTOFF] = cut + 0.02 * color as f32;
         k[ATTACK..=RELEASE].copy_from_slice(&[attack, decay, sustain, release]);
         k[DECAY] += 0.017 * color as f32;
-        k[ENV2..ENV2 + 4].copy_from_slice(&[0.04, decay, 0., release]);
-        self.live.depth[5][CUTOFF] = [0.24, 0.13, 0.11, 0.22, 0.38, 0.17][family];
+        Self::timbre_envelope(&mut self.design.curves, [0.04, decay, 0., release]);
+        self.live.depth[Self::TIMBRE_ENV][CUTOFF] = [0.24, 0.13, 0.11, 0.22, 0.38, 0.17][family];
         if family < 2 {
             self.setup.mode = Mode::Legato;
             k[GLIDE] = 0.09 + 0.02 * color as f32;
@@ -500,8 +825,8 @@ impl Program {
             self.live.depth[1][POS_B] = -0.21;
         }
         if family == 3 || family == 4 {
-            k[cross(0)] = 0.025 * (color + 1) as f32;
-            self.live.depth[5][cross(0)] = 0.10;
+            k[MATRIX_FM + 1] = 0.025 * (color + 1) as f32;
+            self.live.depth[Self::TIMBRE_ENV][MATRIX_FM + 1] = 0.10;
         }
         if family == 5 {
             k[effect(PHASER) + POWER] = 1.;
@@ -510,12 +835,12 @@ impl Program {
             k[x] = 0.18 + 0.1 * color as f32;
             k[y] = 0.35;
             self.live.depth[0][x] = 0.15;
-            self.live.depth[5][y] = 0.35;
+            self.live.depth[Self::TIMBRE_ENV][y] = 0.35;
             self.live.depth[SLIDE][CURVE_Y] = 0.32;
-            k[cross(0) + 1] = 0.12 + 0.09 * color as f32;
+            k[MATRIX_RING + 1] = 0.12 + 0.09 * color as f32;
             self.live.depth[7][POS_B] = 0.24;
             self.live.depth[15][MODE] = 0.44;
-            self.routes[connection(0, 2)].depth = 0.45;
+            self.routes[connection(0, 3)].depth = 0.45;
             self.design.lfos[0].division = 2 + color;
             self.design.lfos[0].stereo = 2;
         }
@@ -531,24 +856,22 @@ impl Program {
     }
     fn expressive_shipped(&mut self, slot: usize) {
         use crate::assets::Kind;
-        use crate::performance::{AmpMode, Zone};
+        use crate::performance::AmpMode;
         use crate::studio::BodyPlace;
-        self.setup.zone = Zone::Lower;
         self.setup.amp_mode = AmpMode::Blend;
         self.setup.touch_persist = 8;
         let k = &mut self.live.knobs;
-        let core_val = |idx: usize| idx as f32 / (crate::studio::CORES.len() - 1) as f32;
         match slot {
             0 => {
                 // Touch cello: stick-slip Body string + Bow Swell gesture
                 self.design.gestures[0].apply_recipe(0); // Bow Swell
-                self.routes[connection(GESTURE_1, 1)] = Route {
+                self.routes[connection(PRESSURE, 2)] = Route {
                     depth: 1.,
                     per_note: true,
                     ..Default::default()
                 };
                 k[POSITIONS[0] + 4] = 0.55;
-                k[BODY] = 0.82;
+                k[BODY] = 0.29;
                 k[225] = 0.5; // String material
                 k[226] = 0.25; // light strike
                 k[227] = 0.58; // stick-slip bow
@@ -564,9 +887,8 @@ impl Program {
             }
             1 => {
                 // Strike and bow: dZ impact strike + Z continuous bow
-                self.design.gestures[0].apply_recipe(1); // Strike vs Bow
                 k[POSITIONS[0] + 4] = 0.35;
-                k[BODY] = 0.78;
+                k[BODY] = 0.29;
                 k[225] = 0.17; // Wood <-> Glass
                 k[226] = 0.85; // Strike
                 k[227] = 0.22; // Bow
@@ -587,10 +909,10 @@ impl Program {
                 k[POSITIONS[0] + 4] = 0.52;
                 k[POSITIONS[1] + 4] = 0.38;
                 k[FILTER_TONES[0] + 1] = 0.88; // Blend
-                k[core_corners(0)[0]] = core_val(14); // Pipe
-                k[core_corners(0)[1]] = core_val(15); // Formant
-                k[core_corners(0)[2]] = core_val(13); // String
-                k[core_corners(0)[3]] = core_val(1);  // Ladder
+                k[core_corners(0)[0]] = Self::core(14); // Pipe
+                k[core_corners(0)[1]] = Self::core(15); // Formant
+                k[core_corners(0)[2]] = Self::core(13); // String
+                k[core_corners(0)[3]] = Self::core(1);  // Ladder
                 k[core_axes(0)[0]] = 0.2;
                 k[core_axes(0)[1]] = 0.15;
                 k[CUTOFF] = 0.55;
@@ -607,19 +929,19 @@ impl Program {
                 self.design.gestures[0].apply_recipe(3); // Pressure × Slide
                 k[POSITIONS[0] + 4] = 0.65;
                 k[FILTER_TONES[0] + 1] = 0.75;
-                k[core_corners(0)[0]] = core_val(13); // String
-                k[core_corners(0)[1]] = core_val(15); // Formant
-                k[core_corners(0)[2]] = core_val(5);  // Comb +
-                k[core_corners(0)[3]] = core_val(3);  // K35
+                k[core_corners(0)[0]] = Self::core(13); // String
+                k[core_corners(0)[1]] = Self::core(15); // Formant
+                k[core_corners(0)[2]] = Self::core(5);  // Comb +
+                k[core_corners(0)[3]] = Self::core(3);  // K35
                 k[CUTOFF] = 0.64;
                 k[RES] = 0.78;
                 k[MODE] = 0.32;
-                k[BODY] = 0.46;
+                k[BODY] = 0.22;
                 k[225] = 0.2; // Glass
                 k[226] = 0.72;
-                self.live.depth[SLIDE][BODY] = 0.45;
+                self.live.depth[SLIDE][BODY] = 0.12;
                 self.live.depth[SLIDE][225] = 0.4;
-                self.live.depth[GESTURE_1][MODE] = 0.45;
+                self.live.depth[PRESSURE][MODE] = 0.45;
                 k[effect(4) + 5] = 0.32;
                 k[effect(4) + 6] = 1.;
             }
@@ -630,7 +952,7 @@ impl Program {
                 k[POSITIONS[0]] = 0.32;
                 k[POSITIONS[0] + 4] = 0.68;
                 k[POSITIONS[1]] = 0.26;
-                k[POSITIONS[1] + 2] = 0.54;
+                k[POSITIONS[1] + 1] = (k[POSITIONS[1] + 1] + 0.04 / 48.).clamp(0., 1.);
                 k[POSITIONS[1] + 4] = 0.45;
                 k[stack(0) + 3] = 0.0; // harmonic ratio 1.0
                 k[stack(1) + 3] = 0.33; // 2x harmonic ratio
@@ -656,23 +978,23 @@ impl Program {
                 k[POSITIONS[0]] = 0.58;
                 k[POSITIONS[0] + 4] = 0.52;
                 k[POSITIONS[1]] = 0.48;
-                k[POSITIONS[1] + 2] = 0.47;
+                k[POSITIONS[1] + 1] = (k[POSITIONS[1] + 1] - 0.03 / 48.).clamp(0., 1.);
                 k[POSITIONS[1] + 4] = 0.46;
                 k[POSITIONS[2]] = 0.42;
                 k[POSITIONS[2] + 1] = 0.5 + 12. / 48.;
                 k[POSITIONS[2] + 4] = 0.34;
                 k[FILTER_TONES[0] + 1] = 0.92;
-                k[core_corners(0)[0]] = core_val(15); // Formant
-                k[core_corners(0)[1]] = core_val(8);  // Vowel
-                k[core_corners(0)[2]] = core_val(14); // Pipe
-                k[core_corners(0)[3]] = core_val(9);  // Bank
+                k[core_corners(0)[0]] = Self::core(15); // Formant
+                k[core_corners(0)[1]] = Self::core(8);  // Vowel
+                k[core_corners(0)[2]] = Self::core(14); // Pipe
+                k[core_corners(0)[3]] = Self::core(9);  // Bank
                 k[CUTOFF] = 0.58;
                 k[RES] = 0.62;
                 k[MODE] = 0.25;
                 k[ATTACK] = 0.55;
                 k[RELEASE] = 0.72;
                 self.design.gestures[0].apply_recipe(2); // Keyboard Tilt
-                self.live.depth[GESTURE_1][MODE] = 0.65;
+                self.live.depth[PRESSURE][MODE] = 0.65;
                 self.live.depth[SLIDE][MODE] = 0.45;
                 self.live.depth[PRESSURE][RES] = 0.25;
                 k[effect(4) + 5] = 0.42;
@@ -680,8 +1002,18 @@ impl Program {
             }
         }
     }
+    fn ensemble_variation(k: &mut [f32; N], drift: f32, spread: f32, warmth: f32) {
+        for (keys, warm) in VARIATION.into_iter().zip(WARMTH) {
+            k[keys[0]] = drift;
+            k[keys[2]] = spread;
+            k[warm] = warmth;
+        }
+        k[241] = spread;
+        k[242] = spread;
+    }
+
     fn extended_shipped(&mut self, n: usize) {
-        use crate::assets::{Clip, Kind::*};
+        use crate::assets::{Clip, Kind, Source::*};
         use crate::effects::{CHORUS, COMP, DELAY, EQ, FLANGER, PHASER, POWER, REVERB};
         let family = n / 5;
         let idx = n % 5;
@@ -702,13 +1034,13 @@ impl Program {
             // 0: Analog & Acid Basses (48..53)
             0 => {
                 self.setup.mode = Mode::Legato;
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Saw, Pulse, Sine],
                     1 => [Sine, Triangle, Saw],
                     2 => [Saw, Saw, Pulse],
                     3 => [Fm, Sine, Saw],
                     _ => [Pulse, Saw, Triangle],
-                };
+                });
                 k[GLIDE] = 0.14 + 0.04 * f;
                 k[1] = 0.25;
                 k[6] = [0.25, 0.5, 0.25, 0.5, 0.25][idx];
@@ -722,18 +1054,18 @@ impl Program {
                 k[DECAY] = 0.32 + 0.05 * f;
                 k[SUSTAIN] = [0.22, 0.78, 0.68, 0.45, 0.18][idx];
                 k[RELEASE] = 0.16 + 0.03 * f;
-                k[ENV2..ENV2 + 4].copy_from_slice(&[0.01, 0.28 + 0.05 * f, 0.05, 0.14]);
+                Self::timbre_envelope(&mut self.design.curves, [0.01, 0.28 + 0.05 * f, 0.05, 0.14]);
                 k[CUTOFF] = 0.26 + 0.035 * f;
                 k[RES] = [0.68, 0.22, 0.41, 0.34, 0.74][idx];
                 k[MODEL] = 0.33;
-                k[TONE] = [2. / 12., 1. / 12., 3. / 12., 4. / 12., 2. / 12.][idx];
+                k[TONE] = Self::core([2, 1, 3, 4, 2][idx]);
                 k[155] = 0.8;
                 k[DRIVE_A] = 0.28 + 0.08 * f;
                 k[CURVE_Y] = 0.12 + 0.08 * f;
                 k[LOWER[0][0]] = if idx == 1 { 0.65 } else { 0.42 };
                 k[LOWER[0][1]] = 0.05;
                 k[LOWER[0][2]] = 0.5;
-                self.live.depth[5][CUTOFF] = 0.48;
+                self.live.depth[Self::TIMBRE_ENV][CUTOFF] = 0.48;
                 self.live.depth[PRESSURE][CUTOFF] = 0.25;
                 self.live.depth[3][DRIVE_A] = 0.22;
                 if idx == 0 || idx == 4 {
@@ -750,25 +1082,25 @@ impl Program {
                     k[stack(1)] = 0.67;
                     k[stack(1) + 1] = 0.41;
                     k[stack(1) + 2] = 0.75;
-                    k[244] = 0.22;
-                    k[245] = 0.35;
+                    Self::ensemble_variation(k, 0.0385, 0.055, 0.35);
                 }
                 if idx == 3 {
-                    k[cross(0)] = 0.38;
+                    k[MATRIX_FM + 1] = 0.38;
                     k[AUDIO] = 0.28;
+                    self.live.depth[0][MATRIX_FM + 1] = 0.06;
                     self.live.depth[0][POS_A] = 0.42;
                 }
             }
             // 1: Expressive & Vintage Leads (53..58)
             1 => {
                 self.setup.mode = if idx % 2 == 0 { Mode::Legato } else { Mode::Mono };
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Saw, Pulse, Table],
                     1 => [Saw, Saw, Triangle],
                     2 => [Additive, Sine, Noise],
                     3 => [Sine, Table, Triangle],
                     _ => [Pulse, Saw, Table],
-                };
+                });
                 k[GLIDE] = 0.16 + 0.05 * f;
                 k[1] = 0.5;
                 k[6] = [0.5, 0.75, 0.5, 0.75, 0.5][idx];
@@ -789,14 +1121,15 @@ impl Program {
                 k[stack(0) + 2] = 0.55;
                 k[VARIATION[0][0]] = 0.18;
                 k[VARIATION[0][6]] = 0.35;
-                self.live.depth[0][2] = 0.14;
+                self.live.depth[0][POS_A + 1] = 0.14 / 48.;
                 self.live.depth[SLIDE][CUTOFF] = 0.42;
                 self.live.depth[PRESSURE][RES] = 0.24;
                 self.live.depth[3][CUTOFF] = 0.18;
                 if idx == 1 {
-                    k[cross(0) + 2] = 0.85;
+                    k[SYNC_DEPTH] = 0.85;
                     k[6] = 0.81;
-                    self.live.depth[5][6] = 0.35;
+                    Self::timbre_envelope(&mut self.design.curves, [0.44, 0.62, 0.17, 0.57]);
+                    self.live.depth[Self::TIMBRE_ENV][6] = 0.35;
                 }
                 if idx == 2 {
                     k[additive(0)] = 0.45;
@@ -805,7 +1138,7 @@ impl Program {
                     k[AUX] = 0.14;
                 }
                 if idx == 4 {
-                    k[TONE] = 5. / 12.;
+                    k[TONE] = Self::core(5);
                     k[155] = 0.75;
                     k[158] = 0.62;
                     k[160] = 0.28;
@@ -821,13 +1154,13 @@ impl Program {
             }
             // 2: Cinematic & Evolving Pads (58..63)
             2 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Table, Organ, Table],
                     1 => [Saw, Triangle, Table],
                     2 => [Granular, Table, Organ],
                     3 => [Saw, Pulse, Sine],
                     _ => [Resynthesis, Table, Granular],
-                };
+                });
                 if idx == 2 || idx == 4 {
                     let wav = std::sync::Arc::new(Clip::strike());
                     for (j, eng) in self.library.engines.into_iter().enumerate() {
@@ -835,10 +1168,11 @@ impl Program {
                             self.library.clips[j] = Some(wav.clone());
                         }
                     }
-                    k[grain(0)] = 1.;
-                    k[grain(0) + 4] = 0.22;
-                    k[grain(0) + 9] = 0.9;
-                    if idx == 4 {
+                    if idx == 2 {
+                        k[grain(0)] = 1.;
+                        k[grain(0) + 4] = 0.22;
+                        k[grain(0) + 9] = 0.9;
+                    } else {
                         k[scan(0) + 2] = 0.56;
                         k[scan(0) + 3] = 0.45;
                         k[grain(2)] = 1.;
@@ -860,13 +1194,12 @@ impl Program {
                 k[RELEASE] = 0.78 + 0.03 * f;
                 k[CUTOFF] = 0.39 + 0.05 * f;
                 k[RES] = 0.22 + 0.04 * f;
-                k[TONE] = 8. / 12.;
+                k[TONE] = Self::core(8);
                 k[155] = if idx == 0 { 0.68 } else { 0.25 };
                 k[stack(0)] = 0.67;
                 k[stack(0) + 1] = 0.28 + 0.04 * f;
                 k[stack(0) + 2] = 0.85;
-                k[244] = 0.3 + 0.06 * f;
-                k[245] = 0.45;
+                Self::ensemble_variation(k, 0.0525 + 0.0105 * f, 0.075 + 0.015 * f, 0.45);
                 self.design.lfos[0].division = 2 + idx % 3;
                 self.design.lfos[0].stereo = 2;
                 self.live.depth[0][CUTOFF] = 0.22;
@@ -884,13 +1217,13 @@ impl Program {
             }
             // 3: Keys, Organs & E-Pianos (63..68)
             3 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Organ, Organ, Sine],
                     1 => [Sine, Fm, Table],
                     2 => [Triangle, Table, Sine],
                     3 => [Pulse, Saw, Table],
                     _ => [Fm, Pulse, Triangle],
-                };
+                });
                 k[1] = 0.5;
                 k[6] = [0.75, 0.5, 0.5, 0.5, 0.75][idx];
                 k[43] = [0.25, 0.75, 0.25, 0.75, 0.5][idx];
@@ -927,13 +1260,13 @@ impl Program {
             }
             // 4: Plucks, Strings & Acoustic Resonators (68..73)
             4 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Triangle, Saw, Noise],
                     1 => [Sine, Triangle, Table],
                     2 => [Additive, Sine, Table],
                     3 => [Saw, Triangle, Noise],
                     _ => [Table, Sine, Triangle],
-                };
+                });
                 k[1] = 0.5;
                 k[6] = 0.5;
                 k[POS_A] = 0.31 + 0.14 * f;
@@ -948,7 +1281,7 @@ impl Program {
                 k[CUTOFF] = if bowed { 0.46 } else { 0.58 + 0.04 * f };
                 k[RES] = 0.26;
                 // Body resonator
-                k[BODY] = 0.52 + 0.08 * f;
+                k[BODY] = if bowed { 0.24 } else { 0.52 + 0.055 * f };
                 k[225] = [3., 0., 1., 3., 5.][idx] / 6.; // String, Wood, Glass, String, Ceramic
                 k[226] = if bowed { 0.12 } else { 0.65 }; // Strike
                 k[227] = if bowed { 0.78 } else { 0.0 }; // Bow
@@ -964,18 +1297,18 @@ impl Program {
             }
             // 5: Brass & Horns (73..78)
             5 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Saw, Saw, Pulse],
                     1 => [Saw, Pulse, Saw],
                     2 => [Saw, Triangle, Noise],
                     3 => [Saw, Saw, Organ],
                     _ => [Saw, Pulse, Triangle],
-                };
+                });
                 k[1] = if idx == 4 { 0.25 } else { 0.5 };
                 k[6] = k[1];
                 k[43] = 0.5;
-                k[2] = 0.47;
-                k[7] = 0.53;
+                k[POS_A + 1] = (k[POS_A + 1] - 0.03 / 48.).clamp(0., 1.);
+                k[POS_B + 1] = (k[POS_B + 1] + 0.03 / 48.).clamp(0., 1.);
                 k[4] = 0.72;
                 k[9] = 0.54;
                 k[46] = 0.36;
@@ -983,18 +1316,17 @@ impl Program {
                 k[DECAY] = 0.48 + 0.04 * f;
                 k[SUSTAIN] = 0.76;
                 k[RELEASE] = 0.28 + 0.05 * f;
-                k[ENV2..ENV2 + 4].copy_from_slice(&[0.08 + 0.025 * f, 0.42, 0.38, 0.26]);
+                Self::timbre_envelope(&mut self.design.curves, [0.08 + 0.025 * f, 0.42, 0.38, 0.26]);
                 k[CUTOFF] = 0.28 + 0.04 * f;
                 k[RES] = 0.28 + 0.04 * f;
                 k[MODEL] = 0.33;
-                k[TONE] = 3. / 12.;
+                k[TONE] = Self::core(3);
                 k[155] = 0.6;
                 k[stack(0)] = 0.67;
                 k[stack(0) + 1] = 0.22 + 0.04 * f;
                 k[stack(0) + 2] = 0.74;
-                k[244] = 0.35;
-                k[245] = 0.4;
-                self.live.depth[5][CUTOFF] = 0.42 + 0.04 * f;
+                Self::ensemble_variation(k, 0.06125, 0.0875, 0.4);
+                self.live.depth[Self::TIMBRE_ENV][CUTOFF] = 0.42 + 0.04 * f;
                 self.live.depth[3][CUTOFF] = 0.2;
                 self.live.depth[PRESSURE][CUTOFF] = 0.24;
                 k[effect(CHORUS) + POWER] = if idx == 1 || idx == 3 { 1. } else { 0. };
@@ -1004,13 +1336,13 @@ impl Program {
             }
             // 6: Bells, Chimes & Metallic (78..83)
             6 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Fm, Sine, Table],
                     1 => [Fm, Additive, Triangle],
                     2 => [Additive, Fm, Sine],
                     3 => [Fm, Noise, Table],
                     _ => [Table, Fm, Additive],
-                };
+                });
                 k[1] = 0.5;
                 k[6] = [0.75, 0.65, 0.75, 0.42, 0.5][idx];
                 k[43] = 0.75;
@@ -1025,11 +1357,13 @@ impl Program {
                 k[RELEASE] = 0.74 + 0.04 * f;
                 k[CUTOFF] = 0.72 + 0.04 * f;
                 k[RES] = 0.34;
-                k[cross(0)] = 0.32 + 0.08 * f;
-                k[cross(0) + 1] = 0.26 + 0.06 * f;
-                k[NETWORK + 1] = 0.18 + 0.04 * f;
+                // Additive can modulate the FM oscillator but cannot receive phase or FM.
+                let edge = if idx == 2 { 3 } else { 1 };
+                k[MATRIX_FM + edge] = 0.32 + 0.08 * f;
+                k[MATRIX_RING + 1] = 0.26 + 0.06 * f;
+                k[NETWORK + edge] = 0.18 + 0.04 * f;
                 k[MATRIX_MIX] = 0.45 + 0.08 * f;
-                k[BODY] = 0.38;
+                k[BODY] = 0.38 - 0.042 * f;
                 k[225] = 2. / 6.; // Metal
                 k[226] = 0.55;
                 k[effect(REVERB) + POWER] = 1.;
@@ -1037,29 +1371,22 @@ impl Program {
                 k[effect(REVERB) + 1] = 0.68;
                 k[effect(REVERB) + 5] = 0.38 + 0.04 * f;
                 if idx == 4 {
-                    k[ORBIT + 6] = 0.75;
                     k[ORBIT + 3] = 0.4;
                     k[ORBIT + 4] = 0.5;
-                    self.design.pad.count = 4;
-                    let mut s1 = *self.live;
-                    s1.knobs[CUTOFF] = 0.42;
-                    s1.knobs[cross(0)] = 0.62;
-                    self.bank.save(0, &s1);
-                    let mut s2 = *self.live;
-                    s2.knobs[POS_A] = 0.85;
-                    s2.knobs[effect(REVERB) + 5] = 0.62;
-                    self.bank.save(1, &s2);
+                    let pad = &mut self.design.pad;
+                    pad.count = 4;
+                    pad.path[..4].copy_from_slice(&[pad.nodes[1], [0.5, 0.42], pad.nodes[2], pad.nodes[1]]);
                 }
             }
             // 7: Rhythmic Sequences & Arps (83..88)
             7 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Saw, Pulse, Sine],
                     1 => [Pulse, Triangle, Table],
                     2 => [Table, Saw, Pulse],
                     3 => [Saw, Saw, Table],
                     _ => [Triangle, Table, Fm],
-                };
+                });
                 k[1] = if idx == 0 { 0.25 } else { 0.5 };
                 k[6] = k[1] + [0., 7. / 48., 12. / 48., 0., 12. / 48.][idx];
                 k[POS_A] = 0.35 + 0.12 * f;
@@ -1098,33 +1425,33 @@ impl Program {
             }
             // 8: Hybrid Engines (88..93)
             8 => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Granular, Table, Sine],
                     1 => [Resynthesis, Organ, Table],
                     2 => [Additive, Organ, Sine],
                     3 => [Granular, Noise, Resynthesis],
                     _ => [Sample, Additive, Granular],
-                };
+                });
                 let wav = std::sync::Arc::new(Clip::strike());
                 for (j, eng) in self.library.engines.into_iter().enumerate() {
                     if eng.file() {
                         self.library.clips[j] = Some(wav.clone());
                     }
                     k[POSITIONS[j] + 4] = if j == 0 { 0.72 } else { 0.32 + 0.06 * f };
-                    if eng == Granular {
+                    if eng == Kind::Granular {
                         k[grain(j)] = 1.;
                         k[grain(j) + 4] = 0.16 + 0.08 * f;
                         k[grain(j) + 9] = 0.92;
                         k[grain(j) + 8] = if idx == 3 { 0.92 } else { 0.25 };
                         self.live.depth[0][grain(j) + 1] = 0.14;
                     }
-                    if eng == Additive {
+                    if eng == Kind::Additive {
                         k[additive(j)] = 0.62;
                         k[additive(j) + 1] = 0.5 + 0.06 * f;
                         k[additive(j) + 3] = 0.42;
                         self.live.depth[1][additive(j) + 2] = 0.28;
                     }
-                    if eng == Resynthesis {
+                    if eng == Kind::Resynthesis {
                         k[scan(j) + 2] = 0.54 + 0.03 * f;
                         k[scan(j) + 3] = 0.45;
                         k[scan(j) + 4] = 0.62;
@@ -1142,13 +1469,13 @@ impl Program {
             }
             // 9: Atmospheric FX & Drones (93..98)
             _ => {
-                self.library.engines = match idx {
+                self.library.set_sources(k, match idx {
                     0 => [Table, Organ, Noise],
                     1 => [Noise, Fm, Pulse],
                     2 => [Table, Noise, Triangle],
                     3 => [Sine, Saw, Noise],
                     _ => [Table, Triangle, Saw],
-                };
+                });
                 k[POS_A] = 0.42 + 0.12 * f;
                 k[POS_B] = 0.72 - 0.08 * f;
                 k[4] = 0.66;
@@ -1160,18 +1487,17 @@ impl Program {
                 k[RELEASE] = 0.78;
                 k[CUTOFF] = 0.46 + 0.05 * f;
                 k[RES] = 0.52 + 0.07 * f;
-                k[TONE] = [5., 11., 6., 12., 7.][idx] / 12.;
+                k[TONE] = Self::core([5, 11, 6, 12, 7][idx]);
                 k[155] = 0.72;
                 k[158] = 0.58;
                 k[170] = 0.42;
                 k[171] = if idx == 1 { 0.68 } else { 0.28 };
                 k[172] = if idx == 1 { 7. / 8. } else { 0.25 }; // Bits for bit crush storm
                 k[DRIVE_A] = 0.24 + 0.12 * f;
-                k[AUDIO] = if idx == 3 { 0.42 } else { 0.18 };
                 self.design.lfos[0].division = 1 + idx;
                 self.live.depth[0][CUTOFF] = 0.38;
                 self.live.depth[1][1] = if idx == 3 { -0.45 } else { 0.0 };
-                self.live.depth[1][2] = if idx == 4 { 0.32 } else { 0.0 };
+                self.live.depth[1][POS_A + 1] = (if idx == 4 { 0.32 } else { 0.0 }) / 48.;
                 for u in [FLANGER, DELAY, REVERB] {
                     k[effect(u) + POWER] = 1.;
                 }
@@ -1186,14 +1512,14 @@ impl Program {
         }
     }
     fn audio_input_shipped(&mut self, idx: usize) {
-        use crate::assets::Kind::*;
+        use crate::assets::Source::*;
         use crate::effects::{REVERB, SC_COMP, SPECTRAL, VOCODER, DELAY, POWER};
         use crate::input::{BodyExciteSource, ScSource, SpectralMode, ThruMode, VocoderRouting};
         let k = &mut self.live.knobs;
         match idx {
             0 => {
                 // Sidechain Pad: warm wavetable pad ducked by Aux before Reverb
-                self.library.engines = [Table, Table, Saw];
+                self.library.set_sources(k, [Table, Table, Saw]);
                 k[POS_A] = 0.35;
                 k[POS_B] = 0.62;
                 k[4] = 0.72;
@@ -1214,12 +1540,13 @@ impl Program {
                 k[effect(REVERB) + 5] = 0.38;
                 // Place SC Comp before Reverb
                 self.design.order = crate::effects::Order::from([
-                    0, 1, 2, 3, SC_COMP, REVERB, 5, 6, VOCODER, SPECTRAL,
+                    0, crate::effects::J_CHORUS, 1, 2, 3, SC_COMP, REVERB, 5, 6,
+                    VOCODER, SPECTRAL, crate::effects::SHAPER,
                 ]);
             }
             1 => {
                 // Stereo Vocoder: saw/organ chord carrier modulated by Aux
-                self.library.engines = [Saw, Organ, Pulse];
+                self.library.set_sources(k, [Saw, Organ, Pulse]);
                 k[4] = 0.72;
                 k[9] = 0.5;
                 k[46] = 0.32;
@@ -1237,10 +1564,10 @@ impl Program {
             }
             2 => {
                 // Live Granular Halo: Osc A = Live Cloud Main, shimmer Delay + Reverb
-                self.library.engines = [LiveCloud, Table, Table];
+                self.library.set_sources(k, [LiveCloud, Table, Table]);
                 self.library.input_bus[0] = 0;
                 k[4] = 0.85;
-                k[9] = 0.25;
+                k[9] = 0.84;
                 k[grain(0)] = 1.;
                 k[grain(0) + 1] = 0.18;
                 k[grain(0) + 2] = 0.45;
@@ -1257,10 +1584,11 @@ impl Program {
             }
             3 => {
                 // Modal Drum Resonator: Body excited by Aux In
-                self.library.engines = [Table, Table, Table];
+                self.library.set_sources(k, [Table, Table, Table]);
                 k[4] = 0.1;
                 k[9] = 0.;
-                k[BODY] = 1.;
+                // The modal oscillators can ring at full scale from Aux alone.
+                k[BODY] = 0.18;
                 k[BODY_EXT_EXCITE] = 0.9;
                 k[225] = 2. / 6.; // Metal
                 k[226] = 0.1;
@@ -1274,14 +1602,12 @@ impl Program {
             }
             _ => {
                 // Dual-Input Orbit: Main mod -> Orbit X, Aux mod -> Orbit Y, Spectral Carve
-                self.library.engines = [Table, Saw, Table];
-                k[202] = 1.; // Pad mix
-                k[198] = 0.45;
-                self.routes[crate::morph::connection(MAIN_MOD, 0)] = Route {
+                self.library.set_sources(k, [Table, Saw, Table]);
+                self.routes[crate::morph::connection(MAIN_MOD, 1)] = Route {
                     depth: 0.9,
                     ..Default::default()
                 };
-                self.routes[crate::morph::connection(AUX_MOD, 1)] = Route {
+                self.routes[crate::morph::connection(AUX_MOD, 2)] = Route {
                     depth: 0.9,
                     ..Default::default()
                 };
@@ -1307,7 +1633,6 @@ impl Program {
                 .chain(&self.design.pad.nodes)
                 .flatten()
                 .all(|v| (0. ..=1.).contains(v))
-            && matches!(self.format, 2 | 3)
             && self.cue < FIRST + SLOTS.len()
             && self.routes.len() == CONNECTIONS
             && self.routes.iter().all(|r| r.depth.abs() <= 1.)
@@ -1323,13 +1648,12 @@ impl Program {
                 .chain([&self.fade])
                 .all(|x| (0.0..=1.).contains(x))
             && valid_patch(&self.live)
-            && valid_patch(&self.bank.base)
             && self
                 .bank
                 .slots
                 .iter()
                 .flatten()
-                .all(|s| valid_patch(&s.edits.apply(&self.bank.base)))
+                .all(|s| valid_patch(&s.sound))
             && self.setup.scale.as_ref().is_none_or(|s| s.valid())
             && self.library.valid()
             && self
@@ -1356,13 +1680,7 @@ impl Program {
     }
     pub fn save(&self, folder: &Path, name: &str) -> Result<PathBuf, &'static str> {
         let name = name.trim();
-        if name.is_empty()
-            || name.starts_with('.')
-            || name.chars().count() > 36
-            || name
-                .chars()
-                .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
-        {
+        if !valid_name(name) {
             return Err("Invalid preset name");
         }
         fs::create_dir_all(folder).map_err(|_| "Preset folder unavailable")?;
@@ -1371,7 +1689,6 @@ impl Program {
         setup.name = name.into();
         #[derive(Serialize)]
         struct Borrowed<'a> {
-            format: u8,
             setup: &'a Setup,
             live: &'a Patch,
             bank: &'a Bank,
@@ -1380,11 +1697,10 @@ impl Program {
             routes: &'a [Route],
             cue: usize,
             fade: f32,
-            morph: &'a [f32; 6],
+            morph: &'a crate::morph::Weights,
             macros: &'a [f32; 4],
         }
         let wire = Borrowed {
-            format: self.format,
             setup: &setup,
             live: &self.live,
             bank: &self.bank,
@@ -1414,19 +1730,20 @@ impl Program {
         if file.metadata().map_err(|_| "Cannot read preset")?.len() > 128 * 1024 * 1024 {
             return Err("Preset too large");
         }
-        let mut p: Self =
+        let p: Self =
             serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| "Invalid preset")?;
-        if matches!(p.routes.len(), 126 | 150) {
-            p.routes.resize(CONNECTIONS, Route::default());
-        }
-        if (FIRST + SLOTS.len()..FIRST + STORED_SLOTS).contains(&p.cue) {
-            p.cue = LIVE;
-        }
         if !p.valid() {
             return Err("Invalid preset");
         }
         Ok(p)
     }
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.chars().count() <= 36
+        && !name.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
 }
 
 pub fn directory() -> Option<PathBuf> {
@@ -1453,37 +1770,421 @@ pub fn list(folder: &Path) -> Result<Vec<PathBuf>, &'static str> {
     Ok(paths)
 }
 
+pub enum Edit {
+    Sound(Box<Program>),
+    Voicing(Option<Mode>),
+}
+
 #[derive(Default)]
 pub struct History {
-    pub undo: Vec<Program>,
-    pub redo: Vec<Program>,
+    pub undo: Vec<Edit>,
+    pub redo: Vec<Edit>,
     pub staged: Option<Box<Program>>,
 }
 impl History {
+    pub fn record(&mut self, before: Edit) {
+        if self.undo.len() == 32 {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
+        self.redo.clear();
+    }
     pub fn commit(&mut self) {
         if let Some(before) = self.staged.take() {
-            if self.undo.len() == 32 {
-                self.undo.remove(0);
-            }
-            self.undo.push(*before);
-            self.redo.clear();
+            self.record(Edit::Sound(before));
         }
     }
-    pub fn step(&mut self, redo: bool, now: Program) -> Option<Program> {
+    pub fn step(&mut self, redo: bool, controls: &Controls) -> Option<Edit> {
         let (src, dest) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
             (&mut self.undo, &mut self.redo)
         };
-        let program = src.pop()?;
-        dest.push(now);
-        Some(program)
+        let edit = src.pop()?;
+        dest.push(match &edit {
+            Edit::Sound(_) => Edit::Sound(Box::new(Program::capture(controls))),
+            Edit::Voicing(_) => Edit::Voicing(*controls.mode_override.read()),
+        });
+        Some(edit)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factory_presets_round_trip_with_wheel_control() {
+        for (index, preset) in SHIPPED.iter().enumerate() {
+            let original = Program::shipped(index);
+            let bytes = serde_json::to_vec(&original).unwrap();
+            let p: Program = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
+            assert!(p.valid(), "{}", preset.name);
+            assert_eq!(p.live, original.live, "{}", preset.name);
+            assert_eq!(p.routes, original.routes, "{}", preset.name);
+
+            let scene = (0..SLOTS.len()).any(|slot| {
+                p.bank.scene(slot).is_some() && p.routes[connection(MOD_WHEEL, slot)].active()
+            });
+            let modulation = p.live.depth.iter().enumerate().any(|(source, row)| {
+                DESTINATIONS.iter().any(|&dest| {
+                    let via = p.design.modifiers.get(source, dest);
+                    row[dest] != 0.
+                        && via & crate::modulation::MUTE == 0
+                        && (source == MOD_WHEEL || via as usize == MOD_WHEEL + 1)
+                })
+            });
+            assert!(scene || modulation, "{} has no mod wheel route", preset.name);
+        }
+    }
+
+    #[test]
+    fn factory_tracking_follows_the_oscillator_role() {
+        let mut fixed = 0;
+        let mut errors = vec![];
+        for (index, preset) in SHIPPED.iter().enumerate() {
+            let p = Program::shipped(index);
+            let sounds = || std::iter::once(p.live.as_ref())
+                .chain(p.bank.slots.iter().flatten().map(|slot| &slot.sound));
+            for (osc, pos) in POSITIONS.into_iter().enumerate() {
+                let active = |key: usize| sounds().any(|s| s.knobs[key] != 0.
+                    || s.depth.iter().any(|row| row[key] != 0.));
+                let audible = active(pos + 4) && FILTER_SENDS.iter().any(|send| active(send + osc));
+                let modulates = (0..3).any(|target| {
+                    target != osc && ([NETWORK, MATRIX_FM, MATRIX_RING].iter()
+                        .any(|base| active(base + 3 * target + osc))
+                        || (active(SYNC_DEPTH + target) && sounds().any(|s|
+                            crate::studio::modulator(target, s.knobs[175 + target]) == osc)))
+                });
+                let mod_only = modulates && !audible;
+                fixed += usize::from(mod_only);
+                let expected = if mod_only { 0. } else { 1. };
+                if sounds().any(|s| s.knobs[OSC_TRACK[osc]] != expected) {
+                    errors.push((preset.name, OSC_NAMES[osc], expected));
+                }
+            }
+        }
+        assert!(fixed > 0);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn factory_startup_matches_initial_sound() {
+        let initial = Program::shipped(0);
+        let controls = Controls::default();
+        assert_eq!(controls.working(), *initial.live);
+        assert_eq!(*controls.bank.read().scene(0).unwrap(), *initial.live);
+        assert_eq!(controls.setup.read().zone, initial.setup.zone);
+        assert!(*controls.design.read() == *initial.design);
+    }
+
+    #[test]
+    #[ignore = "level check for the twelve oscillator warmth presets"]
+    fn warmth_preset_levels() {
+        let mut engine = crate::engine::Engine::new(48000.);
+        // Strongest 50 ms per note, averaged in power, measured before the routing change.
+        let reference = [-27.30, -26.34, -26.13, -26.90, -23.85, -23.26,
+                         -26.44, -26.65, -28.80, -26.88, -28.44, -28.75];
+        for (index, target) in [50, 58, 59, 60, 61, 62, 73, 74, 75, 76, 77, PAD_START + 7]
+            .into_iter().zip(reference)
+        {
+            let p = Program::shipped(index);
+            let mut peak = 0f32;
+            let mut power = 0.;
+            for note in [48, 60, 72] {
+                engine.reset();
+                engine.set_performance(p.setup.performance());
+                engine.settings.design = *p.design;
+                engine.settings.macros = p.macros;
+                engine.configure(&p.bank, *p.live, p.cue, 0., p.morph, std::array::from_fn(|i| p.routes[i]));
+                engine.select_structure(&p.library);
+                engine.note_on(1, note, 0.85, None);
+                let mut window = 0.;
+                let mut best = 0f32;
+                let frames = if index >= PAD_START { 480000 } else { 96000 };
+                engine.render(&p.library, 0..frames, |i, pair| {
+                    for v in pair {
+                        assert!(v.is_finite());
+                        peak = peak.max(v.abs());
+                        window += v * v;
+                    }
+                    if i % 2400 == 2399 {
+                        best = best.max(window);
+                        window = 0.;
+                    }
+                });
+                power += best;
+            }
+            let dbfs = 10. * (power / 14400.).log10();
+            println!("LEVEL {index} {dbfs:.2} {peak:.4} {}", p.setup.name);
+            assert!((dbfs - target).abs() < 0.5, "{} {dbfs} vs {target}", p.setup.name);
+            assert!(peak > 0.001 && peak < 0.99);
+        }
+    }
+
+    #[test]
+    #[ignore = "multi-note dynamics of the original bank. Long attacks use deep_pad_audio."]
+    fn factory_dynamics() {
+        audit_dynamics(0..PAD_START);
+    }
+
+    #[test]
+    #[ignore = "multi-note dynamics of solo, ensemble, percussion and plucks"]
+    fn instrument_dynamics() {
+        audit_dynamics(SOLO_START..OB_START);
+    }
+
+    #[test]
+    #[ignore = "multi-note dynamics of Oberheim Classics"]
+    fn oberheim_dynamics() {
+        audit_dynamics(OB_START..OB_START + oberheim::PRESETS.len());
+    }
+
+    #[test]
+    #[ignore = "multi-note dynamics of Model D, JUNO-60, DX7, Prophet-5, Jupiter-8 and CS-80"]
+    fn classics_dynamics() {
+        audit_dynamics(OB_START + oberheim::PRESETS.len()..PERCUSSION_START);
+    }
+
+    #[test]
+    #[ignore = "multi-note dynamics and expression of the additional percussion"]
+    fn percussion_dynamics() {
+        audit_dynamics(PERCUSSION_START..PLUCK_START);
+    }
+
+    #[test]
+    #[ignore = "measure plucks across registers, pressure and slide"]
+    fn pluck_dynamics() {
+        audit_dynamics((0..COUNT).filter(|&i| SHIPPED[i].tags.contains(&"Pluck")));
+    }
+
+    #[test]
+    #[ignore = "compare one second of stereo audio for every percussion articulation"]
+    fn percussion_scenes_render() {
+        audit_scenes(PERCUSSION_START..PLUCK_START);
+    }
+
+    #[test]
+    #[ignore = "compare one second of stereo audio for every pluck articulation"]
+    fn pluck_scenes_render() {
+        audit_scenes((0..COUNT).filter(|&i| SHIPPED[i].tags.contains(&"Pluck")));
+    }
+
+    #[test]
+    #[ignore = "measure brass across registers, pressure and slide"]
+    fn brass_dynamics() {
+        audit_dynamics(BRASS_START..COUNT);
+    }
+
+    #[test]
+    #[ignore = "compare one second of stereo audio for every brass articulation"]
+    fn brass_scenes_render() {
+        audit_scenes(BRASS_START..COUNT);
+    }
+
+    fn audit_scenes(indices: impl IntoIterator<Item = usize>) {
+        let mut engine = crate::engine::Engine::new(48000.);
+        let mut failures = Vec::new();
+        for i in indices {
+            let p = Program::shipped(i);
+            let name = &p.setup.name;
+            let mut previous: Vec<Vec<f32>> = Vec::new();
+            for (slot, scene) in SHIPPED[i].scenes.into_iter().enumerate() {
+                engine.reset();
+                engine.set_performance(p.setup.performance());
+                engine.settings.design = *p.design;
+                engine.settings.macros = p.macros;
+                engine.configure(
+                    &p.bank,
+                    *p.live,
+                    FIRST + slot,
+                    0.,
+                    p.morph,
+                    std::array::from_fn(|j| p.routes[j]),
+                );
+                engine.select_structure(&p.library);
+                engine.note_on(1, 60, 0.9, None);
+                let mut audio = Vec::with_capacity(96000);
+                let mut peak = 0f32;
+                let input = |frame: usize, _: usize| {
+                    // Modal Drum Resonator uses Aux as its exciter.
+                    let aux = if p.design.input.body_excite == crate::input::BodyExciteSource::Aux {
+                        0.15 * (frame as f32 * 0.057).sin()
+                    } else {
+                        0.
+                    };
+                    ([0.; 2], [aux; 2])
+                };
+                engine.render_with_inputs(&p.library, 0..48000, input, |_, pair| {
+                    for sample in pair {
+                        assert!(sample.is_finite(), "{name} / {scene}");
+                        peak = peak.max(sample.abs());
+                        audio.push(sample);
+                    }
+                });
+                let best = audio
+                    .chunks_exact(4800)
+                    .map(|w| w.iter().map(|x| x * x).sum::<f32>())
+                    .fold(0., f32::max);
+                let db = 10. * (best / 4800.).log10();
+                // Compare unit-energy renders to catch changes to inactive
+                // parameters as well as copies that differ only in level.
+                let norm = audio.iter().map(|x| x * x).sum::<f32>().sqrt();
+                for sample in &mut audio {
+                    *sample /= norm;
+                }
+                let nearest = previous
+                    .iter()
+                    .map(|other| {
+                        audio
+                            .iter()
+                            .zip(other)
+                            .map(|(x, y)| (x - y).powi(2))
+                            .sum::<f32>()
+                    })
+                    .fold(2., f32::min);
+                println!("SCENE {i} {slot} {db:.2} {peak:.4} {nearest:.6} {name} / {scene}");
+                if peak >= 0.95 || !(-40. ..-20.).contains(&db) || nearest <= 0.01 {
+                    failures.push(format!(
+                        "{name} / {scene} peak {peak:.3}, {db:.2} dBFS, nearest {nearest:.4}"
+                    ));
+                }
+                previous.push(audio);
+            }
+            // Play the fifth articulation while moving into the fourth.
+            for wheel in [0.5, 1.] {
+                engine.cc(0, 1, wheel);
+                engine.note_on(1, 60, 0.9, None);
+                engine.render(&p.library, 0..2400, |_, pair| {
+                    assert!(pair.into_iter().all(|x| x.abs() < 0.95), "{name}");
+                });
+                let actual = engine.frame().weights[3];
+                if (actual - wheel).abs() > 0.001 {
+                    failures.push(format!("{name} scene 4 weight {actual} at wheel {wheel}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    fn audit_dynamics(range: impl IntoIterator<Item = usize>) {
+        let mut engine = crate::engine::Engine::new(48000.);
+        let mut failures = Vec::new();
+        for index in range {
+            let preset = SHIPPED[index];
+            let patch = Program::shipped(index);
+            let name = preset.name;
+
+            let mut reference = Vec::new();
+            for (pressure, slide) in [(0., 0.), (0.85, 0.), (0., 0.85), (0.85, 0.85)] {
+                let mut energy = 0.;
+                let mut peak = 0f32;
+                let mut audio = Vec::new();
+                for note in [48, 60, 72] {
+                    engine.reset();
+                    engine.set_performance(patch.setup.performance());
+                    engine.settings.design = *patch.design;
+                    engine.settings.macros = patch.macros;
+                    engine.configure(
+                        &patch.bank,
+                        *patch.live,
+                        patch.cue,
+                        0.,
+                        patch.morph,
+                        std::array::from_fn(|i| patch.routes[i]),
+                    );
+                    engine.select_structure(&patch.library);
+                    let input = |i: usize, _: usize| {
+                        let x = if (104..PAD_START).contains(&index) {
+                            0.15 * (i as f32 * 0.057).sin()
+                        } else {
+                            0.
+                        };
+                        ([x; 2], [x; 2])
+                    };
+                    // Fill the live grain history before moving its read position.
+                    if index == 106 {
+                        engine.render_with_inputs(&patch.library, 0..48000, input, |_, _| {});
+                    }
+                    engine.note_on(1, note, 0.85, None);
+                    engine.pressure(1, pressure);
+                    engine.cc(1, 74, slide);
+                    let mut best = 0f32;
+                    let mut window = 0.;
+                    engine.render_with_inputs(&patch.library, 0..19200, input, |i, pair| {
+                        for x in pair {
+                            assert!(x.is_finite(), "{name}");
+                            peak = peak.max(x.abs());
+                            window += x * x;
+                            audio.push(x);
+                        }
+                        if i % 2400 == 2399 {
+                            best = best.max(window);
+                            window = 0.;
+                        }
+                    });
+                    energy += best;
+                }
+                let rms = 10. * (energy / (3. * 2400. * 2.)).log10();
+                println!("AUDIT {index} {pressure} {slide} {rms:.2} {peak:.4} {name}");
+                assert!(peak < 0.95, "{name} peaked at {peak}");
+                if pressure == 0. && slide == 0. {
+                    if !(-37.0..=-24.0).contains(&rms) {
+                        failures.push(format!("{name} at {rms} dBFS"));
+                    }
+                    reference = audio;
+                } else {
+                    let difference: f32 = audio
+                        .iter()
+                        .zip(&reference)
+                        .map(|(x, y)| (x - y).powi(2))
+                        .sum();
+                    let power: f32 = reference.iter().map(|x| x * x).sum();
+                    if difference <= 0.001 * power || rms <= -43. {
+                        failures.push(format!("{name} pressure {pressure}, slide {slide}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    #[ignore = "read-only validation of a folder of current Tableau presets"]
+    fn audition_preset_folder() {
+        let folder = PathBuf::from(std::env::var_os("TABLEAU_PRESET_DIR").unwrap());
+        let files = list(&folder).unwrap();
+        assert!(!files.is_empty());
+        let mut engine = crate::engine::Engine::new(48000.);
+        for path in files {
+            let preset = Program::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(preset.setup.name, path.file_stem().unwrap().to_str().unwrap());
+            let bytes = serde_json::to_vec(&preset).unwrap();
+            let restored: Program = serde_json::from_slice(&bytes).unwrap();
+            assert!(restored.valid());
+            assert_eq!(restored.live, preset.live);
+            engine.reset();
+            engine.set_performance(preset.setup.performance());
+            engine.settings.design = *preset.design;
+            engine.settings.macros = preset.macros;
+            engine.configure(
+                &preset.bank, *preset.live, preset.cue, 0., preset.morph,
+                std::array::from_fn(|i| preset.routes[i]),
+            );
+            engine.select_structure(&preset.library);
+            engine.note_on(1, 60, 0.85, None);
+            let mut peak = 0f32;
+            engine.render(&preset.library, 0..96000, |_, pair| {
+                for x in pair {
+                    assert!(x.is_finite(), "{}", path.display());
+                    peak = peak.max(x.abs());
+                }
+            });
+            println!("{}: {peak:.4}", preset.setup.name);
+            assert!(peak > 1e-5 && peak < 1., "{}", path.display());
+        }
+    }
 
     #[test]
     fn bank_and_eq_factory_sounds_are_distinct_valid_and_audible() {
@@ -1493,11 +2194,38 @@ mod tests {
             let name = preset.name;
             let patch = Program::shipped(index);
             assert!(patch.valid(), "{name}");
+
+            if matches!(index, 7..=42 | 48..=52 | 54 | 73..=77) {
+                assert!(
+                    patch.live.depth[Program::TIMBRE_ENV]
+                        .iter()
+                        .any(|&d| d != 0.),
+                    "{name}"
+                );
+            }
+            assert_eq!(patch.setup.zone, crate::performance::Zone::Lower, "{name}");
+            assert_eq!(db(patch.live.knobs[OUT]), -6., "{name}");
+            assert_eq!(*patch.bank.scene(0).unwrap(), *patch.live, "{name}");
+            for (i, slot) in patch.bank.slots.iter().enumerate() {
+                let scene = slot.as_ref().unwrap();
+                let label = &scene.name;
+                if index >= PAD_START {
+                    assert!(
+                        patch.bank.slots[..i].iter().flatten().all(|other| other.sound != scene.sound),
+                        "{name} repeats scene {label}"
+                    );
+                }
+                assert_eq!(label, preset.scenes[i], "{name}");
+                assert!(
+                    !label.is_empty() && !preset.scenes[..i].contains(&label.as_str()),
+                    "{name}"
+                );
+            }
             assert!(!preset.tags.is_empty(), "{name} missing tags");
             for tag in preset.tags {
                 assert!(TAGS.contains(tag), "{name} invalid tag {tag}");
             }
-            assert!(!SHIPPED[..index].iter().any(|p| p.name == name), "{name}");
+            assert!(!SHIPPED[..index].iter().any(|p| p.name.eq_ignore_ascii_case(name)), "{name}");
             assert!(!voices.contains(&patch.live.knobs), "{name}");
             voices.push(patch.live.knobs);
             engine.reset();

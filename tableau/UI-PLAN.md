@@ -1,16 +1,22 @@
-# Tableau interface plan after 0.32
+# Tableau interface plan
 
 Keep the performance controls in place while the sound changes. A musician should be able to see what can be selected, which inputs are active and what will be saved before making an edit.
 
+## Audio workflow in 0.33
+
+Keep Inputs beside Output on every page. Each bus shows its own signal, feature and destinations. Keep voice triggering independent from the direct Main send. Flow shows a live trace in each oscillator, then the three filters in signal order with source sends, wet mix, serial links and output gains. Each value links to its editor. Back retraces the route. Instructions stay in the bottom tooltip.
+
+For a walkthrough, start on Initial sound and use Delay on Main without playing a note. Then open Stereo Vocoder and find a missing Aux modulator. Finally use Live Granular Halo to trace a grain window to its input, capture two different buses and undo the second take.
+
 ## Compact editor review
 
-The 1348 × 764 editor has five main tabs. Both navigation rows stay fixed. Inspector and Modulators share a 176 px column. The oscillator pan fields in Voice retain at least 69 px each.
+The 1436 × 764 editor has one row of tabs for Oscillators, Filters, Flow and Effects. Osc A, B and C stack on the left. The accordion on the right switches between the selected engine and its Unison controls. The two views share a single background. Noise, Osc Modulation and Resonance sit below the three previews. The active tab and detail panel share a rounded outline. Osc Modulation uses neutral text and a grey outline. Inspector and Modulators share a 264 px column. Four macro knobs occupy the left 88 px of Modulators. The oscillator pan fields retain 82 px each.
 
 ### What changed after reviewing the 0.28 layout
 
 The review used native editor captures and a walkthrough of the pointer actions in the source. The two matrices repeated all 21 sources, but their column positions and row heights changed when switching destinations. A continuous list now keeps the columns aligned. The selected cell determines which controls appear in the footer. Assignments lists saved connections, including those currently muted or unavailable.
 
-Opening the old EQ page hid the rack order and replaced familiar horizontal controls with knobs. The graph now expands inside Effects. The chain stays in view, and the same power and parameter controls serve both sizes. The rack owns the insert order.
+Opening the old EQ page hid the rack order and replaced familiar horizontal controls with knobs. The graph now expands inside Effects. The same power and parameter controls serve both sizes. The rack owns the insert order.
 
 For a session with musicians, try two tasks without coaching. Ask them to set a morph to Per note, then return to a partly edited cutoff assignment. Next, have them put EQ before a delay, adjust the bell and check which effect comes next. Watch for lost selections, unintended parameter edits and difficulty returning to the rack.
 
@@ -18,21 +24,22 @@ For a session with musicians, try two tasks without coaching. Ask them to set a 
 
 | Area | What belongs together | What to try next |
 | --- | --- | --- |
-| Voice | Oscillators opens with A, B and C visible together. Each row opens the shared wavetable editor from its table name. The amp envelope sits below the signal diagram in Paths. | Check that players can follow the three default oscillator sends and find the amp using its shortcut. |
-| Voice · Oscillator details | Sample and Granular share a stereo WAV, trim markers and Cloud blend. Additive shows partials. Resynthesis separates the frequency plot and waveform. | Preview the grain window and scatter range over the sample. |
-| Voice · Shaping | Each row has a draggable Drive graph and a triangle. Mix drive and the transfer curve sit under the oscillators. Amp drive sits beside the envelope. | Highlight which stages use the drawn curve when editing it. |
-| Effects | The rack shows insert order during EQ editing. | Check whether players can find the expansion and place the bell accurately at laptop scale. |
+| Oscillators | Oscillators opens with A, B and C visible together. Select a title, waveform or card background to open the engine on the right. The oscillator colour outlines the card and its editor. Keep modulation targets fixed during a drag. Modulators keeps four linked ADSRs visible with one shortcut to the shared editor. | Check that players can follow the three default oscillator sends and find the four source envelopes. |
+| Oscillator details | Sample and Granular share a stereo WAV, trim markers and Cloud blend. Additive shows partials. Resynthesis separates the frequency plot and waveform. | Preview the grain window and scatter range over the sample. |
+| Shaping | The selected oscillator has one Drive knob, live curve and triangle at the top of its editor, alongside Tracking, Symmetry and Retrigger. Pre-filter Drive sits between sources and filters. The Feed node includes its level. One Effects node connects the filtered signal and Direct to Out. | Highlight which stages use the drawn curve when editing it. |
+| Effects | The rack keeps insert order visible while editing EQ, Vocoder and Waveshaper. The Waveshaper graph exposes nine modulation targets. | Check whether players can find the expansion and place the bell accurately at laptop scale. |
 | Motion | Show the selected modulator. The left rail switches sources without pagination. | Check whether players find the editor chevrons while routing. |
-| Routes | Assignments lists saved routes. Matrix covers every possible connection. Inspector focuses on one destination. | Check whether people can return to their previous row after a jump to the four morphs. |
-| Voice · Filters | Each of the three rows pairs a response and input sends with its own four-corner pad. The order menu sets two links across all three filters. A triangle blends the remaining outputs. | Highlight the active feedback loop when editing return or delay. |
-| Voice · Unison | Three oscillator tabs combine stacks, lower and upper voices, pitch motion and editable polyphonic and unison offsets. Timing and cutoff follow the mixed note. | Check that players understand why Age can leave a nonzero range when a row is at zero. |
-| Voice · Paths | Source selection, cross modulation, extra voices and Fold share a row for each oscillator. Post fold sits after the filters. The three matrix modes stay below the diagram. | Make the wires editable sends if they can be selected independently where they cross. |
-| Scenes · Orbit | Record and Play/Pause sit above the graph. The menu holds playback settings, influence, radius, jitter, note offset and reset. Pad mix and Cue fade stay visible. | Check whether players can locate X and Y when dragging a source and adjust the depth of either axis independently. |
-| Voice · Body | Open the resonator from its post-filter block in Paths and return directly to the diagram. | Check whether the active material and mix fit in the Body block. |
-| Keyboard and Orbit | The stereo spectrum aligns with the 88 keys. Faint output waveforms sit behind the Orbit path. | Check that peaks match natural and black keys, and that the path stays readable during sustained chords. |
-| Settings | Voicing, tuning, expression, MIDI assignment and channel takeover share one page. | Show the last note and retained expression in the tooltip for each MPE channel. |
-| Presets | Keep the two banks alongside one set of import controls. Both use the same browser toggle. | Add search and preserve both scroll positions. |
-| Inspector, Modulators and Scenes | The left tabs share space and preserve the pinned target. Drag across Inspector to continue a route. Keep all four morph destinations on the right. | Review the Back action after tracing several inputs. |
+| Routes | Assignments lists saved routes. Matrix covers every possible connection. Inspector focuses on one destination. | Check whether people can return to their previous row after a jump to the five morphs. |
+| Filters | Each of the three rows pairs a response and input sends with its own four-corner pad. The order menu sets two links across all three filters. A triangle blends the remaining outputs. | Highlight the active feedback loop when editing return or delay. |
+| Oscillators · Unison | Only Unison edits Voices, Detune and Spread. Unison joins Voice spread below Sub and Upper. The Drift row includes per-oscillator Warmth. Timing and cutoff follow the mixed note. | Check that Warmth follows the selected oscillator with a single voice and with stacked voices. |
+| Oscillators · Noise | Source, preview or input meters, level, filter sends and all 21 noise modulation amounts. | Keep the amounts shared with Osc Modulation. |
+| Oscillators · Osc Modulation | Each receiving row has twelve matrix amounts across Phase, FM and Ring. The rows above the matrix hold oversampling, Sync source, Sync and Fold. The Noise row links to its editor. Audio rate sits with each LFO’s speed controls and on each input bus. | Make the wires editable sends if they can be selected independently where they cross. |
+| Scenes · Orbit | Record, Play/Pause, mouse latch and Expand sit above the graph. Expanded Orbit keeps Scenes on the right. The knobs on the left of the five scene rows track the Orbit point. The percentage replaces the name only during an adjustment. The menu holds Playback, Speed, Jitter, Note offset and Reset. Cue fade stays visible. | Check whether players can locate X and Y when dragging a source and adjust the depth of either axis independently. |
+| Oscillators · Resonance | The rightmost vertical tab opens the resonator. The Flow node opens it and highlights Mix. | Check whether the active material and mix fit in the Resonance tab. |
+| Keyboard and Orbit | The stereo spectrum aligns with the 88 keys. An envelope-driven bracket under the keys shows the chord span and distinct pitch count. Faint output waveforms sit behind the Orbit path. | Check that peaks match natural and black keys, and that the path stays readable during sustained chords. |
+| Settings | The panel beside the preset list combines saved voicing and playback overrides with Glide, tuning, expression, MIDI assignment and channel takeover. | Show the last note and retained expression in the tooltip for each MPE channel. |
+| Presets | Filters and load options slide over the left rail from the left. The logo and cog toggle the same searchable browser. | Preserve the last scroll position per bank. |
+| Inspector, Modulators and Scenes | The left tabs share space and preserve the pinned target. Drag across Inspector to continue a route. Keep all five morph destinations on the right. | Review the Back action after tracing several inputs. |
 
 ## 1. Make the inspector useful for tracing a sound
 
@@ -58,7 +65,7 @@ Add a search field spanning both banks, category filters for factory sounds and 
 
 ## 4. Make compact windows and motion predictable
 
-Test the shared left column in both themes at laptop size and at the full 1348 × 764 size. Check pinned targets, axis selection and scroll position after a round trip between tabs. Add a reduced-motion preference and let a second tab click redirect the ongoing slide. Keep the header, scene controls, left modulation column and keyboard stationary.
+Test the shared left column in both themes at laptop size and at the full 1436 × 764 size. Check pinned targets, axis selection and scroll position after a round trip between tabs. Add a reduced-motion preference and let a second tab click redirect the ongoing slide. Keep the header, scene controls, left modulation column and keyboard stationary.
 
 **Check** the smallest supported window for readable values and reachable controls. Rapidly switch pages during a held note and a long reverb tail. Verify that the editor settles without idle animation.
 

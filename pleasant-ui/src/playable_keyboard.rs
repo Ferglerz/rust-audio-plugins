@@ -17,9 +17,10 @@ pub const HELP: &str = "Click and hold a key to play. Drag across keys to change
 pub struct KeyboardLink {
     // Each command is the entire desired pointer state. Under overload the
     // newest state wins, including the final release.
-    auditions: ArrayQueue<Option<u8>>,
+    auditions: ArrayQueue<(Option<u8>, f32)>,
     visible: AtomicBool,
     playing: [AtomicU64; 2],
+    sustained: [AtomicU64; 2],
     attacks: [AtomicU64; 2],
 }
 
@@ -29,6 +30,7 @@ impl Default for KeyboardLink {
             auditions: ArrayQueue::new(32),
             visible: AtomicBool::new(false),
             playing: Default::default(),
+            sustained: Default::default(),
             attacks: Default::default(),
         }
     }
@@ -36,7 +38,11 @@ impl Default for KeyboardLink {
 
 impl KeyboardLink {
     pub fn audition(&self, note: Option<u8>) {
-        self.auditions.force_push(note);
+        self.audition_at(note, VELOCITY);
+    }
+
+    pub fn audition_at(&self, note: Option<u8>, velocity: f32) {
+        self.auditions.force_push((note, velocity.clamp(0., 1.)));
     }
 
     pub fn drain_auditions(
@@ -45,23 +51,30 @@ impl KeyboardLink {
         mut apply: impl FnMut(Option<u8>, f32),
     ) {
         for _ in 0..self.auditions.len() {
-            if let Some(note) = self.auditions.pop() {
+            if let Some((note, velocity)) = self.auditions.pop() {
                 let note = note.filter(|key| range.contains(key));
                 if let Some(key) = note {
                     self.attack(key);
                 }
-                apply(note, VELOCITY);
+                apply(note, velocity);
             }
         }
     }
 
     pub fn publish(&self, playing: impl FnOnce() -> u128) {
+        self.publish_with_pedal(|| (playing(), 0));
+    }
+
+    /// Physically held keys and notes retained by a pedal have different roles
+    /// in the action animation. Only the former should hold the key down.
+    pub fn publish_with_pedal(&self, playing: impl FnOnce() -> (u128, u128)) {
         if !self.visible.load(Ordering::Acquire) {
             return;
         }
-        let notes = playing();
+        let (notes, pedal) = playing();
         for (i, word) in self.playing.iter().enumerate() {
             word.store((notes >> (64 * i)) as u64, Ordering::Relaxed);
+            self.sustained[i].store((pedal >> (64 * i)) as u64, Ordering::Relaxed);
         }
     }
 
@@ -88,12 +101,14 @@ pub struct PlayableKeyboard {
     wake: Box<dyn Fn()>,
     pressed: Cell<Option<u8>>,
     frame: Cell<u128>,
+    pedal: Cell<u128>,
+    velocity: Cell<f32>,
 }
 
 impl PlayableKeyboard {
     pub fn new(link: Arc<KeyboardLink>, wake: impl Fn() + 'static) -> Self {
         link.take_attacks();
-        for word in &link.playing {
+        for word in link.playing.iter().chain(&link.sustained) {
             word.store(0, Ordering::Relaxed);
         }
         link.visible.store(true, Ordering::Release);
@@ -103,6 +118,8 @@ impl PlayableKeyboard {
             wake: Box::new(wake),
             pressed: Cell::new(None),
             frame: Cell::new(0),
+            pedal: Cell::new(0),
+            velocity: Cell::new(VELOCITY),
         }
     }
 
@@ -114,7 +131,10 @@ impl PlayableKeyboard {
     pub(crate) fn poll_with_attacks(&self) -> (bool, u128) {
         let attacks = self.link.take_attacks();
         let notes = attacks | self.link.playing();
-        (self.frame.replace(notes) != notes, attacks)
+        let pedal = u128::from(self.link.sustained[0].load(Ordering::Relaxed))
+            | (u128::from(self.link.sustained[1].load(Ordering::Relaxed)) << 64);
+        let pedal_changed = self.pedal.replace(pedal) != pedal;
+        (self.frame.replace(notes) != notes || pedal_changed, attacks)
     }
 
     pub fn is_down(&self, note: u8) -> bool {
@@ -122,12 +142,16 @@ impl PlayableKeyboard {
     }
 
     pub fn draw(&self, d: &mut crate::Draw, piano: Piano) {
-        piano.draw_instrument(d, self.frame.get());
+        piano.draw_instrument_with_pedal(d, self.frame.get(), self.pedal.get());
+    }
+
+    pub fn set_audition_velocity(&self, velocity: f32) {
+        self.velocity.set(velocity);
     }
 
     fn set(&self, note: Option<u8>) {
         if self.pressed.replace(note) != note {
-            self.link.audition(note);
+            self.link.audition_at(note, self.velocity.get());
             (self.wake)();
         }
     }
@@ -243,6 +267,27 @@ mod tests {
         keyboard.event(&mut cx, &press, piano, 10.0, 55.0);
         drop(keyboard);
         assert_eq!(queued(), [Some(60), None]);
+    }
+
+    #[test]
+    fn audition_velocity_and_pedal_are_independent_of_key_ownership() {
+        let link = Arc::new(KeyboardLink::default());
+        let view = PlayableKeyboard::new(link.clone(), || {});
+        view.set_audition_velocity(0.25);
+        view.set(Some(45));
+        view.set_audition_velocity(0.95);
+        view.set(Some(81));
+        let mut events = Vec::new();
+        link.drain_auditions(0..=127, |n, v| events.push((n, v)));
+        assert_eq!(events, [(Some(45), 0.25), (Some(81), 0.95)]);
+        view.poll();
+        link.publish_with_pedal(|| (1 << 81, 1 << 45));
+        assert!(view.poll());
+        assert!(view.is_down(81) && !view.is_down(45));
+        assert_eq!(view.pedal.get(), 1 << 45);
+        link.publish(|| 1 << 81);
+        assert!(view.poll());
+        assert_eq!(view.pedal.get(), 0);
     }
 
     #[test]

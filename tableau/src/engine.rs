@@ -13,26 +13,52 @@ pub const LATENCY: usize = 12;
 pub const AUDITION: u8 = 16;
 pub(crate) const OVERSAMPLE: usize = 2;
 pub const CONTROL: usize = 8;
+const AUDIO_VOICE_ID: Option<i32> = Some(-999);
+
+// Mono sums across all playing voices, tapped before the four filter sends.
+// The editor reads a snapshot through the same nonblocking channel as the meters.
+pub const OSC_HISTORY: usize = 512;
+
+#[derive(Clone, Copy)]
+pub struct OscHistory {
+    data: [[f32; 3]; OSC_HISTORY],
+    next: usize,
+}
+
+impl Default for OscHistory {
+    fn default() -> Self {
+        Self { data: [[0.; 3]; OSC_HISTORY], next: 0 }
+    }
+}
+
+impl OscHistory {
+    pub fn sample(&self, i: usize, osc: usize) -> f32 {
+        self.data[(self.next + i) % OSC_HISTORY][osc]
+    }
+}
 
 impl Default for Frame {
     fn default() -> Self {
         Self {
             orbit: 0.,
+            wheels: [0.5, 0.],
             effects: Default::default(),
             knobs: [0.; N],
             depth: [[0.; N]; SOURCES.len()],
             weights: Weights::default(),
             dots: Default::default(),
             modulating: false,
-            shared: Sources::default(),
+            shared: [0.; SOURCES.len()],
+            chord: Default::default(),
             timing: Default::default(),
             shared_timing: Default::default(),
             extra_phases: Default::default(),
             phase: [0.; 2],
             values: [0.; N],
             lfo: [0.; 2],
-            sources: Sources::default(),
+            sources: [0.; SOURCES.len()],
             peak: [0.; 2],
+            osc_history: Default::default(),
             channel_voices: [[0; 2]; 16],
             voices: 0,
             cards: 0,
@@ -41,6 +67,9 @@ impl Default for Frame {
             note: 60.,
             rate: 48000.,
             input_peaks: [[0.; 2]; 2],
+            input_seconds: [0.; 2],
+            input_recent: false,
+            gate_open: false,
             has_main_input: false,
             has_aux_input: false,
             input_midi: [60.; 2],
@@ -53,6 +82,7 @@ pub struct Frame {
     pub timing: crate::timing::State,
     pub shared_timing: crate::timing::State,
     pub orbit: f32,
+    pub wheels: [f32; 2],
     pub effects: crate::effects::Display,
     pub knobs: [f32; N],
     pub depth: [[f32; N]; SOURCES.len()],
@@ -60,12 +90,14 @@ pub struct Frame {
     pub dots: [Weights; POLYPHONY],
     pub modulating: bool,
     pub shared: Sources,
+    pub chord: crate::chord::Bracket,
     pub extra_phases: [[f32; 6]; 2],
     pub phase: [f32; 2],
     pub values: [f32; N],
     pub lfo: [f32; 2],
     pub sources: [f32; SOURCES.len()],
     pub peak: [f32; 2],
+    pub osc_history: OscHistory,
     pub channel_voices: [[u8; 2]; 16],
     pub voices: usize,
     pub cards: u16,
@@ -74,6 +106,9 @@ pub struct Frame {
     pub note: f32,
     pub rate: f32,
     pub input_peaks: [[f32; 2]; 2],
+    pub input_seconds: [f32; 2],
+    pub input_recent: bool,
+    pub gate_open: bool,
     pub has_main_input: bool,
     pub has_aux_input: bool,
     pub input_midi: [f32; 2],
@@ -85,6 +120,7 @@ impl Frame {
         self.timing = Default::default();
         self.shared_timing = Default::default();
         self.orbit = 0.;
+        self.wheels = [0.5, 0.];
         self.effects = Default::default();
         self.knobs.fill(0.);
         for row in &mut self.depth {
@@ -93,13 +129,15 @@ impl Frame {
         self.weights = Weights::default();
         self.dots = Default::default();
         self.modulating = false;
-        self.shared = Sources::default();
+        self.shared = [0.; SOURCES.len()];
+        self.chord = Default::default();
         self.extra_phases = Default::default();
         self.phase = [0.; 2];
         self.values.fill(0.);
         self.lfo = [0.; 2];
-        self.sources = Sources::default();
+        self.sources = [0.; SOURCES.len()];
         self.peak = [0.; 2];
+        self.osc_history = Default::default();
         self.channel_voices = [[0; 2]; 16];
         self.voices = 0;
         self.cards = 0;
@@ -108,6 +146,9 @@ impl Frame {
         self.note = 60.;
         self.rate = 48000.;
         self.input_peaks = [[0.; 2]; 2];
+        self.input_seconds = [0.; 2];
+        self.input_recent = false;
+        self.gate_open = false;
         self.has_main_input = false;
         self.has_aux_input = false;
         self.input_midi = [60.; 2];
@@ -115,7 +156,6 @@ impl Frame {
     }
 }
 
-#[derive(Default)]
 struct Fade {
     current: Patch,
     target: Patch,
@@ -127,6 +167,17 @@ fn copy_patch(dst: &mut Patch, src: &Patch) {
     dst.knobs.copy_from_slice(&src.knobs);
     for (d, s) in dst.depth.iter_mut().zip(&src.depth) {
         d.copy_from_slice(s);
+    }
+}
+
+impl Default for Fade {
+    fn default() -> Self {
+        Self {
+            current: Patch::default(),
+            target: Patch::default(),
+            remaining: 0,
+            changing_rows: [false; SOURCES.len()],
+        }
     }
 }
 
@@ -178,20 +229,25 @@ pub struct Engine {
     channels: [Channel; 17],
     performance: Performance,
     keys: Held,
+    chord: crate::chord::Chord,
     age: u64,
     phase_clock: f32,
     clock: usize,
     cue: Option<usize>,
-    cue_files: [f32; 8],
+    cue_files: [f32; crate::patch::CUES],
     cue_fade: usize,
     manual_mix: Box<Fade>,
     cue_only: Box<Fade>,
     scratch_live: Box<Patch>,
+    live_revision: Option<(u64, u64)>,
     scratch_raw: Box<Patch>,
+    // The manual target is copied into its fade before voice previews run.
     scratch_mixed: Box<Patch>,
-    scratch_tmp: Box<Patch>,
+    note_mix: Box<SceneMix>,
     tail: usize,
+    retiring: bool,
     peak: [f32; 2],
+    osc_history: OscHistory,
     fall: f32,
     mixer: Mixer,
     sound_routes: SoundRoutes,
@@ -199,6 +255,7 @@ pub struct Engine {
     pub preview: Option<Preview>,
     pub settings: Settings,
     pub input: crate::input::InputBus,
+    input_prepared: bool,
     audio_gate_voice: bool,
     stereo: bool,
     right: Box<[Voice]>,
@@ -219,20 +276,24 @@ impl Engine {
             channels: Default::default(),
             performance: Setup::default().performance(),
             keys: Held::default(),
+            chord: Default::default(),
             age: 0,
             phase_clock: 0.,
             clock: 0,
             cue: None,
-            cue_files: [0.; 8],
+            cue_files: [0.; crate::patch::CUES],
             cue_fade: 0,
             manual_mix: Box::default(),
             cue_only: Box::default(),
             scratch_live: Box::default(),
+            live_revision: None,
             scratch_raw: Box::default(),
             scratch_mixed: Box::default(),
-            scratch_tmp: Box::default(),
+            note_mix: Box::default(),
             tail: 0,
+            retiring: false,
             peak: [0.; 2],
+            osc_history: Default::default(),
             fall: (-9. / rate).exp(),
             mixer: Mixer::default(),
             sound_routes: SoundRoutes::default(),
@@ -240,6 +301,7 @@ impl Engine {
             preview: None,
             settings: Settings::default(),
             input: crate::input::InputBus::new(rate),
+            input_prepared: false,
             audio_gate_voice: false,
             stereo: false,
             right: vec![Voice::default(); POLYPHONY].into_boxed_slice(),
@@ -256,6 +318,7 @@ impl Engine {
         self.decimator.reset();
         self.effects.reset();
         self.input.reset();
+        self.input_prepared = false;
         self.audio_gate_voice = false;
         self.voices.fill(Voice::default());
         self.stereo = false;
@@ -263,6 +326,7 @@ impl Engine {
         self.cc_values.fill(None);
         self.channels.fill(Channel::default());
         self.keys = Held::default();
+        self.chord.reset();
         self.cue = None;
         self.shared.clear();
         self.right_shared.clear();
@@ -274,7 +338,31 @@ impl Engine {
         self.manual_mix.remaining = 0;
         self.cue_only.remaining = 0;
         self.tail = 0;
+        self.retiring = false;
+        self.osc_history = Default::default();
         self.peak = [0.; 2];
+    }
+
+    pub fn restart_patch(&mut self) {
+        let channels = self.channels;
+        let cc_values = self.cc_values;
+        self.reset();
+        self.channels = channels;
+        self.cc_values = cc_values;
+        self.shared.wheel = cc_values[1].unwrap_or(0.);
+        self.right_shared.wheel = self.shared.wheel;
+    }
+
+    pub fn inherit_controllers(&mut self, previous: &Self) {
+        self.channels = previous.channels;
+        self.cc_values = previous.cc_values;
+        self.shared.wheel = previous.shared.wheel;
+        self.right_shared.wheel = previous.right_shared.wheel;
+    }
+
+    pub fn retire_patch(&mut self) {
+        self.retiring = true;
+        self.set_sc_listen(false);
     }
 
     fn update_stereo(&mut self, live: &Patch) {
@@ -294,13 +382,17 @@ impl Engine {
         }
         self.stereo = stereo;
     }
-    pub fn live_scratch_mut(&mut self) -> &mut Patch {
-        &mut self.scratch_live
+    pub fn live_update(&mut self, revision: (u64, u64)) -> Option<&mut Patch> {
+        if self.live_revision == Some(revision) {
+            return None;
+        }
+        self.live_revision = Some(revision);
+        Some(&mut self.scratch_live)
     }
 
     #[inline(never)]
     pub fn isolate(&mut self, bank: &Bank, slot: usize) {
-        bank.overlay_into(slot, &bank.base, &mut self.scratch_raw);
+        copy_patch(&mut self.scratch_raw, bank.scene(slot).unwrap());
         let patch_stereo = self.scratch_raw.knobs[188] > 0. || self.scratch_raw.knobs[195] > 0.;
         self.update_stereo_flag(patch_stereo);
         // No enabled scene targets, including the Orbit pad. Sound routes
@@ -323,41 +415,25 @@ impl Engine {
         self.update_stereo_flag(patch_stereo);
         self.mixer.via = self.settings.design.scene_via;
         self.mixer.maps = self.settings.design.scene;
-        self.mixer.update(bank, manual, routes);
+        self.mixer.configure(
+            bank,
+            &self.scratch_live,
+            self.settings.design.pad.active(&self.scratch_live),
+            manual,
+            routes,
+        );
         self.mixer.responses = self.settings.design.responses;
-        let uses_pad = |p: &Patch| p.knobs[202] > 0. || p.depth.iter().any(|row| row[202] != 0.);
-        if uses_pad(&self.scratch_live)
-            || uses_pad(&bank.base)
-            || bank.slots.iter().flatten().any(|s| {
-                s.edits.knobs[202].is_some() || s.edits.depth.iter().any(|r| r[202].is_some())
-            })
-        {
-            if !self.mixer.active {
-                for (j, p) in self.mixer.destinations.iter_mut().enumerate() {
-                    bank.overlay_into(j, &bank.base, p);
-                }
-            }
-            self.mixer.active = true;
-            self.mixer.poly = true;
-        }
         // Track both ramps so starting or cancelling an audition mid-fade
         // preserves its progress even with automated manual knobs. The
         // pre-mixed ramp also supports simultaneous live automation.
         bank.resolve_into(
             &self.scratch_live,
             cue,
-            [0.; STORED_SLOTS],
+            [0.; SLOTS.len()],
             &mut self.scratch_raw,
-            &mut self.scratch_tmp,
         );
         if manual.iter().any(|&n| n > 0.) {
-            bank.resolve_into(
-                &self.scratch_live,
-                cue,
-                manual,
-                &mut self.scratch_mixed,
-                &mut self.scratch_tmp,
-            );
+            bank.resolve_into(&self.scratch_live, cue, manual, &mut self.scratch_mixed);
         } else {
             copy_patch(&mut self.scratch_mixed, &self.scratch_raw);
         }
@@ -373,6 +449,7 @@ impl Engine {
         manual: Weights,
         routes: [Route; CONNECTIONS],
     ) {
+        self.live_revision = None;
         copy_patch(&mut self.scratch_live, &live);
         self.configure_live(bank, cue, fade, manual, routes);
     }
@@ -384,6 +461,10 @@ impl Engine {
         self.apply_targets(cue, fade);
     }
 
+    fn scene_mixes(&mut self) -> [&mut SceneMix; 3] {
+        [&mut self.note_mix, &mut self.shared.mix, &mut self.right_shared.mix]
+    }
+
     fn apply_targets(&mut self, cue: usize, fade: f32) {
         let duration = self.cue.map(|prior| {
             let ms = if prior != cue { fade_ms(fade) } else { 8. };
@@ -391,6 +472,9 @@ impl Engine {
         });
         self.cue_only.set(&self.scratch_raw, duration);
         self.manual_mix.set(&self.scratch_mixed, duration);
+        for mix in self.scene_mixes() {
+            mix.invalidate();
+        }
         let fade = if self.mixer.active {
             &self.cue_only
         } else {
@@ -401,7 +485,7 @@ impl Engine {
         if self.cue != Some(cue) {
             self.cue_fade = duration.unwrap_or(0);
             if self.cue_fade <= 1 {
-                self.cue_files = [0.; 8];
+                self.cue_files = [0.; crate::patch::CUES];
                 self.cue_files[cue] = 1.;
             }
         }
@@ -418,33 +502,29 @@ impl Engine {
 
     pub fn select_structure(&mut self, lib: &crate::assets::Library) {
         self.settings.engines = lib.engines;
-        if !lib.capture {
+        if lib.snapshots.iter().all(Option::is_none) {
             return;
         }
-        let mut chosen = self.cue.unwrap_or(LIVE);
         let weights = if self.mixer.active {
             self.voices
                 .iter()
                 .filter(|v| v.active)
                 .max_by_key(|v| v.age)
-                .map_or(self.mixer.manual, |v| v.weights)
+                .map_or(self.shared.weights, |v| v.weights)
         } else {
             self.mixer.manual
         };
-        let mut high = 1. - weights.iter().sum::<f32>();
-        for (j, w) in weights.into_iter().enumerate() {
-            if w > high && self.mixer.enabled[j] {
-                chosen = FIRST + j;
-                high = w;
-            }
-        }
+        let chosen = dominant_cue(self.cue.unwrap_or(LIVE), weights);
         if let Some(t) = lib.snapshot(chosen) {
             t.apply(&mut self.settings.design);
         }
     }
     pub fn set_performance(&mut self, p: Performance) {
+        let reselect = self.performance.priority != p.priority && p.mode != Mode::Poly;
+        let previous = self.performance.priority;
         if self.performance.mode != p.mode {
             self.keys = Held::default();
+            self.chord.reset();
             for v in self.voices.iter_mut().chain(&mut self.right) {
                 v.active = false;
             }
@@ -455,8 +535,13 @@ impl Engine {
             }
         }
         self.performance = p;
+        self.settings.glide_mode = p.glide_mode;
+        self.settings.glide_curve = p.glide_curve;
         self.settings.amp_mode = p.amp_mode;
         self.settings.touch_persist = p.touch_persist;
+        if reselect {
+            self.resume_key(self.keys.selected(previous));
+        }
     }
     pub fn pressure(&mut self, channel: u8, value: f32) {
         self.channels[channel as usize].pressure = value.clamp(0., 1.);
@@ -488,10 +573,27 @@ impl Engine {
             velocity: velocity.clamp(0., 1.),
             id,
         };
+        if channel != AUDITION || id != AUDIO_VOICE_ID {
+            self.chord.press(key);
+        }
         if self.performance.mode != Mode::Poly {
             self.keys.push(key);
+            if self.keys.selected(self.performance.priority) != Some(key) {
+                return;
+            }
         }
         self.play(key);
+    }
+    // Switching priority or removing a held note must not retrigger an
+    // unchanged winner. Return true only when another held key took over.
+    fn resume_key(&mut self, previous: Option<Key>) -> bool {
+        if let Some(next) = self.keys.selected(self.performance.priority) {
+            if Some(next) != previous {
+                self.play(next);
+                return true;
+            }
+        }
+        false
     }
     fn play(&mut self, key: Key) {
         let Key {
@@ -537,13 +639,22 @@ impl Engine {
                 .unwrap_or(0)
         };
         self.age = self.age.wrapping_add(1);
+        self.chord.assign(key, index, self.age);
         if !self.voices.iter().any(Voice::gated) {
             self.shared.gate = false;
         }
         self.shared.velocity = velocity.clamp(0., 1.);
         self.shared.note = note;
         self.shared.seed = self.age as u32;
-        if self.performance.mode == Mode::Legato && self.voices[index].gated() {
+        // Snapshot before Mono replaces the voice. Stereo modulation can
+        // leave the two sides at different points in their envelopes.
+        let overlap = (mono && self.voices[index].gated()).then(|| {
+            (
+                self.voices[index].overlap_envelopes(&self.performance),
+                self.stereo.then(|| self.right[index].overlap_envelopes(&self.performance)),
+            )
+        });
+        if overlap.is_some() && self.performance.mode == Mode::Legato {
             for v in [&mut self.voices[index], &mut self.right[index]] {
                 v.retarget(key, self.age, v.played);
             }
@@ -568,6 +679,12 @@ impl Engine {
                 self.right[index] = *v;
             }
         }
+        if let Some((left, right)) = overlap {
+            self.voices[index].envelopes = left;
+            if let Some(right) = right {
+                self.right[index].envelopes = right;
+            }
+        }
         if self.clock != 0 {
             if self.mixer.active {
                 // A note between control ticks still starts with its own velocity and gate.
@@ -578,26 +695,21 @@ impl Engine {
                 };
                 self.prepare_shared(true, dt);
             }
-            self.prepare_voice(index, (CONTROL - self.clock) * OVERSAMPLE);
+            self.prepare_voice(index, (CONTROL - self.clock) * OVERSAMPLE, false);
             self.prepare_effects();
         }
     }
 
     pub fn note_off(&mut self, channel: u8, note: u8, id: Option<i32>, choke: bool) {
+        let pedal = self.performance.channel(&self.channels, channel).pedal;
+        self.chord.lift(channel, note, id, pedal, choke);
         if self.performance.mode != Mode::Poly {
-            let was_current = self
-                .keys
-                .last()
-                .is_some_and(|k| k.matches(channel, note, id));
+            let previous = self.keys.selected(self.performance.priority);
             self.keys.remove(|k| k.matches(channel, note, id));
-            if was_current {
-                if let Some(next) = self.keys.last() {
-                    self.play(next);
-                    return;
-                }
+            if self.resume_key(previous) {
+                return;
             }
         }
-        let pedal = self.performance.channel(&self.channels, channel).pedal;
         for v in self
             .voices
             .iter_mut()
@@ -619,6 +731,15 @@ impl Engine {
         }
     }
 
+    pub fn play_wheels(&mut self, [pitch, modulation]: [Option<f32>; 2]) {
+        if let Some(n) = pitch {
+            self.bend(AUDITION, n);
+        }
+        if let Some(n) = modulation {
+            self.cc(AUDITION, 1, n);
+        }
+    }
+
     pub fn bend(&mut self, channel: u8, normalized: f32) {
         self.channels[channel as usize].bend = 4. * normalized - 2.;
     }
@@ -626,6 +747,10 @@ impl Engine {
     pub fn cc(&mut self, channel: u8, cc: u8, value: f32) {
         if cc < 120 {
             self.cc_values[cc as usize] = Some(value.clamp(0., 1.));
+        }
+        if channel != AUDITION && matches!(cc, 1 | 121) {
+            // A hardware CC1 movement takes over from the on-screen wheel.
+            self.channels[AUDITION as usize].wheel = 0.;
         }
         let state = &mut self.channels[channel as usize];
         match cc {
@@ -646,9 +771,16 @@ impl Engine {
             _ => return,
         }
         let master = self.performance.zone.master() == Some(channel as usize);
+        if matches!(cc, 64 | 120 | 121 | 123) {
+            self.chord.controller(channel, master, cc, |ch| {
+                self.performance.channel(&self.channels, ch).pedal
+            });
+        }
         if matches!(cc, 120 | 123) {
+            let previous = self.keys.selected(self.performance.priority);
             self.keys
                 .remove(|k| k.channel == channel || (master && k.channel < 16));
+            self.resume_key(previous);
         }
         for v in self
             .voices
@@ -687,15 +819,22 @@ impl Engine {
     }
 
     pub fn audition(&mut self, key: Option<u8>, velocity: f32) {
+        self.chord.controller(AUDITION, false, 123, |_| false);
         if self.performance.mode != Mode::Poly {
-            let old = self.keys.last().filter(|k| k.channel == AUDITION);
+            let old = self.keys.selected(self.performance.priority);
             self.keys.remove(|k| k.channel == AUDITION);
             if let Some(note) = key {
-                self.note_on(AUDITION, note, velocity, None);
-            } else if let Some(k) = old {
-                if let Some(next) = self.keys.last() {
-                    self.play(next);
-                } else {
+                let pressed = Key {
+                    channel: AUDITION,
+                    note,
+                    velocity: velocity.clamp(0., 1.),
+                    id: None,
+                };
+                self.chord.press(pressed);
+                self.keys.push(pressed);
+            }
+            if !self.resume_key(old) && key.is_none() {
+                if let Some(k) = old.filter(|k| k.channel == AUDITION) {
                     self.note_off(AUDITION, k.note, None, false);
                 }
             }
@@ -726,15 +865,32 @@ impl Engine {
             .fold(0, |bits, v| bits | 1u128 << v.note)
     }
 
+    pub fn holds(&self, channel: u8, note: u8, id: Option<i32>) -> bool {
+        self.chord.holds(channel, note, id)
+            || self.keys.contains(channel, note, id)
+            || self.voices.iter().any(|v| {
+                v.gated() && v.held && v.channel == channel && v.note == note && (id.is_none() || id == v.id)
+            })
+    }
+
+    pub fn set_sc_listen(&mut self, listen: bool) {
+        self.effects.set_sc_listen(listen);
+    }
+
     pub fn active(&self) -> bool {
+        self.patch_active()
+            || (!self.retiring && self.input.has_main && self.shared.drivers[IN_THRU_LEVEL] > 0.)
+            || self.ramp().remaining != 0
+    }
+
+    pub fn patch_active(&self) -> bool {
         self.tail != 0
             || self.effects.active()
-            || self.ramp().remaining != 0
             || self.voices.iter().any(|v| v.active)
             || self.stereo && self.right.iter().any(|v| v.active)
     }
 
-    fn prepare(&mut self) {
+    fn prepare(&mut self, bypass: [bool; 3]) {
         if self.cue_fade > 0 {
             let t = (CONTROL as f32 / self.cue_fade as f32).min(1.);
             for (id, w) in self.cue_files.iter_mut().enumerate() {
@@ -743,12 +899,42 @@ impl Engine {
             self.cue_fade = self.cue_fade.saturating_sub(CONTROL);
         }
         self.manual_mix.advance();
+        if self.cue_only.remaining != 0 {
+            for mix in self.scene_mixes() {
+                mix.cue_changed();
+            }
+        }
         self.cue_only.advance();
+        // Latch one common snapshot before evaluating any routes. Neither a
+        // partial host block nor a mid-tick note event advances these twice.
+        let dt = CONTROL as f32 / self.rate;
+        let knobs = if self.input_prepared {
+            &self.shared.drivers
+        } else if self.mixer.active {
+            &self.cue_only.current.knobs
+        } else {
+            &self.manual_mix.current.knobs
+        };
+        let [size, span] = self.chord.advance(
+            &self.voices,
+            self.stereo.then_some(&self.right[..]),
+            self.settings.design.amp_routing,
+            bypass,
+            knobs,
+            dt,
+        );
+        let gr = self.effects.reduction_source();
+        for shared in [&mut self.shared, &mut self.right_shared] {
+            shared.sources[CHORD_SIZE] = size;
+            shared.sources[CHORD_SPAN] = span;
+            shared.sources[GAIN_REDUCTION] = gr;
+        }
         let gate = self.voices.iter().any(Voice::gated);
-        self.prepare_shared(gate, CONTROL as f32 / self.rate);
+        self.prepare_shared(gate, dt);
+        let direct = self.sound_routes.direct(&self.settings.design);
         for i in 0..POLYPHONY {
             if self.voices[i].active || self.stereo && self.right[i].active {
-                self.prepare_voice(i, CONTROL * OVERSAMPLE);
+                self.prepare_voice(i, CONTROL * OVERSAMPLE, direct);
             }
         }
         // A single stereo insert chain follows the newest sounding voice,
@@ -774,62 +960,53 @@ impl Engine {
 
     fn update_input_usage(&mut self) {
         use crate::assets::Kind;
-        use crate::input::{AuxSendSource, BodyExciteSource, InputUsage, ThruMode};
+        use crate::input::{AuxSendSource, BodyExciteSource, InputUsage};
         let d = &self.settings.design.input;
         let mut usage = InputUsage::default();
-        // Always analyze when thru/audio-gate uses envelope or pitch, or when
-        // any audio modulator source is routed.
-        let main_routed = self.ramp().current.depth[MAIN_MOD].iter().any(|&v| v != 0.)
-            || self.mixer.routes.iter().enumerate().any(|(k, r)| {
-                crate::morph::pair(k).0 == MAIN_MOD && r.active()
-            });
-        let aux_routed = self.ramp().current.depth[AUX_MOD].iter().any(|&v| v != 0.)
-            || self.mixer.routes.iter().enumerate().any(|(k, r)| {
-                crate::morph::pair(k).0 == AUX_MOD && r.active()
-            });
-        if main_routed || d.thru == ThruMode::AudioGate || d.thru == ThruMode::VoiceThru {
+        // Connected inputs also drive the bus meters, formulas and route previews
+        // with no active voices. Pitch detection is still opt-in per bus.
+        if self.input.has_main {
             usage.set(InputUsage::MAIN_ANL);
         }
-        if aux_routed || (d.thru == ThruMode::AudioGate && d.gate_source != 0) {
+        if self.input.has_aux {
             usage.set(InputUsage::AUX_ANL);
         }
         let k = &self.ramp().current.knobs;
         if k[AUDIO_EXT_MAIN] > 0.0001
+            || self.shared.drivers[AUDIO_EXT_MAIN] > 0.0001
             || matches!(d.aux_send, AuxSendSource::Main | AuxSendSource::Both)
             || d.body_excite == BodyExciteSource::Main
         {
             usage.set(InputUsage::MAIN_UP);
         }
         if k[AUDIO_EXT_AUX] > 0.0001
+            || self.shared.drivers[AUDIO_EXT_AUX] > 0.0001
             || matches!(d.aux_send, AuxSendSource::Aux | AuxSendSource::Both)
             || d.body_excite == BodyExciteSource::Aux
         {
             usage.set(InputUsage::AUX_UP);
         }
-        for (j, engine) in self.settings.engines.iter().enumerate() {
-            match engine {
-                Kind::LiveIn => usage.set(if j < 3 {
-                    InputUsage::MAIN_UP | InputUsage::AUX_UP
-                } else {
-                    0
-                }),
-                Kind::LiveCloud => {
-                    usage.set(InputUsage::MAIN_RING | InputUsage::AUX_RING);
-                }
-                _ => (),
-            }
+        if self.settings.engines.contains(&Kind::LiveIn) {
+            usage.set(InputUsage::MAIN_UP | InputUsage::AUX_UP);
         }
         self.input.usage = usage;
     }
 
+    fn pitch_wheel(&self) -> f32 {
+        let master = self.channels[self.performance.zone.master().unwrap_or(0)];
+        let panel = self.channels[AUDITION as usize];
+        ((master.bend + panel.bend) * 0.5).clamp(-1., 1.)
+    }
+
     fn prepare_shared(&mut self, gate: bool, dt: f32) {
         let mut expression = [0.; 2];
-        if let Some(v) = self
+        let newest = self
             .voices
             .iter()
             .filter(|v| v.active)
-            .max_by_key(|v| v.age)
-        {
+            .max_by_key(|v| v.age);
+        self.shared.sources[GLIDE_VELOCITY] = newest.map_or(0., |v| v.gesture.glide_velocity);
+        if let Some(v) = newest {
             let ch = self
                 .performance
                 .voice_channel(&self.channels, v.channel, v.member);
@@ -840,6 +1017,9 @@ impl Engine {
         }
         self.shared.sources[PRESSURE..=SLIDE].copy_from_slice(&expression);
         self.right_shared.sources[PRESSURE..=SLIDE].copy_from_slice(&expression);
+        let pitch = self.pitch_wheel();
+        self.shared.sources[PITCH_WHEEL] = pitch;
+        self.right_shared.sources[PITCH_WHEEL] = pitch;
         let current = if self.mixer.active {
             &self.cue_only.current
         } else {
@@ -847,6 +1027,13 @@ impl Engine {
         };
         if self.stereo {
             let r = &mut self.right_shared;
+            // Stereo modulation can give each side a different glide time.
+            r.sources[GLIDE_VELOCITY] = self
+                .right
+                .iter()
+                .filter(|v| v.active)
+                .max_by_key(|v| v.age)
+                .map_or(0., |v| v.gesture.glide_velocity);
             r.velocity = self.shared.velocity;
             r.wheel = self.shared.wheel;
             r.note = self.shared.note;
@@ -874,15 +1061,29 @@ impl Engine {
     }
 
     #[inline(never)]
-    fn prepare_voice(&mut self, i: usize, stride: usize) {
-        let scratch_tmp = &mut *self.scratch_tmp;
-        let prepare = |voice: &mut Voice, shared: &Shared, right: bool, tmp: &mut Patch| {
+    fn prepare_voice(&mut self, i: usize, stride: usize, direct: bool) {
+        let scratch_tmp = &mut *self.scratch_mixed;
+        let mut prepare = |voice: &mut Voice, shared: &Shared, right: bool, tmp: &mut Patch| {
             if !voice.active {
                 return;
             }
             let mut channel =
                 self.performance
                     .voice_channel(&self.channels, voice.channel, voice.member);
+            // The editor bend is independent of member pitch and its range.
+            if voice.channel != AUDITION {
+                let panel = self.channels[AUDITION as usize];
+                channel.bend += panel.bend;
+                channel.wheel = channel.wheel.max(panel.wheel);
+            }
+            // Route wheel travel, independent of MPE bend range, tuning and glide.
+            let pitch = if self.performance.member(voice.channel) {
+                let member = voice.member.unwrap_or(self.channels[voice.channel as usize]);
+                shared.sources[PITCH_WHEEL] + member.bend * 0.5
+            } else {
+                channel.bend * 0.5
+            };
+            voice.sources[PITCH_WHEEL] = pitch.clamp(-1., 1.);
             channel.bend += self.performance.offsets[voice.note as usize];
             let gated = voice.gated();
             let input_mod = if right {
@@ -891,6 +1092,8 @@ impl Engine {
                 self.input.mod_left
             };
             voice.sample_sources(channel, &self.settings, right, input_mod);
+            voice.sources[CHORD_SIZE..=GAIN_REDUCTION]
+                .copy_from_slice(&shared.sources[CHORD_SIZE..=GAIN_REDUCTION]);
             let dt = stride as f32 / (self.rate * OVERSAMPLE as f32);
             let drivers = if voice.fresh() {
                 &self.cue_only.current.knobs
@@ -916,15 +1119,10 @@ impl Engine {
                 .timing
                 .advance(&self.settings.design.timing, &voice.sources, dt);
             let feed = voice.timing.feed(&voice.sources);
-            voice.weights = if self.mixer.poly {
-                self.mixer
-                    .mix_feeds(shared.timing.feed(&shared.sources), Some(feed))
-            } else {
-                shared.weights
-            };
+            let mut amounts = self.mixer.manual;
             let design = &self.settings.design;
             voice.cue = self.cue.unwrap_or(LIVE);
-            if drivers[202] > 0. {
+            if self.mixer.orbit {
                 voice.orbit = if drivers[201] > 0. {
                     design
                         .pad
@@ -933,61 +1131,53 @@ impl Engine {
                     shared.orbit
                 };
                 design.pad.apply(
-                    &mut voice.weights,
+                    &mut amounts,
                     self.mixer.enabled,
                     drivers,
                     voice.orbit,
                     voice.note,
                 );
             }
+            voice.weights = if self.mixer.poly {
+                self.mixer
+                    .mix_feeds(amounts, shared.timing.feed(&shared.sources), Some(feed))
+            } else {
+                shared.weights
+            };
             // Mirror patch weight normalization, retaining cue tails while a note is held.
             let sum = voice.weights.iter().sum::<f32>();
             voice.files = self.cue_files.map(|w| w * (1. - sum).max(0.));
             for (i, w) in voice.weights.iter().enumerate() {
                 voice.files[FIRST + i] += w / sum.max(1.);
             }
-            let mut target = if let Some(Preview::Sound(s, k, amount)) = self.preview {
-                if self.mixer.poly {
-                    copy_patch(tmp, &self.cue_only.current);
-                    self.sound_routes.mix_into(
-                        tmp,
-                        &self.mixer,
-                        &self.cue_only.current,
-                        voice.weights,
-                    );
-                } else {
-                    copy_patch(tmp, &shared.sound);
-                }
-                tmp.preview_route(s, k, amount);
-                design.modulate(tmp, feed)
-            } else if self.mixer.poly {
-                self.sound_routes.target(
+            let sound = if self.mixer.poly {
+                self.note_mix.mix(
+                    &self.sound_routes,
                     &self.mixer,
                     &self.cue_only.current,
                     voice.weights,
-                    feed,
-                    design,
                 )
             } else {
-                self.sound_routes.apply_shared(&shared.sound, feed, design)
+                shared.sound(&self.manual_mix.current)
             };
-            if target[AUDIO] > 0.0001 || target[AUDIO + 1] > 0.0001 {
-                if self.mixer.poly {
-                    copy_patch(tmp, &self.cue_only.current);
-                    self.sound_routes.mix_into(
-                        tmp,
-                        &self.mixer,
-                        &self.cue_only.current,
-                        voice.weights,
-                    );
-                } else {
-                    copy_patch(tmp, &shared.sound);
-                }
-                if let Some(Preview::Sound(s, k, amount)) = self.preview {
-                    tmp.preview_route(s, k, amount);
-                }
+            // Fast routes need the same unmodulated mix as control routes.
+            // Keep temporary audition edits out of the reusable scene.
+            let (patch, mut target) = if let Some(Preview::Sound(s, k, amount)) = self.preview {
+                copy_patch(tmp, sound);
+                tmp.preview_route(s, k, amount);
+                (&*tmp, design.modulate(tmp, feed))
+            } else if direct {
+                (sound, self.sound_routes.apply_direct(sound, feed.raw))
+            } else {
+                (sound, self.sound_routes.apply_shared(sound, feed, design))
+            };
+            if target[AUDIO] > 0.0001
+                || target[AUDIO + 1] > 0.0001
+                || target[AUDIO_EXT_MAIN] > 0.0001
+                || target[AUDIO_EXT_AUX] > 0.0001
+            {
                 voice.fast.prepare(
-                    tmp,
+                    patch,
                     feed,
                     &self.settings,
                     &mut target,
@@ -998,7 +1188,7 @@ impl Engine {
             }
             if design.eco {
                 for j in 0..3 {
-                    target[cross(j) + 3] = 0.;
+                    target[EXTRA_VOICES + j] = 0.;
                 }
                 target[236] = target[236].min(0.28);
                 for j in 0..3 {
@@ -1093,20 +1283,26 @@ impl Engine {
     ) {
         debug_assert!(!out.is_empty() && out.len() <= self.remaining());
         self.update_input_usage();
-        let knobs_now = self.ramp().current.knobs;
+        // Feedback into gain, width or gate uses the preceding control tick.
+        let knobs_now = if self.input_prepared {
+            self.shared.drivers
+        } else {
+            self.ramp().current.knobs
+        };
         let in_design = self.settings.design.input;
         self.input
             .process_chunk(main_in, aux_in, &knobs_now, &in_design);
         // Handle voice-free VoiceThru / AudioGate virtual voice
-        const AUDIO_VOICE_ID: Option<i32> = Some(-999);
-        let want_virtual = match in_design.thru {
+        let follow_pitch =
+            in_design.thru == crate::input::ThruMode::AudioGate && in_design.gate_pitch;
+        let want_virtual = !self.retiring && match in_design.thru {
             crate::input::ThruMode::VoiceThru => true,
             crate::input::ThruMode::AudioGate => self.input.gate_open,
             _ => false,
         };
         if want_virtual && !self.audio_gate_voice {
             let src = usize::from(in_design.gate_source != 0);
-            let note = if in_design.gate_pitch && self.input.analyzers[src].confidence > 0.5 {
+            let note = if follow_pitch && self.input.analyzers[src].confidence > 0.5 {
                 self.input.analyzers[src].detected_midi.round().clamp(12., 108.) as u8
             } else {
                 60
@@ -1114,6 +1310,9 @@ impl Engine {
             self.note_on(AUDITION, note, 1.0, AUDIO_VOICE_ID);
             self.audio_gate_voice = true;
         } else if !want_virtual && self.audio_gate_voice {
+            let previous = self.keys.selected(self.performance.priority);
+            self.keys.remove(|key| key.id == AUDIO_VOICE_ID);
+            self.resume_key(previous);
             for v in self
                 .voices
                 .iter_mut()
@@ -1125,7 +1324,7 @@ impl Engine {
                 }
             }
             self.audio_gate_voice = false;
-        } else if want_virtual && in_design.gate_pitch {
+        } else if want_virtual && follow_pitch {
             let src = usize::from(in_design.gate_source != 0);
             if self.input.analyzers[src].confidence > 0.55 {
                 let target_midi = self.input.analyzers[src].detected_midi;
@@ -1141,7 +1340,8 @@ impl Engine {
             }
         }
         if self.clock == 0 {
-            self.prepare();
+            self.prepare(library.bypass);
+            self.input_prepared = true;
         }
         for _ in 0..out.len() {
             self.phase_clock = (self.phase_clock + 440. / self.rate).fract();
@@ -1152,30 +1352,24 @@ impl Engine {
         // The channel copies have disjoint state. Render each specialization
         // in one pass to avoid bouncing between two oscillator loops.
         let block = &mut buses[..out.len()];
+        let mut traces = [[0.; 3]; CONTROL];
         if self.stereo {
-            self.render_side::<0>(library, block, &mut active);
-            self.render_side::<1>(library, block, &mut active);
+            self.render_side::<0>(library, block, &mut active, &mut traces);
+            self.render_side::<1>(library, block, &mut active, &mut traces);
         } else {
-            self.render_side::<BOTH>(library, block, &mut active);
+            self.render_side::<BOTH>(library, block, &mut active, &mut traces);
         }
-        let rack_thru = in_design.thru == crate::input::ThruMode::RackThru
-            || knobs_now[IN_THRU_LEVEL] > 0.0001;
-        let thru_gain = if in_design.thru == crate::input::ThruMode::RackThru {
-            knobs_now[IN_THRU_LEVEL].max(1.0)
-        } else {
-            knobs_now[IN_THRU_LEVEL]
-        };
+        let thru_gain = if self.retiring { 0. } else { self.shared.drivers[IN_THRU_LEVEL] };
         for (i, pair) in out.iter_mut().enumerate() {
+            let history = &mut self.osc_history;
+            history.data[history.next] = traces[i];
+            history.next = (history.next + 1) % OSC_HISTORY;
             if active[i] {
                 self.tail = LATENCY * 2 + 1;
             }
             let m = self.input.main_1x[i];
             let a = self.input.aux_1x[i];
-            let thru = if rack_thru {
-                [m[0] * thru_gain, m[1] * thru_gain]
-            } else {
-                [0.; 2]
-            };
+            let thru = [m[0] * thru_gain, m[1] * thru_gain];
             *pair = self.finish(buses[i], thru, m, a);
         }
     }
@@ -1184,6 +1378,7 @@ impl Engine {
         library: &crate::assets::Library,
         buses: &mut [[[f32; 2]; OVERSAMPLE]],
         active: &mut [bool; CONTROL],
+        traces: &mut [[f32; 3]; CONTROL],
     ) {
         let voices = if SIDE == 1 {
             &mut self.right
@@ -1196,20 +1391,41 @@ impl Engine {
             if !v.active {
                 continue;
             }
-            // Short spans at MIDI/automation boundaries use the sample loop.
-            if SIDE != BOTH
-                && v.render_channel::<SIDE>(
-                    self.tables,
-                    library,
-                    buses.as_flattened_mut(),
-                    &mut memory[SIDE],
-                    tables_vary,
-                )
-            {
-                active.fill(true);
-                continue;
+            // Host automation often splits a control interval. Render any
+            // complete sub-blocks up to the event, keeping the original
+            // frame offsets for traces, input and the scalar remainder.
+            let mut offset = 0;
+            macro_rules! block {
+                ($frames:expr) => {{
+                    let end = offset + $frames;
+                    let out = buses[offset..end].as_flattened_mut();
+                    if !v.render_block::<SIDE, { $frames * OVERSAMPLE }>(
+                        self.tables,
+                        library,
+                        out.try_into().unwrap(),
+                        memory,
+                        tables_vary,
+                        &self.settings,
+                        &input_slice,
+                        &mut traces[offset..end],
+                    ) {
+                        break;
+                    }
+                    active[offset..end].fill(true);
+                    offset = end;
+                }};
             }
-            for (frame_idx, (bus, live)) in buses.iter_mut().zip(&mut *active).enumerate() {
+            loop {
+                match buses.len() - offset {
+                    CONTROL => block!(CONTROL),
+                    4.. => block!(4),
+                    2.. => block!(2),
+                    _ => break,
+                }
+            }
+            for (frame_idx, (bus, live)) in
+                buses.iter_mut().zip(&mut *active).enumerate().skip(offset)
+            {
                 if !v.active {
                     break;
                 }
@@ -1226,6 +1442,7 @@ impl Engine {
                         &input_slice,
                         frame_idx,
                         sub_idx,
+                        &mut traces[frame_idx],
                     );
                     if SIDE != 1 {
                         sum[0] += pair[0];
@@ -1287,6 +1504,7 @@ impl Engine {
     #[inline(never)]
     pub fn write_frame(&self, frame: &mut Frame) {
         frame.clear();
+        frame.wheels = [0.5 + 0.5 * self.pitch_wheel(), self.shared.wheel];
         frame.effects = self.effects.display();
         frame.rate = self.rate;
         let ramp = self.ramp();
@@ -1296,15 +1514,21 @@ impl Engine {
         }
         frame.modulating = self.mixer.active;
         frame.shared = self.shared.sources;
+        frame.chord = self.chord.bracket;
         frame.shared_timing = self.shared.timing;
         frame.extra_phases = [self.shared.extra.phases; 2];
         frame.phase = self.shared.phase;
         frame.weights = self.shared.weights;
+        frame.orbit = self.shared.orbit;
         frame.values.copy_from_slice(&ramp.current.knobs);
         frame.peak = self.peak;
+        frame.osc_history = self.osc_history;
         frame.moving = ramp.remaining > 0;
         frame.note = 60.;
         frame.input_peaks = self.input.peaks;
+        frame.input_seconds = std::array::from_fn(|bus| self.input.rings[bus].seconds());
+        frame.input_recent = self.input.rings.iter().any(|ring| ring.has_signal());
+        frame.gate_open = self.input.gate_open;
         frame.has_main_input = self.input.has_main;
         frame.has_aux_input = self.input.has_aux;
         frame.input_midi = [
@@ -1319,7 +1543,8 @@ impl Engine {
         frame.voices = active.clone().count();
         if frame.voices == 0 && self.effects.active() {
             frame.values[FX..].copy_from_slice(&self.shared.drivers[FX..]);
-            frame.knobs[FX..].copy_from_slice(&self.shared.sound.knobs[FX..]);
+            let sound = self.shared.sound(&self.manual_mix.current);
+            frame.knobs[FX..].copy_from_slice(&sound.knobs[FX..]);
             frame.moving = true;
         }
         for (dot, voice) in frame.dots.iter_mut().zip(active.clone()) {

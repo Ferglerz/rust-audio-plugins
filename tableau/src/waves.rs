@@ -7,6 +7,47 @@ const LEVELS: usize = 9;
 pub const FRAMES: usize = 5;
 type Cycle = [f32; LEN + 1];
 
+/// Move the halfway point of the cycle while leaving the accumulator and
+/// hard-sync timing alone. Limit either half to at least 10% of a period.
+#[derive(Clone, Copy)]
+pub(crate) struct Symmetry {
+    pivot: f32,
+    first: f32,
+    second: f32,
+}
+
+impl Default for Symmetry {
+    fn default() -> Self {
+        Self::new(0.5)
+    }
+}
+
+impl Symmetry {
+    pub fn new(amount: f32) -> Self {
+        let pivot = 0.5 + 0.8 * (amount.clamp(0., 1.) - 0.5);
+        Self {
+            pivot,
+            first: 0.5 / pivot,
+            second: 0.5 / (1. - pivot),
+        }
+    }
+
+    #[inline(always)]
+    pub fn phase(self, phase: f32) -> f32 {
+        if self.pivot == 0.5 {
+            phase
+        } else if phase < self.pivot {
+            phase * self.first
+        } else {
+            1. - (1. - phase) * self.second
+        }
+    }
+
+    pub fn peak_rate(self) -> f32 {
+        self.first.max(self.second)
+    }
+}
+
 pub struct Tables(Vec<Cycle>, usize);
 
 impl Tables {
@@ -219,6 +260,14 @@ pub fn lfo(phase: f32, shape: f32) -> f32 {
     }
 }
 
+// A power-of-two period permits exact binary reduction without fmod.
+#[inline(always)]
+pub(crate) fn fold(y: f32) -> f32 {
+    let z = y + 1.;
+    let r = z - (z * 0.25).trunc() * 4.;
+    1. - ((if r < 0. { r + 4. } else { r }) - 2.).abs()
+}
+
 /// All curves are odd functions. The dry endpoint is an exact bypass.
 /// The fold uses a bounded triangle so overdriving a resonant filter stays finite.
 #[inline(always)]
@@ -228,20 +277,14 @@ pub fn shape(x: f32, drive: f32, curve: f32, bridge: f32) -> f32 {
     }
     let y = x * (1. + 8. * drive * drive);
     let hard = y.clamp(-1., 1.);
-    let fold = || {
-        // A power-of-two period permits exact binary reduction without fmod.
-        let z = y + 1.;
-        let r = z - (z * 0.25).trunc() * 4.;
-        1. - ((if r < 0. { r + 4. } else { r }) - 2.).abs()
-    };
     let wet = if bridge > 0. {
         let [a, b, c] = shape_weights(curve, bridge);
-        a * (y / (1. + y.abs())) + b * hard + c * fold()
+        a * (y / (1. + y.abs())) + b * hard + c * fold(y)
     } else if curve < 0.5 {
         let soft = y / (1. + y.abs());
         soft + curve * 2. * (hard - soft)
     } else {
-        hard + (curve * 2. - 1.) * (fold() - hard)
+        hard + (curve * 2. - 1.) * (fold(y) - hard)
     };
     x + (wet - x) * (drive * 3.).min(1.)
 }

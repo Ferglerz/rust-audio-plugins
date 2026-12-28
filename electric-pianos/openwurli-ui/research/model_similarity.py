@@ -53,7 +53,8 @@ MODELS = {
     **{name: ((36, 96), (), {"Claviset Family": (i + 1) / 2})
        for i, name in enumerate(REEDS[6:8])},
     **{name: ((29, 88), (48, 49), {"Instrument Family": 1 / 3, DUO: 1,
-                                  **({"Duo Separate Recording Outputs": 1} if name != DUO else {})})
+                                  "Duo Pianet Volume": int(name != "Duo Clavinet"),
+                                  "Duo Clavinet Volume": int(name != "Duo Pianet")})
        for name in (DUO, "Duo Clavinet", "Duo Pianet")},
     **{name: (compass, boundaries, {name: 1}) for name, compass, boundaries in (
         ("Electra-Piano", (29, 100), (38, 39, 48, 49, 58, 59, 68, 69, 78, 79, 88, 89)),
@@ -305,9 +306,8 @@ class Audit:
         else:
             audio = self.plugin(events, sample_rate=RATE, num_channels=2, duration=duration,
                                 buffer_size=BLOCK, reset=True)
-        if model.startswith("Duo "):
-            channel = int(model == "Duo Pianet")
-            audio = np.repeat(audio[channel:channel + 1], 2, axis=0)
+        if model in (DUO, "Duo Clavinet", "Duo Pianet") and not np.array_equal(audio[0], audio[1]):
+            raise RuntimeError(f"Duo must be centered for {model} / {setting}")
         if audio.shape != (2, round(duration * RATE)) or not np.isfinite(audio).all():
             raise RuntimeError(f"Invalid render for {model} / {setting}: {audio.shape}")
         if np.max(abs(audio)) < 1e-7:

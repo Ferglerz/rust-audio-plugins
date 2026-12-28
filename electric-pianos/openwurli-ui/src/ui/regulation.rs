@@ -6,16 +6,21 @@ use nih_plug::prelude::Param;
 use pleasant_ui::{
     draw::Draw,
     point_in_rect,
-    theme::{GOLD, LINE, PANEL, TEAL, TEXT},
+    theme::{LINE, MUTED, PANEL, TEAL},
 };
 
-pub(super) const BUTTON: Rect = (250., 425., 116., 32.);
-const WIDTH: f32 = 248.;
-const ROW: f32 = 42.;
+pub(super) const BUTTON: Rect = (746., 452., 194., 30.);
+const WIDTH: f32 = super::studio::CARD.2;
+const ROW: f32 = 39.;
 
 pub(super) fn panel(model: Instrument) -> Rect {
     let h = 12. + ROW * adjustments(model).len() as f32;
-    (BUTTON.0 - 4., BUTTON.1 - h - 5., WIDTH, h)
+    (
+        BUTTON.0 + (BUTTON.2 - WIDTH) * 0.5,
+        BUTTON.1 - h - 5.,
+        WIDTH,
+        h,
+    )
 }
 
 pub(super) fn row(model: Instrument, control: Adjustment) -> Rect {
@@ -28,7 +33,7 @@ pub(super) fn row(model: Instrument, control: Adjustment) -> Rect {
 }
 
 pub(super) fn slider_value(model: Instrument, control: Adjustment, x: f32) -> f32 {
-    super::slider_position(x, row(model, control), 7.)
+    super::slider_position(x, row(model, control), 6.)
 }
 
 impl PianoView {
@@ -45,33 +50,30 @@ impl PianoView {
         let area = panel(model);
         d.panel(area, PANEL, LINE);
         for &control in adjustments(model) {
-            let (x, y, w, _) = row(model, control);
             let p = param(&self.params, model, control);
             let n = p.unmodulated_normalized_value();
-            d.text(x + 7., y + 13., control.label(model), 12., TEXT);
-            d.text_right(
-                x + w - 7.,
-                y + 13.,
+            d.horizontal_slider(
+                row(model, control),
+                control.label(model),
                 &p.normalized_value_to_string(n, true),
-                11.,
-                GOLD,
+                n,
+                TEAL,
             );
-            d.line(x + 7., y + 28., x + w - 7., y + 28., LINE, 4.);
-            let cx = x + 7. + n * (w - 14.);
-            d.square_rect(cx - 2., y + 22., 4., 12., TEAL);
         }
     }
     pub(super) fn paint_pickup_button(&self, d: &mut Draw, model: Instrument) {
-        let label = if model == Instrument::Piano(PianoType::Grand) {
-            "Bonded piezos"
+        if model == Instrument::Piano(PianoType::Grand) {
+            d.text_centered(
+                BUTTON.0 + BUTTON.2 / 2.,
+                BUTTON.1 + 19.,
+                "Bonded piezos",
+                12.,
+                MUTED,
+            );
         } else {
-            "Pickups"
-        };
-        d.button(
-            BUTTON,
-            label,
-            self.regulation_open && !adjustments(model).is_empty(),
-            TEAL,
-        );
+            d.button(BUTTON, "Pickups", self.regulation_open, TEAL);
+            let x = BUTTON.0 + BUTTON.2 - 16.;
+            d.poly(&[(x - 4., 469.), (x, 465.), (x + 4., 469.)], MUTED, 1.4);
+        }
     }
 }

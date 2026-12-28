@@ -66,6 +66,8 @@ impl BearingForces {
 }
 
 struct Resonance {
+    stock_k: f64,
+    extra_drag: f64,
     mass: f64,
     stiffness: f64,
     displacement: f64,
@@ -92,6 +94,8 @@ impl StringLoad {
                 Resonance {
                     mass: effective,
                     stiffness: effective * omega * omega,
+                    stock_k: effective * omega * omega,
+                    extra_drag: 0.,
                     displacement: 0.,
                     speed: 0.,
                 }
@@ -151,11 +155,33 @@ impl Rail {
         self.speed.fill(0.);
         for s in &mut self.strings {
             for m in &mut s.resonances {
+                m.stiffness = m.stock_k;
+                m.extra_drag = 0.;
                 m.displacement = 0.;
                 m.speed = 0.;
             }
         }
     }
+    /// The passive string at the rail is the same wire as the one hit
+    /// by the hammer. Keep both sides at the same tuning and added loss.
+    pub(crate) fn strike(&mut self, note: u8, wear: pleasant_dsp::wear::Wear) {
+        if !(LOW..=HIGH).contains(&note) {
+            return;
+        }
+        let string = &mut self.strings[usize::from(note - LOW)];
+        let ratio = wear.ratio();
+        for (i, mode) in string.resonances.iter_mut().enumerate() {
+            let hz = frequency(note) * (i + 1) as f64;
+            mode.stiffness = if ratio == 1. {
+                mode.stock_k
+            } else {
+                let omega = 2. * (PI * hz * ratio * self.dt).sin() / self.dt;
+                mode.mass * omega * omega
+            };
+            mode.extra_drag = 2. * wear.loss_at(hz);
+        }
+    }
+
     pub fn sample(&mut self, bearings: BearingForces, held: u128, sustain: bool) -> [f64; 2] {
         let mut force = bearings.forces;
         // Euler–Bernoulli lip stiffness across the U and along the extrusion.
@@ -198,7 +224,8 @@ impl Rail {
             let v = port.read(&self.speed);
             let mut total = 0.;
             for m in &mut string.resonances {
-                let reaction = m.stiffness * (y - m.displacement) + drag * m.mass * (v - m.speed);
+                let reaction = m.stiffness * (y - m.displacement)
+                    + (drag + m.extra_drag) * m.mass * (v - m.speed);
                 m.speed += self.dt * reaction / m.mass;
                 m.displacement += self.dt * m.speed;
                 total += reaction;

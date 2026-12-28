@@ -9,6 +9,7 @@ const REARM: f64 = 0.1;
 const TOUCH: f64 = 0.16;
 
 pub struct Key {
+    wear: pleasant_dsp::wear::Wear,
     modes: Vec<beam::Mode>,
     damper_ratio: Vec<f64>,
     dt: f64,
@@ -76,6 +77,7 @@ impl Key {
             .map(|(m, r)| m.pad * r * r * (m.omega * m.dq_per_force - m.loss * m.dx_per_force))
             .sum();
         let mut key = Self {
+            wear: Default::default(),
             modes,
             damper_ratio,
             dt: 1. / rate,
@@ -116,6 +118,9 @@ impl Key {
         self.capacitance(self.rest_tip)
     }
     pub fn reset(&mut self) {
+        // Parking samples the seated key before the next strike. It must
+        // see the stock rotation and return force, even after a worn note.
+        self.set_wear(Default::default());
         self.target = 0.;
         self.height = 0.;
         self.speed = 0.;
@@ -126,6 +131,13 @@ impl Key {
             m.quadrature = m.loss * m.position / m.omega;
         }
     }
+    pub fn set_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        for mode in &mut self.modes {
+            mode.tune(wear);
+        }
+        self.wear = wear;
+    }
+
     pub fn press(&mut self, velocity: u8) {
         self.move_to(if velocity == 0 { 0. } else { 1. }, velocity);
     }
@@ -136,7 +148,7 @@ impl Key {
     pub fn move_to(&mut self, depth: f64, velocity: u8) {
         self.target = STROKE * depth.clamp(0., 1.);
         self.speed = if self.target < self.height {
-            0.44
+            0.44 * (1. - 0.38 * self.wear.fatigue)
         } else {
             0.23 + 0.065 * f64::from(velocity.min(127)) / 127.
         };
@@ -165,10 +177,13 @@ impl Key {
         // Overlap vanishes as the plectrum rotates laterally past the reed edge.
         // On the return stroke the flexible blade folds under the reed. The damper
         // arm reaches the reed before enough travel is available to rearm the pick.
-        let pick_y = (depth - TOUCH) / (ESCAPE - TOUCH) * self.pluck;
+        let pick_y =
+            (depth - TOUCH) / (ESCAPE - TOUCH) * self.pluck * (1. - 0.35 * self.wear.fatigue);
         let pick = if self.armed && depth >= TOUCH {
-            (self.stiffness * (pick_y - pick_x) / (1. + self.stiffness * self.pick_response))
-                .max(0.)
+            // A rounded blade catches less reed. Remaining rubber may
+            // have hardened or softened, changing the load at escape.
+            let stiffness = self.stiffness * self.wear.stiffness();
+            (stiffness * (pick_y - pick_x) / (1. + stiffness * self.pick_response)).max(0.)
         } else {
             0.
         };

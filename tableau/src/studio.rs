@@ -1,16 +1,22 @@
 use crate::patch::*;
-pub const CORES: [&str; 16] = [
+pub const CORES: [&str; 22] = [
     "Clean", "Ladder", "Diode", "K35", "Vintage", "Comb +", "Comb −", "Damped", "Vowel", "Bank",
     "Harmonic", "Cut warp", "Res warp", "String", "Pipe", "Formant",
+    "SEM", "Transistor", "IR3109", "CEM3320", "SSM2040", "OTA",
 ];
-pub const SHAPES: [&str; 9] = [
+pub const fn core_value(index: usize) -> f32 {
+    index as f32 / (CORES.len() - 1) as f32
+}
+pub const SHAPES: [&str; 11] = [
     "Soft", "Hard", "Asym", "Fold", "Rectify", "Diode", "Sine", "Bits", "Drawn",
+    "Overload", "Slew",
 ];
+pub const MEMORYLESS_SHAPES: usize = 9;
 pub const OPS: [&str; 13] = [
     "Manual", "Add", "Multiply", "Min", "Max", "Slew", "Steps", "Hold", "Compare", "Lag", "Curve",
     "Invert", "Bipolar",
 ];
-pub const ENGINES: [&str; 15] = [
+pub const ENGINES: [&str; 16] = [
     "Table",
     "Sine",
     "Saw",
@@ -24,15 +30,17 @@ pub const ENGINES: [&str; 15] = [
     "Additive",
     "Resynthesis",
     "DSF",
-    "Live in",
-    "Live cloud",
+    "Live In",
+    "Live Cloud",
+    "Basic",
 ];
 pub fn pick(n: f32, len: usize) -> usize {
     (n.clamp(0., 1.) * (len - 1) as f32).round() as usize
 }
 pub fn choices(i: usize) -> Option<&'static [&'static str]> {
     Some(match i {
-        143 | 147 | 151 => &[
+        crate::effects::J_MODE => &crate::effects::J_MODES,
+        EXTRA_VOICES..AUDIO => &[
             "+0", "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11", "+12",
         ],
         CHAIN_ORDER => &[
@@ -46,7 +54,8 @@ pub fn choices(i: usize) -> Option<&'static [&'static str]> {
         154 | 161 | TONE3 => &CORES,
         CORE_PAD..CUT3 if (i - CORE_PAD) % 5 < 3 => &CORES,
         PAD3..SEND3 if i - PAD3 < 3 => &CORES,
-        157 | 164 | 172 | 351 => &SHAPES,
+        157 | 164 | 351 => &SHAPES,
+        172 => &SHAPES[..MEMORYLESS_SHAPES],
         175..=177 => &["Cycle", "A", "B", "C", "Self"],
         182 | 189 => &OPS,
         183 | 184 | 190 | 191 => &SOURCES,
@@ -110,10 +119,16 @@ pub fn help(i: usize) -> &'static str {
  IN_MAIN_WIDTH|IN_AUX_WIDTH=>"Adjust stereo width for this input bus (0% mono, 100% unchanged, 200% wide).",
  IN_THRU_LEVEL=>"Mix the Primary stereo input straight into the Effects Rack even with zero MIDI notes held.",
  IN_GATE_THRESH=>"Set the threshold for Audio Gate mode to open and hold a voice automatically.",
- BODY_EXT_EXCITE=>"Feed the selected external audio input into the 32-mode physical Body resonator as a live exciter.",
+ BODY_EXT_EXCITE=>"Feed the selected external audio input into the 32-mode physical resonator as a live exciter.",
  AUDIO_EXT_MAIN=>"Scale 2x upsampled Primary audio as an audio-rate modulation source inside the voice loop.",
  AUDIO_EXT_AUX=>"Scale 2x upsampled Auxiliary audio as an audio-rate modulation source inside the voice loop.",
- FX_EXT.. =>"Adjust the insert effect. Power scales Mix continuously and clears history when bypassed.",
+ i if OSC_SYMMETRY.contains(&i) =>"Stretch the first or second half of each cycle without changing pitch. 50% keeps the original waveform.",
+ i if OSC_TRACK.contains(&i) =>"Set oscillator pitch tracking around A4. At 100% it follows notes, bend and glide. At 0% Pitch tunes a fixed frequency.",
+ i if WAVE_X.contains(&i) =>"Mix Sine and Saw on the left with Triangle and Pulse on the right.",
+ i if WAVE_Y.contains(&i) =>"Mix Sine and Triangle at the top with Saw and Pulse at the bottom.",
+ i if WARMTH.contains(&i)=>"Softly saturate this oscillator, including its Sub and Upper voices, before the filter sends.",
+ NOISE_PM..NOISE_END =>"Route phase, FM or ring modulation between Noise and the oscillators. The modulation tap is before Level.",
+ FX_EXT..FX_END =>"Adjust the insert effect. Power scales Mix continuously and clears history when bypassed.",
  DRIFT_MIX.. =>"Blend the played note’s variation with the individual unison lanes. One voice uses the polyphonic pattern alone.",
  416|419|422|425|428|431=>"Set the interval from the oscillator in semitones. Scroll in semitone steps up to two octaves.",
  222|417|420|423|426|429=>"Raise the added voice. Its tuning, level, pan and filter sends follow the oscillator.",
@@ -121,42 +136,47 @@ pub fn help(i: usize) -> &'static str {
  TONE..PATHS=>"Choose a core and raise Blend to hear it. Cutoff tunes the core, Type moves the vowel, Return feeds the delayed signal back.",
  PATHS..MATH=>"Adjust the shared filter feedback loop. Cycle uses the original oscillator pairings.",
  MATH..ORBIT=>"Choose inputs and an operation. Route Macro 1 or 2 to use its processed signal on a knob or scene.",
- ORBIT..GRAIN=>"Raise Pad mix to blend scenes by distance. Route modulation to X and Y or record a path.",
- AUX=>"Add noise to the auxiliary filter sends.",
- BODY..DRIFT=>"Raise Body mix and Strike or Bow to excite the resonators. Tune and Tension shape their intervals.",
- 238=>"Set the depth of slow pitch movement while a note sounds. Age adds up to 7 cents of extra drift.",
+ ORBIT..GRAIN=>"Move from the centre towards a scene to blend it in. Modulate X and Y or record a path.",
+ AUX=>"Set the level of the noise or audio input routed through Feed.",
+ BODY..DRIFT=>"Raise Resonance mix and Strike or Bow to excite the resonators. Tune and Tension shape their intervals.",
+ 238=>"Set the depth of slow pitch movement while a note sounds.",
  239=>"Set how far pitch varies at each note start, up to 35 cents sharp or flat.",
- 240=>"Set pitch spread for the note and stack patterns. Age adds up to eight cents.",
- 241=>"Drag to vary attack, decay and release across all 16 voices. Range includes Age and uses the controls’ full travel.",
- 242=>"Drag to vary all three filter cutoffs across all 16 voices. Range includes Age and uses the cutoff controls’ full travel.",
+ 240=>"Set pitch spread for the note and stack patterns.",
+ 241=>"Drag to vary attack, decay and release across all 16 voices.",
+ 242=>"Drag to vary all three filter cutoffs across all 16 voices. Uses the cutoff controls’ full travel.",
  243=>"Blend in a free-running phase at each note start. At zero each oscillator keeps its normal starting phase.",
- 244=>"Add pitch drift and fixed differences in tuning, envelope timing and cutoff. Age still contributes when those amounts are zero.",
- 245=>"Add soft saturation to the voice before the amp.",
  246=>"Set pan spread for this oscillator’s notes and stack. Higher bars shift right, lower bars shift left.",
  247=>"Drag to vary oscillator levels across all 16 voices. Lower bars mean quieter voices.",
  248=>"Set how quickly pitch drifts while a note sounds. One hertz is one cycle per second.",
  PLAYBACK..266=>"Edit the selected oscillator's playback and synthesis controls.",
  NETWORK.. =>"Set how much each oscillator modulates the receiving oscillator. Diagonal cells feed an oscillator back into itself.",
- _=>"Draw the transfer function or adjust its nine knots. Select Drawn on a filter or raise Shape mix for the voice."
+ _=>"Draw the transfer function or adjust its nine knots. Select Drawn on a filter or enable Waveshaper in Effects."
  }
 }
 pub fn curve(k: &[f32; N], x: f32) -> f32 {
+    curve_value(&k[SHAPE..SHAPE + 9], x)
+}
+pub fn curve_value(points: &[f32], x: f32) -> f32 {
     let t = (x.clamp(-1., 1.) + 1.) * 4.;
     let i = (t as usize).min(7);
-    let a = k[SHAPE + i];
-    2. * (a + (k[SHAPE + i + 1] - a) * (t - i as f32)) - 1.
+    let a = points[i];
+    2. * (a + (points[i + 1] - a) * (t - i as f32)) - 1.
 }
 #[inline]
 pub fn distort(k: &[f32; N], x: f32, amount: f32, kind: f32) -> f32 {
+    distort_choice(k, x, amount, pick(kind, MEMORYLESS_SHAPES))
+}
+#[inline]
+pub fn distort_choice(k: &[f32; N], x: f32, amount: f32, kind: usize) -> f32 {
     if amount == 0. {
         return x;
     }
     let a = x * (1. + amount * 12.);
-    let y = match pick(kind, 9) {
+    let y = match kind {
         0 => a.tanh(),
         1 => a.clamp(-1., 1.),
         2 => (a + 0.45).tanh() - 0.45f32.tanh(),
-        3 => 1. - ((a + 1.).rem_euclid(4.) - 2.).abs(),
+        3 => crate::waves::fold(a),
         4 => a.abs().min(1.),
         5 => a.max(0.).tanh(),
         6 => a.sin(),
@@ -169,8 +189,8 @@ pub fn distort(k: &[f32; N], x: f32, amount: f32, kind: f32) -> f32 {
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pad {
-    pub nodes: [[f32; 2]; 6],
-    pub disabled: [bool; 6],
+    pub nodes: [[f32; 2]; SLOTS.len()],
+    pub disabled: [bool; SLOTS.len()],
     pub path: [[f32; 2]; 32],
     pub count: u8,
     #[serde(default)]
@@ -179,15 +199,15 @@ pub struct Pad {
 impl Default for Pad {
     fn default() -> Self {
         Self {
+            // Clockwise, starting at twelve o'clock on a circle of radius 0.42.
             nodes: [
-                [0.18, 0.22],
-                [0.82, 0.22],
-                [0.18, 0.78],
-                [0.82, 0.78],
-                [0.11, 0.73],
-                [0.11, 0.27],
+                [0.5, 0.08],
+                [0.89944, 0.37021],
+                [0.74687, 0.83979],
+                [0.25313, 0.83979],
+                [0.10056, 0.37021],
             ],
-            disabled: [false; 6],
+            disabled: [false; SLOTS.len()],
             path: [[0.; 2]; 32],
             count: 0,
             paused: false,
@@ -224,29 +244,89 @@ impl Pad {
                 .clamp(0., 1.)
         })
     }
+    pub fn active(&self, p: &Patch) -> bool {
+        let k = &p.knobs;
+        k[196] != 0.5
+            || k[197] != 0.5
+            || k[209] != 0.
+            || (self.count >= 2 && pick(k[199], 6) != 0)
+            || p.depth
+                .iter()
+                .any(|r| [196, 197, 199, 209].iter().any(|&i| r[i] != 0.))
+    }
+
+    // Resolve the cursor in the triangle between centre and the planets
+    // either side of it. The two coefficients are also distances along
+    // the spokes. Project points outside the polygon onto its boundary.
+    pub fn weights_at(&self, xy: [f32; 2]) -> crate::morph::Weights {
+        let [x, y] = xy.map(|v| v - 0.5);
+        let mut weights = [0.; SLOTS.len()];
+        if x == 0. && y == 0. {
+            return weights;
+        }
+        // Nodes can be rearranged. Pick the closest ray on each side.
+        let mut sides = [None; 2];
+        let mut best = [f32::NEG_INFINITY; 2];
+        for (i, node) in self.nodes.iter().enumerate() {
+            let [a, b] = node.map(|v| v - 0.5);
+            let det = a * y - b * x;
+            let dot = x * a + y * b;
+            if det.abs() < 1e-7 && dot > 0. {
+                weights[i] = (dot / (a * a + b * b)).min(1.);
+                return weights;
+            }
+            let side = usize::from(det < 0.);
+            let score = dot / det.abs();
+            if score > best[side] {
+                best[side] = score;
+                sides[side] = Some((i, a, b));
+            }
+        }
+        if let [Some((i, a, b)), Some((j, c, d))] = sides {
+            let det = a * d - b * c;
+            if det > 1e-7 {
+                let u = x * d - y * c;
+                let v = a * y - b * x;
+                let scale = det.max(u + v);
+                weights[i] = u / scale;
+                weights[j] = v / scale;
+            }
+        }
+        weights
+    }
+
+    pub fn point(&self, weights: crate::morph::Weights) -> [f32; 2] {
+        let total = weights.iter().sum::<f32>().max(1.);
+        std::array::from_fn(|axis| {
+            0.5 + self
+                .nodes
+                .iter()
+                .zip(weights)
+                .map(|(node, w)| (node[axis] - 0.5) * w)
+                .sum::<f32>()
+                / total
+        })
+    }
+
     pub fn apply(
         &self,
-        weights: &mut [f32; 6],
-        enabled: [bool; 6],
+        weights: &mut crate::morph::Weights,
+        enabled: [bool; SLOTS.len()],
         k: &[f32; N],
         phase: f32,
         note: u8,
     ) {
-        if k[202] <= 0. {
-            return;
-        }
         let offset = k[201] * (note as f32 / 12.);
         let mut xy = self.pos(k, (phase + offset).fract());
-        xy[0] += (phase * 31.416 + note as f32).sin() * k[209] * 0.16;
-        xy[1] += (phase * 43.982 + note as f32).cos() * k[209] * 0.16;
+        if k[209] != 0. {
+            xy[0] += (phase * 31.416 + note as f32).sin() * k[209] * 0.16;
+            xy[1] += (phase * 43.982 + note as f32).cos() * k[209] * 0.16;
+        }
+        let orbit = self.weights_at(xy);
         for (i, w) in weights.iter_mut().enumerate() {
-            if !enabled[i] || self.disabled[i] {
-                continue;
+            if enabled[i] && !self.disabled[i] {
+                *w = (*w + orbit[i]).min(1.);
             }
-            let r = 0.08 + 0.56 * k[198] + 0.55 * k[203 + i];
-            let dist = (xy[0] - self.nodes[i][0]).hypot(xy[1] - self.nodes[i][1]);
-            let u = (1. - dist / r).clamp(0., 1.);
-            *w = (*w + u * u * (3. - 2. * u) * k[202]).min(1.);
         }
     }
 }
@@ -264,7 +344,7 @@ pub struct Processor {
     gate: bool,
     value: [f32; 2],
     prev: [f32; 2],
-    gesture_y: [f32; 2],
+    gesture_y: [f32; EXPRESSION_SOURCES.len()],
 }
 impl Processor {
     pub fn process(&mut self, k: &[f32; N], src: &mut crate::morph::Sources, dt: f32, right: bool) {
@@ -534,6 +614,7 @@ struct Mode {
 #[derive(Default)]
 pub struct Body {
     modes: [Mode; 32],
+    mode_inputs: [f32; 11],
     seed: u32,
     age: f32,
     count: usize,
@@ -545,6 +626,44 @@ pub struct Body {
     restrike: f32,
 }
 impl Body {
+    fn prepare_modes(&mut self, k: &[f32; N], hz: f32, rate: f32, eco: bool) {
+        let raw_count = 4 + pick(k[236], 29);
+        let count = if eco { raw_count.min(12) } else { raw_count };
+        // Strike, bow and mix change the excitation, not the mode coefficients.
+        let inputs = [
+            hz, rate, k[225], k[228], k[229], k[230], k[231], k[232], k[233], k[234], k[235],
+        ];
+        if self.count == count && self.mode_inputs == inputs {
+            return;
+        }
+        self.count = count;
+        self.mode_inputs = inputs;
+        let pos = k[225].clamp(0., 1.) * 6.;
+        let m0 = (pos as usize).min(5);
+        let frac = pos - m0 as f32;
+        let base = hz * (4. * (k[231] - 0.5)).exp2();
+        for (i, mode) in self.modes[..self.count].iter_mut().enumerate() {
+            let n = i as f32 + 1.;
+            let jitter = (((i as u32).wrapping_mul(2654435761) >> 8) as f32) / 16777216.;
+            let r0 = material_ratio(m0, n, k[230], jitter);
+            let r1 = material_ratio(m0 + 1, n, k[230], jitter);
+            let ratio = r0 + (r1 - r0) * frac;
+            let freq = base * ratio * (1. + k[233] * 0.015 * n * n + k[230] * 0.013 * n);
+            let angle = TAU * (freq / rate).min(0.46);
+            let time =
+                (0.03 + 8. * k[228].powi(2)) * (1. + k[234] * 2.) / (1. + k[229] * n * 0.65);
+            let decay = (-6.91 / (time * rate)).exp();
+            let (s, c) = angle.sin_cos();
+            mode.a = c * decay;
+            mode.b = s * decay;
+            mode.gain = if freq < rate * 0.45 {
+                (n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])
+            } else {
+                0.
+            };
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn tick_expressive(
         &mut self,
@@ -561,32 +680,7 @@ impl Body {
             return input;
         }
         if self.until == 0 {
-            let pos = k[225].clamp(0., 1.) * 6.;
-            let m0 = (pos as usize).min(5);
-            let frac = pos - m0 as f32;
-            let base = hz * (4. * (k[231] - 0.5)).exp2();
-            let raw_count = 4 + pick(k[236], 29);
-            self.count = if eco { raw_count.min(12) } else { raw_count };
-            for (i, mode) in self.modes[..self.count].iter_mut().enumerate() {
-                let n = i as f32 + 1.;
-                let jitter = (((i as u32).wrapping_mul(2654435761) >> 8) as f32) / 16777216.;
-                let r0 = material_ratio(m0, n, k[230], jitter);
-                let r1 = material_ratio(m0 + 1, n, k[230], jitter);
-                let ratio = r0 + (r1 - r0) * frac;
-                let freq = base * ratio * (1. + k[233] * 0.015 * n * n + k[230] * 0.013 * n);
-                let angle = TAU * (freq / rate).min(0.46);
-                let time =
-                    (0.03 + 8. * k[228].powi(2)) * (1. + k[234] * 2.) / (1. + k[229] * n * 0.65);
-                let decay = (-6.91 / (time * rate)).exp();
-                let (s, c) = angle.sin_cos();
-                mode.a = c * decay;
-                mode.b = s * decay;
-                mode.gain = if freq < rate * 0.45 {
-                    (n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])
-                } else {
-                    0.
-                };
-            }
+            self.prepare_modes(k, hz, rate, eco);
             self.until = 32;
         }
         self.until -= 1;
@@ -627,6 +721,28 @@ impl Body {
         self.prev_y = self.last_y;
         self.last_y = y;
         input + k[BODY] * ((y * 0.5).tanh() - input)
+    }
+}
+
+#[test]
+fn body_modes_match_uncached_refreshes_across_control_changes() {
+    let mut cached = Body::default();
+    let mut reference = Body::default();
+    let mut k = Patch::default().knobs;
+    k[BODY] = 0.7;
+    k[236] = 1.;
+    for i in 0..1200 {
+        if i % 64 == 11 {
+            let key = [225, 228, 229, 230, 231, 232, 233, 234, 235, 236][i / 64 % 10];
+            k[key] = 0.73 - 0.0004 * i as f32;
+        }
+        let hz = if i < 683 { 110. } else { 220. };
+        let sr = if i < 812 { 96000. } else { 88200. };
+        let tick = |body: &mut Body| {
+            body.tick_expressive(&k, 0.4, 0., hz, sr, 0., false, (321..565).contains(&i))
+        };
+        reference.mode_inputs = [0.; 11];
+        assert_eq!(tick(&mut cached).to_bits(), tick(&mut reference).to_bits(), "tick {i}");
     }
 }
 
@@ -822,18 +938,22 @@ pub const GESTURE_DRIVERS: [&str; 8] = [
     "Slide (Y)",
     "Key (X)",
     "Velocity",
-    "Amp env",
+    "Env 1",
     "LFO 1",
     "Voice energy",
 ];
 pub const GESTURE_COMBINES: [&str; 4] = ["Multiply", "Add", "Gate", "Invert"];
-pub const GESTURE_RECIPES: [&str; 6] = [
+pub const SLIDE_SWEEP: usize = 6;
+pub const VELOCITY_CURVE: usize = 7;
+pub const GESTURE_RECIPES: [&str; 8] = [
     "Bow Swell",
     "Strike vs Bow",
     "Keyboard Tilt",
     "Pressure × Slide",
     "Touch Vibrato",
     "Resonance Duck",
+    "Slide Sweep",
+    "Velocity Curve",
 ];
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GestureSpec {
@@ -898,6 +1018,24 @@ impl GestureSpec {
                 rise: 3,
                 persist: 6,
             }, // Touch Vibrato
+            VELOCITY_CURVE => Self {
+                driver: 4,
+                curve: 0.65,
+                key_tilt: 0.5,
+                slide_mod: 0.5,
+                combine: 0,
+                rise: 0,
+                persist: 0,
+            },
+            SLIDE_SWEEP => Self {
+                driver: 2,
+                curve: 0.5,
+                key_tilt: 0.5,
+                slide_mod: 0.5,
+                combine: 0,
+                rise: 4,
+                persist: 8,
+            },
             _ => Self {
                 driver: 7,
                 curve: 0.45,
@@ -991,8 +1129,18 @@ impl GestureSpec {
     }
 }
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ExpressionMode {
+    Direct,
+    Shaped,
+    Formula,
+}
+impl ExpressionMode {
+    pub const ALL: [Self; 3] = [Self::Direct, Self::Shaped, Self::Formula];
+    pub const LABELS: [&'static str; 3] = ["Direct", "Shaped", "Formula"];
+}
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GestureGenerator {
-    pub formula_mode: bool,
+    pub mode: ExpressionMode,
     pub spec: GestureSpec,
     pub formula: crate::formula::Formula,
     pub recipe: u8,
@@ -1001,7 +1149,7 @@ impl Default for GestureGenerator {
     fn default() -> Self {
         let spec = GestureSpec::recipe(0);
         Self {
-            formula_mode: false,
+            mode: ExpressionMode::Direct,
             spec,
             formula: crate::formula::Formula::compile(&spec.to_formula_string())
                 .unwrap_or_default(),
@@ -1013,7 +1161,7 @@ impl GestureGenerator {
     pub fn apply_recipe(&mut self, index: usize) {
         self.recipe = (index % GESTURE_RECIPES.len()) as u8;
         self.spec = GestureSpec::recipe(index);
-        self.formula_mode = false;
+        self.mode = ExpressionMode::Shaped;
         if let Ok(f) = crate::formula::Formula::compile(&self.spec.to_formula_string()) {
             self.formula = f;
         }
@@ -1022,6 +1170,7 @@ impl GestureGenerator {
         (0. ..=1.).contains(&self.spec.curve)
             && (0. ..=1.).contains(&self.spec.key_tilt)
             && (0. ..=1.).contains(&self.spec.slide_mod)
+            && (self.recipe as usize) < GESTURE_RECIPES.len()
             && (self.spec.driver as usize) < GESTURE_DRIVERS.len()
             && (self.spec.combine as usize) < GESTURE_COMBINES.len()
     }
@@ -1031,7 +1180,7 @@ impl GestureGenerator {
         src: &crate::morph::Sources,
         ctx: crate::formula::Context,
     ) -> f32 {
-        if self.formula_mode {
+        if self.mode == ExpressionMode::Formula {
             self.formula.evaluate_with(phase, 0., src, ctx)
         } else {
             self.spec.evaluate_raw(src, ctx)
@@ -1047,6 +1196,10 @@ impl Processor {
         dt: f32,
     ) {
         for (j, g) in settings.design.gestures.iter().enumerate() {
+            if g.mode == ExpressionMode::Direct {
+                self.gesture_y[j] = src[EXPRESSION_SOURCES[j]];
+                continue;
+            }
             let target = g.evaluate_raw(self.phases[0], src, ctx);
             let old = self.gesture_y[j];
             let ms = if target < old {
@@ -1060,7 +1213,10 @@ impl Processor {
                 old + (target - old) * (dt / (dt + 0.001 * ms as f32))
             };
             self.gesture_y[j] = next.clamp(0., 1.);
-            src[GESTURE_1 + j] = self.gesture_y[j];
+        }
+        // Every expression reads the same input frame, even across sources.
+        for (id, output) in EXPRESSION_SOURCES.into_iter().zip(self.gesture_y) {
+            src[id] = output;
         }
     }
     #[cfg(test)]

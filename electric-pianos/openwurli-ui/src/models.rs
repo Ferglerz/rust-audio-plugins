@@ -162,7 +162,7 @@ impl Instrument {
     ];
     pub const HELPINSTILL: [Self; 1] = [Self::Road];
     pub const BALDWIN: [Self; 1] = [Self::Baldwin];
-    pub const RHODES: [Self; 1] = [Self::Mk8];
+    pub const RHODES: [Self; 2] = [Self::Piano(PianoType::Stage), Self::Mk8];
     pub const VINTAGE_VIBE: [Self; 3] = [Self::Vv64, Self::StereoVibe, Self::Vibanet];
     pub const VALENTE: [Self; 1] = [Self::Valente];
     pub const COLUMBIA: [Self; 1] = [Self::Elepian];
@@ -172,19 +172,25 @@ impl Instrument {
         Self::Claviset(Claviset::Claviset200),
         Self::Claviset(Claviset::Pianotron),
     ];
-    pub const GROUPS: &'static [(&'static str, &'static [Self])] = &[
-        ("Hohner", &Self::HOHNER),
-        ("Claviset family", &Self::CLAVISET),
-        ("Electric Uprights", &Self::UPRIGHTS),
-        ("Historical Grands", &Self::HISTORIC_GRANDS),
-        ("Columbia", &Self::COLUMBIA),
-        ("Helpinstill", &Self::HELPINSTILL),
-        ("Baldwin", &Self::BALDWIN),
-        ("Rhodes", &Self::RHODES),
-        ("Vintage Vibe", &Self::VINTAGE_VIBE),
-        ("Valente", &Self::VALENTE),
+    pub const MENU_COLUMNS: [&'static [(&'static str, &'static [Self])]; 3] = [
+        &[
+            ("Wurlitzer", &[Self::Piano(PianoType::Wurli)]),
+            ("Rhodes", &Self::RHODES),
+            ("Yamaha", &[Self::Piano(PianoType::Grand)]),
+            ("Vintage Vibe", &Self::VINTAGE_VIBE),
+            ("Valente", &Self::VALENTE),
+        ],
+        &[("Hohner", &Self::HOHNER)],
+        &[
+            ("Claviset family", &Self::CLAVISET),
+            ("Electric Uprights", &Self::UPRIGHTS),
+            ("Historical Grands", &Self::HISTORIC_GRANDS),
+            ("Columbia", &Self::COLUMBIA),
+            ("Helpinstill", &Self::HELPINSTILL),
+            ("Baldwin", &Self::BALDWIN),
+        ],
     ];
-    pub const VIEW_COUNT: usize = 3
+    pub const VIEW_COUNT: usize = 2
         + Self::HOHNER.len()
         + Self::UPRIGHTS.len()
         + Self::CLAVISET.len()
@@ -196,10 +202,13 @@ impl Instrument {
         + Self::VINTAGE_VIBE.len()
         + Self::VALENTE.len();
 
+    #[cfg(test)]
     pub fn extra_models() -> impl Iterator<Item = Self> {
-        Self::GROUPS
-            .iter()
+        Self::MENU_COLUMNS
+            .into_iter()
+            .flatten()
             .flat_map(|(_, models)| models.iter().copied())
+            .filter(|m| !matches!(m, Self::Piano(_)))
     }
 
     pub fn index(self) -> usize {

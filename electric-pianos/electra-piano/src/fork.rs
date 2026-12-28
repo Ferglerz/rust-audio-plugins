@@ -81,6 +81,7 @@ pub struct Fork {
     damper: f64,
     damper_step: f64,
     damper_loss: f64,
+    wear: pleasant_dsp::wear::Wear,
     dt: f64,
     internal_rate: f64,
     inverse_width: f64,
@@ -148,6 +149,7 @@ impl Fork {
             hammer: None,
             damper: 1.,
             damper_step: 1. / (subrate * 0.006),
+            wear: Default::default(),
             damper_loss: 1. - 10_f64.powf(-3. / (subrate * spec.damped_t60)),
             dt: 1. / subrate,
             internal_rate: subrate,
@@ -162,6 +164,14 @@ impl Fork {
 
     /// Hammer already at first contact. Existing fork displacement and
     /// momentum survive a second strike. Impact speed is measured in m/s.
+    pub(crate) fn wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.modes.tune(wear);
+        let moved = self.wear.alignment != wear.alignment;
+        self.wear = wear;
+        if moved {
+            self.previous_flux = self.flux(self.modes.sensed_displacement());
+        }
+    }
     pub fn strike(&mut self, speed: f64) {
         if !speed.is_finite() || speed <= 0. {
             return;
@@ -211,8 +221,11 @@ impl Fork {
     }
 
     fn flux(&self, x: f64) -> f64 {
-        let field =
-            |v: f64| 1. / (self.gap_squared + (0.65 - v * self.inverse_width).powi(2)).sqrt();
+        let field = |v: f64| {
+            1. / (self.gap_squared
+                + (0.65 + 0.30 * self.wear.alignment - v * self.inverse_width).powi(2))
+            .sqrt()
+        };
         self.spec.magnet_polarity * 0.018 * self.spec.field_width * (field(x) - field(0.))
     }
 
@@ -231,7 +244,8 @@ impl Fork {
                 self.hammer = None;
                 0.
             } else {
-                let force = self.spec.contact_k * penetration * penetration.sqrt();
+                let force =
+                    self.spec.contact_k * self.wear.stiffness() * penetration * penetration.sqrt();
                 let next_v = v - force * self.dt / self.spec.hammer_mass;
                 self.hammer = Some((x + next_v * self.dt, next_v));
                 force
@@ -244,7 +258,7 @@ impl Fork {
         } else {
             self.damper = (self.damper + self.damper_step).min(1.);
         }
-        let damping = 1. - self.damper * self.damper_loss;
+        let damping = 1. - self.damper * self.damper_loss * self.wear.damping();
         self.modes.step(force * self.dt, damping);
         let sensed_m = self.modes.sensed_displacement();
         // Bounded flux linkage with an offset pole. Both the magnetic

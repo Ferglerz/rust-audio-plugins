@@ -20,7 +20,7 @@ pub(super) struct State {
 impl List {
     fn track(self) -> Rect {
         match self {
-            Self::Presets => (850., 152., 16., 448.),
+            Self::Presets => PRESET_TRACK,
             Self::Active => (854., 142., 16., 492.),
             Self::Matrix => (856., 135., 15., 444.),
             Self::Inspector => inspector::TRACK,
@@ -56,17 +56,18 @@ impl List {
 
 impl Surface {
     fn list_at(&self, x: f32, y: f32) -> Option<List> {
-        if self.inspector.open && point_in_rect(x, y, inspector::LIST) {
+        if self.page != Page::Library && self.inspector.open && point_in_rect(x, y, inspector::LIST) {
             return Some(List::Inspector);
         }
         match self.page {
-            Page::Library if point_in_rect(x, y, (332., 148., 542., 460.)) => Some(List::Presets),
+            Page::Library if point_in_rect(x, y, (PRESET_PANEL.0, 148., PRESET_PANEL.2, 460.)) => {
+                Some(List::Presets)
+            }
             Page::Active if point_in_rect(x, y, (16., 102., 858., 550.)) => Some(List::Active),
             Page::Matrix if point_in_rect(x, y, (16., 102., 858., 486.)) => Some(List::Matrix),
             Page::Effects
-                if !self.eq_expanded
-                    && !self.vocoder_expanded
-                    && point_in_rect(x, y, (16., 102., 860., 550.)) =>
+                if !self.rack_expanded()
+                    && point_in_rect(x, y, (16., RACK_TRACK.1, 860., RACK_TRACK.3)) =>
             {
                 Some(List::Rack)
             }
@@ -85,7 +86,7 @@ impl Surface {
             List::Inspector => (
                 self.inspector.first,
                 self.inspector_keys().len(),
-                inspector::ROWS,
+                self.inspector.rows(),
             ),
             List::Rack => (self.rack_first, UNITS, RACK_VISIBLE),
         }
@@ -96,7 +97,14 @@ impl Surface {
             List::Active => self.active_first = first,
             List::Matrix => self.matrix.scroll(first),
             List::Inspector => self.inspector.first = first,
-            List::Rack => self.rack_first = first.min(UNITS.saturating_sub(RACK_VISIBLE)),
+            List::Rack => {
+                let first = first.min(UNITS.saturating_sub(RACK_VISIBLE));
+                if self.rack_first != first {
+                    self.highlight = None;
+                    self.rack_motion.set(None);
+                    self.rack_first = first;
+                }
+            }
         }
     }
     pub(super) fn scroll_event(

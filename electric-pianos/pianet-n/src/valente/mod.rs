@@ -16,6 +16,9 @@ impl Engine {
             Harp::new(rate, receiver_ohms)
         })
     }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        self.panel.panel.set_eq_ratios(ratios);
+    }
     pub fn set_controls(&mut self, controls: Controls) {
         self.panel.panel.set(controls);
     }

@@ -14,6 +14,9 @@ pub fn hammer_speed(velocity: f32) -> f64 {
 use pleasant_dsp::struck_keys::{StrikeKeys, StruckAction};
 
 impl StruckAction for Action {
+    fn apply_wear(&mut self, wear: pleasant_dsp::wear::Wear) {
+        self.wear(wear);
+    }
     fn strike_key(&mut self, v: f32) {
         self.strike(hammer_speed(v));
     }
@@ -57,6 +60,10 @@ impl Engine {
             tail: 0,
         }
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.keys.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.keys.reset();
         self.filter.reset();
@@ -68,6 +75,9 @@ impl Engine {
     }
     pub fn set_pickup_gap_mm(&mut self, offset: f64) {
         self.keys.set_pickup_gap_mm(offset);
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 2]) {
+        self.panel.set_eq_ratios(ratios);
     }
     pub fn set_controls(&mut self, c: Controls) {
         self.panel.set_controls(c);

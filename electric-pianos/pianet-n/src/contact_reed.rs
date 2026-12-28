@@ -15,6 +15,11 @@ pub(crate) struct ContactReed {
     felt_velocity_response: f64,
 }
 impl ContactReed {
+    pub(crate) fn tune(&mut self, wear: pleasant_dsp::wear::Wear) {
+        for bending in &mut self.modes {
+            bending.mode.tune(wear);
+        }
+    }
     pub(crate) fn new(modes: Vec<Bending>, effective_mass: f64) -> Self {
         let velocity_response = |m: &beam::Mode| m.omega * m.dq_per_force - m.loss * m.dx_per_force;
         let sum = |felt: bool, speed: bool| {

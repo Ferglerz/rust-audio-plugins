@@ -1,7 +1,10 @@
 //! Compile on edit or preset load. The audio thread only sees checked,
 //! loop-free postfix instructions with a statically bounded stack.
 use crate::morph::Sources;
-use crate::patch::{AUX_MOD, GESTURE_1, GESTURE_2, MAIN_MOD, PRESSURE, SLIDE};
+use crate::patch::{
+    AUX_MOD, CHORD_SIZE, CHORD_SPAN, GAIN_REDUCTION, GLIDE_VELOCITY,
+    MAIN_MOD, MOD_WHEEL, PITCH_WHEEL, PRESSURE, SLIDE,
+};
 use serde::{Deserialize, Serialize};
 
 const LIMIT: usize = 128;
@@ -236,15 +239,18 @@ impl Parser<'_> {
                 "m3" => Source(11),
                 "m4" => Source(12),
                 "v" => Source(3),
+                "glide" => Source(GLIDE_VELOCITY as u8),
+                "size" => Source(CHORD_SIZE as u8),
+                "span" => Source(CHORD_SPAN as u8),
+                "gr" => Source(GAIN_REDUCTION as u8),
                 "p" | "z" => Source(PRESSURE as u8),
                 "s" => Source(SLIDE as u8),
-                "w" => Source(4),
+                "w" => Source(MOD_WHEEL as u8),
+                "bend" => Source(PITCH_WHEEL as u8),
                 "key" | "k" => Key,
                 "dz" => Dz,
                 "gate" | "g" => Gate,
                 "env" | "a" => Env,
-                "g1" => Source(GESTURE_1 as u8),
-                "g2" => Source(GESTURE_2 as u8),
                 "in" => Source(MAIN_MOD as u8),
                 "ax" => Source(AUX_MOD as u8),
                 "l1" => Source(0),
@@ -254,10 +260,11 @@ impl Parser<'_> {
                 "e1" => Source(2),
                 "e2" => Source(5),
                 "e3" => Source(6),
-                "e4" => Source(17),
-                "e5" => Source(18),
-                "e6" => Source(19),
-                "e7" => Source(20),
+                "e4" => Source(crate::patch::ENV4_SOURCE as u8),
+                "e5" => Source(17),
+                "e6" => Source(18),
+                "e7" => Source(19),
+                "e8" => Source(20),
                 "r" => Source(7),
                 "smooth" => Source(8),
                 "sin" | "cos" | "abs" | "wrap" | "floor" | "tri" | "ease" | "min" | "max"

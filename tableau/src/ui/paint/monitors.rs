@@ -1,5 +1,33 @@
 use super::*;
+use nih_plug_vizia::vizia::vg::{Paint, Path};
 use pleasant_ui::piano::is_black;
+
+// Trace one closed key, cutting the neighbouring accidentals out of each
+// natural. The inset follows the same edges for hover and held notes.
+fn append_key(path: &mut Path, note: u8, inset: f32) {
+    let (x, y, w, h) = PIANO.key_rect(note);
+    let (left, right) = (x + inset, x + w - inset);
+    let (top, bottom) = (y + inset, y + h - inset);
+    path.move_to(left, bottom);
+    path.line_to(right, bottom);
+    if note < 108 && is_black(note + 1) {
+        let (bx, by, _, bh) = PIANO.key_rect(note + 1);
+        path.line_to(right, by + bh + inset);
+        path.line_to(bx - inset, by + bh + inset);
+        path.line_to(bx - inset, top);
+    } else {
+        path.line_to(right, top);
+    }
+    if note > 21 && is_black(note - 1) {
+        let (bx, by, bw, bh) = PIANO.key_rect(note - 1);
+        path.line_to(bx + bw + inset, top);
+        path.line_to(bx + bw + inset, by + bh + inset);
+        path.line_to(left, by + bh + inset);
+    } else {
+        path.line_to(left, top);
+    }
+    path.close();
+}
 
 // Black keys lie on natural-key boundaries, so a uniform semitone grid
 // would put peaks slightly off the centres of the keys they represent.
@@ -7,6 +35,26 @@ fn centre(note: u8) -> f32 {
     let (x, _, w, _) = PIANO.key_rect(note);
     x + w * 0.5
 }
+
+fn chord_bounds(chord: crate::chord::Bracket) -> Option<(f32, f32)> {
+    if chord.count < 2 || chord.opacity <= 0. || chord.high < 21 || chord.low > 108 {
+        return None;
+    }
+    let (x, _, w, _) = KEYS;
+    let left = if chord.low < 21 { x } else { centre(chord.low) };
+    let right = if chord.high > 108 {
+        x + w
+    } else {
+        centre(chord.high)
+    };
+    // Leave room for the count even for a semitone or a clipped interval.
+    if right - left >= 30. {
+        return Some((left, right));
+    }
+    let start = ((left + right - 30.) * 0.5).clamp(x, x + w - 30.);
+    Some((start, start + 30.))
+}
+
 fn frequency_x(hz: f32) -> Option<f32> {
     let midi = 69. + 12. * (hz / 440.).log2();
     if !(21. ..=108.).contains(&midi) {
@@ -49,6 +97,102 @@ fn spectrum_points(bins: &[f32], rate: f32) -> Vec<(f32, f32)> {
     points
 }
 impl Surface {
+    pub(super) fn performance_wheels(&self, d: &mut Draw, p: &Patch, f: &Frame) {
+        let (_, y, _, _) = WHEEL_PANEL;
+        if self.orbit_fraction() > 0. {
+            d.panel_fill(WHEEL_PANEL, PANEL);
+        }
+        let span = if f.chord.sounding >= 2 {
+            f.chord.high - f.chord.low
+        } else {
+            0
+        };
+        for (s, number) in [(CHORD_SIZE, f.chord.sounding), (CHORD_SPAN, span)] {
+            let r @ (x, y, w, h) = source(s);
+            let ink = SOURCE[s];
+            let active = self.source() == Some(s) || self.page == Page::Motion(s);
+            if active || d.is_hovered(r) {
+                d.panel_fill(r, tint(ink, 0.14));
+            }
+            if self.source_assigned(p, s) {
+                d.circle(x + 4., y + 11., 1.8, ink, true);
+            }
+            d.with_label_font(|d| d.text(x + 10., y + 15., SOURCES[s], 11., TEXT));
+            d.text_right(x + w - 4., y + 15., &number.to_string(), 10., ink);
+            slider_fill(d, (x + 10., y + h - 6., w - 14.), 3., 0., f.shared[s], ink);
+        }
+        let pending = *self.monitor.wheels.lock();
+        for (i, (s, label)) in [(PITCH_WHEEL, "Pitch"), (MOD_WHEEL, "Mod")]
+            .into_iter()
+            .enumerate()
+        {
+            let (l, top, width, h) = wheel_rect(i);
+            let cx = l + width * 0.5;
+            let ink = SOURCE[s];
+            if d.is_hovered(source(s)) || self.source() == Some(s) {
+                d.panel_fill(source(s), tint(ink, 0.14));
+            }
+            if self.source_assigned(p, s) {
+                d.circle(cx - 18., y + 7., 1.8, ink, true);
+            }
+            d.with_label_font(|d| d.text_centered(cx, y + 11., label, 11., ink));
+            let n = pending[i].unwrap_or(f.wheels[i]);
+            let cy = top + 5. + (1. - n) * (h - 10.);
+            d.rounded_rect(cx - 14., top, 28., h, 5., BG);
+            d.rounded_rect(cx - 10., top + 2., 20., h - 4., 4., LINE);
+            for ridge in 0..11 {
+                let t = (ridge as f32 + ((1. - n) * 9.).fract()) / 11.;
+                let strength = 1. - (2. * t - 1.).abs();
+                let py = top + 3. + t * (h - 6.);
+                d.line(
+                    cx - 9.,
+                    py,
+                    cx + 9.,
+                    py,
+                    tint(TEXT, 0.09 + 0.28 * strength),
+                    1.,
+                );
+            }
+            d.rounded_rect(cx - 12., cy - 4., 24., 8., 3., BG);
+            d.rounded_rect(cx - 10., cy - 1.5, 20., 3., 1.5, ink);
+            for tick in 0..=4 {
+                let py = top + 5. + tick as f32 * (h - 10.) / 4.;
+                d.line(
+                    cx + 15.,
+                    py,
+                    cx + 18.,
+                    py,
+                    if tick == 2 && i == 0 { ink } else { MUTED },
+                    1.,
+                );
+            }
+        }
+    }
+
+    pub(super) fn chord_bracket(&self, d: &mut Draw, chord: crate::chord::Bracket) {
+        let Some((left, right)) = chord_bounds(chord) else {
+            return;
+        };
+        let mid = (left + right) * 0.5;
+        let y = KEYS.1 + KEYS.3 + 9.5;
+        let count = chord.count.to_string();
+        let ink = tint(SOURCE[CHORD_SPAN], chord.opacity);
+        let font = d.font;
+        d.font = self.bold.get();
+        let gap = 4. + d.text_width(&count, 12.) * 0.5;
+        for (x, end) in [(left, mid - gap), (right, mid + gap)] {
+            d.poly(&[(x, y - 5.), (x, y), (end, y)], ink, 1.25);
+        }
+        d.text_centered(
+            mid,
+            y + 4.,
+            &count,
+            12.,
+            tint(SOURCE[CHORD_SIZE], chord.opacity),
+        );
+        d.font = font;
+    }
+
     pub(super) fn keyboard_with_spectrum(&self, d: &mut Draw, rate: f32) {
         let scope = self.scope.borrow();
         let (x, y, w, h) = KEYS;
@@ -76,44 +220,63 @@ impl Surface {
             d.reset_scissor();
         }
         let hovered = d.hover.and_then(|(x, y)| PIANO.note_at(x, y));
-        let mut white_rects = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 52];
-        let mut white_count = 0usize;
-        let mut black_rects = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 36];
-        let mut black_count = 0usize;
-        let mut outline_segs = [((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32)); 88 * 4];
-        let mut outline_count = 0usize;
+        let mut white = Path::new();
+        let mut black = Path::new();
+        let mut held = Path::new();
+        let mut hover = Path::new();
         for n in PIANO.keys() {
-            let r = PIANO.key_rect(n);
-            if is_black(n) {
-                if black_count < black_rects.len() {
-                    black_rects[black_count] = r;
-                    black_count += 1;
-                }
-            } else if white_count < white_rects.len() {
-                white_rects[white_count] = r;
-                white_count += 1;
-            }
-            let (rx, ry, rw, rh) = r;
-            outline_segs[outline_count] = ((rx, ry), (rx + rw, ry));
-            outline_segs[outline_count + 1] = ((rx + rw, ry), (rx + rw, ry + rh));
-            outline_segs[outline_count + 2] = ((rx + rw, ry + rh), (rx, ry + rh));
-            outline_segs[outline_count + 3] = ((rx, ry + rh), (rx, ry));
-            outline_count += 4;
-        }
-        let white_fill = if d.light { tint(BG, 0.32) } else { tint(TEXT, 0.48) };
-        let black_fill = if d.light { tint(TEXT, 0.76) } else { tint(BG, 0.78) };
-        d.fill_rects(&white_rects[..white_count], white_fill);
-        d.fill_rects(&black_rects[..black_count], black_fill);
-        for n in PIANO.keys() {
-            if self.keyboard.is_down(n) || hovered == Some(n) {
-                Piano::highlight(
-                    d,
-                    PIANO.key_rect(n),
-                    tint(GOLD, if self.keyboard.is_down(n) { 0.72 } else { 0.28 }),
-                );
+            let keys = if is_black(n) { &mut black } else { &mut white };
+            append_key(keys, n, 0.);
+            if self.keyboard.is_down(n) {
+                append_key(&mut held, n, 1.);
+            } else if hovered == Some(n) {
+                append_key(&mut hover, n, 1.);
             }
         }
-        d.stroke_segments(&outline_segs[..outline_count], if d.light { LINE } else { BG }, 1.0);
+        let white_fill = if d.light {
+            tint(BG, 0.32)
+        } else {
+            tint(TEXT, 0.48)
+        };
+        let black_fill = if d.light {
+            tint(TEXT, 0.76)
+        } else {
+            tint(BG, 0.78)
+        };
+        d.c.save();
+        d.c.translate(d.ox + d.offset_x * d.s, d.oy);
+        d.c.scale(d.s, d.s);
+        for (path, fill) in [
+            (&white, white_fill),
+            (&black, black_fill),
+            (&held, tint(GOLD, 0.72)),
+            (&hover, tint(GOLD, 0.28)),
+        ] {
+            if !path.is_empty() {
+                d.c.fill_path(path, &Paint::color(d.color(fill)));
+            }
+        }
+        let outline = Paint::color(d.color(if d.light { LINE } else { BG }));
+        d.c.stroke_path(&white, &outline);
+        d.c.stroke_path(&black, &outline);
+        // Mask the outer corners after compositing the keys and spectrum.
+        let mut corners = Path::new();
+        for (a, b, dx, dy) in [
+            (x, y, 1., 1.),
+            (x + w, y, -1., 1.),
+            (x, y + h, 1., -1.),
+            (x + w, y + h, -1., -1.),
+        ] {
+            corners.move_to(a - dx, b - dy);
+            corners.line_to(a + 8. * dx, b - dy);
+            corners.line_to(a + 8. * dx, b);
+            corners.bezier_to(a + 3.58 * dx, b, a, b + 3.58 * dy, a, b + 8. * dy);
+            corners.line_to(a - dx, b + 8. * dy);
+            corners.close();
+        }
+        d.c.fill_path(&corners, &Paint::color(d.color(BG)));
+        d.c.restore();
+
         const OCTAVE_LABELS: [&str; 8] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"];
         for (idx, n) in (24..=108).step_by(12).enumerate() {
             d.text_centered(
@@ -126,7 +289,7 @@ impl Surface {
         }
     }
 
-    pub(super) fn orbit_wave(&self, d: &mut Draw) {
+    pub(super) fn orbit_wave(&self, d: &mut Draw, bounds: Rect) {
         let scope = self.scope.borrow();
         let peak = scope
             .wave
@@ -137,9 +300,8 @@ impl Surface {
         if peak < 1e-5 || scope.opacity <= 0. {
             return;
         }
-        let (x, y, w, h) = ORBIT_HIT;
+        let (x, y, w, h) = bounds;
         let gain = 0.44 * h / peak.max(0.04);
-        d.scissor(x, y, w, h);
         for (channel, ink) in [(1, SKY), (0, AQUA)] {
             let points: [_; 360] = std::array::from_fn(|i| {
                 (
@@ -149,13 +311,33 @@ impl Surface {
             });
             d.poly(&points, tint(ink, 0.15 * scope.opacity), 1.25);
         }
-        d.reset_scissor();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chord_bracket_tracks_black_keys_and_stays_under_the_visible_keyboard() {
+        let bounds = |low, high| {
+            chord_bounds(crate::chord::Bracket {
+                low,
+                high,
+                count: 2,
+                sounding: 2,
+                opacity: 1.,
+            })
+        };
+        assert_eq!(bounds(49, 66), Some((centre(49), centre(66))));
+        assert_eq!(bounds(0, 127), Some((KEYS.0, KEYS.0 + KEYS.2)));
+        assert_eq!(bounds(0, 16), None);
+        assert_eq!(bounds(115, 120), None);
+        for n in 21..108 {
+            let (l, r) = bounds(n, n + 1).unwrap();
+            assert!(l >= KEYS.0 && r <= KEYS.0 + KEYS.2 && r - l >= 29.99);
+        }
+    }
 
     #[test]
     fn pitches_and_pointer_hits_share_all_88_key_centres() {

@@ -87,6 +87,7 @@ enum Output {
 }
 
 pub struct Engine {
+    wear: pleasant_dsp::wear::KeyboardWear,
     tail: usize,
     model: Model,
     keys: Vec<Slot>,
@@ -137,6 +138,7 @@ impl Engine {
         Self {
             model,
             monitor: 0.,
+            wear: Default::default(),
             monitor_target: 0.,
             monitor_gains: [1.; 2],
             monitor_step: 1. / (0.004 * solver_rate),
@@ -304,6 +306,12 @@ impl Engine {
         let slot = &mut self.keys[i];
         slot.set_pickup_distance_mm(self.gap_mm);
         slot.set_pad_release(self.pad_release);
+        let wear = self.wear.strike(i as u8);
+        match &mut slot.reed {
+            Key::Pad(k) => k.set_wear(wear),
+            Key::Plectrum(k) => k.set_wear(wear),
+        }
+        let velocity = wear.velocity(velocity);
         slot.reed
             .press((velocity.clamp(0., 1.) * 127.).round().max(1.0) as u8);
         slot.tail = None;
@@ -377,6 +385,10 @@ impl Engine {
         slot.tail = None;
         slot.choke = 0;
     }
+    pub fn set_age(&mut self, age: pleasant_dsp::wear::Age) {
+        self.wear.set_age(age);
+    }
+
     pub fn reset(&mut self) {
         self.tail = 0;
         while let Some(i) = self.sounding.pop() {
@@ -507,6 +519,35 @@ fn mix_monitor(external: f64, secondary: f64, mix: &mut f64, target: f64, step: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pianet_t_return_burst_tracks_register_after_a_soft_strike() {
+        // Same 4 ms energy window and six consecutive half-ms hops as
+        // research/compare_t.py. The direct releases have unknown lead-ins.
+        let mut e = Engine::new(Model::T, 48000.);
+        for (note, expected) in [(45, 23.0..39.0), (65, 5.0..15.0), (81, 2.0..7.0)] {
+            e.reset();
+            e.note_on(note, 40. / 127.);
+            e.render(&mut vec![0.; 72000]);
+            e.note_off(note);
+            let mut tail = vec![0.; 7200];
+            e.render(&mut tail);
+            let energy: Vec<f64> = tail
+                .windows(192)
+                .map(|w| w.iter().map(|&x| f64::from(x).powi(2)).sum())
+                .collect();
+            let peak = (0..energy.len())
+                .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
+                .unwrap();
+            let hops: Vec<_> = energy[peak..].iter().step_by(24).collect();
+            let ms = hops
+                .windows(6)
+                .position(|w| w.iter().all(|&&x| x < energy[peak] * 0.1))
+                .unwrap() as f64
+                * 0.5;
+            assert!(expected.contains(&ms), "MIDI {note} took {ms} ms");
+        }
+    }
 
     #[test]
     fn sustain_mod_only_catches_released_pad_actions() {

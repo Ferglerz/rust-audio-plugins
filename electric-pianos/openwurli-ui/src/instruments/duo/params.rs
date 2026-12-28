@@ -63,8 +63,6 @@ pub struct DuoTone {
     pub mute: BoolParam,
     #[id = "power"]
     pub power: BoolParam,
-    #[id = "record"]
-    pub recording: BoolParam,
     midi_foot: AtomicBool,
 }
 impl Default for DuoTone {
@@ -90,7 +88,6 @@ impl Default for DuoTone {
             pianet_volume: slider("Duo Pianet Volume"),
             mute: BoolParam::new("Duo String Mute", false),
             power: BoolParam::new("Duo Power", true),
-            recording: BoolParam::new("Duo Separate Recording Outputs", false),
             midi_foot: AtomicBool::new(false),
         }
     }
@@ -106,11 +103,8 @@ impl DuoTone {
         self.midi_foot.store(midi_foot, Ordering::Relaxed);
         self.board_controls(self.foot.value() || midi_foot)
     }
-    pub fn display_state(&self) -> (hohner_duo::Controls, bool) {
-        (
-            self.board_controls(self.foot_is_b()),
-            self.separate_outputs(),
-        )
+    pub fn display_state(&self) -> hohner_duo::Controls {
+        self.board_controls(self.foot_is_b())
     }
     fn board_controls(&self, foot: bool) -> hohner_duo::Controls {
         hohner_duo::Controls {
@@ -130,8 +124,5 @@ impl DuoTone {
             power: self.power.value(),
             ..Default::default()
         }
-    }
-    pub fn separate_outputs(&self) -> bool {
-        self.recording.value()
     }
 }

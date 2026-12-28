@@ -13,9 +13,14 @@ pub struct Setting {
     #[serde(default)]
     pub fall: u8,
 }
-const TIMING_WIDTH: usize = N + STORED_SLOTS;
+const TIMING_WIDTH: usize = DESTINATIONS.len() + SLOTS.len();
 pub fn id(s: usize, i: usize) -> u16 {
-    (1 + s * TIMING_WIDTH + if i < N { CHANNEL[i] } else { N + (i - N) }) as u16
+    (1 + s * TIMING_WIDTH
+        + if i < N {
+            CHANNEL[i]
+        } else {
+            DESTINATIONS.len() + (i - N)
+        }) as u16
 }
 impl Setting {
     pub fn ms(self) -> u16 {
@@ -36,23 +41,15 @@ impl Setting {
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timing(#[serde(deserialize_with = "read_settings")] pub [Setting; LIMIT]);
 
-// Discard retired destinations on restore so they do not consume route capacity.
 fn read_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Setting; LIMIT], D::Error> {
     let stored = <[Setting; LIMIT]>::deserialize(d)?;
-    let mut settings = [Setting::default(); LIMIT];
-    let keep = stored.into_iter().take_while(|s| s.key != 0).filter(|s| {
-        let index = (s.key - 1) as usize;
-        let channel = index % TIMING_WIDTH;
-        if channel >= N {
-            channel - N < SLOTS.len()
-        } else {
-            !retired(DESTINATIONS[channel])
-        }
-    });
-    for (slot, setting) in settings.iter_mut().zip(keep) {
-        *slot = setting;
+    if stored
+        .iter()
+        .any(|s| s.key as usize > TIMING_WIDTH * SOURCES.len())
+    {
+        return Err(serde::de::Error::custom("Invalid timing destination"));
     }
-    Ok(settings)
+    Ok(stored)
 }
 impl Timing {
     pub fn get(&self, key: u16) -> Option<usize> {
@@ -125,7 +122,7 @@ impl State {
             let index = opt.key as usize - 1;
             let s = index / TIMING_WIDTH;
             if let Some(&x) = src.get(s) {
-                self.slots[n].tick(opt, x, is_lfo(s), dt);
+                self.slots[n].tick(opt, x, bipolar_source(s), dt);
                 n += 1;
             }
         }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{filters, waves};
-use pleasant_ui::{with_alpha as tint, BG, LINE, MUTED, PANEL, TEXT};
+use pleasant_ui::{with_alpha as tint, BG, LINE, PANEL, TEXT};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 pub(super) fn grid(d: &mut Draw, r: Rect, columns: usize) {
@@ -49,7 +49,7 @@ pub fn response(d: &mut Draw, frame: &Frame, c: Ink, j: usize) {
     let section = filters::Section::new(k, j, frame.note, rate);
     let points: [_; 161] = std::array::from_fn(|i| {
         let t = i as f32 / 160.;
-        let mag = section.magnitude(cutoff(t), rate);
+        let mag = section.magnitude(cutoff(t), rate, k, j);
         let n = (0.65 + 0.36 * mag.max(0.001).log10()).clamp(0., 1.);
         (x + 2. + (w - 4.) * t, y + h - 4. - (h - 9.) * n)
     });
@@ -74,9 +74,28 @@ pub(super) fn envelope_nodes(k: &[f32; N], start: usize, r: Rect) -> [(f32, f32)
         point(release, k[start + 2]),
     ]
 }
-pub fn envelope(d: &mut Draw, frame: &Frame, c: Ink) {
-    env_graph(d, ENV_PLOT, frame, ATTACK, 2, c, false);
+
+fn decay_level(sustain: f32, t: f32) -> f32 {
+    sustain + (1. - sustain) * (-5. * t).exp()
 }
+
+pub(super) fn env_preview(d: &mut Draw, stages: [Rect; 4], sustain: f32, c: Ink) {
+    let [(x, y, _, h), (peak, _, decay, _), _, (release, _, tail, _)] = stages;
+    let bottom = y + h - 4.;
+    let height = h - 8.;
+    let held = bottom - height * sustain;
+    let mut points = [(x, bottom); 20];
+    for (i, point) in points[1..17].iter_mut().enumerate() {
+        let t = i as f32 / 16.;
+        *point = (peak + decay * t, bottom - height * decay_level(sustain, t));
+    }
+    points[17] = (peak + decay, held);
+    points[18] = (release, held);
+    points[19] = (release + tail, bottom);
+    d.area(&points, bottom, tint(c, 0.14));
+    d.poly(&points, c, 1.45);
+}
+
 pub fn env_graph(
     d: &mut Draw,
     r: Rect,
@@ -97,7 +116,7 @@ pub fn env_graph(
         if t < a {
             t / a
         } else if t < b {
-            k[start + 2] + (1. - k[start + 2]) * (-5. * (t - a) / (b - a)).exp()
+            decay_level(k[start + 2], (t - a) / (b - a))
         } else if t < release {
             k[start + 2]
         } else {
@@ -127,24 +146,21 @@ pub fn env_graph(
     }
 }
 
-pub fn shaper(d: &mut Draw, r: Rect, k: usize, frame: &Frame, c: Ink) {
-    let (x, y, w, h) = r;
-    grid(d, r, 8);
-    let dry = [(x + 4., y + h - 5.), (x + w - 4., y + 5.)];
-    d.line(x + w / 2., y + 1., x + w / 2., y + h - 1., LINE, 1.);
-    d.line(x + 1., y + h / 2., x + w - 1., y + h / 2., LINE, 1.);
-    d.poly(&dry, tint(MUTED, 0.32), 1.);
-    let points: [_; 241] = std::array::from_fn(|i| {
-        let t = i as f32 / 240.;
+pub fn shaper(d: &mut Draw, (cx, cy): (f32, f32), radius: f32, k: usize, frame: &Frame, c: Ink) {
+    // Inscribe the transfer curve in the dial, including hard clipping at the corners.
+    let half = radius * std::f32::consts::FRAC_1_SQRT_2;
+    d.line(cx - half, cy, cx + half, cy, LINE, 1.);
+    let points: [_; 81] = std::array::from_fn(|i| {
+        let t = i as f32 / 80.;
         let amp = waves::shape(
             t * 2. - 1.,
             frame.values[k],
             frame.values[k + 1],
             frame.values[curve_y(k)],
         );
-        (x + 4. + t * (w - 8.), y + h / 2. - amp * (h / 2. - 5.))
+        (cx + (2. * t - 1.) * half, cy - amp * half)
     });
-    d.area(&points, y + h / 2., tint(c, 0.09));
+    d.area(&points, cy, tint(c, 0.09));
     glow(d, &points, c);
 }
 
@@ -177,18 +193,49 @@ pub fn low_freq(d: &mut Draw, s: usize, r: Rect, frame: &Frame, c: Ink, global: 
     }
 }
 
+pub(super) fn dial(d: &mut Draw, center: (f32, f32), radius: f32, origin: f32, value: f32, c: Ink) {
+    d.circle(
+        center.0,
+        center.1,
+        radius - 3.,
+        pleasant_ui::theme::KNOB_CAP,
+        true,
+    );
+    arc(d, center, radius, 0., 1., LINE, 3.);
+    arc(d, center, radius, origin, value, c, 3.);
+}
+
+// Keep macro and scene colours visible even at zero.
+pub(super) fn amount_dial(d: &mut Draw, center: (f32, f32), radius: f32, value: f32, c: Ink) {
+    dial(d, center, radius, 0., value, c);
+    range(d, center, radius, value, 1., tint(c, 0.22));
+    let (sy, sx) = ((1.5 + 3. * value) * FRAC_PI_2).sin_cos();
+    d.line(
+        center.0 + (radius - 7.) * sx,
+        center.1 + (radius - 7.) * sy,
+        center.0 + radius * sx,
+        center.1 + radius * sy,
+        c,
+        2.,
+    );
+}
+
 pub fn range(d: &mut Draw, center: (f32, f32), radius: f32, start: f32, end: f32, c: Ink) {
-    let points: [_; 23] = std::array::from_fn(|i| {
-        let n = start + (end - start) * i as f32 / 22.;
-        let (s, co) = ((1.5 + 3. * n.clamp(0., 1.)) * FRAC_PI_2).sin_cos();
+    arc(d, center, radius, start, end, c, 1.8);
+}
+
+fn arc(d: &mut Draw, center: (f32, f32), radius: f32, start: f32, end: f32, c: Ink, width: f32) {
+    let start = start.clamp(0., 1.);
+    let end = end.clamp(0., 1.);
+    if start == end {
+        return;
+    }
+    let points: [_; 33] = std::array::from_fn(|i| {
+        let n = start + (end - start) * i as f32 / 32.;
+        let (s, co) = ((1.5 + 3. * n) * FRAC_PI_2).sin_cos();
         (center.0 + co * radius, center.1 + s * radius)
     });
-    if start != end {
-        d.poly(&points, c, 1.8);
-    }
-    let (x, y) = points[22];
-    d.circle(x, y, 2.5, c, true);
-    d.circle(x, y, 0.85, PANEL, true);
+    d.poly(&points, c, width);
 }
 
 pub fn editor(d: &mut Draw, j: usize, lfo: &Lfo, f: &Frame, global: bool, c: Ink) {

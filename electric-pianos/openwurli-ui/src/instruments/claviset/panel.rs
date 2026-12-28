@@ -13,7 +13,6 @@ use pleasant_ui::{
 pub(super) enum Part {
     FootSwell,
     KneeSwell,
-    Tone,
     Depth,
     Rate,
     Register(usize),
@@ -21,7 +20,7 @@ pub(super) enum Part {
     Sustain,
     Power,
 }
-const NAMES: [&str; 9] = [
+pub(super) const NAMES: [&str; 9] = [
     "Bass",
     "Guitar",
     "Tutti",
@@ -39,7 +38,6 @@ impl Part {
         Some(match self {
             Self::FootSwell => Knob::ClavisetSwell,
             Self::KneeSwell => Knob::PianotronSwell,
-            Self::Tone => Knob::PianotronTone,
             Self::Depth => Knob::PianotronDepth,
             Self::Rate => Knob::PianotronRate,
             _ => return None,
@@ -48,24 +46,18 @@ impl Part {
     pub(super) fn rect(self) -> Rect {
         match self {
             Self::FootSwell => (451., 113., 229., 40.),
-            Self::KneeSwell => (38., 285., 146., 79.),
-            Self::Tone => (204., 285., 146., 79.),
-            Self::Depth => (370., 285., 146., 79.),
-            Self::Rate => (536., 285., 146., 79.),
+            Self::KneeSwell => (362., 278., 326., 46.),
+            Self::Depth => (362., 339., 161., 45.),
+            Self::Rate => (527., 339., 161., 45.),
             Self::Register(i) => (
-                30. + (i % 3) as f32 * 104.,
-                271. + (i / 3) as f32 * 39.,
-                100.,
-                34.,
+                361. + (i % 3) as f32 * 112.,
+                272. + (i / 3) as f32 * 30.,
+                108.,
+                26.,
             ),
-            Self::Modulation(i) => (
-                365. + (i % 2) as f32 * 101.,
-                296. + (i / 2) as f32 * 36.,
-                96.,
-                31.,
-            ),
-            Self::Sustain => (451., 171., 229., 29.),
-            Self::Power => (586., 313., 94., 31.),
+            Self::Modulation(i) => (430. + i as f32 * 67., 365., 63., 25.),
+            Self::Sustain => (451., 171., 118., 29.),
+            Self::Power => (582., 171., 98., 29.),
         }
     }
     pub(super) fn slider_value(self, x: f32) -> f32 {
@@ -75,7 +67,6 @@ impl Part {
         match self{
             Self::FootSwell=>"Move the left volume pedal. MIDI CC11 takes control of its travel.",
             Self::KneeSwell=>"Move the knee lever under the keyboard. MIDI CC11 takes control of its travel.",
-            Self::Tone=>"Turn the Selmer tone control from its low to high voicing.",
             Self::Depth=>"Set the depth of the Selmer’s amplitude modulation.",
             Self::Rate=>"Set the frequency of the Selmer’s amplitude modulation.",
             Self::Register(_)=>"Select one register from the interlocking tone tabs.",
@@ -105,7 +96,7 @@ impl PianoView {
                 .chain((0..4).map(Part::Modulation))
                 .chain([Part::Sustain, Part::Power, Part::FootSwell])
                 .find(|p| hit(*p)),
-            CamPiano::Pianotron => [Part::KneeSwell, Part::Tone, Part::Depth, Part::Rate]
+            CamPiano::Pianotron => [Part::KneeSwell, Part::Depth, Part::Rate]
                 .into_iter()
                 .find(|p| hit(*p)),
         };
@@ -232,7 +223,7 @@ impl PianoView {
                         GOLD,
                     );
                 }
-                d.text(370., 285., "VIBRATO", 11., TEAL);
+                d.text(361., 381., "VIBRATO", 11., TEAL);
                 for (i, name) in RATES.into_iter().enumerate() {
                     d.button(
                         Part::Modulation(i).rect(),
@@ -249,7 +240,6 @@ impl PianoView {
                 d.text(451., 183., "9 V PREAMP", 11., TEXT);
                 for (part, label, v) in [
                     (Part::KneeSwell, "KNEE SWELL", c.swell),
-                    (Part::Tone, "TONE", c.tone),
                     (Part::Depth, "VIBRATO DEPTH", c.depth),
                     (Part::Rate, "VIBRATO SPEED", c.rate),
                 ] {

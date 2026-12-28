@@ -113,7 +113,7 @@ impl Launch {
 }
 
 pub struct Action {
-    course: LiveCourse,
+    pub(crate) course: LiveCourse,
     launch: Option<Launch>,
     steps: usize,
     dt: f64,

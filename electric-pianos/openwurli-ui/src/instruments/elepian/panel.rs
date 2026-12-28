@@ -10,23 +10,20 @@ use pleasant_ui::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Volume,
-    Tone,
     Alignment,
     Sustain,
 }
 impl Part {
     pub(super) fn rect(self) -> Rect {
         match self {
-            Self::Volume => (37., 292., 147., 57.),
-            Self::Tone => (205., 292., 147., 57.),
-            Self::Alignment => (372., 292., 147., 57.),
-            Self::Sustain => (541., 306., 137., 35.),
+            Self::Volume => (362., 289., 151., 46.),
+            Self::Alignment => (522., 289., 166., 46.),
+            Self::Sustain => (368., 343., 314., 34.),
         }
     }
     pub(super) fn level(self) -> Option<Knob> {
         match self {
             Self::Volume => Some(Knob::ElepianVolume),
-            Self::Tone => Some(Knob::ElepianTone),
             Self::Alignment => Some(Knob::ElepianAlignment),
             Self::Sustain => None,
         }
@@ -37,7 +34,6 @@ impl Part {
     pub(super) fn help(self) -> &'static str {
         match self{
         Self::Volume=>"Move the wiper of the 100 kΩ volume pot at the passive output.",
-        Self::Tone=>"Move the 100 kΩ tone pot. Its wiper connects the 0.047 µF capacitor to the pickup signal.",
         Self::Alignment=>"Move the lower pickup screw across the reed tip to change the balance of fundamental and harmonics.",
         Self::Sustain=>"Move the pedal rod to lift the rear reed dampers. MIDI CC64 also operates the rod."
     }
@@ -49,7 +45,7 @@ impl PianoView {
         if point_in_rect(x, y, (36., 100., 395., 138.)) {
             return Some(Target::HohnerKey);
         }
-        [Part::Volume, Part::Tone, Part::Alignment, Part::Sustain]
+        [Part::Volume, Part::Alignment, Part::Sustain]
             .into_iter()
             .find(|p| point_in_rect(x, y, p.rect()))
             .map(Target::Elepian)
@@ -163,7 +159,6 @@ impl PianoView {
         d.panel((18., 264., 692., 134.), PANEL, LINE);
         for (p, label, v) in [
             (Part::Volume, "VOLUME", c.volume),
-            (Part::Tone, "TONE", c.tone),
             (Part::Alignment, "ALIGNMENT", (c.alignment_mm + 1.) * 0.5),
         ] {
             let value = if p == Part::Alignment {

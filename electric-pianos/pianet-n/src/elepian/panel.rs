@@ -17,6 +17,7 @@ impl Default for Controls {
     }
 }
 pub struct Panel {
+    eq_ratios: [f64; 1],
     rate: f64,
     load: f64,
     pub(super) controls: Controls,
@@ -26,6 +27,7 @@ impl Panel {
     pub fn new(rate: f64, load: f64) -> Self {
         assert!(rate.is_finite() && rate > 0. && load.is_finite() && load > 0.);
         let mut p = Self {
+            eq_ratios: [1.; 1],
             rate,
             load,
             controls: Controls::default(),
@@ -33,6 +35,12 @@ impl Panel {
         };
         p.compile();
         p
+    }
+    pub fn set_eq_ratios(&mut self, ratios: [f64; 1]) {
+        if self.eq_ratios != ratios {
+            self.eq_ratios = ratios;
+            self.compile();
+        }
     }
     pub fn set(&mut self, c: Controls) {
         let c = Controls {
@@ -64,7 +72,7 @@ impl Panel {
         // same physical wiper node when an automated control moves.
         c.r(3, 4, (r * tone).max(0.001));
         c.r(4, 0, (r * (1. - tone)).max(0.001));
-        c.c(4, 0, 0.047e-6);
+        c.c(4, 0, 0.047e-6 / self.eq_ratios[0]);
         c.r(3, 5, (r * (1. - vol)).max(0.001));
         c.r(5, 0, (r * vol).max(0.001));
         c.r(5, 0, self.load);
