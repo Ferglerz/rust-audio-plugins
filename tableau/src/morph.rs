@@ -492,8 +492,11 @@ impl Shared {
             .pad
             .advance(self.orbit, dt, orbit_k, settings.bpm);
         if mixer.orbit {
-            let raw_xy = settings.design.pad.xy(orbit_k, self.orbit, self.note);
-            let xy = self.orbit_glide.step(raw_xy, dt, fade_s);
+            let base_xy = settings.design.pad.base_xy(orbit_k, self.orbit, self.note);
+            let glide_xy = self.orbit_glide.step(base_xy, dt, fade_s);
+            let [jx, jy] =
+                crate::studio::Pad::jitter_offset(self.orbit, self.note, orbit_k[209]);
+            let xy = [glide_xy[0] + jx, glide_xy[1] + jy];
             settings
                 .design
                 .pad

@@ -73,7 +73,15 @@ impl Surface {
     pub(super) fn edit_source(&mut self, s: usize) {
         self.selected = None;
         self.last_source = s;
+        if let Some(g) = ModGroup::for_source(s) {
+            self.last_group_source[g as usize] = s;
+        }
         self.open_page(Page::Motion(s));
+    }
+
+    pub(super) fn edit_group(&mut self, group: ModGroup) {
+        let s = self.last_group_source[group as usize];
+        self.edit_source(s);
     }
 
     pub(super) fn reveal(&mut self, k: Value) {

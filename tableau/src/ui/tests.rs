@@ -407,25 +407,37 @@ fn header_tabs_remember_editors_and_active_tabs_go_home_without_sound_edits() {
 }
 
 #[test]
-fn source_chevrons_open_the_matching_editor_and_leave_routing_alone() {
+fn group_headers_open_matching_editors_and_collapsible_rows_expand() {
     let mut ui = view();
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
     let before = ui.sound();
-    for s in (0..SOURCES.len()).rev() {
-        let expected = match s {
-            0..=1 | VELOCITY | 9..=20 | MAIN_MOD | AUX_MOD => Page::Motion(s),
-            _ => {
-                assert!(source_link(s).is_none());
-                continue;
-            }
-        };
-        tap(&mut ui, &mut ev, source_link(s).unwrap());
-        assert_eq!(ui.page, expected, "{}", SOURCES[s]);
+    for group in ModGroup::ALL {
+        tap(&mut ui, &mut ev, group.header_rect());
+        assert_eq!(ui.page, Page::Motion(group.default_source()), "{group:?}");
         assert!(ui.selected.is_none());
-        if (11..=12).contains(&s) {
-            assert_eq!(ui.generator(), s - 11);
+        if let Some(col) = ModGroup::collapsible_for(group.default_source()) {
+            let sources = col.sources();
+            for (row, &src) in sources.iter().enumerate() {
+                let current_exp = match ui.page {
+                    Page::Motion(cur) => sources.iter().position(|&id| id == cur).unwrap(),
+                    _ => unreachable!(),
+                };
+                if row != current_exp {
+                    let r = collapsible_row(row, current_exp, sources.len(), col.collapsed_height());
+                    tap(&mut ui, &mut ev, motion_expand_btn(r));
+                    assert_eq!(ui.page, Page::Motion(src), "{group:?} row {row}");
+                }
+                if (11..=12).contains(&src) {
+                    assert_eq!(ui.generator(), src - 11);
+                }
+            }
+            // Re-opening the group via the rail header returns to the last expanded row.
+            let last = *sources.last().unwrap();
+            ui.open_page(Page::Oscillators(0));
+            tap(&mut ui, &mut ev, group.header_rect());
+            assert_eq!(ui.page, Page::Motion(last));
         }
     }
     ui.open_page(Page::Oscillators(0));
@@ -459,7 +471,7 @@ fn active_routes_reveal_destinations_and_inspector_returns_from_scene_inputs() {
     tap(&mut ui, &mut ev, (155., 145. + 45. * n as f32, 140., 34.));
     assert_eq!(ui.page, Page::Oscillators(0));
     assert_eq!(ui.highlight.unwrap().0, FRAME_POSITION);
-    assert_eq!(N, 524);
+    assert_eq!(N, 532);
     for (i, name) in NAMES.iter().enumerate() {
         if retired(i) {
             assert!(ui.locate(i).is_none());
@@ -873,6 +885,38 @@ fn render_editor() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/tableau");
     std::fs::create_dir_all(&folder).unwrap();
     let mut ui = view();
+    if preview.as_deref() == Some("MotionGroups") {
+        let mut gl = pleasant_ui::preview::OffscreenGl::new();
+        ui.controls.design.write().gestures[0].apply_recipe(0);
+        ui.controls.design.write().generators[0].mode = 1;
+        for (name, page, light) in [
+            ("MotionRailDark", Page::Oscillators(0), false),
+            ("MotionRailLight", Page::Oscillators(0), true),
+            ("MotionMacros1", Page::Motion(9), false),
+            ("MotionMacros3", Page::Motion(11), false),
+            ("MotionLfo1", Page::Motion(0), false),
+            ("MotionLfo3", Page::Motion(15), false),
+            ("MotionEnv5", Page::Motion(17), false),
+            ("MotionRandom", Page::Motion(7), false),
+            ("MotionExpression", Page::Motion(PRESSURE), false),
+        ] {
+            ui.page = page;
+            gl.render_ppm(
+                SIZE.0 as u32,
+                SIZE.1 as u32,
+                folder.join(format!("{name}.ppm")),
+                |canvas| {
+                    ui.render(
+                        canvas,
+                        (0., 0., SIZE.0, SIZE.1),
+                        light,
+                        if light { "LIGHT" } else { "DARK" },
+                    );
+                },
+            );
+        }
+        return;
+    }
     if preview.as_deref() == Some("Rack") {
         use crate::effects::{DELAY, EQ, J_MODE, PHASER, POWER, REVERB};
         let mut gl = pleasant_ui::preview::OffscreenGl::new();
@@ -1184,6 +1228,7 @@ fn render_editor() {
     for (name, page, light) in [
         ("Orbit", Page::Oscillators(0), false),
         ("OrbitExpanded", Page::Oscillators(0), false),
+        ("OrbitExpandedLight", Page::Oscillators(0), true),
         ("OrbitLight", Page::Oscillators(0), true),
         ("Tone", Page::Filters, false),
         ("ToneLight", Page::Filters, true),
@@ -1299,7 +1344,7 @@ fn render_editor() {
             }
         }
         ui.page = page;
-        ui.orbit_expanded = name == "OrbitExpanded";
+        ui.orbit_expanded = name.starts_with("OrbitExpanded");
         if name == "NoiseInput" {
             ui.controls.design.write().input.aux_send = crate::input::AuxSendSource::Both;
         }
@@ -1392,7 +1437,8 @@ fn render_editor() {
             ui.browser.refresh_in(None);
         }
         ui.menu = if name == "PressureMode" {
-            ui.menu_for(Hit::GestureMode, GESTURE_MODE_BTN.0, GESTURE_MODE_BTN.1)
+            let btn = gesture_mode_btn(gesture_row_index(PRESSURE));
+            ui.menu_for(Hit::GestureMode, btn.0, btn.1)
         } else if name == "GlideCurves" {
             ui.menu_for(Hit::GlideCurve, GLIDE_CURVE.0, GLIDE_CURVE.1)
         } else if name == "Takeover" {
@@ -2433,9 +2479,9 @@ fn studio_records_edits_and_restores_controls() {
     drag(&mut ui, REDO, 0);
     assert!(ui.controls.design.read().pad.count > 0);
     ui.page = Page::Motion(11);
-    drag(&mut ui, GENERATOR_GRAPH, 16);
+    drag(&mut ui, generator_graph_rect(0, false), 16);
     assert_eq!(ui.controls.design.read().generators[0].mode, 1);
-    drag(&mut ui, gen_button(4), 0);
+    drag(&mut ui, gen_button(0, 4), 0);
     assert!(ui.expression.is_some());
     for ch in "tri(t)*v".chars() {
         ui.input(&mut ev, &WindowEvent::CharInput(ch), 0., 0.);
@@ -2466,9 +2512,9 @@ fn switching_envelopes_and_route_timing_does_not_change_depth() {
         }
     };
     ui.page = Page::Motion(17);
-    click(&mut ui, source_link(19).unwrap());
+    click(&mut ui, motion_expand_btn(mod_env_row(2, 0)));
     assert_eq!(
-        ui.hit_at(curve(4).0 + 12., curve(4).1 + 20.),
+        ui.hit_at(curve(6).0 + 12., curve(6).1 + 20.),
         Some(Hit::Curve(6))
     );
     click(&mut ui, marker(6, false));
@@ -2653,7 +2699,9 @@ fn envelope_link_and_shared_page_preserve_independent_gestures() {
     let mut ev = EventContext::new_with_current(&mut cx, target);
     ui.controls.set_solo(Some(0));
     tap(&mut ui, &mut ev, ENV_LINK);
-    assert_eq!(ui.page, Page::Motion(2));
+    assert_eq!(ui.page, Page::default());
+    assert!(ui.controls.design.read().split_envelopes);
+    tap(&mut ui, &mut ev, ENV_LINK);
     assert!(!ui.controls.design.read().split_envelopes);
     tap(&mut ui, &mut ev, ENV_OPEN);
     assert_eq!(ui.page, Page::Motion(2));
@@ -2801,53 +2849,100 @@ fn compact_navigation_and_destination_picker_are_non_destructive() {
 }
 
 #[test]
-fn macro_column_keeps_random_rates_and_audio_sources_above_expression() {
+fn rail_groups_macros_across_top_and_grids_without_overlap() {
     let ui = view();
-    let mut bottom = rail_tab(false).1 + rail_tab(false).3;
-    let (left, top, width, height) = RANDOM_PANEL;
+    let tabs_bottom = rail_tab(false).1 + rail_tab(false).3;
+    assert!(tabs_bottom <= MACRO_HEADER.1);
+    // 4 macro knobs sit horizontally across the top below the Macros header.
+    let mut prev_right = MOD_STRIP.0;
+    let macro_y = source(9).1;
     for j in 0..4 {
-        let (_, y, _, h) = source(9 + j);
-        let (_, dial_y, _, dial_h) = macro_dial(j);
-        assert!(bottom <= y && y + h <= dial_y);
-        bottom = dial_y + dial_h;
+        let (x, y, w, h) = source(9 + j);
+        let (dx, dy, dw, dh) = macro_dial(j);
+        assert_eq!(y, macro_y);
+        assert!(y >= MACRO_HEADER.1 + MACRO_HEADER.3);
+        assert!(x >= prev_right && x + w <= MOD_STRIP.0 + MOD_STRIP.2);
+        assert!(dx >= x && dx + dw <= x + w && dy > y && dy + dh <= y + h);
+        prev_right = x + w;
     }
-    assert!(bottom < top && left + width < SOURCE_X);
-    assert_eq!(ui.hit_at(left + 12., top + 12.), None);
-    for s in [
-        7, 8, MAIN_MOD, AUX_MOD, GAIN_REDUCTION, VELOCITY, PRESSURE, SLIDE, GLIDE_VELOCITY,
-    ] {
+    // LFO 1 & 2 share row 1, LFO 3 & 4 share row 2.
+    assert_eq!(source(0).1, source(1).1);
+    assert!(source(0).0 + source(0).2 < source(1).0);
+    assert_eq!(source(15).1, source(16).1);
+    assert!(source(15).1 > source(0).1 + source(0).3);
+    assert!(source(15).0 + source(15).2 < source(16).0);
+    // Random Hold and Smooth sit side by side inside RANDOM_PANEL with rate bars below labels.
+    let (rleft, rtop, rwidth, rheight) = RANDOM_PANEL;
+    assert!(rleft >= MOD_STRIP.0 && rleft + rwidth <= MOD_STRIP.0 + MOD_STRIP.2);
+    assert_eq!(source(7).1, source(8).1);
+    assert!(source(7).0 + source(7).2 < source(8).0);
+    for s in [7, 8] {
         let (x, y, w, h) = source(s);
-        assert!(x >= MOD_STRIP.0 && x + w <= SOURCE_X && y >= bottom);
-        assert_eq!(ui.hit_at(x + 12., y + 10.), Some(Hit::Source(s)));
-        if matches!(s, 7 | 8) {
-            let (l, t, bar_w, bar_h) = motion_bar(RANDOM + s - 7);
-            assert!(l >= x && l + bar_w <= x + w && t > y && t + bar_h <= y + h);
-            assert!(y >= top + 24. && y + h <= top + height);
-        } else {
-            assert!(y >= top + height);
-        }
-        bottom = y + h;
+        let (l, t, bar_w, bar_h) = motion_bar(RANDOM + s - 7);
+        assert!(y >= rtop + 18. && y + h <= rtop + rheight);
+        assert!(l >= x && l + bar_w <= x + w && t > y && t + bar_h <= y + h);
+        assert_eq!(ui.hit_at(x + 12., y + 8.), Some(Hit::Source(s)));
+        assert_eq!(
+            ui.hit_at(l + bar_w * 0.5, t + bar_h * 0.5),
+            Some(Hit::Value(Value::Knob(RANDOM + s - 7)))
+        );
     }
-    assert!(bottom <= MOD_STRIP.1 + MOD_STRIP.3);
+    // All 27 rail sources, group headers, and route links stay inside MOD_STRIP without overlap.
+    let mut boxes: Vec<(&str, Rect)> = Vec::new();
+    for group in ModGroup::ALL {
+        boxes.push((group.title(), group.header_rect()));
+    }
+    boxes.push(("env_link", ENV_LINK));
+    for (r, _, label) in ROUTE_LINKS {
+        boxes.push((label, r));
+    }
+    for s in 0..SOURCES.len() {
+        if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+            continue;
+        }
+        boxes.push((SOURCES[s], source(s)));
+    }
+    for (i, &(name_a, a)) in boxes.iter().enumerate() {
+        assert!(
+            a.0 >= MOD_STRIP.0
+                && a.1 >= tabs_bottom
+                && a.0 + a.2 <= MOD_STRIP.0 + MOD_STRIP.2
+                && a.1 + a.3 <= MOD_STRIP.1 + MOD_STRIP.3,
+            "{name_a} out of MOD_STRIP: {a:?}"
+        );
+        for &(name_b, b) in &boxes[i + 1..] {
+            let overlaps =
+                a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1;
+            assert!(!overlaps, "{name_a} {a:?} overlaps {name_b} {b:?}");
+        }
+    }
 }
 
 #[test]
 fn source_labels_and_tuning_fields_keep_separate_edit_and_route_targets() {
     let mut ui = view();
     for j in 0..4 {
-        let (x, y, _, _) = source(9 + j);
-        assert_eq!(ui.hit_at(x + 30., y + 14.), Some(Hit::Source(j + 9)));
-        let (x, y, w, h) = macro_dial(j);
+        let (x, y, w, _) = source(9 + j);
+        assert_eq!(ui.hit_at(x + w / 2., y + 8.), Some(Hit::Source(j + 9)));
+        let (dx, dy, dw, dh) = macro_dial(j);
         assert_eq!(
-            ui.hit_at(x + w / 2., y + h / 2.),
+            ui.hit_at(dx + dw / 2., dy + dh / 2.),
             Some(Hit::Value(Value::Macro(j)))
+        );
+    }
+    for group in ModGroup::ALL {
+        let (hx, hy, hw, hh) = group.header_rect();
+        assert_eq!(
+            ui.hit_at(hx + hw / 2., hy + hh / 2.),
+            Some(Hit::EditGroup(group))
         );
     }
     for j in 0..2 {
         let (x, y, _, _) = source(7 + j);
-        assert_eq!(ui.hit_at(x + 35., y + 12.), Some(Hit::Source(7 + j)));
+        assert_eq!(ui.hit_at(x + 25., y + 8.), Some(Hit::Source(7 + j)));
+        let (bx, by, bw, bh) = motion_bar(RANDOM + j);
         assert_eq!(
-            ui.hit_at(x + 45., y + 28.),
+            ui.hit_at(bx + bw / 2., by + bh / 2.),
             Some(Hit::Value(Value::Knob(RANDOM + j)))
         );
     }
@@ -2981,7 +3076,9 @@ fn gesture_bar_shortcuts_keep_other_settings_intact() {
     ui.controls.design.write().gestures[0].apply_recipe(0);
     let original = crate::studio::GestureSpec::default();
     ui.controls.design.write().gestures[0].spec = original;
-    let (x, y, w, _) = GESTURE_BAR_0;
+    let row = gesture_row_index(PRESSURE);
+    let bar0 = gesture_bar(row, 0);
+    let (x, y, w, _) = bar0;
     let (x, y) = (x + 10., y + 10.);
     *BackendContext::new(&mut cx).modifiers() = Modifiers::SHIFT;
     let mut ev = EventContext::new_with_current(&mut cx, target);
@@ -2993,19 +3090,20 @@ fn gesture_bar_shortcuts_keep_other_settings_intact() {
     assert!((spec.curve - original.curve - 0.05).abs() < 1e-5);
     *BackendContext::new(&mut cx).modifiers() = Modifiers::ALT;
     let mut ev = EventContext::new_with_current(&mut cx, target);
-    tap(&mut ui, &mut ev, GESTURE_BAR_0);
+    tap(&mut ui, &mut ev, bar0);
     assert!(ui.controls.design.read().gestures[0].spec == original);
 }
 
 #[test]
 fn sources_reserve_full_width_pan_fields_on_every_oscillator() {
-    assert_eq!(RAIL_WIDTH, MACRO_WIDTH + 176.);
+    assert_eq!(RAIL_WIDTH, 264.);
     assert_eq!(KEYS.0 - (WHEEL_PANEL.0 + WHEEL_PANEL.2), 12.);
     assert_eq!(MOD_STRIP.0 + MOD_STRIP.2 + 12., osc_column(0).0);
+    let (x, y, w, h) = OSC_DETAIL;
     for (osc, first) in POSITIONS.into_iter().enumerate() {
-        let (_, pan) = view().locate(first + 3).unwrap();
+        let (page, pan) = view().locate(first + 3).unwrap();
+        assert_eq!(page, Page::Oscillators(osc));
         assert!(pan.2 >= 81., "pan width on row {osc}");
-        let (x, y, w, h) = osc_column(osc);
         let (_, pitch) = view().locate(first + 1).unwrap();
         let (_, level) = view().locate(first + 4).unwrap();
         assert!(level.0 + level.2 <= pan.0);
@@ -3301,7 +3399,7 @@ fn left_sources_and_signal_path_links_work_across_the_compact_pages() {
         assert_eq!(ui.inspector.target, Value::Knob(drive));
     }
     ui.page = Page::Motion(0);
-    tap(&mut ui, &mut ev, source_link(15).unwrap());
+    tap(&mut ui, &mut ev, motion_expand_btn(lfo_row(2, 0)));
     assert_eq!(ui.page, Page::Motion(15));
     ui.page = Page::Paths;
     tap(&mut ui, &mut ev, path_preview(2));
@@ -3633,7 +3731,7 @@ fn unified_preset_browser_merges_overwrites_filters_and_partial_loads() {
 
     ui.browser.filter_tags = tag_mask(&["Deep"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 95);
+    assert_eq!(ui.browser.entries.len(), 101);
     assert!(ui
         .browser
         .entries
@@ -3651,11 +3749,11 @@ fn unified_preset_browser_merges_overwrites_filters_and_partial_loads() {
 
     ui.browser.filter_tags = tag_mask(&["Percussion"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 116);
+    assert_eq!(ui.browser.entries.len(), 128);
 
     ui.browser.filter_tags = tag_mask(&["Pluck"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 161);
+    assert_eq!(ui.browser.entries.len(), 168);
 
     ui.browser.filter_tags = tag_mask(&["Brass"]);
     ui.browser.refresh_in(Some(&folder));
@@ -4847,23 +4945,35 @@ fn motion_follows_rail_and_orbit_is_independent_of_the_center_editor() {
     let mut ev = EventContext::new_with_current(&mut cx, target);
     let before = ui.sound();
     ui.open_page(Page::Filters);
-    tap(&mut ui, &mut ev, source_link(0).unwrap());
+    tap(&mut ui, &mut ev, ModGroup::Lfos.header_rect());
     assert_eq!(ui.page.section_index(), None);
     tap(&mut ui, &mut ev, tab(1));
     assert_eq!(ui.page, Page::Filters);
-    tap(&mut ui, &mut ev, source_link(0).unwrap());
+    tap(&mut ui, &mut ev, ModGroup::Lfos.header_rect());
     for s in 0..SOURCES.len() {
         let (x, y, _, _) = source(s);
         tap(&mut ui, &mut ev, (x + 5., y + 5., 8., 8.));
         assert_eq!(ui.page, Page::Motion(s), "{}", SOURCES[s]);
         assert_eq!(ui.selected, None);
         assert_eq!(ui.page.section_index(), None);
-        let hit = ui.hit_at(164., 212.);
         match s {
-            0 | 1 => assert_eq!(hit, Some(Hit::Curve(s))),
-            15..=20 => assert_eq!(hit, Some(Hit::Curve(s - 13))),
-            11 | 12 => assert_eq!(hit, Some(Hit::MotionGraph)),
-            _ => assert!(!matches!(hit, Some(Hit::Curve(_) | Hit::MotionGraph))),
+            0 | 1 => {
+                let c = curve(s);
+                assert_eq!(ui.hit_at(c.0 + 40., c.1 + 40.), Some(Hit::Curve(s)));
+            }
+            15..=20 => {
+                let j = s - 13;
+                let c = curve(j);
+                assert_eq!(ui.hit_at(c.0 + 40., c.1 + 40.), Some(Hit::Curve(j)));
+            }
+            11 | 12 => {
+                let g = generator_graph_rect(s - 11, false);
+                assert_eq!(ui.hit_at(g.0 + 40., g.1 + 40.), Some(Hit::MotionGraph));
+            }
+            _ => {
+                let hit = ui.hit_at(164., 212.);
+                assert!(!matches!(hit, Some(Hit::Curve(_) | Hit::MotionGraph)));
+            }
         }
     }
     for page in [
@@ -5990,10 +6100,9 @@ fn all_engine_panels_keep_controls_inside_their_bounds() {
             let engines = [kind; 3];
             let (left, top, width, height) = osc_header(j);
             let (ex, ey, ew, eh) = osc_engine(j);
-            let (wx, wy, ww, wh) = osc_wave(j);
-            assert!(left + 74. <= ex && ex + ew < wx && wx + ww <= left + width);
+            let (wx, wy, ww, wh) = osc_wave_for(j, kind.live());
+            assert!(left + width * 0.5 <= ex && ex + ew <= left + width);
             assert!(ey >= top && ey + eh <= top + height);
-            assert_eq!((ey, eh), (wy, wh));
             let mut controls_top = top + height;
             if kind.live() {
                 let (ix, iy, iw, ih) = osc_input_rect(j);
@@ -6003,6 +6112,8 @@ fn all_engine_panels_keep_controls_inside_their_bounds() {
                 assert_eq!((iy, ih), (cy, ch));
                 controls_top = cy + ch;
             }
+            assert!(wx >= left && wx + ww <= left + width);
+            assert!(wy >= controls_top && wy + wh <= top + osc_column(j).3);
             let mut targets = Vec::new();
             knobs_for(page, engines, |key, r, _| {
                 let (x, y, w, h) = r;
@@ -6442,11 +6553,8 @@ fn orbit_latch_groups_hover_and_expands_without_losing_scene_controls() {
     assert!(ui.orbit_latch && ui.orbit_expanded);
     assert!(ui.history.undo.is_empty());
     ui.orbit_slide = None;
-    let (gx, gy, gw, gh) = ui.orbit_graph();
-    assert_eq!(gw, gh);
-    let (x, y, w, h) = WIDE_ORBIT;
-    assert_eq!((gx + gw * 0.5, gy + gh * 0.5), (x + w * 0.5, y + h * 0.5));
-    assert_eq!(ui.hit_at(x + 5., y + h * 0.5), None);
+    let (x, y, _, h) = WIDE_ORBIT;
+    assert_eq!(ui.hit_at(x + 5., y + h * 0.5), Some(Hit::GalaxySpace));
     let (x, y, _, _) = arm(0);
     assert_eq!(ui.hit_at(x + 5., y + 5.), Some(Hit::Arm(0)));
     for key in ORBIT_OPTIONS {
@@ -6457,7 +6565,7 @@ fn orbit_latch_groups_hover_and_expands_without_losing_scene_controls() {
         );
     }
     for v in [[0.25, 0.75], [0.75, 0.25]] {
-        let (x, y) = orbit_screen(ui.orbit_graph(), v);
+        let (x, y) = ui.orbit_point_screen(v);
         assert_eq!(ui.hit_at(x, y), Some(Hit::OrbitPad));
         ui.input(&mut ev, &WindowEvent::MouseMove(x, y), x, y);
     }
@@ -6478,8 +6586,102 @@ fn orbit_latch_groups_hover_and_expands_without_losing_scene_controls() {
             .filter(|e| e.0 == ptr)
             .map(|e| (e.1, e.2))
             .collect();
-        assert_eq!(events, [(0, 0.), (1, a), (1, b), (2, 0.)]);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0], (0, 0.));
+        assert!((events[1].1 - a).abs() < 1e-3 && events[1].0 == 1);
+        assert!((events[2].1 - b).abs() < 1e-3 && events[2].0 == 1);
+        assert_eq!(events[3], (2, 0.));
     }
+}
+
+#[test]
+fn expanded_orbit_galaxy_camera_and_preset_warp() {
+    let mut ui = view();
+    let mut cx = Context::default();
+    let target = Element::new(&mut cx).entity();
+    let mut ev = EventContext::new_with_current(&mut cx, target);
+    tap(&mut ui, &mut ev, panel_button(5));
+    assert!(ui.orbit_expanded);
+    ui.orbit_slide = None;
+    ui.ensure_galaxy_neighbors();
+
+    // Dragging empty interstellar space orbits the 3D camera without polluting undo history.
+    let (x, y, _, h) = WIDE_ORBIT;
+    let space = (x + 12., y + h * 0.5);
+    assert_eq!(ui.hit_at(space.0, space.1), Some(Hit::GalaxySpace));
+    let yaw_before = ui.galaxy.borrow().camera.yaw;
+    ui.input(
+        &mut ev,
+        &WindowEvent::MouseDown(MouseButton::Left),
+        space.0,
+        space.1,
+    );
+    ui.input(
+        &mut ev,
+        &WindowEvent::MouseMove(space.0 + 60., space.1 + 20.),
+        space.0 + 60.,
+        space.1 + 20.,
+    );
+    ui.input(
+        &mut ev,
+        &WindowEvent::MouseUp(MouseButton::Left),
+        space.0 + 60.,
+        space.1 + 20.,
+    );
+    assert!((ui.galaxy.borrow().camera.yaw - yaw_before).abs() > 0.1);
+    assert!(ui.history.undo.is_empty());
+
+    // Scrolling zooms the 3D camera and double-clicking empty space resets it.
+    let zoom_before = ui.galaxy.borrow().camera.zoom;
+    ui.input(&mut ev, &WindowEvent::MouseScroll(0., 2.), space.0, space.1);
+    assert!(ui.galaxy.borrow().camera.zoom > zoom_before);
+    ui.input(
+        &mut ev,
+        &WindowEvent::MouseDoubleClick(MouseButton::Left),
+        space.0,
+        space.1,
+    );
+    assert!((ui.galaxy.borrow().camera.yaw - yaw_before).abs() < 1e-5);
+    assert!((ui.galaxy.borrow().camera.zoom - zoom_before).abs() < 1e-5);
+
+    // Clicking a nearby preset star in the galaxy warps to that preset and records undo.
+    let original_name = ui.controls.setup.read().name.clone();
+    let (star_idx, star_name, star_pos) = {
+        let g = ui.galaxy.borrow();
+        let cam = g.active_camera();
+        g.neighbors()
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| {
+                let p = cam.project_world(WIDE_ORBIT, s.world_pos)?;
+                (p.sx > WIDE_ORBIT.0 + 18.
+                    && p.sx < WIDE_ORBIT.0 + WIDE_ORBIT.2 - 18.
+                    && p.sy > WIDE_ORBIT.1 + 18.
+                    && p.sy < WIDE_ORBIT.1 + WIDE_ORBIT.3 - 18.)
+                    .then(|| (i, s.name.clone(), (p.sx, p.sy)))
+            })
+            .expect("at least one visible neighbor preset star")
+    };
+    assert_eq!(
+        ui.hit_at(star_pos.0, star_pos.1),
+        Some(Hit::GalaxyPreset(star_idx))
+    );
+    ui.input(
+        &mut ev,
+        &WindowEvent::MouseDown(MouseButton::Left),
+        star_pos.0,
+        star_pos.1,
+    );
+    ui.input(
+        &mut ev,
+        &WindowEvent::MouseUp(MouseButton::Left),
+        star_pos.0,
+        star_pos.1,
+    );
+    assert_eq!(ui.controls.setup.read().name, star_name);
+    assert_ne!(star_name, original_name);
+    assert!(ui.galaxy.borrow().warp_progress().is_some());
+    assert_eq!(ui.history.undo.len(), 1);
 }
 
 #[test]
@@ -6660,24 +6862,45 @@ fn expression_modes_share_one_source_and_hide_inactive_controls() {
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
     let (_, y, _, h) = macro_dial(3);
-    let mut bottom = y + h;
-    for id in [VELOCITY, PRESSURE, SLIDE, GLIDE_VELOCITY] {
-        let (x, y, w, h) = source(id);
-        assert!(y >= bottom && x + w <= SOURCE_X);
-        bottom = y + h;
+    let macro_bottom = y + h;
+    for id in [VELOCITY, PRESSURE, SLIDE, KEY_SOURCE, STRIKE_SOURCE, GLIDE_VELOCITY] {
+        let (x, y, w, _) = source(id);
+        assert!(y >= macro_bottom && x >= MOD_STRIP.0 && x + w <= MOD_STRIP.0 + MOD_STRIP.2);
     }
-    for (j, id) in EXPRESSION_SOURCES.into_iter().enumerate() {
-        tap(&mut ui, &mut ev, source_link(id).unwrap());
+    tap(&mut ui, &mut ev, ModGroup::Expression.header_rect());
+    for (row, id) in EXPRESSION_ORDER.into_iter().enumerate() {
+        let j = EXPRESSION_SOURCES.iter().position(|&src| src == id).unwrap();
+        let current_row = ui.page_gesture_row().unwrap();
+        if row != current_row {
+            tap(&mut ui, &mut ev, motion_expand_btn(gesture_row(row, current_row)));
+        }
         assert_eq!(ui.page, Page::Motion(id));
         assert!(ui.controls.design.read().gestures[j].mode == ExpressionMode::Direct);
+        let mode_btn = gesture_mode_btn(row);
+        let recipe_btn = gesture_recipe_btn(row);
+        let rise_btn = gesture_rise_btn(row);
+        let bar0 = gesture_bar(row, 0);
+        let handle = motion_source_handle(gesture_row(row, row).1);
         for n in [1, 2, 0] {
-            tap(&mut ui, &mut ev, GESTURE_MODE_BTN);
+            tap(&mut ui, &mut ev, mode_btn);
             choose(&mut ui, &mut ev, n);
             assert!(ui.controls.design.read().gestures[j].mode == ExpressionMode::ALL[n]);
-            assert_eq!(ui.hit_at(50., 548.), (n == 1).then_some(Hit::GestureBar(0)));
-            assert_eq!(ui.hit_at(GESTURE_RISE_BTN.0 + 10., GESTURE_RISE_BTN.1 + 12.), (n != 0).then_some(Hit::GestureRise));
-            assert_eq!(ui.hit_at(460., 92.), [None, Some(Hit::GestureRecipe), Some(Hit::Generator(4))][n]);
-            assert_eq!(ui.hit_at(62., 90.), Some(Hit::Source(id)));
+            assert_eq!(
+                ui.hit_at(bar0.0 + 14., bar0.1 + 14.),
+                (n == 1).then_some(Hit::GestureBar(0))
+            );
+            assert_eq!(
+                ui.hit_at(rise_btn.0 + 10., rise_btn.1 + 12.),
+                (n != 0).then_some(Hit::GestureRise)
+            );
+            assert_eq!(
+                ui.hit_at(recipe_btn.0 + 20., recipe_btn.1 + 12.),
+                [None, Some(Hit::GestureRecipe), Some(Hit::Generator(4))][n]
+            );
+            assert_eq!(
+                ui.hit_at(handle.0 + 30., handle.1 + 14.),
+                Some(Hit::Source(id))
+            );
         }
     }
 }

@@ -3,7 +3,7 @@
 use super::{Program, ShippedPreset};
 use crate::{
     assets::Source,
-    effects::{CHORUS, DELAY, REVERB},
+    effects::{CHORUS, DELAY, REVERB, STEREOIZER},
     formula::Formula,
     modulation::Point,
     patch::*,
@@ -180,6 +180,10 @@ fn space(p: &mut Program, i: usize) {
     ] {
         k[effect(unit)..effect(unit) + 7].copy_from_slice(&row);
     }
+    if i >= COSMIC_START || i % 4 == 0 {
+        let s = effect(STEREOIZER);
+        k[s..s + STRIDE].copy_from_slice(&[0.46, 0.40, 0.48, 0.56, 0.74, 0.42, 1.]);
+    }
     p.live.depth[15][effect(CHORUS) + 5] = 0.07;
     p.live.depth[12][effect(DELAY) + 5] = 0.1;
 }
@@ -207,6 +211,8 @@ fn scenes(p: &mut Program, i: usize, period: f32) {
         let w = t * t * (3. - 2. * t);
         *pt = std::array::from_fn(|axis| a[axis] + w * (b[axis] - a[axis]));
     }
+    pad.closed = true;
+    pad.rebuild_bends();
     let names = entry(i).scenes;
     p.bank.save(0, &p.live);
     p.bank.slots[0].as_mut().unwrap().name = names[0].into();

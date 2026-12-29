@@ -3302,7 +3302,7 @@ fn body_stick_slip_bow_and_material_morph_and_placements_work() {
     for i in 0..8000 {
         // Sweep continuously through all 7 materials during bowing.
         k[225] = (i as f32 / 8000.).clamp(0., 1.);
-        let y = body.tick_expressive(&k, 0., 0., 220., 48000., 0., true, false);
+        let y = body.tick_expressive(&k, 0., 0., 220., 48000., 0., true, false, false);
         assert!(y.is_finite());
         peak = peak.max(y.abs());
     }

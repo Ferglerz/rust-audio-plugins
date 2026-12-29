@@ -2,7 +2,7 @@
 use super::{preset, Program, ShippedPreset};
 use crate::{
     assets::Source::{self, *},
-    effects::{CHORUS, DELAY, FLANGER, PHASER, POWER, REVERB},
+    effects::{CHORUS, DELAY, FLANGER, PHASER, POWER, REVERB, STEREOIZER},
     modulation::{Lfo, Point},
     patch::*,
 };
@@ -279,6 +279,8 @@ fn motion(p: &mut Program, i: usize) {
                     d[0][POS_B] = 0.32;
                     k[additive(0) + 4] = 0.12;
                     d[SLIDE][additive(0) + 4] = 0.3;
+                    let s = effect(STEREOIZER);
+                    k[s..s + STRIDE].copy_from_slice(&[0.44, 0.38, 0.52, 0.55, 0.72, 0.42, 1.]);
                 }
                 20 => {
                     k[stack(1) + 3] = 1. / 3.;
@@ -298,6 +300,8 @@ fn motion(p: &mut Program, i: usize) {
                     d[PRESSURE][POS_B] = 0.35;
                     d[SLIDE][stack(0) + 1] = 0.25;
                     d[0][POS_B + 1] = 0.04 / 48.;
+                    let s = effect(STEREOIZER);
+                    k[s..s + STRIDE].copy_from_slice(&[0.48, 0.42, 0.46, 0.54, 0.76, 0.40, 1.]);
                 }
             }
         }

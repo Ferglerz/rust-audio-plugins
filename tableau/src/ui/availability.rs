@@ -14,15 +14,18 @@ impl State {
     pub fn blocked(self) -> bool {
         matches!(self, Blocked(_))
     }
+    pub fn alpha(self) -> f32 {
+        match self {
+            Active => 1.,
+            Quiet(_) => 0.72,
+            Blocked(_) => 0.46,
+        }
+    }
     pub fn draw(self, d: &mut Draw, paint: impl FnOnce(&mut Draw)) {
         let (alpha, hover) = (d.alpha_mul, d.hover);
-        match self {
-            Active => (),
-            Quiet(_) => d.alpha_mul *= 0.72,
-            Blocked(_) => {
-                d.alpha_mul *= 0.46;
-                d.hover = None;
-            }
+        d.alpha_mul *= self.alpha();
+        if self.blocked() {
+            d.hover = None;
         }
         paint(d);
         d.alpha_mul = alpha;
@@ -308,11 +311,11 @@ impl Availability {
             {
                 Blocked("Choose a playback mode other than Manual to move along the path.")
             }
-            225..=237 if k[BODY] == 0. && k[226] == 0. && k[227] == 0. => {
+            225..=237 | BODY_REL_DAMP if k[BODY] == 0. && k[226] == 0. && k[227] == 0. => {
                 Quiet("Raise Resonance mix and either Strike or Bow to hear the resonator.")
             }
-            225..=237 if k[BODY] == 0. => Quiet("Raise Resonance mix to hear the resonator."),
-            BODY..=237 if k[226] == 0. && k[227] == 0. && !matches!(i, 226 | 227) => {
+            225..=237 | BODY_REL_DAMP if k[BODY] == 0. => Quiet("Raise Resonance mix to hear the resonator."),
+            BODY..=237 | BODY_REL_DAMP if k[226] == 0. && k[227] == 0. && !matches!(i, 226 | 227) => {
                 Quiet("Raise Strike or Bow to excite the resonator.")
             }
             SHAPE..=288 if curve_users(k).is_empty() => {

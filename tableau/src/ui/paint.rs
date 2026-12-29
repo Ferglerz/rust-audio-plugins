@@ -1,12 +1,17 @@
 mod filters;
 mod fx_tab;
+pub(super) mod galaxy;
+pub(super) use galaxy::GalaxyState;
 mod inputs;
 mod monitors;
 mod motion;
 mod orbit;
+pub(super) use orbit::Invader;
 mod oscillators;
 mod paths;
 mod rack;
+mod scene_swap;
+pub(super) use scene_swap::{SceneRowSnapshot, SceneSwap};
 mod settings;
 pub(super) use motion::MotionTrace;
 mod unison;
@@ -117,6 +122,136 @@ pub(super) fn color(i: usize) -> Ink {
         40 => LIME,
         _ => GOLD,
     }
+}
+
+fn lerp_ink(a: Ink, b: Ink, t: f32) -> Ink {
+    let t = t.clamp(0., 1.);
+    Ink {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Fades a panel's background decoration from solid `PANEL` (`glass = 0`) into a
+/// translucent frosted glass surface (`glass = 1`) floating atop the galaxy.
+pub(super) fn glass_panel(d: &mut Draw, r: Rect, glass: f32) {
+    let g = glass.clamp(0., 1.);
+    if g <= 1e-4 {
+        d.panel_fill(r, PANEL);
+        return;
+    }
+    use nih_plug_vizia::vizia::vg::{Paint, Path};
+    let (x, y, w, h) = r;
+    let sx = d.ox + (x + d.offset_x) * d.s;
+    let sy = d.oy + y * d.s;
+    let sw = w * d.s;
+    let sh = h * d.s;
+    let rad = pleasant_ui::theme::RADII.panel * d.s;
+    let mut path = Path::new();
+    path.rounded_rect(sx, sy, sw, sh, rad);
+
+    let solid = d.color(PANEL);
+    let (target_top, target_bot) = if d.light {
+        (
+            d.raw_color(tint(rgb(252, 253, 255), 0.60)),
+            d.raw_color(tint(rgb(236, 240, 248), 0.46)),
+        )
+    } else {
+        (
+            d.raw_color(tint(rgb(18, 24, 38), 0.50)),
+            d.raw_color(tint(rgb(10, 14, 24), 0.38)),
+        )
+    };
+    let body = Paint::linear_gradient(
+        sx,
+        sy,
+        sx,
+        sy + sh,
+        lerp_ink(solid, target_top, g),
+        lerp_ink(solid, target_bot, g),
+    );
+    d.c.fill_path(&path, &body);
+
+    // Soft top-left specular sheen across the glass surface.
+    let sheen_hi = if d.light {
+        d.raw_color(tint(rgb(255, 255, 255), 0.32 * g))
+    } else {
+        d.raw_color(tint(rgb(215, 236, 255), 0.085 * g))
+    };
+    let sheen = Paint::linear_gradient(
+        sx,
+        sy,
+        sx + sw * 0.55,
+        sy + sh * 0.46,
+        sheen_hi,
+        tint(sheen_hi, 0.),
+    );
+    d.c.fill_path(&path, &sheen);
+
+    if !d.light {
+        // Whisper of cool cosmic reflection along the lower-right glass edge.
+        let glow = d.raw_color(tint(SKY, 0.04 * g));
+        let lower = Paint::linear_gradient(
+            sx + sw,
+            sy + sh,
+            sx + sw * 0.35,
+            sy + sh * 0.62,
+            glow,
+            tint(glow, 0.),
+        );
+        d.c.fill_path(&path, &lower);
+    }
+
+    // Crisp translucent glass rim border, brighter along the top bevel.
+    let mut rim_paint = if d.light {
+        Paint::linear_gradient(
+            sx,
+            sy,
+            sx,
+            sy + sh,
+            d.raw_color(tint(rgb(255, 255, 255), 0.78 * g)),
+            d.raw_color(tint(rgb(125, 142, 172), 0.24 * g)),
+        )
+    } else {
+        Paint::linear_gradient_stops(
+            sx,
+            sy,
+            sx,
+            sy + sh,
+            [
+                (0., d.raw_color(tint(rgb(212, 234, 255), 0.24 * g))),
+                (0.35, d.raw_color(tint(SKY, 0.11 * g))),
+                (1., d.raw_color(tint(rgb(165, 195, 235), 0.07 * g))),
+            ],
+        )
+    };
+    rim_paint.set_line_width(d.s);
+    d.c.stroke_path(&path, &rim_paint);
+
+    // Subtle top inner specular highlight hairline.
+    let mut top_line = Path::new();
+    top_line.move_to(sx + rad, sy + d.s);
+    top_line.line_to(sx + sw - rad, sy + d.s);
+    let hl_mid = if d.light {
+        d.raw_color(tint(rgb(255, 255, 255), 0.55 * g))
+    } else {
+        d.raw_color(tint(rgb(225, 242, 255), 0.16 * g))
+    };
+    let mut hl_paint = Paint::linear_gradient_stops(
+        sx + rad,
+        sy + d.s,
+        sx + sw - rad,
+        sy + d.s,
+        [
+            (0., tint(hl_mid, 0.)),
+            (0.5, hl_mid),
+            (1., tint(hl_mid, 0.)),
+        ],
+    );
+    hl_paint.set_line_width(d.s);
+    d.c.stroke_path(&top_line, &hl_paint);
 }
 
 pub(super) fn button(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool) {
@@ -294,15 +429,11 @@ fn envelope_link(d: &mut Draw, r: Rect, linked: bool) {
     }
 }
 
-fn random_group(d: &mut Draw) {
-    let (x, y, ..) = RANDOM_PANEL;
-    d.panel_fill(RANDOM_PANEL, tint(TEXT, 0.065));
-    let (cx, cy) = (x + 13., y + 13.);
-    d.outline_rounded(cx - 6.5, cy - 6.5, 13., 13., 3., TEXT, 1.3);
-    for (dx, dy) in [(-3., -3.), (3., -3.), (0., 0.), (-3., 3.), (3., 3.)] {
-        d.circle(cx + dx, cy + dy, 1.1, TEXT, true);
+fn random_dice(d: &mut Draw, cx: f32, cy: f32, ink: Ink) {
+    d.outline_rounded(cx - 5.5, cy - 5.5, 11., 11., 2.5, ink, 1.2);
+    for (dx, dy) in [(-2.5, -2.5), (2.5, -2.5), (0., 0.), (-2.5, 2.5), (2.5, 2.5)] {
+        d.circle(cx + dx, cy + dy, 0.95, ink, true);
     }
-    d.with_label_font(|d| d.text(x + 25., cy + 4., "Random", 12.5, TEXT));
 }
 
 fn eco_leaf(d: &mut Draw, on: bool) {
@@ -621,56 +752,99 @@ impl Surface {
             || (0..SLOTS.len()).any(|i| self.route(s, i).depth != 0.)
     }
 
+    fn draw_group_header(&self, d: &mut Draw, group: ModGroup, linked: bool) {
+        let r = group.header_rect();
+        let active_source = match self.page {
+            Page::Motion(s) if ModGroup::for_source(s) == Some(group) => Some(s),
+            _ => None,
+        };
+        let active = active_source.is_some();
+        let hover = d.is_hovered(r);
+        let accent = active_source.map_or(
+            match group {
+                ModGroup::AmpEnvs => SKY,
+                ModGroup::Random => LIME,
+                ModGroup::Expression => APRICOT,
+                _ => AQUA,
+            },
+            |s| SOURCE[s],
+        );
+        if active || hover {
+            d.panel_fill(r, tint(accent, if active { 0.13 } else { 0.075 }));
+        }
+        let text_ink = if active || hover { accent } else { TEXT };
+        let cy = r.1 + r.3 * 0.5;
+        if group == ModGroup::AmpEnvs {
+            envelope_link(d, ENV_LINK, linked);
+            let label = if linked { "Amp Env 1–4" } else { "Env 1–4" };
+            d.with_label_font(|d| d.text(r.0 + 6., cy + 4., label, 12., text_ink));
+        } else if group == ModGroup::Random {
+            random_dice(d, r.0 + 8., cy, text_ink);
+            d.with_label_font(|d| d.text(r.0 + 20., cy + 4., group.title(), 12., text_ink));
+        } else {
+            d.with_label_font(|d| d.text(r.0 + 4., cy + 4., group.title(), 12., text_ink));
+        }
+        chevron(
+            d,
+            r,
+            if active || hover {
+                accent
+            } else {
+                tint(MUTED, 0.78)
+            },
+        );
+    }
+
     fn sources(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let design = self.controls.view_design();
         let linked = !design.split_envelopes;
-        let top = ENV_OPEN.1 - 1.;
         if linked {
-            let (_, last, _, height) = env_strip(3);
+            let top = ENV_LINK.1 - 1.;
+            let (_, last, _, height) = source(AMP_SOURCES[3]);
             d.panel_fill(
-                (SOURCE_X + 3., top, SOURCE_WIDTH - 6., last + height - top),
+                (MOD_STRIP.0 + 3., top, RAIL_WIDTH - 6., last + height - top + 2.),
                 tint(SKY, 0.06),
             );
         }
-        d.line(SOURCE_X, 104., SOURCE_X, 642., LINE, 1.);
-        random_group(d);
-        let divider = source(VELOCITY).1 - 3.;
-        d.line(MOD_STRIP.0 + 10., divider, SOURCE_X - 10., divider, LINE, 1.);
-        let dividers = [top, source(KEY_SOURCE).1 - 7.];
-        for &y in &dividers[usize::from(linked)..] {
+        d.panel_fill(RANDOM_PANEL, tint(TEXT, 0.055));
+        for (i, &y) in RAIL_DIVIDERS.iter().enumerate() {
+            if matches!(i, 3 | 4) || (linked && matches!(i, 1 | 2)) {
+                continue;
+            }
             d.line(
-                SOURCE_X + 12.,
+                MOD_STRIP.0 + 10.,
                 y,
-                MOD_STRIP.0 + MOD_STRIP.2 - 12.,
+                MOD_STRIP.0 + MOD_STRIP.2 - 10.,
                 y,
                 LINE,
                 1.,
             );
         }
+        for group in ModGroup::ALL {
+            self.draw_group_header(d, group, linked);
+        }
         for (r, page, label) in ROUTE_LINKS {
             button(d, r, label, AQUA, self.page == page);
         }
-        envelope_link(d, ENV_LINK, linked);
-        let header = if d.is_hovered(ENV_OPEN) { SKY } else { TEXT };
-        let label = if linked { "Amp Env 1–4" } else { "Env 1–4" };
-        d.with_label_font(|d| d.text(ENV_OPEN.0 + 9., ENV_OPEN.1 + 17., label, 13., header));
-        chevron(d, ENV_OPEN, SKY);
         for (s, &c) in SOURCE.iter().enumerate() {
             if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
                 continue;
             }
             let r = source(s);
             let (x, y, w, h) = r;
-            let link = source_link(s);
-            let hover = d.is_hovered(r) && !link.is_some_and(|a| d.is_hovered(a));
+            let manual = (9..=12).contains(&s);
+            let random = matches!(s, 7 | 8);
+            let hover = d.is_hovered(r)
+                && !(manual && d.is_hovered(macro_dial(s - 9)))
+                && !(random && d.is_hovered(motion_bar(RANDOM + s - 7)));
             let on = self.source() == Some(s) || self.page == Page::Motion(s);
             let assigned = self.source_assigned(p, s);
             if on || hover {
                 d.panel_fill(r, tint(c, if on { 0.15 } else { 0.075 }));
             }
             let envelope = AMP_SOURCES.iter().position(|&id| id == s);
-            let manual = (9..=12).contains(&s);
-            let numbered = manual || is_lfo(s) || envelope.is_some() || matches!(s, 17..=20);
+            let mod_env = (17..=20).contains(&s);
+            let numbered = manual || is_lfo(s) || envelope.is_some() || mod_env;
             let ink = if on || hover || numbered {
                 c
             } else if assigned {
@@ -678,57 +852,57 @@ impl Surface {
             } else {
                 MUTED
             };
+            if manual {
+                let j = s - 9;
+                let dr = macro_dial(j);
+                let cx = x + w * 0.5;
+                let num = ["1", "2", "3", "4"][j];
+                d.with_label_font(|d| d.text_centered(cx, y + 12., num, 11.5, ink));
+                if assigned {
+                    d.circle(cx - 10., y + 8., 1.8, c, true);
+                }
+                let center = (dr.0 + dr.2 * 0.5, dr.1 + 16.);
+                let n = self.controls.macros[j].amount.value();
+                let value = if j >= 2 && design.generators[j - 2].mode != 0 {
+                    availability::macro_rate(design.generators[j - 2].sync, n)
+                } else {
+                    format!("{:.0}%", n * 100.)
+                };
+                if d.is_hovered(dr) {
+                    d.soft_circle(center.0, center.1, 20., tint(c, 0.27));
+                }
+                plots::amount_dial(d, center, 13., n, c);
+                let global = self.global(s);
+                let live = if f.voices == 0 {
+                    0.
+                } else if global {
+                    f.shared[s]
+                } else {
+                    f.sources[s]
+                };
+                if f.voices > 0 && (live - n).abs() > 0.002 {
+                    plots::range(d, center, 16.5, n, live, TEXT);
+                }
+                d.text_centered(center.0, dr.1 + dr.3 - 3., &value, 10.5, c);
+                continue;
+            }
             if let Some(row) = envelope {
+                let cy = y + h * 0.5;
+                if assigned {
+                    d.circle(x + 4., cy, 1.8, c, true);
+                }
                 let label = amp_label(row, design.amp_routing.targets[row]);
-                d.with_label_font(|d| d.text(x + 10., y + h * 0.5 + 4., label, 13., ink));
+                d.with_label_font(|d| d.text(x + 9., cy + 4., label, 11.5, ink));
                 let stages = env_stages(row, &p.knobs);
                 plots::env_preview(d, stages, p.knobs[ADSR[row] + 2], ink);
                 continue;
             }
-            let name = match s {
-                7 => "Hold",
-                21 => "Key",
-                22 => "Strike",
-                MAIN_MOD => "Main",
-                AUX_MOD => "Aux",
-                GAIN_REDUCTION => "Gain red",
-                GLIDE_VELOCITY => "Glide",
-                _ => SOURCES[s],
-            };
-            let meter_below = matches!(
-                s,
-                MAIN_MOD | AUX_MOD | GAIN_REDUCTION | VELOCITY | PRESSURE | SLIDE | GLIDE_VELOCITY
-            );
-            let cy = y + if matches!(s, 7 | 8) {
-                10.
-            } else if meter_below {
-                h * 0.5 - 2.
-            } else {
-                h * 0.5
-            };
-            if assigned {
-                d.circle(x + 4., cy, 2., c, true);
-            }
-            d.with_label_font(|d| {
-                let size = if s == PRESSURE { 12. } else { 13. };
-                let available = w - if link.is_some() { 32. } else { 14. };
-                let name = pressure_label(d, name, available, size);
-                d.text(x + 10., cy + 4., name, size, ink);
-            });
-            if let Some(r) = link {
-                chevron(
-                    d,
-                    r,
-                    if d.is_hovered(r) {
-                        c
-                    } else {
-                        tint(MUTED, 0.74)
-                    },
-                );
-            }
-            let w = w - if link.is_some() { 18. } else { 0. };
-            let global = self.global(s);
             if is_lfo(s) {
+                let cy = y + h * 0.5;
+                if assigned {
+                    d.circle(x + 4., cy, 1.8, c, true);
+                }
+                d.with_label_font(|d| d.text(x + 9., cy + 4., SOURCES[s], 11.5, ink));
                 let lfo = if s < 2 {
                     &design.lfos[s]
                 } else {
@@ -737,18 +911,41 @@ impl Surface {
                 plots::low_freq(
                     d,
                     s,
-                    (MOD_PREVIEW_X, y + 2., MOD_PREVIEW_WIDTH, h - 4.),
+                    rail_preview(r),
                     f,
                     if on || hover || assigned {
                         c
                     } else {
-                        tint(c, 0.65)
+                        tint(c, 0.68)
                     },
-                    global,
+                    self.global(s),
                     lfo,
                 );
                 continue;
             }
+            if mod_env {
+                let cy = y + h * 0.5;
+                if assigned {
+                    d.circle(x + 4., cy, 1.8, c, true);
+                }
+                d.with_label_font(|d| d.text(x + 9., cy + 4., SOURCES[s], 11.5, ink));
+                let lfo = &design.curves.shapes[s - 15];
+                plots::curve_env_preview(
+                    d,
+                    s,
+                    rail_preview(r),
+                    f,
+                    if on || hover || assigned {
+                        c
+                    } else {
+                        tint(c, 0.62)
+                    },
+                    self.global(s),
+                    lfo,
+                );
+                continue;
+            }
+            let global = self.global(s);
             let live = if matches!(s, MAIN_MOD | AUX_MOD | GAIN_REDUCTION) {
                 f.shared[s]
             } else if f.voices == 0 {
@@ -758,10 +955,15 @@ impl Surface {
             } else {
                 f.sources[s]
             };
-            if matches!(s, 7 | 8) {
+            if random {
                 let k = RANDOM + s - 7;
-                let (left, top, width, _) = motion_bar(k);
-                let (zero, value, label, ink) = if let Some(src) = self.source() {
+                let (left, top, width, bh) = motion_bar(k);
+                let name = if s == 7 { "Hold" } else { "Smooth" };
+                if assigned {
+                    d.circle(x + 3.5, y + 8.5, 1.8, c, true);
+                }
+                d.with_label_font(|d| d.text(x + 8., y + 12., name, 11.5, ink));
+                let (zero, value, label, bar_ink) = if let Some(src) = self.source() {
                     let n = p.depth[src][k];
                     (
                         0.5,
@@ -774,74 +976,65 @@ impl Surface {
                         0.,
                         p.knobs[k],
                         readout(k, p.knobs[k]),
-                        if hover { c } else { MUTED },
+                        if hover || d.is_hovered(motion_bar(k)) {
+                            c
+                        } else {
+                            MUTED
+                        },
                     )
                 };
-                d.text_centered(left + width * 0.5, top + 9., &label, 11.5, ink);
-                slider_fill(d, (left, top + 15., width), 5., zero, value, ink);
+                d.text_right(x + w - 10., y + 12., &label, 10., bar_ink);
                 d.circle(
-                    x + w - 9.,
-                    cy,
-                    2.5,
-                    tint(c, 0.25 + 0.75 * live.clamp(0., 1.)),
+                    x + w - 4.,
+                    y + 8.5,
+                    2.2,
+                    tint(c, 0.25 + 0.75 * (0.5 + 0.5 * live).clamp(0., 1.)),
                     true,
                 );
+                slider_fill(d, (left, top + bh * 0.5, width), 5., zero, value, bar_ink);
                 continue;
             }
-            if manual {
-                let j = s - 9;
-                let r = macro_dial(j);
-                let center = (r.0 + r.2 * 0.5, r.1 + 18.);
-                let n = self.controls.macros[j].amount.value();
-                let value = if j >= 2 && design.generators[j - 2].mode != 0 {
-                    availability::macro_rate(design.generators[j - 2].sync, n)
-                } else {
-                    format!("{:.0}%", n * 100.)
-                };
-                if d.is_hovered(r) {
-                    d.soft_circle(center.0, center.1, 22., tint(c, 0.27));
-                }
-                plots::amount_dial(d, center, 14., n, c);
-                if f.voices > 0 && (live - n).abs() > 0.002 {
-                    plots::range(d, center, 17.5, n, live, TEXT);
-                }
-                d.text_centered(center.0, r.1 + r.3 - 3., &value, 11., c);
-                continue;
-            }
-            let n = live;
-            let (left, width, cy) = if meter_below {
-                (x + 10., w - 14., y + h - 3.)
-            } else {
-                (MOD_PREVIEW_X, MOD_PREVIEW_WIDTH, cy)
+            let name = match s {
+                KEY_SOURCE => "Key",
+                STRIKE_SOURCE => "Strike",
+                MAIN_MOD => "Main",
+                AUX_MOD => "Aux",
+                GAIN_REDUCTION => "Gain red",
+                GLIDE_VELOCITY => "Glide",
+                _ => SOURCES[s],
             };
+            if assigned {
+                d.circle(x + 4., y + 8., 1.8, c, true);
+            }
+            d.with_label_font(|d| {
+                let available = w - 12.;
+                let label = pressure_label(d, name, available, 11.5);
+                d.text(x + 9., y + 12., label, 11.5, ink);
+            });
+            let (left, width, cy) = (x + 8., w - 14., y + h - 3.);
             if bipolar_source(s) {
-                slider_fill(d, (left, cy, width), 3., 0.5, 0.5 + 0.5 * n, c);
-                d.square_rect(left + 0.5 * width - 0.5, cy - 2.5, 1., 5., MUTED);
+                slider_fill(d, (left, cy, width), 2.8, 0.5, 0.5 + 0.5 * live, c);
+                d.square_rect(left + 0.5 * width - 0.5, cy - 2.2, 1., 4.4, MUTED);
             } else {
-                d.rounded_rect(left, cy - 1.5, width, 3., 1.5, LINE);
-                if n > 0. {
-                    d.rounded_rect(left, cy - 1.5, width * n, 3., 1.5, c);
+                d.rounded_rect(left, cy - 1.4, width, 2.8, 1.4, LINE);
+                if live > 0. {
+                    d.rounded_rect(left, cy - 1.4, width * live, 2.8, 1.4, c);
                 }
             }
         }
     }
 
-    fn knobs(&self, d: &mut Draw, p: &Patch, f: &Frame, page: Page, overview: bool) {
+    fn knobs(&self, d: &mut Draw, p: &Patch, f: &Frame, page: Page) {
         let drop = destination(self.hovered());
         let bypass = self.controls.library.read().bypass;
         let engines = self.engines();
         let view = self.view_state();
         let dimmed = d.dimmed;
         knobs_for_view(page, engines, view, |key, r, label| {
-            // The overview includes all three strips. Only the lower editor
-            // follows the selected oscillator. Shared voice settings stay lit.
             let owner = POSITIONS
                 .iter()
                 .position(|&pos| (pos + 1..=pos + 4).contains(&key));
-            if owner.is_some() != overview {
-                return;
-            }
-            let engine = overview || matches!(page, Page::Oscillators(_));
+            let engine = matches!(page, Page::Oscillators(_));
             d.dimmed = dimmed
                 || match (owner, page) {
                     (Some(j), _) | (_, Page::Oscillators(j)) => bypass[j],
@@ -904,10 +1097,10 @@ impl Surface {
                 layout.value_y = r.1 + 82.;
                 let c = color(key);
                 let n = p.knobs[key];
-                let paired = overview && self.source().is_none();
+                let paired = owner.is_some() && self.source().is_none();
                 if paired {
                     layout.cy = osc_control_y(r);
-                } else if overview {
+                } else if owner.is_some() {
                     layout.label_y = r.1 + 12.;
                     layout.cy = r.1 + r.3 * 0.5;
                     layout.value_y = r.1 + r.3 - 4.;
@@ -1006,8 +1199,355 @@ impl Surface {
         }
     }
 
-    fn scenes(&self, d: &mut Draw, p: &Patch, f: &Frame) {
-        d.panel_fill(SIDE, PANEL);
+    pub(super) fn capture_scene_rows(&self) -> [SceneRowSnapshot; SLOTS.len()] {
+        let bank = self.controls.bank.read();
+        let frame = *self.monitor.frame.read();
+        let p = self.display_patch(&frame);
+        let isolated = self.controls.solo_in(&bank);
+        let cue = isolated.map_or_else(|| self.cue(), |i| FIRST + i);
+        let weights = self.controls.scene_weights(&bank, &p, frame.orbit, frame.note as u8);
+        let amounts = self.scene_weights(&bank, &p, &frame);
+        let editing = self.source();
+        std::array::from_fn(|i| {
+            let slot = bank.slots[i].as_ref();
+            let occupied = slot.is_some();
+            let mut dots = Vec::new();
+            let mut shown = None;
+            if occupied && isolated.is_none() {
+                for (s, &ink) in SOURCE.iter().enumerate() {
+                    let route = self.route(s, i);
+                    if route.depth == 0. || editing.is_some_and(|e| e != s) {
+                        continue;
+                    }
+                    if editing.is_none() {
+                        dots.push((ink, route.bypass));
+                    }
+                    if route.active() {
+                        shown = Some(s);
+                    }
+                }
+            }
+            let range = if occupied && isolated.is_none() {
+                editing.or(shown).and_then(|s| {
+                    let route = self.route(s, i);
+                    route.active().then(|| {
+                        let low = if route.bipolar {
+                            weights[i] - route.depth
+                        } else {
+                            weights[i]
+                        };
+                        (low, weights[i] + route.depth, SOURCE[s])
+                    })
+                })
+            } else {
+                None
+            };
+            SceneRowSnapshot {
+                occupied,
+                name: slot.map_or_else(String::new, |v| v.name.clone()),
+                on: cue == i + FIRST && occupied,
+                amount: amounts[i],
+                solo: isolated == Some(i),
+                isolated: isolated.is_some(),
+                dots,
+                range,
+            }
+        })
+    }
+
+    pub(super) fn start_scene_swap(
+        &self,
+        mut before: [SceneRowSnapshot; SLOTS.len()],
+        incoming_occupied: [bool; SLOTS.len()],
+    ) {
+        let mut active = self.scene_swap.borrow_mut();
+        if let Some(prev) = active.as_ref() {
+            let elapsed = prev.elapsed();
+            for (i, slot) in before.iter_mut().enumerate() {
+                if prev.still_showing_outgoing(i, elapsed) {
+                    *slot = prev.outgoing(i).clone();
+                }
+            }
+        }
+        let seq = self.scene_swap_seq.get().wrapping_add(1);
+        self.scene_swap_seq.set(seq);
+        let nanos = self.started.elapsed().as_nanos() as u64;
+        let seed = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos;
+        *active = SceneSwap::start(before, incoming_occupied, seed);
+        if active.is_some() {
+            self.animating.set(true);
+        }
+    }
+
+    fn paint_scene_snapshot(&self, d: &mut Draw, i: usize, snap: &SceneRowSnapshot, fitted_name: &str) {
+        let c = SCENE[i];
+        let r = row(i);
+        let (x, y, _, _) = r;
+        let cy = y + r.3 * 0.5;
+        if !snap.occupied {
+            let px = morph(i).0 + 24.;
+            d.line(px - 6., cy, px + 6., cy, MUTED, 1.6);
+            d.line(px, cy - 6., px, cy + 6., MUTED, 1.6);
+            return;
+        }
+        if snap.on {
+            d.panel_fill(r, tint(c, 0.11));
+            d.rounded_rect(x + 1., y + 4., 3., 38., 1.5, c);
+        }
+        let (nx, _, _, _) = scene_name(i);
+        let prev = d.font;
+        d.font = self.bold.get();
+        d.text(nx, cy + 4., fitted_name, 13., TEXT);
+        d.font = prev;
+
+        let record = arm(i);
+        d.circle(record.0 + record.2 * 0.5, cy, 4., ROSE, true);
+        quiet(d, solo(i), "S", GOLD, snap.solo);
+
+        let mr = morph(i);
+        let mut knob = KnobLayout::new(mr);
+        knob.cx = mr.0 + 24.;
+        knob.cy = cy;
+        knob.radius = 15.5;
+        let center = (knob.cx, knob.cy);
+        if snap.isolated {
+            plots::dial(d, center, knob.radius, 0., snap.amount, MUTED);
+            for bx in [knob.cx - 3., knob.cx + 3.] {
+                d.line(bx, knob.cy - 4., bx, knob.cy + 4., MUTED, 2.5);
+            }
+            return;
+        }
+        let mut dot = 0.;
+        for &(ink, bypass) in &snap.dots {
+            d.circle(
+                nx + 2. + dot,
+                cy + 11.,
+                1.35,
+                if bypass { MUTED } else { ink },
+                true,
+            );
+            dot += 3.5;
+        }
+        plots::amount_dial(d, center, knob.radius, snap.amount, c);
+        if let Some((low, high, ink)) = snap.range {
+            plots::range(d, center, 20., low, high, ink);
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn paint_scene_row(
+        &self,
+        d: &mut Draw,
+        i: usize,
+        bank: &Bank,
+        p: &Patch,
+        f: &Frame,
+        isolated: Option<usize>,
+        cue: usize,
+        weights: &crate::morph::Weights,
+        amounts: &crate::morph::Weights,
+        adjusting: Option<Value>,
+        fitted_name: Option<&str>,
+    ) {
+        let c = SCENE[i];
+        let r = row(i);
+        let (x, y, _, _) = r;
+        let slot = bank.slots[i].as_ref();
+        let empty = slot.is_none();
+        let armed = self.armed == Some(i);
+        let on = cue == i + FIRST && !empty;
+        let moving = isolated.is_none() && f.modulating && f.voices > 0;
+        let current = amounts[i];
+        let cy = y + r.3 * 0.5;
+        if empty && !armed {
+            let hover = d.is_hovered(r);
+            if hover {
+                d.panel_fill(r, tint(c, 0.07));
+            }
+            let ink = if hover { c } else { MUTED };
+            let px = morph(i).0 + 24.;
+            d.line(px - 6., cy, px + 6., cy, ink, 1.6);
+            d.line(px, cy - 6., px, cy + 6., ink, 1.6);
+            return;
+        }
+        if on || armed || d.is_hovered(r) {
+            d.panel_fill(
+                r,
+                tint(
+                    if armed { ROSE } else { c },
+                    if on || armed { 0.11 } else { 0.05 },
+                ),
+            );
+        }
+        if on || armed {
+            d.rounded_rect(x + 1., y + 4., 3., 38., 1.5, if armed { ROSE } else { c });
+        }
+        let name = slot.map_or("New", |v| v.name.as_str());
+        let (nx, _, width, _) = scene_name(i);
+        if let Some(rename) = self.rename.as_ref().filter(|r| r.slot == i) {
+            d.panel_fill((nx - 3., cy - 11., width + 6., 22.), tint(BG, 0.72));
+            let sel = rename.selection();
+            let cursor_px = d.text_width(&rename.text[..rename.cursor], 13.);
+            let scroll = (cursor_px - (width - 2.)).max(0.);
+            d.scissor(nx - 2., cy - 11., width + 4., 22.);
+            if !sel.is_empty() {
+                let x0 = nx - scroll + d.text_width(&rename.text[..sel.start], 13.);
+                let x1 = nx - scroll + d.text_width(&rename.text[..sel.end], 13.);
+                d.rect(x0, cy - 9., (x1 - x0).max(1.), 17., tint(c, 0.30));
+            }
+            d.text(nx - scroll, cy + 4., &rename.text, 13., TEXT);
+            if (rename.blink_start.elapsed().as_secs_f32() % 1.06) < 0.56 {
+                let caret_x = nx - scroll + cursor_px;
+                d.line(caret_x, cy - 9., caret_x, cy + 8., c, 1.5);
+            }
+            d.reset_scissor();
+            d.line(nx - 2., cy + 10., nx + width + 2., cy + 10., c, 1.5);
+        } else {
+            let prev = d.font;
+            d.font = self.bold.get();
+            match adjusting {
+                Some(Value::Morph(slot)) if slot == i => {
+                    let amount = match self.drag {
+                        Some(Drag::Adjust { n, .. }) => n,
+                        _ => self.controls.morph[i].amount.value(),
+                    };
+                    d.text(nx, cy + 4., &format!("{:.0}%", amount * 100.), 13., c);
+                }
+                Some(key @ Value::SceneDepth(s, slot)) if slot == i => {
+                    let depth = inspector::dragged_depth(self, key)
+                        .unwrap_or_else(|| self.route(s, i).depth);
+                    d.text(nx, cy + 4., &format!("{:+.1}%", depth * 100.), 13., SOURCE[s]);
+                }
+                _ => {
+                    if let Some(title) = fitted_name {
+                        d.text(nx, cy + 4., title, 13., TEXT);
+                    } else {
+                        let title = d.fit_text(name, width, 13.);
+                        d.text(nx, cy + 4., &title, 13., TEXT);
+                    }
+                }
+            }
+            d.font = prev;
+        }
+        if armed {
+            let count = bank
+                .scene(i)
+                .or(self.armed_from.as_deref())
+                .map_or(0, |base| p.scene_changes(base));
+            let save = full_arm(i);
+            d.panel_fill(
+                save,
+                tint(ROSE, if d.is_hovered(save) { 0.28 } else { 0.16 }),
+            );
+            d.with_label_font(|d| {
+                d.text_centered(
+                    save.0 + save.2 / 2.,
+                    cy + 4.,
+                    &format!("Save {count}"),
+                    11.,
+                    ROSE,
+                )
+            });
+        } else {
+            let record = arm(i);
+            let hover = d.is_hovered(record);
+            if hover {
+                d.panel_fill(record, tint(ROSE, 0.18));
+            }
+            d.circle(
+                record.0 + record.2 * 0.5,
+                cy,
+                if hover { 5. } else { 4. },
+                ROSE,
+                true,
+            );
+            if self.armed.is_none() {
+                quiet(d, solo(i), "S", GOLD, isolated == Some(i));
+            }
+        }
+        if empty {
+            return;
+        }
+        let mr = morph(i);
+        let mut knob = KnobLayout::new(mr);
+        knob.cx = mr.0 + 24.;
+        knob.cy = cy;
+        knob.radius = 15.5;
+        let center = (knob.cx, knob.cy);
+        if isolated.is_some() {
+            plots::dial(d, center, knob.radius, 0., current, MUTED);
+            for bx in [knob.cx - 3., knob.cx + 3.] {
+                d.line(bx, knob.cy - 4., bx, knob.cy + 4., MUTED, 2.5);
+            }
+            return;
+        }
+        let mut shown = None;
+        let mut poly = false;
+        let mut dot = 0.;
+        let editing = self.source();
+        for (s, &ink) in SOURCE.iter().enumerate() {
+            let r = self.route(s, i);
+            if r.depth == 0. || editing.is_some_and(|e| e != s) {
+                continue;
+            }
+            if editing.is_none() {
+                d.circle(
+                    nx + 2. + dot,
+                    cy + 11.,
+                    1.35,
+                    if r.bypass { MUTED } else { ink },
+                    true,
+                );
+                dot += 3.5;
+            }
+            if r.active() {
+                shown = Some(s);
+                poly |= r.per_note;
+            }
+        }
+        if let Some(Drag::Route(s)) = self.drag {
+            let preview =
+                matches!(self.preview(),Some(Preview::Scene(src,slot,_)) if (src,slot)==(s,i));
+            d.outline(mr, tint(SOURCE[s], if preview { 1. } else { 0.48 }));
+            if preview {
+                d.soft_circle(knob.cx, knob.cy, 30., tint(SOURCE[s], 0.38));
+            }
+        }
+        if let Some(s) = editing {
+            let hover = d.is_hovered(mr);
+            let depth = self.route(s, i).depth;
+            let visible = depth.abs() > 1e-5 || hover;
+            let ink = if visible { SOURCE[s] } else { MUTED };
+            plots::dial(d, center, knob.radius, 0.5, 0.5 + depth * 0.5, ink);
+        } else {
+            plots::amount_dial(d, center, knob.radius, current, c);
+        }
+        if let Some(s) = editing.or(shown) {
+            let r = self.route(s, i);
+            if r.active() {
+                let low = if r.bipolar {
+                    weights[i] - r.depth
+                } else {
+                    weights[i]
+                };
+                plots::range(d, center, 20., low, weights[i] + r.depth, SOURCE[s]);
+            }
+        }
+        if moving && shown.is_some() {
+            if poly {
+                let (lo, hi) = f.dots[..f.voices]
+                    .iter()
+                    .fold((current, current), |(lo, hi), voice| {
+                        (lo.min(voice[i]), hi.max(voice[i]))
+                    });
+                plots::range(d, center, 20., lo, hi, tint(c, 0.8));
+            }
+            plots::range(d, center, 20., weights[i], current, TEXT);
+        }
+    }
+
+    fn scenes(&self, d: &mut Draw, p: &Patch, f: &Frame, glass: f32) {
+        glass_panel(d, SIDE, glass);
         let bank = self.controls.bank.read();
         let isolated = self.controls.solo_in(&bank);
         let cue = isolated.map_or_else(|| self.cue(), |i| FIRST + i);
@@ -1047,184 +1587,74 @@ impl Surface {
                 d.text_right(1127., 90., "DEPTH", 11., SOURCE[s]);
             }
         }
-        for (i, &c) in SCENE.iter().enumerate() {
-            let r = row(i);
-            let (x, y, _, _) = r;
-            let slot = bank.slots[i].as_ref();
-            let empty = slot.is_none();
-            let armed = self.armed == Some(i);
-            let on = cue == i + FIRST && !empty;
-            let moving = isolated.is_none() && f.modulating && f.voices > 0;
-            let current = amounts[i];
-            let cy = y + r.3 * 0.5;
-            if empty && !armed {
-                let hover = d.is_hovered(r);
-                if hover {
-                    d.panel_fill(r, tint(c, 0.07));
+        let swap_elapsed = {
+            let mut swap = self.scene_swap.borrow_mut();
+            if let Some(active) = swap.as_ref() {
+                let elapsed = active.elapsed();
+                if active.is_finished_at(elapsed) {
+                    *swap = None;
+                    None
+                } else {
+                    self.animating.set(true);
+                    Some(elapsed)
                 }
-                let ink = if hover { c } else { MUTED };
-                let px = morph(i).0 + 24.;
-                d.line(px - 6., cy, px + 6., cy, ink, 1.6);
-                d.line(px, cy - 6., px, cy + 6., ink, 1.6);
-                continue;
+            } else {
+                None
             }
-            if on || armed || d.is_hovered(r) {
-                d.panel_fill(
-                    r,
-                    tint(
-                        if armed { ROSE } else { c },
-                        if on || armed { 0.11 } else { 0.05 },
-                    ),
-                );
-            }
-            if on || armed {
-                d.rounded_rect(x + 1., y + 4., 3., 38., 1.5, if armed { ROSE } else { c });
-            }
-            let name = slot.map_or("New", |v| v.name.as_str());
-            let (nx, _, width, _) = scene_name(i);
-            if let Some(rename) = self.rename.as_ref().filter(|r| r.slot == i) {
-                d.panel_fill((nx - 3., cy - 11., width + 6., 22.), tint(BG, 0.72));
-                let sel = rename.selection();
-                let cursor_px = d.text_width(&rename.text[..rename.cursor], 13.);
-                let scroll = (cursor_px - (width - 2.)).max(0.);
-                d.scissor(nx - 2., cy - 11., width + 4., 22.);
-                if !sel.is_empty() {
-                    let x0 = nx - scroll + d.text_width(&rename.text[..sel.start], 13.);
-                    let x1 = nx - scroll + d.text_width(&rename.text[..sel.end], 13.);
-                    d.rect(x0, cy - 9., (x1 - x0).max(1.), 17., tint(c, 0.30));
+        };
+        let swap_ref = self.scene_swap.borrow();
+        for i in 0..SCENE.len() {
+            let row_frame = swap_elapsed
+                .and_then(|elapsed| swap_ref.as_ref()?.row_frame_at(i, elapsed));
+            if let Some(frame) = row_frame {
+                let r = row(i);
+                d.scissor(SIDE.0 + 2., r.1 - 1., SIDE.2 - 4., r.3 + 2.);
+                if let Some(out) = frame.outgoing {
+                    if let Some(snap) = swap_ref.as_ref().map(|s| s.outgoing(i)) {
+                        let fitted = if snap.occupied {
+                            let prev = d.font;
+                            d.font = self.bold.get();
+                            let text = d.fit_text(&snap.name, scene_name(i).2, 13.).into_owned();
+                            d.font = prev;
+                            text
+                        } else {
+                            String::new()
+                        };
+                        scene_swap::draw_horizontal_blur(d, out, |d| {
+                            self.paint_scene_snapshot(d, i, snap, &fitted);
+                        });
+                    }
                 }
-                d.text(nx - scroll, cy + 4., &rename.text, 13., TEXT);
-                if (rename.blink_start.elapsed().as_secs_f32() % 1.06) < 0.56 {
-                    let caret_x = nx - scroll + cursor_px;
-                    d.line(caret_x, cy - 9., caret_x, cy + 8., c, 1.5);
+                if let Some(inc) = frame.incoming {
+                    let fitted = {
+                        let prev = d.font;
+                        d.font = self.bold.get();
+                        let name = bank.slots[i].as_ref().map_or("New", |v| v.name.as_str());
+                        let text = d.fit_text(name, scene_name(i).2, 13.).into_owned();
+                        d.font = prev;
+                        text
+                    };
+                    scene_swap::draw_horizontal_blur(d, inc, |d| {
+                        self.paint_scene_row(
+                            d,
+                            i,
+                            &bank,
+                            p,
+                            f,
+                            isolated,
+                            cue,
+                            &weights,
+                            &amounts,
+                            adjusting,
+                            Some(&fitted),
+                        );
+                    });
                 }
                 d.reset_scissor();
-                d.line(nx - 2., cy + 10., nx + width + 2., cy + 10., c, 1.5);
             } else {
-                let prev = d.font;
-                d.font = self.bold.get();
-                let (title, ink) = match adjusting {
-                    Some(Value::Morph(slot)) if slot == i => {
-                        let amount = match self.drag {
-                            Some(Drag::Adjust { n, .. }) => n,
-                            _ => self.controls.morph[i].amount.value(),
-                        };
-                        (format!("{:.0}%", amount * 100.), c)
-                    }
-                    Some(key @ Value::SceneDepth(s, slot)) if slot == i => {
-                        let depth = inspector::dragged_depth(self, key)
-                            .unwrap_or_else(|| self.route(s, i).depth);
-                        (format!("{:+.1}%", depth * 100.), SOURCE[s])
-                    }
-                    _ => (d.fit_text(name, width, 13.).into_owned(), TEXT),
-                };
-                d.text(nx, cy + 4., &title, 13., ink);
-                d.font = prev;
-            }
-            if armed {
-                let save = full_arm(i);
-                d.panel_fill(
-                    save,
-                    tint(ROSE, if d.is_hovered(save) { 0.28 } else { 0.16 }),
+                self.paint_scene_row(
+                    d, i, &bank, p, f, isolated, cue, &weights, &amounts, adjusting, None,
                 );
-                d.with_label_font(|d| {
-                    d.text_centered(save.0 + save.2 / 2., cy + 4., "Save", 11., ROSE)
-                });
-            } else {
-                let record = arm(i);
-                let hover = d.is_hovered(record);
-                if hover {
-                    d.panel_fill(record, tint(ROSE, 0.18));
-                }
-                d.circle(
-                    record.0 + record.2 * 0.5,
-                    cy,
-                    if hover { 5. } else { 4. },
-                    ROSE,
-                    true,
-                );
-                if self.armed.is_none() {
-                    quiet(d, solo(i), "S", GOLD, isolated == Some(i));
-                }
-            }
-            if empty {
-                continue;
-            }
-            let mr = morph(i);
-            let mut knob = KnobLayout::new(mr);
-            knob.cx = mr.0 + 24.;
-            knob.cy = cy;
-            knob.radius = 15.5;
-            let center = (knob.cx, knob.cy);
-            if isolated.is_some() {
-                plots::dial(d, center, knob.radius, 0., current, MUTED);
-                for x in [knob.cx - 3., knob.cx + 3.] {
-                    d.line(x, knob.cy - 4., x, knob.cy + 4., MUTED, 2.5);
-                }
-                continue;
-            }
-            let mut shown = None;
-            let mut poly = false;
-            let mut dot = 0.;
-            let editing = self.source();
-            for (s, &ink) in SOURCE.iter().enumerate() {
-                let r = self.route(s, i);
-                if r.depth == 0. || editing.is_some_and(|e| e != s) {
-                    continue;
-                }
-                if editing.is_none() {
-                    d.circle(
-                        nx + 2. + dot,
-                        cy + 11.,
-                        1.35,
-                        if r.bypass { MUTED } else { ink },
-                        true,
-                    );
-                    dot += 3.5;
-                }
-                if r.active() {
-                    shown = Some(s);
-                    poly |= r.per_note;
-                }
-            }
-            if let Some(Drag::Route(s)) = self.drag {
-                let preview =
-                    matches!(self.preview(),Some(Preview::Scene(src,slot,_)) if (src,slot)==(s,i));
-                d.outline(mr, tint(SOURCE[s], if preview { 1. } else { 0.48 }));
-                if preview {
-                    d.soft_circle(knob.cx, knob.cy, 30., tint(SOURCE[s], 0.38));
-                }
-            }
-            if let Some(s) = editing {
-                let hover = d.is_hovered(mr);
-                let depth = self.route(s, i).depth;
-                let visible = depth.abs() > 1e-5 || hover;
-                let ink = if visible { SOURCE[s] } else { MUTED };
-                plots::dial(d, center, knob.radius, 0.5, 0.5 + depth * 0.5, ink);
-            } else {
-                plots::amount_dial(d, center, knob.radius, current, c);
-            }
-            if let Some(s) = editing.or(shown) {
-                let r = self.route(s, i);
-                if r.active() {
-                    let low = if r.bipolar {
-                        weights[i] - r.depth
-                    } else {
-                        weights[i]
-                    };
-                    plots::range(d, center, 20., low, weights[i] + r.depth, SOURCE[s]);
-                }
-            }
-            if moving && shown.is_some() {
-                if poly {
-                    let (lo, hi) = f.dots[..f.voices]
-                        .iter()
-                        .fold((current, current), |(lo, hi), voice| {
-                            (lo.min(voice[i]), hi.max(voice[i]))
-                        });
-                    plots::range(d, center, 20., lo, hi, tint(c, 0.8));
-                }
-                plots::range(d, center, 20., weights[i], current, TEXT);
             }
         }
         self.orbit(d, p, &bank, amounts, f);
@@ -1271,10 +1701,9 @@ impl Surface {
         self.title(d, x + 14., y + 30., "Orbit", 15., c);
         self.state(Hit::OrbitButton(3))
             .draw(d, |d| button(d, panel_button(3), "Reset", ROSE, false));
-        for (key, label) in
-            ORBIT_OPTIONS
-                .into_iter()
-                .zip(["Playback", "Speed", "Jitter", "Note offset"])
+        for (key, label) in ORBIT_OPTIONS
+            .into_iter()
+            .zip(["Playback", "Speed", "Jitter", "Note offset"])
         {
             self.orbit_setting(d, p, key, label, c);
         }
@@ -1360,10 +1789,9 @@ impl Surface {
             }
         }
         if self.orbit_expanded {
-            for (key, label) in
-                ORBIT_OPTIONS
-                    .into_iter()
-                    .zip(["Playback", "Speed", "Jitter", "Note offset"])
+            for (key, label) in ORBIT_OPTIONS
+                .into_iter()
+                .zip(["Playback", "Speed", "Jitter", "Note offset"])
             {
                 self.orbit_setting(d, p, key, label, c);
             }
@@ -1391,6 +1819,95 @@ impl Surface {
         self.orbit_plot(d, p, bank, amounts, f, ORBIT_HIT, ORBIT_GRAPH);
     }
 
+    fn orbit_galaxy_backdrop(
+        &self,
+        d: &mut Draw,
+        p: &Patch,
+        bank: &Bank,
+        amounts: crate::morph::Weights,
+        f: &Frame,
+        fraction: f32,
+    ) {
+        let c = color(ORBIT);
+        let bounds = WIDE_ORBIT;
+        let show_axes = self.source().is_some() && wide_graph() == self.orbit_graph();
+        let gravity = self.controls.weights();
+        let design = self.controls.design.read().pad;
+        let live_xy = if f.voices > 0 || f.moving {
+            f.orbit_xy
+        } else {
+            design.xy(&p.knobs, f.orbit, f.note as u8)
+        };
+        let preset_name = self.controls.setup.read().name.clone();
+        let (preset_tags, _) = self.browser.meta_for(&preset_name);
+        self.ensure_galaxy_neighbors();
+        let locked = self.drag.is_some() || self.orbit_tracking;
+        let orbit_state = self.state(Hit::OrbitPad);
+        let interactive_hover = if orbit_state.blocked() { None } else { d.hover };
+        let hovered_neighbor = if self.source().is_none() && !self.record_path {
+            interactive_hover.and_then(|(hx, hy)| {
+                point_in_rect(hx, hy, bounds)
+                    .then(|| self.galaxy.borrow().hit_neighbor(bounds, hx, hy))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let hovered_planet = if hovered_neighbor.is_none() {
+            interactive_hover.and_then(|(hx, hy)| {
+                point_in_rect(hx, hy, bounds)
+                    .then(|| {
+                        self.galaxy.borrow().near_planet_3d(
+                            bounds, &design, bank, &gravity, &amounts, hx, hy,
+                        )
+                    })
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let axes_rects = show_axes.then(|| [self.orbit_field(196), self.orbit_field(197)]);
+        let scope = self.scope.borrow();
+        let mut galaxy_state = self.galaxy.borrow_mut();
+        galaxy_state.update_parallax(bounds, interactive_hover, locked);
+        let mut invader = self.invader.borrow_mut();
+        let render_input = galaxy::GalaxyRenderInput {
+            canvas: FULL_CANVAS,
+            bounds,
+            galaxy_alpha: fraction.clamp(0., 1.),
+            solar_alpha: orbit_state.alpha(),
+            patch: p,
+            bank,
+            pad: design,
+            gravity,
+            amounts,
+            frame: f,
+            live_xy,
+            time: self.started.elapsed().as_secs_f32(),
+            preset_name: &preset_name,
+            preset_tags,
+            hovered_neighbor,
+            hovered_planet,
+            axes_rects,
+            scope_wave: &scope.wave,
+            scope_opacity: scope.opacity,
+            bold_font: self.bold.get(),
+        };
+        galaxy::draw_expanded_galaxy(d, &mut galaxy_state, &mut invader, &render_input, |d| {
+            self.effects_backdrop(d, f);
+        });
+        drop(invader);
+        drop(galaxy_state);
+        drop(scope);
+        if show_axes {
+            let prev = d.alpha_mul;
+            d.alpha_mul = prev * fraction.clamp(0., 1.);
+            self.orbit_setting(d, p, 196, "X", c);
+            self.orbit_setting(d, p, 197, "Y", c);
+            d.alpha_mul = prev;
+        }
+    }
+
     fn orbit_plot(
         &self,
         d: &mut Draw,
@@ -1403,14 +1920,7 @@ impl Surface {
     ) {
         let c = color(ORBIT);
         let screen = |v| orbit_screen(graph, v);
-        if bounds == WIDE_ORBIT {
-            d.square_rect(bounds.0, bounds.1, bounds.2, bounds.3, BG);
-        }
-        let pad = if bounds == WIDE_ORBIT {
-            wide_pad()
-        } else {
-            bounds
-        };
+        let pad = bounds;
         d.panel_fill(pad, BG);
         self.orbit_wave(d, pad);
         let show_axes = self.source().is_some() && graph == self.orbit_graph();
@@ -1489,6 +1999,11 @@ impl Surface {
             let (x, y) = screen(live_xy);
             d.circle(x, y, 7., tint(TEXT, 0.6), false);
             d.circle(x, y, 3.5, TEXT, true);
+            let active_planets =
+                std::array::from_fn(|i| bank.slots[i].is_some() && !design.disabled[i]);
+            let mut invader = self.invader.borrow_mut();
+            invader.step(&design.nodes, &active_planets);
+            invader.draw(d, graph);
             d.reset_scissor();
         });
         if show_axes {
@@ -1530,21 +2045,20 @@ impl Surface {
         match current {
             Page::Noise(osc) | Page::OscMod(osc) | Page::Resonance(osc) | Page::Unison(osc) | Page::Oscillators(osc) => {
                 self.osc_overview(current, d, p, f);
-                self.knobs(d, p, f, current, true);
                 let dimmed = d.dimmed;
                 if let Some(active) = current.detail() {
                     self.accordion(d, p, f, osc, active);
                 } else if matches!(current, Page::Noise(_)) {
                     d.dimmed |= self.controls.design.read().bypass.noise;
                     self.noise(d, p, f);
-                    self.knobs(d, p, f, current, false);
+                    self.knobs(d, p, f, current);
                 } else if matches!(current, Page::Resonance(_)) {
                     d.dimmed |= self.controls.design.read().bypass.resonance;
                     self.resonance(d, f);
-                    self.knobs(d, p, f, current, false);
+                    self.knobs(d, p, f, current);
                 } else {
                     self.osc_modulation(d, p, f);
-                    self.knobs(d, p, f, current, false);
+                    self.knobs(d, p, f, current);
                 }
                 d.dimmed = dimmed;
                 return;
@@ -1560,7 +2074,7 @@ impl Surface {
             Page::Active => self.active_routes(d, p),
             Page::Matrix => self.draw_matrix(d, p, f),
         }
-        self.knobs(d, p, f, current, false);
+        self.knobs(d, p, f, current);
     }
     pub(super) fn paint(&self, d: &mut Draw, p: &Patch, f: &Frame, appearance: &str) {
         let pointer = d.hover;
@@ -1576,8 +2090,6 @@ impl Surface {
         if self.orbit_menu && d.is_hovered(ORBIT_MENU) {
             d.hover = None;
         }
-        self.effects_backdrop(d, f);
-        self.header(d, p, f, appearance);
         let motion = self.slide.and_then(|(from, start)| {
             let elapsed = start.elapsed().as_secs_f32();
             (elapsed < pleasant_ui::page_slide::DURATION).then_some((from, elapsed))
@@ -1586,7 +2098,21 @@ impl Surface {
         self.animating
             .set(motion.is_some() || fading || self.rename.is_some());
         let fraction = self.orbit_fraction();
+        if fraction != self.orbit_expanded as u8 as f32 {
+            self.animating.set(true);
+        }
+        if fraction > 0. {
+            self.animating.set(true);
+            let bank = self.controls.bank.read();
+            let amounts = self.scene_weights(&bank, p, f);
+            self.orbit_galaxy_backdrop(d, p, &bank, amounts, f, fraction);
+        } else {
+            self.effects_backdrop(d, f);
+        }
+        self.header(d, p, f, appearance);
         if fraction < 1. {
+            let prev_alpha = d.alpha_mul;
+            d.alpha_mul = prev_alpha * (1. - fraction).clamp(0., 1.);
             if let Some((from, elapsed)) = motion {
                 let travel = if from.section_index() < self.page.section_index() {
                     874.
@@ -1607,21 +2133,9 @@ impl Surface {
                 self.pane(d, p, f, self.page);
             }
             self.rail(d, p, f);
+            d.alpha_mul = prev_alpha;
         }
-        if fraction != self.orbit_expanded as u8 as f32 {
-            self.animating.set(true);
-        }
-        if fraction > 0. {
-            let (x, y, w, h) = WIDE_ORBIT;
-            let bank = self.controls.bank.read();
-            let amounts = self.scene_weights(&bank, p, f);
-            d.scissor(x, y, w, h);
-            d.offset_x = w * (1. - fraction);
-            self.orbit_plot(d, p, &bank, amounts, f, WIDE_ORBIT, wide_graph());
-            d.offset_x = 0.;
-            d.reset_scissor();
-        }
-        self.scenes(d, p, f);
+        self.scenes(d, p, f, fraction);
         if self.orbit_menu {
             d.hover = menu_hover;
             self.orbit_options(d, p);
@@ -1837,12 +2351,15 @@ impl Surface {
                 226 => Some((Track::StrikeImpulse, false, false)),
                 237 => Some((Track::MalletHardness, false, false)),
                 227 => Some((Track::BowFriction, false, false)),
+                BODY_FEEDBACK => Some((Track::Feedback, false, false)),
                 231 => Some((Track::PitchRuler, true, false)),
                 233 => Some((Track::StiffnessWispBlock, false, false)),
                 236 => Some((Track::PartialsHorizon, false, false)),
                 235 => Some((Track::PickupNode, false, false)),
                 228 => Some((Track::Decay, false, false)),
                 229 => Some((Track::CutHigh, false, false)),
+                BODY_FREQ_DAMP => Some((Track::CutHigh, false, false)),
+                BODY_REL_DAMP => Some((Track::Decay, false, false)),
                 232 => Some((Track::SpectralTilt, false, false)),
                 224 => Some((Track::Mix, false, false)),
                 _ => None,
@@ -1890,12 +2407,26 @@ impl Surface {
         d.text(404., 103., &format!("{n} modes"), 13., c);
         self.knob_state(236).draw(d, |d| {
             let (x, y, w, h) = BODY_GRAPH;
-            d.line(x, y + h, x + w, y + h, LINE, 1.);
+            let base_y = y + h;
+            let pad = 12.;
+            let span = w - 2. * pad;
+            let max_ln = 32f32.ln();
+            d.line(x, base_y, x + w, base_y, LINE, 1.);
+            for oct in [1f32, 2., 4., 8., 16., 32.] {
+                let tx = x + pad + span * (oct.ln() / max_ln);
+                d.line(tx, y + 6., tx, base_y, tint(LINE, 0.45), 1.);
+            }
             for i in 0..n {
-                let x = x + w * (i as f32 + 0.5) / n as f32;
-                let level = (h - 14.) / (1. + k[229] * i as f32 * 0.65);
-                d.line(x, y + h, x, y + h - level, tint(c, 0.55), 4.);
-                d.circle(x, y + h - level, 3.5, c, true);
+                let m = crate::studio::body_mode_preview(k, i);
+                let pos = (m.ratio.max(0.8).ln() / max_ln).clamp(0., 1.);
+                let mx = x + pad + span * pos;
+                let amp_h = (m.gain.min(1.25) / 1.25) * (h - 16.);
+                let damped_h = (amp_h * (0.2 + 0.8 * m.decay_weight)).max(2.);
+                if amp_h > damped_h + 1.5 {
+                    d.line(mx, base_y, mx, base_y - amp_h, tint(c, 0.22), 2.5);
+                }
+                d.line(mx, base_y, mx, base_y - damped_h, tint(c, 0.65), 3.2);
+                d.circle(mx, base_y - damped_h, 3.0, c, true);
             }
         });
         for (band, title) in RESONANCE_BAND_TITLES.into_iter().enumerate() {

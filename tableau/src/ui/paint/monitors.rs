@@ -124,8 +124,12 @@ fn spectrum_points(bins: &[f32], rate: f32) -> Vec<(f32, f32)> {
 impl Surface {
     pub(super) fn performance_wheels(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let (_, y, _, _) = WHEEL_PANEL;
-        if self.orbit_fraction() > 0. {
-            d.panel_fill(WHEEL_PANEL, PANEL);
+        let fraction = self.orbit_fraction();
+        if fraction > 0. {
+            let prev = d.alpha_mul;
+            d.alpha_mul = prev * fraction;
+            glass_panel(d, WHEEL_PANEL, 1.);
+            d.alpha_mul = prev;
         }
         let span = if f.chord.sounding >= 2 {
             f.chord.high - f.chord.low

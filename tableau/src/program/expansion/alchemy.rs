@@ -4,7 +4,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, COMP, DELAY, FLANGER, J_CHORUS, PHASER, REVERB, SHAPER},
+    effects::{CHORUS, COMP, DELAY, FLANGER, J_CHORUS, PHASER, REVERB, SHAPER, STEREOIZER},
     patch::*,
     performance::Mode,
     program::{Program, ShippedPreset},
@@ -517,6 +517,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.knobs[225] = 2. / 6.; // Metal
             p.live.knobs[227] = 0.72;
             p.live.knobs[228] = 0.68;
+            p.live.knobs[BODY_FREQ_DAMP] = 0.28;
+            p.live.knobs[BODY_FEEDBACK] = 0.22;
             p.live.knobs[GLIDE] = 0.28;
             p.live.knobs[RATE_1] = hz(5.9);
             p.live.depth[0][POS_A + 1] = 0.22 / 48.;
@@ -566,7 +568,10 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.knobs[225] = 3. / 6.;
             p.live.knobs[226] = 0.72;
             p.live.knobs[228] = 0.64;
+            p.live.knobs[BODY_FREQ_DAMP] = 0.58;
             p.live.knobs[233] = 0.32; // jawari buzz dispersion!
+            p.live.knobs[BODY_FEEDBACK] = 0.34; // jawari contact buzz!
+            p.live.knobs[BODY_REL_DAMP] = 0.36;
             set_core(&mut p.live.knobs, 0, CORE_STRING);
             p.live.knobs[CUTOFF] = 0.58;
             p.live.knobs[RES] = 0.72;
@@ -592,6 +597,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[CHORD_SPAN][POS_B] = 0.46;
             p.live.depth[MOD_WHEEL][POS_A] = 0.32;
             set_all_adsr(&mut p.live.knobs, [180., 1600., 0.86, 1150.], [260., 1800., 0.82, 1300.], [20., 160., 0., 80.], [20., 120., 0., 60.]);
+            set_fx(&mut p.live.knobs, STEREOIZER, [0.48, 0.42, 0.54, 0.58, 0.76, 0.42]);
             set_fx(&mut p.live.knobs, REVERB, [0.88, 0.84, 0.46, 0.94, 0.18, 0.38]);
         }
         28 => {

@@ -4,8 +4,7 @@ use pleasant_ui::point_in_rect;
 
 pub type Rect = (f32, f32, f32, f32);
 // Both left views share one rail. All editor input stays in center-local coordinates.
-pub const MACRO_WIDTH: f32 = 88.;
-pub const RAIL_WIDTH: f32 = MACRO_WIDTH + 176.;
+pub const RAIL_WIDTH: f32 = 264.;
 pub const LEFT: f32 = RAIL_WIDTH + 12.;
 pub const SIZE: (f32, f32) = (1160. + LEFT, 764.);
 pub const THEME: Rect = (1058., 14., 86., 29.);
@@ -31,8 +30,8 @@ pub struct ViewState {
     pub cloud: [bool; 3],
 }
 pub const MOD_STRIP: Rect = (16. - LEFT, 64., RAIL_WIDTH, 588.);
-pub const SOURCE_X: f32 = MOD_STRIP.0 + MACRO_WIDTH;
-pub const SOURCE_WIDTH: f32 = RAIL_WIDTH - MACRO_WIDTH;
+pub const RAIL_IN_X: f32 = MOD_STRIP.0 + 6.;
+pub const RAIL_IN_W: f32 = RAIL_WIDTH - 12.;
 pub fn rail_tab(inspector: bool) -> Rect {
     let width = (RAIL_WIDTH - 12.) * 0.5;
     (
@@ -215,7 +214,8 @@ pub enum Hit {
     Engine(usize),
     EqPoint(usize),
     Rail(bool),
-    EditSource(usize),
+    EditGroup(ModGroup),
+    MotionExpand(usize),
     Oscillator(usize),
     Offset(crate::unison::SpreadRow, usize),
     Reveal(Value),
@@ -256,6 +256,8 @@ pub enum Hit {
     FilterDrivePlace(usize),
     OrbitPad,
     OrbitButton(usize),
+    GalaxyPreset(usize),
+    GalaxySpace,
     Wavetable(TableTool),
     Curve(usize),
     EnvMarker(usize, bool),
@@ -307,35 +309,182 @@ pub fn scene_name(slot: usize) -> Rect {
     (left, y, arm(slot).0 - left - 5., h)
 }
 
-pub const MOTION_SOURCE: Rect = (28., 75., 174., 35.);
-const MACRO_STEP: f32 = 63.;
-const RANDOM_ROW: f32 = 42.;
-pub const RANDOM_PANEL: Rect = (MOD_STRIP.0 + 3., 358., MACRO_WIDTH - 6., 26. + 2. * RANDOM_ROW);
+pub const MACRO_SOURCES: [usize; 4] = [9, 10, 11, 12];
+pub const LFO_SOURCES: [usize; 4] = [0, 1, 15, 16];
+pub const MOD_ENV_SOURCES: [usize; 4] = [17, 18, 19, 20];
+pub const RANDOM_SOURCES: [usize; 2] = [7, 8];
+pub const EXPRESSION_ORDER: [usize; 3] = [VELOCITY, PRESSURE, SLIDE];
+pub const NOTE_SOURCES: [usize; 3] = [KEY_SOURCE, STRIKE_SOURCE, GLIDE_VELOCITY];
+pub const INPUT_SOURCES: [usize; 3] = [MAIN_MOD, AUX_MOD, GAIN_REDUCTION];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModGroup {
+    Macros,
+    Lfos,
+    AmpEnvs,
+    ModEnvs,
+    Random,
+    Expression,
+    Inputs,
+}
+
+impl ModGroup {
+    pub const ALL: [Self; 7] = [
+        Self::Macros,
+        Self::Lfos,
+        Self::AmpEnvs,
+        Self::ModEnvs,
+        Self::Random,
+        Self::Expression,
+        Self::Inputs,
+    ];
+
+    pub fn for_source(s: usize) -> Option<Self> {
+        match s {
+            9..=12 => Some(Self::Macros),
+            0 | 1 | 15 | 16 => Some(Self::Lfos),
+            2 | 5 | 6 | ENV4_SOURCE => Some(Self::AmpEnvs),
+            17..=20 => Some(Self::ModEnvs),
+            7 | 8 => Some(Self::Random),
+            VELOCITY | PRESSURE | SLIDE => Some(Self::Expression),
+            MAIN_MOD | AUX_MOD => Some(Self::Inputs),
+            _ => None,
+        }
+    }
+
+    pub fn collapsible_for(s: usize) -> Option<Self> {
+        Self::for_source(s).filter(|g| !matches!(g, Self::AmpEnvs | Self::Inputs))
+    }
+
+    pub const fn default_source(self) -> usize {
+        match self {
+            Self::Macros => 9,
+            Self::Lfos => 0,
+            Self::AmpEnvs => 2,
+            Self::ModEnvs => 17,
+            Self::Random => 7,
+            Self::Expression => VELOCITY,
+            Self::Inputs => MAIN_MOD,
+        }
+    }
+
+    pub const fn sources(self) -> &'static [usize] {
+        match self {
+            Self::Macros => &MACRO_SOURCES,
+            Self::Lfos => &LFO_SOURCES,
+            Self::AmpEnvs => &AMP_SOURCES,
+            Self::ModEnvs => &MOD_ENV_SOURCES,
+            Self::Random => &RANDOM_SOURCES,
+            Self::Expression => &EXPRESSION_ORDER,
+            Self::Inputs => &[MAIN_MOD, AUX_MOD],
+        }
+    }
+
+    pub const fn collapsed_height(self) -> f32 {
+        match self {
+            Self::Macros | Self::Lfos | Self::ModEnvs => COLLAPSED_4,
+            Self::Expression => COLLAPSED_3,
+            Self::Random => COLLAPSED_2,
+            Self::AmpEnvs | Self::Inputs => 0.,
+        }
+    }
+
+    pub const fn header_rect(self) -> Rect {
+        match self {
+            Self::Macros => MACRO_HEADER,
+            Self::Lfos => LFO_HEADER,
+            Self::AmpEnvs => ENV_OPEN,
+            Self::ModEnvs => MOD_ENV_HEADER,
+            Self::Random => RANDOM_HEADER,
+            Self::Expression => EXPRESSION_HEADER,
+            Self::Inputs => INPUTS_HEADER,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Macros => "Macros",
+            Self::Lfos => "LFO 1–4",
+            Self::AmpEnvs => "Amp Env 1–4",
+            Self::ModEnvs => "Env 5–8",
+            Self::Random => "Random",
+            Self::Expression => "Expression",
+            Self::Inputs => "Inputs",
+        }
+    }
+}
+
+pub const MACRO_HEADER: Rect = (RAIL_IN_X, 101., RAIL_IN_W, 18.);
+pub const LFO_HEADER: Rect = (RAIL_IN_X, 191., RAIL_IN_W, 18.);
+pub const ENV_LINK: Rect = (RAIL_IN_X, 273., 28., 20.);
+pub const ENV_OPEN: Rect = (RAIL_IN_X + 30., 273., RAIL_IN_W - 30., 20.);
+pub const MOD_ENV_HEADER: Rect = (RAIL_IN_X, 358., RAIL_IN_W, 18.);
+pub const RANDOM_PANEL: Rect = (MOD_STRIP.0 + 3., 436., RAIL_WIDTH - 6., 54.);
+pub const RANDOM_HEADER: Rect = (RAIL_IN_X, 437., RAIL_IN_W, 18.);
+pub const EXPRESSION_HEADER: Rect = (RAIL_IN_X, 499., RAIL_IN_W, 18.);
+pub const INPUTS_HEADER: Rect = (RAIL_IN_X, 571., RAIL_IN_W, 18.);
+pub const RAIL_DIVIDERS: [f32; 6] = [186.5, 268.5, 353.5, 431.5, 494.5, 566.5];
+
+const RAIL_COL2_GAP: f32 = 4.;
+const RAIL_COL2_W: f32 = (RAIL_IN_W - RAIL_COL2_GAP) * 0.5;
+const RAIL_COL3_GAP: f32 = 4.;
+const RAIL_COL3_W: f32 = (RAIL_IN_W - 2. * RAIL_COL3_GAP) / 3.;
+const RAIL_RANDOM_GAP: f32 = 6.;
+const RAIL_RANDOM_W: f32 = (RAIL_IN_W - RAIL_RANDOM_GAP) * 0.5;
+
+fn rail_grid2(col: usize, y: f32, h: f32) -> Rect {
+    (
+        RAIL_IN_X + col as f32 * (RAIL_COL2_W + RAIL_COL2_GAP),
+        y,
+        RAIL_COL2_W,
+        h,
+    )
+}
+
+fn rail_grid3(col: usize, y: f32, h: f32) -> Rect {
+    (
+        RAIL_IN_X + col as f32 * (RAIL_COL3_W + RAIL_COL3_GAP),
+        y,
+        RAIL_COL3_W,
+        h,
+    )
+}
 
 /// Source IDs are stable host IDs. The display order groups related gestures.
 pub fn source(s: usize) -> Rect {
-    let left = |y, h| (MOD_STRIP.0 + 3., y, MACRO_WIDTH - 6., h);
-    let right = |y, h| (SOURCE_X + 5., y, SOURCE_WIDTH - 10., h);
     match s {
-        9..=12 => left(102. + (s - 9) as f32 * MACRO_STEP, 19.),
-        7 | 8 => left(RANDOM_PANEL.1 + 24. + (s - 7) as f32 * RANDOM_ROW, RANDOM_ROW),
-        MAIN_MOD | AUX_MOD => left(471. + (s - MAIN_MOD) as f32 * 25., 25.),
-        GAIN_REDUCTION => left(521., 25.),
-        VELOCITY | PRESSURE | SLIDE | GLIDE_VELOCITY => {
-            let row = [VELOCITY, PRESSURE, SLIDE, GLIDE_VELOCITY]
-                .iter()
-                .position(|&id| id == s)
-                .unwrap();
-            left(552. + row as f32 * 24., 24.)
+        9..=12 => {
+            let w = RAIL_IN_W / 4.;
+            (RAIL_IN_X + (s - 9) as f32 * w, 120., w, 62.)
         }
-        0 | 1 => right(102. + s as f32 * 34., 34.),
-        15 | 16 => right(170. + (s - 15) as f32 * 34., 34.),
+        0 | 1 => rail_grid2(s, 210., 26.),
+        15 | 16 => rail_grid2(s - 15, 238., 26.),
         2 | 5 | 6 | ENV4_SOURCE => {
             let j = AMP_SOURCES.iter().position(|&k| k == s).unwrap();
-            right(ENV_OPEN.1 + ENV_OPEN.3 + j as f32 * 32., 32.)
+            rail_grid2(j % 2, 295. + (j / 2) as f32 * 28., 26.)
         }
-        17..=20 => right(410. + 32. * (s - 17) as f32, 32.),
-        KEY_SOURCE | STRIKE_SOURCE => right(552. + (s - KEY_SOURCE) as f32 * 30., 30.),
+        17..=20 => {
+            let j = s - 17;
+            rail_grid2(j % 2, 377. + (j / 2) as f32 * 26., 24.)
+        }
+        7 | 8 => (
+            RAIL_IN_X + (s - 7) as f32 * (RAIL_RANDOM_W + RAIL_RANDOM_GAP),
+            456.,
+            RAIL_RANDOM_W,
+            32.,
+        ),
+        VELOCITY | PRESSURE | SLIDE => {
+            let col = EXPRESSION_ORDER.iter().position(|&id| id == s).unwrap();
+            rail_grid3(col, 518., 21.)
+        }
+        KEY_SOURCE | STRIKE_SOURCE | GLIDE_VELOCITY => {
+            let col = NOTE_SOURCES.iter().position(|&id| id == s).unwrap();
+            rail_grid3(col, 541., 21.)
+        }
+        MAIN_MOD | AUX_MOD | GAIN_REDUCTION => {
+            let col = INPUT_SOURCES.iter().position(|&id| id == s).unwrap();
+            rail_grid3(col, 590., 21.)
+        }
         PITCH_WHEEL | MOD_WHEEL => {
             let (x, y, w, _) = wheel_rect(usize::from(s == MOD_WHEEL));
             (x - 5., y - 20., w + 10., 20.)
@@ -349,38 +498,115 @@ pub fn source(s: usize) -> Rect {
         _ => unreachable!(),
     }
 }
-pub fn source_link(s: usize) -> Option<Rect> {
-    let (x, y, w, h) = source(s);
-    matches!(s, 0..=1 | VELOCITY | 9..=20 | MAIN_MOD | AUX_MOD).then_some((x + w - 20., y, 20., h))
-}
+
 pub fn macro_dial(j: usize) -> Rect {
-    let (x, y, w, h) = source(9 + j);
-    (x + 4., y + h, w - 8., MACRO_STEP - h)
+    let (x, y, w, _) = source(9 + j);
+    (x + 9., y + 16., w - 18., 45.)
 }
+
+pub fn rail_preview(r: Rect) -> Rect {
+    (r.0 + 48., r.1 + 2., r.2 - 52., r.3 - 4.)
+}
+
 pub const MOTION_PANEL: Rect = (16., 64., 858., 588.);
-pub const MOTION_AMOUNT: Rect = (35., 598., 820., 41.);
-pub const MOTION_KNOBS: Rect = (16., 546., 858., 104.);
-pub const GENERATOR_GRAPH: Rect = (36., 128., 818., 446.);
-pub fn curve(_j: usize) -> Rect {
-    (36., 129., 818., 442.)
+pub const MOTION_ROW_GAP: f32 = 7.;
+pub const COLLAPSED_4: f32 = 58.;
+pub const COLLAPSED_3: f32 = 62.;
+pub const COLLAPSED_2: f32 = 68.;
+
+pub fn collapsible_row(row: usize, expanded: usize, count: usize, collapsed_h: f32) -> Rect {
+    let expanded_h =
+        MOTION_PANEL.3 - (count - 1) as f32 * (collapsed_h + MOTION_ROW_GAP);
+    let mut y = MOTION_PANEL.1;
+    for i in 0..row {
+        y += if i == expanded { expanded_h } else { collapsed_h } + MOTION_ROW_GAP;
+    }
+    let h = if row == expanded {
+        expanded_h
+    } else {
+        collapsed_h
+    };
+    (MOTION_PANEL.0, y, MOTION_PANEL.2, h)
 }
+
+pub fn motion_expand_btn(r: Rect) -> Rect {
+    (776., r.1 + (r.3 - 28.) * 0.5, 84., 28.)
+}
+
+pub fn motion_source_handle(row_y: f32) -> Rect {
+    (28., row_y + 6., 196., 32.)
+}
+
+pub fn macro_row(j: usize, expanded: usize) -> Rect {
+    collapsible_row(j, expanded, 4, COLLAPSED_4)
+}
+
+pub fn lfo_row(j: usize, expanded: usize) -> Rect {
+    collapsible_row(j, expanded, 4, COLLAPSED_4)
+}
+
+pub fn mod_env_row(j: usize, expanded: usize) -> Rect {
+    collapsible_row(j, expanded, 4, COLLAPSED_4)
+}
+
+pub fn random_row(j: usize, expanded: usize) -> Rect {
+    collapsible_row(j, expanded, 2, COLLAPSED_2)
+}
+
+pub fn gesture_row_index(s: usize) -> usize {
+    EXPRESSION_ORDER.iter().position(|&id| id == s).unwrap()
+}
+
+pub fn gesture_row(row: usize, expanded: usize) -> Rect {
+    collapsible_row(row, expanded, 3, COLLAPSED_3)
+}
+
+pub fn macro_trace_rect(j: usize) -> Rect {
+    let y = macro_row(j, j).1;
+    (36., y + 44., 822., 184.)
+}
+
+pub fn macro_knobs_rect(j: usize) -> Rect {
+    let y = macro_row(j, j).1;
+    (16., y + 288., 858., 96.)
+}
+
+pub fn generator_graph_rect(gen_index: usize, editing_expr: bool) -> Rect {
+    let y = macro_row(2 + gen_index, 2 + gen_index).1;
+    if editing_expr {
+        (36., y + 70., 822., 258.)
+    } else {
+        (36., y + 46., 822., 282.)
+    }
+}
+
+pub fn random_trace_rect(j: usize) -> Rect {
+    let y = random_row(j, j).1;
+    (36., y + 50., 822., 392.)
+}
+
+pub fn random_page_bar(j: usize) -> Rect {
+    let y = random_row(j, j).1;
+    (36., y + 456., 822., 42.)
+}
+
+pub fn curve(j: usize) -> Rect {
+    let row = if j < 4 { j } else { j - 4 };
+    let y = collapsible_row(row, row, 4, COLLAPSED_4).1;
+    (36., y + 48., 822., 276.)
+}
+
 pub const ENV_OPS: [&str; 2] = ["Add", "Multiply"];
 pub const ENV_TARGETS: [&str; AMP_SOURCES.len()] = ["Osc A", "Osc B", "Osc C", "Feed"];
-pub const ENV_LINK: Rect = (SOURCE_X + 5., 246., 34., 26.);
-pub const ENV_OPEN: Rect = (SOURCE_X + 41., 245., 130., 28.);
 pub const ENV_PAGE_LINK: Rect = (216., 75., 38., 30.);
-// Keep both preview types in the same column, clear of the LFO chevrons.
-pub const MOD_PREVIEW_X: f32 = SOURCE_X + 64.;
-pub const MOD_PREVIEW_WIDTH: f32 = MOD_STRIP.0 + MOD_STRIP.2 - 29. - MOD_PREVIEW_X;
 pub fn env_strip(row: usize) -> Rect {
-    let (_, y, _, h) = source(AMP_SOURCES[row]);
-    (MOD_PREVIEW_X, y, MOD_PREVIEW_WIDTH, h)
+    rail_preview(source(AMP_SOURCES[row]))
 }
 
 // Keep short stages visible in the read-only thumbnail.
 pub fn env_stages(row: usize, k: &[f32; N]) -> [Rect; 4] {
     let (x, y, w, h) = env_strip(row);
-    let span = |i: usize| 12. + (w * 0.28 - 12.) * k[ADSR[row] + i].clamp(0., 1.);
+    let span = |i: usize| 10. + (w * 0.28 - 10.) * k[ADSR[row] + i].clamp(0., 1.);
     let peak = x + span(0);
     let hold = peak + span(1);
     let release = x + w - span(3);
@@ -446,25 +672,34 @@ pub enum LfoButton {
     Stereo,
     Reset,
 }
-pub fn lfo_buttons(_j: usize) -> [(LfoButton, Rect); 6] {
+pub fn lfo_buttons(j: usize) -> [(LfoButton, Rect); 6] {
+    let y = lfo_row(j, j).1;
     [
-        (LfoButton::Custom, (303., 79., 103., 30.)),
-        (LfoButton::Division, (36., 601., 98., 31.)),
-        (LfoButton::Mode, (510., 79., 108., 30.)),
-        (LfoButton::Key, (626., 79., 104., 30.)),
-        (LfoButton::Stereo, (738., 79., 116., 30.)),
-        (LfoButton::Reset, (414., 79., 88., 30.)),
+        (LfoButton::Custom, (296., y + 9., 98., 28.)),
+        (LfoButton::Division, (36., y + 346., 98., 30.)),
+        (LfoButton::Mode, (494., y + 9., 106., 28.)),
+        (LfoButton::Key, (608., y + 9., 98., 28.)),
+        (LfoButton::Stereo, (714., y + 9., 144., 28.)),
+        (LfoButton::Reset, (402., y + 9., 84., 28.)),
     ]
 }
 pub fn motion_bar(i: usize) -> Rect {
     if (AUDIO..TONE).contains(&i) {
-        return (380., 596., 224., 41.);
+        let j = i - AUDIO;
+        let y = lfo_row(j, j).1;
+        return (382., y + 340., 224., 41.);
     }
     if i >= RANDOM {
         let (x, y, w, _) = source(7 + i - RANDOM);
-        return (x + 5., y + 18., w - 10., 21.);
+        return (x + 4., y + 17., w - 8., 14.);
     }
-    (if i % 2 == 1 { 146. } else { 630. }, 596., 224., 41.)
+    let j = (i - RATE_1) / 2;
+    let y = lfo_row(j, j).1;
+    if i % 2 == 1 {
+        (146., y + 340., 224., 41.)
+    } else {
+        (618., y + 340., 240., 41.)
+    }
 }
 pub const MAPPING: Rect = (288., 599., 103., 33.);
 pub const MORPH_JUMP: Rect = (16., 64., 142., 30.);
@@ -571,23 +806,6 @@ pub fn knobs_for_view(
         visit(drive, r, name);
         visit(drive + 1, pad, "Curve");
     };
-    if page.overview_osc().is_some() {
-        for (j, pos) in POSITIONS.into_iter().enumerate() {
-            let (x, y, _, h) = osc_column(j);
-            // Live inputs keep their bus and Capture row below the header.
-            let top = if engines[j].live() {
-                let (_, t, _, height) = osc_capture_rect(j);
-                t + height + 1.
-            } else {
-                y + osc_header(j).3 + 4.
-            };
-            let row = |left, width| (x + left, top, width, y + h - top - 1.);
-            // Each caption and its readout belong to the same hit target.
-            visit(pos + 4, row(3., 66.), "Level");
-            visit(pos + 3, row(70., 82.), "Pan");
-            visit(pos + 1, row(153., 89.), "Pitch");
-        }
-    }
     match page {
         Page::Noise(_) => {
             visit(AUX, NOISE_LEVEL, "Level");
@@ -604,6 +822,10 @@ pub fn knobs_for_view(
             }
         }
         Page::Oscillators(selected) => {
+            let pos = POSITIONS[selected];
+            visit(pos + 4, OSC_LEVEL, "Level");
+            visit(pos + 3, OSC_PAN, "Pan");
+            visit(pos + 1, OSC_PITCH, "Pitch");
             visit(OSC_SYMMETRY[selected], OSC_SYMMETRY_BAR, "Symmetry");
             visit(OSC_TRACK[selected], OSC_TRACK_BAR, "Tracking");
             let u = stack(selected);
@@ -685,7 +907,7 @@ pub fn knobs_for_view(
                 let i = MATH + (s - 9) * 7 + j;
                 (i, NAMES[i])
             });
-            group(&mut visit, MOTION_KNOBS, &keys);
+            group(&mut visit, macro_knobs_rect(s - 9), &keys);
         }
         Page::Matrix
         | Page::Effects
@@ -817,13 +1039,15 @@ pub fn hit_for_view(
             return Some(Hit::Value(Value::Macro(j)));
         }
     }
-    if over(ENV_LINK) || over(ENV_OPEN) {
-        return Some(Hit::EditSource(2));
+    if over(ENV_LINK) {
+        return Some(Hit::LinkEnvelopes);
+    }
+    for group in ModGroup::ALL {
+        if over(group.header_rect()) {
+            return Some(Hit::EditGroup(group));
+        }
     }
     for s in 0..SOURCES.len() {
-        if source_link(s).is_some_and(over) {
-            return Some(Hit::EditSource(s));
-        }
         if over(source(s)) {
             return Some(Hit::Source(s));
         }
@@ -1011,56 +1235,78 @@ pub fn hit_for_view(
                     .find(|&(row, _)| over(env_plot(row)) || over(env_handle(row)))
                     .map(|(_, src)| Hit::Source(src));
             }
-            if over(MOTION_SOURCE) {
+            if let Some(group) = ModGroup::collapsible_for(s) {
+                let sources = group.sources();
+                let exp = sources.iter().position(|&id| id == s).unwrap();
+                let row_y = collapsible_row(exp, exp, sources.len(), group.collapsed_height()).1;
+                if over(motion_source_handle(row_y)) {
+                    return Some(Hit::Source(s));
+                }
+                match s {
+                    0 | 1 | 15..=20 => {
+                        let j = if s < 2 { s } else { s - 13 };
+                        let (cx, cy, cw, ch) = curve(j);
+                        if over((cx - 8., cy - 8., cw + 16., ch + 16.)) {
+                            return Some(Hit::Curve(j));
+                        }
+                        if j < 2 {
+                            for (b, r) in lfo_buttons(j) {
+                                if over(r) {
+                                    return Some(Hit::Lfo(j, b));
+                                }
+                            }
+                            for k in [RATE_1 + j * 2, AUDIO + j, RATE_1 + j * 2 + 1] {
+                                if over(motion_bar(k)) {
+                                    return Some(Hit::Value(Value::Knob(k)));
+                                }
+                            }
+                        } else {
+                            if over(speed_bar(j)) {
+                                return Some(Hit::Speed(j));
+                            }
+                            for (b, r) in shape_buttons(j) {
+                                if over(r) {
+                                    return Some(Hit::Lfo(j, b));
+                                }
+                            }
+                        }
+                    }
+                    7 | 8 if over(random_page_bar(s - 7)) => {
+                        return Some(Hit::Value(Value::Knob(RANDOM + s - 7)));
+                    }
+                    9..=12 if over(macro_amount(s)) => {
+                        return Some(Hit::Value(Value::Macro(s - 9)));
+                    }
+                    11 | 12 => {
+                        let gen_idx = s - 11;
+                        for i in 2..=4 {
+                            if over(gen_button(gen_idx, i)) {
+                                return Some(Hit::Generator(i));
+                            }
+                        }
+                        if over(generator_graph_rect(gen_idx, false)) {
+                            return Some(Hit::MotionGraph);
+                        }
+                    }
+                    VELOCITY | PRESSURE | SLIDE if over(gesture_mode_btn(exp)) => {
+                        return Some(Hit::GestureMode);
+                    }
+                    _ => (),
+                }
+                for (row, &src) in sources.iter().enumerate() {
+                    if row != exp
+                        && over(collapsible_row(
+                            row,
+                            exp,
+                            sources.len(),
+                            group.collapsed_height(),
+                        ))
+                    {
+                        return Some(Hit::MotionExpand(src));
+                    }
+                }
+            } else if over(motion_source_handle(MOTION_PANEL.1)) {
                 return Some(Hit::Source(s));
-            }
-            match s {
-                0 | 1 | 15..=20 => {
-                    let j = if s < 2 { s } else { s - 13 };
-                    let (x, y, w, h) = curve(j);
-                    if over((x - 8., y - 8., w + 16., h + 16.)) {
-                        return Some(Hit::Curve(j));
-                    }
-                    if j < 2 {
-                        for (b, r) in lfo_buttons(j) {
-                            if over(r) {
-                                return Some(Hit::Lfo(j, b));
-                            }
-                        }
-                        for k in [RATE_1 + j * 2, AUDIO + j, RATE_1 + j * 2 + 1] {
-                            if over(motion_bar(k)) {
-                                return Some(Hit::Value(Value::Knob(k)));
-                            }
-                        }
-                    } else {
-                        if over(speed_bar(j)) {
-                            return Some(Hit::Speed(j));
-                        }
-                        for (b, r) in shape_buttons(j) {
-                            if over(r) {
-                                return Some(Hit::Lfo(j, b));
-                            }
-                        }
-                    }
-                }
-                7 | 8 if over(MOTION_AMOUNT) => {
-                    return Some(Hit::Value(Value::Knob(RANDOM + s - 7)))
-                }
-                9..=12 if over(macro_amount(s)) => return Some(Hit::Value(Value::Macro(s - 9))),
-                11 | 12 => {
-                    for i in 2..=4 {
-                        if over(gen_button(i)) {
-                            return Some(Hit::Generator(i));
-                        }
-                    }
-                    if over(GENERATOR_GRAPH) {
-                        return Some(Hit::MotionGraph);
-                    }
-                }
-                VELOCITY | PRESSURE | SLIDE if over(GESTURE_MODE_BTN) => {
-                    return Some(Hit::GestureMode);
-                }
-                _ => (),
             }
         }
         Page::Oscillators(osc) => {
@@ -1121,10 +1367,10 @@ pub fn hit_for_view(
                 }
             }
             for (r, h) in [
-                (GLIDE_BAR, Hit::Value(Value::Knob(GLIDE))),
-                (PRIORITY, Hit::Priority),
                 (GLIDE_MODE, Hit::GlideMode),
                 (GLIDE_CURVE, Hit::GlideCurve),
+                (GLIDE_BAR, Hit::Value(Value::Knob(GLIDE))),
+                (PRIORITY, Hit::Priority),
                 (ZONE, Hit::Zone),
                 (TAKEOVER, Hit::Takeover),
                 (RANGE, Hit::Range),
@@ -1176,14 +1422,17 @@ pub fn hit_for_view(
 
 pub const WAVE_PAD: Rect = (601.0, 298.0, 218.0, 218.0);
 pub const OSC_DETAIL: Rect = (268.0, 64.0, 606.0, 588.0);
-pub const OSC_RATE_BTN: Rect = (282.0, 88.0, 122.0, 26.0);
-pub const OSC_RETRIGGER: Rect = (282.0, 134.0, 122.0, 26.0);
-pub const OSC_SYMMETRY_BAR: Rect = (423.0, 77.0, 144.0, 38.0);
-pub const OSC_TRACK_BAR: Rect = (423.0, 128.0, 144.0, 38.0);
-pub const OSC_UNISON_VOICES: Rect = (586.0, 72.0, 244.0, 48.0);
-pub const OSC_UNISON_DETUNE: Rect = (586.0, 124.0, 118.0, 48.0);
-pub const OSC_UNISON_SPREAD: Rect = (712.0, 124.0, 118.0, 48.0);
-pub const ENGINE_PANEL: Rect = (273.0, 183.0, 565.0, 463.0);
+pub const OSC_LEVEL: Rect = (282.0, 68.0, 72.0, 88.0);
+pub const OSC_PAN: Rect = (356.0, 68.0, 82.0, 88.0);
+pub const OSC_PITCH: Rect = (440.0, 68.0, 90.0, 88.0);
+pub const OSC_UNISON_VOICES: Rect = (546.0, 70.0, 284.0, 42.0);
+pub const OSC_UNISON_DETUNE: Rect = (546.0, 116.0, 138.0, 42.0);
+pub const OSC_UNISON_SPREAD: Rect = (692.0, 116.0, 138.0, 42.0);
+pub const OSC_RATE_BTN: Rect = (282.0, 178.0, 120.0, 26.0);
+pub const OSC_RETRIGGER: Rect = (410.0, 178.0, 120.0, 26.0);
+pub const OSC_SYMMETRY_BAR: Rect = (546.0, 166.0, 138.0, 38.0);
+pub const OSC_TRACK_BAR: Rect = (692.0, 166.0, 138.0, 38.0);
+pub const ENGINE_PANEL: Rect = (273.0, 212.0, 565.0, 434.0);
 pub const IMPORT: Rect = (404.0, 530.0, 80.0, 30.0);
 pub const RESTORE: Rect = (490.0, 530.0, 70.0, 30.0);
 pub const FRAME_STRIP: Rect = (282.0, 409.0, 548.0, 56.0);
@@ -1202,10 +1451,10 @@ pub fn frame_actions(index: usize, count: usize) -> [(Hit, Rect); 4] {
 }
 pub const PERIOD: Rect = (282.0, 530.0, 116.0, 30.0);
 pub const PERIODS: [usize; 5] = [2048, 1024, 512, 256, 0];
-pub const DRAWING: Rect = (282.0, 219.0, 548.0, 181.0);
+pub const DRAWING: Rect = (282.0, 248.0, 548.0, 152.0);
 
-pub const SAMPLE_WAVE: Rect = (282.0, 247.0, 548.0, 186.0);
-pub const SAMPLE_WAVE_TALL: Rect = (282.0, 247.0, 548.0, 276.0);
+pub const SAMPLE_WAVE: Rect = (282.0, 276.0, 548.0, 157.0);
+pub const SAMPLE_WAVE_TALL: Rect = (282.0, 276.0, 548.0, 247.0);
 pub fn sample_wave_rect(cloud_open: bool) -> Rect {
     if cloud_open {
         SAMPLE_WAVE
@@ -1213,13 +1462,13 @@ pub fn sample_wave_rect(cloud_open: bool) -> Rect {
         SAMPLE_WAVE_TALL
     }
 }
-pub const SAMPLE_TRIM_IN: Rect = (448.0, 193.0, 92.0, 28.0);
-pub const SAMPLE_TRIM_OUT: Rect = (546.0, 193.0, 92.0, 28.0);
+pub const SAMPLE_TRIM_IN: Rect = (448.0, 222.0, 92.0, 28.0);
+pub const SAMPLE_TRIM_OUT: Rect = (546.0, 222.0, 92.0, 28.0);
 pub fn noise_color_pill(i: usize) -> Rect {
     let w = (548. - 18.) / 4.;
-    (282. + i as f32 * (w + 6.), 226., w, 28.)
+    (282. + i as f32 * (w + 6.), 255., w, 28.)
 }
-pub const NOISE_OSC_PLOT: Rect = (282.0, 266.0, 548.0, 256.0);
+pub const NOISE_OSC_PLOT: Rect = (282.0, 295.0, 548.0, 227.0);
 pub fn noise_osc_field(col: usize) -> Rect {
     let w = (548. - 24.) / 3.;
     (282. + col as f32 * (w + 12.), 538., w, 92.)
@@ -1342,9 +1591,9 @@ pub fn file_action(kind: Kind, r: Rect) -> Rect {
     if kind == Kind::Table {
         r
     } else if r == IMPORT {
-        (648., 193., 91., 30.)
+        (648., 222., 91., 30.)
     } else {
-        (746., 193., 84., 30.)
+        (746., 222., 84., 30.)
     }
 }
 pub const SHAPER_PANEL: Rect = (16., 104., 840., 466.);
@@ -1369,16 +1618,16 @@ pub fn shape_points(i: usize) -> [f32; 9] {
 pub const BODY_PLACE: Rect = (659.0, 82.0, 195.0, 31.0);
 pub const BODY_GRAPH: Rect = (287.0, 126.0, 566.0, 152.0);
 pub const RESONANCE_BAND_TITLES: [&str; 3] = ["Exciter", "Body", "Decay & Output"];
-pub const RESONANCE_BANDS: [[usize; 4]; 3] = [
-    [225, 226, 237, 227],
-    [231, 233, 236, 235],
-    [228, 229, 232, 224],
+pub const RESONANCE_BANDS: [[usize; 5]; 3] = [
+    [225, 226, 237, 227, BODY_FEEDBACK],
+    [231, 233, 236, 235, 232],
+    [228, 229, BODY_FREQ_DAMP, BODY_REL_DAMP, 224],
 ];
 pub fn resonance_band_y(band: usize) -> f32 {
     292. + band as f32 * 114.
 }
 pub fn resonance_cell(band: usize, col: usize) -> Rect {
-    let w = (566. - 30.) / 4.;
+    let w = (566. - 40.) / 5.;
     (
         287. + col as f32 * (w + 10.),
         resonance_band_y(band) + 22.,
@@ -1389,25 +1638,56 @@ pub fn resonance_cell(band: usize, col: usize) -> Rect {
 pub const ENV_SPREAD_SLIDER: Rect = (274., 74., 160., 32.);
 pub const ENV_SPREAD_GRID: Rect = (444., 74., 246., 32.);
 pub const ENV_MODE: Rect = (706., 75., 150., 30.);
-pub const SETTINGS_AMP_MODE: Rect = (546., 292., 154., 26.);
-pub const SETTINGS_TOUCH_PERSIST: Rect = (706., 292., 154., 26.);
-pub const EXPRESSIVE_SETUP: Rect = (706., 228., 154., 26.);
-pub const GESTURE_MODE_BTN: Rect = (280., 79., 132., 30.);
-pub const GESTURE_RECIPE_BTN: Rect = (422., 79., 192., 30.);
-pub const GESTURE_FORMULA_BTN: Rect = (422., 79., 432., 30.);
-pub const GESTURE_GRAPH: Rect = (36., 128., 818., 340.);
-pub const GESTURE_DRIVER_BTN: Rect = (36., 484., 403., 32.);
-pub const GESTURE_COMBINE_BTN: Rect = (451., 484., 403., 32.);
-pub const GESTURE_RISE_BTN: Rect = (36., 594., 403., 32.);
-pub const GESTURE_PERSIST_BTN: Rect = (451., 594., 403., 32.);
-pub const GESTURE_BAR_0: Rect = (36., 530., 262., 42.);
-pub const GESTURE_BAR_1: Rect = (314., 530., 262., 42.);
-pub const GESTURE_BAR_2: Rect = (592., 530., 262., 42.);
+pub const SETTINGS_AMP_MODE: Rect = (654., 310., 114., 26.);
+pub const SETTINGS_TOUCH_PERSIST: Rect = (774., 310., 80., 26.);
+pub const EXPRESSIVE_SETUP: Rect = (734., 250., 120., 24.);
+pub fn gesture_mode_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (250., y + 9., 132., 28.)
+}
+pub fn gesture_recipe_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (392., y + 9., 200., 28.)
+}
+pub fn gesture_formula_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (392., y + 9., 466., 28.)
+}
+pub fn gesture_graph_rect(row: usize, mode: crate::studio::ExpressionMode, editing_expr: bool) -> Rect {
+    let y = gesture_row(row, row).1;
+    let top = y + if editing_expr { 70. } else { 48. };
+    let bottom = match mode {
+        crate::studio::ExpressionMode::Direct => y + 436.,
+        crate::studio::ExpressionMode::Formula => gesture_rise_btn(row).1 - 14.,
+        crate::studio::ExpressionMode::Shaped => gesture_driver_btn(row).1 - 12.,
+    };
+    (36., top, 822., bottom - top)
+}
+pub fn gesture_driver_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (36., y + 302., 405., 30.)
+}
+pub fn gesture_combine_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (453., y + 302., 405., 30.)
+}
+pub fn gesture_bar(row: usize, bar: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (36. + bar as f32 * 279., y + 344., 264., 42.)
+}
+pub fn gesture_rise_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (36., y + 398., 405., 32.)
+}
+pub fn gesture_persist_btn(row: usize) -> Rect {
+    let y = gesture_row(row, row).1;
+    (453., y + 398., 405., 32.)
+}
 pub const FORMULA_CHIPS: [&str; 13] = [
     "z", "dz", "s", "key", "gate", "v", "l1", "e1", "glide", "bend", "size", "span", "gr",
 ];
-pub fn formula_chip(i: usize) -> Rect {
-    (36. + i as f32 * 56., 114., 50., 24.)
+pub fn formula_chip(row_y: f32, i: usize) -> Rect {
+    (36. + i as f32 * 56., row_y + 41., 50., 22.)
 }
 pub fn knot(x: f32) -> usize {
     SHAPE + crate::studio::pick((x - TRANSFER.0) / TRANSFER.2, 9)
@@ -1426,14 +1706,23 @@ pub fn power_rect((x, y, _, h): Rect) -> Rect {
     (x + 5., y + (h * 0.5).round() - 13., 24., 26.)
 }
 pub fn osc_engine(j: usize) -> Rect {
-    let (x, y, ..) = osc_header(j);
-    (x + 75., y + 6., 90., 28.)
-}
-pub fn osc_wave(j: usize) -> Rect {
     let (x, y, w, _) = osc_header(j);
-    let (left, _, width, _) = osc_engine(j);
-    let start = left + width + 5.;
-    (start, y + 6., x + w - 7. - start, 28.)
+    let width = w * 0.5 - 7.;
+    (x + w - 7. - width, y + 6., width, 28.)
+}
+pub fn osc_wave_for(j: usize, live: bool) -> Rect {
+    let (x, y, w, h) = osc_column(j);
+    let top = if live {
+        let (_, cy, _, ch) = osc_capture_rect(j);
+        cy + ch + 4.
+    } else {
+        y + osc_header(j).3 + 4.
+    };
+    (x + 7., top, w - 14., y + h - 6. - top)
+}
+#[cfg(test)]
+pub fn osc_wave(j: usize) -> Rect {
+    osc_wave_for(j, false)
 }
 pub fn osc_control_y((_, y, _, h): Rect) -> f32 {
     y + (h - 16.) * 0.5
@@ -1610,26 +1899,29 @@ pub const REDO: Rect = (1010., 731., 66., 27.);
 pub const ECO: Rect = (1083., 731., 27., 27.);
 pub const SETTINGS_COG: Rect = (1117., 731., 27., 27.);
 pub const ROUTE_LINKS: [(Rect, Page, &str); 2] = [
-    ((SOURCE_X + 5., 620., 88., 28.), Page::Active, "Mod routes"),
-    ((SOURCE_X + 97., 620., 74., 28.), Page::Matrix, "Matrix"),
+    ((RAIL_IN_X, 620., 123., 28.), Page::Active, "Mod routes"),
+    ((RAIL_IN_X + 129., 620., 123., 28.), Page::Matrix, "Matrix"),
 ];
 pub const PRESET_PANEL: Rect = (16., 64., 504., 588.);
 pub const SETTINGS_PANEL: Rect = (532., 64., 342., 588.);
 pub const VOICING: [(Rect, Option<crate::performance::Mode>); 4] = [
-    ((546., 108., 120., 28.), None),
-    ((670., 108., 56., 28.), Some(crate::performance::Mode::Poly)),
-    ((730., 108., 58., 28.), Some(crate::performance::Mode::Mono)),
-    ((792., 108., 68., 28.), Some(crate::performance::Mode::Legato)),
+    ((555., 112., 112., 22.), None),
+    ((669., 112., 56., 22.), Some(crate::performance::Mode::Poly)),
+    ((727., 112., 58., 22.), Some(crate::performance::Mode::Mono)),
+    (
+        (787., 112., 64., 22.),
+        Some(crate::performance::Mode::Legato),
+    ),
 ];
-pub const PRIORITY: Rect = (682., 76., 178., 26.);
-pub const GLIDE_MODE: Rect = (546., 143., 154., 27.);
-pub const GLIDE_CURVE: Rect = (706., 143., 154., 27.);
-pub const GLIDE_BAR: Rect = (546., 175., 314., 36.);
-pub const TAKEOVER: Rect = (706., 361., 154., 26.);
-pub const ZONE: Rect = (546., 260., 154., 26.);
-pub const RANGE: Rect = (706., 260., 154., 26.);
-pub const SCALE: Rect = (546., 518., 154., 27.);
-pub const EQUAL: Rect = (706., 518., 154., 27.);
+pub const PRIORITY: Rect = (712., 78., 142., 24.);
+pub const GLIDE_MODE: Rect = (728., 198., 48., 20.);
+pub const GLIDE_CURVE: Rect = (780., 198., 68., 20.);
+pub const GLIDE_BAR: Rect = (552., 148., 302., 76.);
+pub const TAKEOVER: Rect = (720., 344., 134., 26.);
+pub const ZONE: Rect = (654., 282., 114., 26.);
+pub const RANGE: Rect = (774., 282., 80., 26.);
+pub const SCALE: Rect = (712., 519., 74., 24.);
+pub const EQUAL: Rect = (792., 519., 62., 24.);
 pub const SAVE_DIRECT: Rect = (324., 78., 78., 30.);
 pub const SAVE: Rect = (410., 78., 94., 30.);
 pub const PRESET_NAME: Rect = (118., 78., 284., 30.);
@@ -1748,20 +2040,23 @@ pub fn load_part_chip(i: usize) -> Rect {
 }
 
 pub fn marker(j: usize, start: bool) -> Rect {
-    let (x, y, _, h) = curve(j);
-    (x + if start { 498. } else { 610. }, y + h + 29., 102., 31.)
+    let row = j - 4;
+    let y = mod_env_row(row, row).1;
+    (if start { 518. } else { 640. }, y + 346., 114., 30.)
 }
 pub fn speed_bar(j: usize) -> Rect {
-    let (x, y, w, h) = curve(j);
-    (x, y + h + 25., if j >= 4 { 470. } else { w - 115. }, 41.)
+    let row = if j < 4 { j } else { j - 4 };
+    let y = collapsible_row(row, row, 4, COLLAPSED_4).1;
+    (36., y + 340., if j >= 4 { 470. } else { 718. }, 41.)
 }
 pub fn shape_buttons(j: usize) -> [(LfoButton, Rect); 4] {
-    let (x, y, w, h) = curve(j);
+    let row = if j < 4 { j } else { j - 4 };
+    let y = collapsible_row(row, row, 4, COLLAPSED_4).1;
     [
-        (LfoButton::Division, (x + w - 347., y - 50., 95., 30.)),
-        (LfoButton::Mode, (x + w - 244., y - 50., 118., 30.)),
-        (LfoButton::Key, (x + w - 118., y - 50., 118., 30.)),
-        (LfoButton::Reset, (x + w - 90., y + h + 29., 90., 31.)),
+        (LfoButton::Division, (512., y + 9., 98., 28.)),
+        (LfoButton::Mode, (618., y + 9., 116., 28.)),
+        (LfoButton::Key, (742., y + 9., 116., 28.)),
+        (LfoButton::Reset, (766., y + 346., 92., 30.)),
     ]
 }
 
@@ -1812,20 +2107,23 @@ pub const TABLE_TOOLS: [(TableTool, Rect); 7] = [
 pub fn choice_button((x, y, w, _): Rect) -> Rect {
     (x + 5., y + 28., w - 10., 34.)
 }
-pub fn gen_button(i: usize) -> Rect {
+pub fn gen_button(gen_index: usize, i: usize) -> Rect {
+    let y = macro_row(2 + gen_index, 2 + gen_index).1;
     let (x, w) = match i {
-        2 => (278., 140.),
-        3 => (426., 78.),
-        4 => (512., 346.),
+        2 => (242., 140.),
+        3 => (390., 76.),
+        4 => (474., 384.),
         _ => unreachable!(),
     };
-    (x, 76., w, 30.)
+    (x, y + 9., w, 28.)
 }
 pub fn macro_amount(s: usize) -> Rect {
-    if s < 11 {
-        (36., 482., 818., 41.)
+    let j = s - 9;
+    let y = macro_row(j, j).1;
+    if j < 2 {
+        (36., y + 238., 822., 40.)
     } else {
-        MOTION_AMOUNT
+        (36., y + 340., 822., 40.)
     }
 }
 pub fn wide_pad() -> Rect {
@@ -1837,13 +2135,14 @@ pub fn wide_graph() -> Rect {
     let (x, y, w, h) = wide_pad();
     (x + 24., y + 24., w - 48., h - 48.)
 }
-pub const WIDE_PER_VOICE: Rect = (900., 532., 112., 30.);
-pub const WIDE_CLOSE_LOOP: Rect = (1018., 532., 112., 30.);
-pub const WIDE_RESET: Rect = (900., 568., 230., 28.);
+pub const WIDE_PER_VOICE: Rect = (900., 526., 112., 30.);
+pub const WIDE_CLOSE_LOOP: Rect = (1018., 526., 112., 30.);
+pub const WIDE_RESET: Rect = (900., 562., 230., 30.);
 pub const WIDE_ORBIT: Rect = (16. - LEFT, 64., 858. + LEFT, 588.);
+pub const FULL_CANVAS: Rect = (-LEFT, 0., SIZE.0, SIZE.1);
 pub const ORBIT_GRAPH: Rect = (909., 376., 212., 212.);
 pub const ORBIT_HIT: Rect = (899., 366., 232., 232.);
-pub const ORBIT_MENU: Rect = (548., 280., 326., 196.);
+pub const ORBIT_MENU: Rect = (548., 280., 326., 192.);
 pub const ORBIT_OPTIONS: [usize; 4] = [199, 200, 209, 201];
 pub fn orbit_control(key: usize) -> Rect {
     if key == 196 || key == 197 {
@@ -1914,7 +2213,7 @@ pub fn offset_grid(row: usize, stack: bool) -> Rect {
         (412., y, 192., h)
     }
 }
-pub const SCAN_PLOT: Rect = (282.0, 247.0, 548.0, 234.0);
+pub const SCAN_PLOT: Rect = (282.0, 276.0, 548.0, 205.0);
 pub fn orbit_screen((x, y, w, h): Rect, v: [f32; 2]) -> (f32, f32) {
     (x + w * v[0], y + h * v[1])
 }
@@ -1927,8 +2226,8 @@ pub fn panel_button(i: usize) -> Rect {
         5 => (1073., 334., 27., 27.),
         2 => (1104., 334., 27., 27.),
         3 => (777., 291., 82., 28.),
-        7 => (562., 428., 144., 34.),
-        8 => (716., 428., 144., 34.),
+        7 => (562., 426., 144., 34.),
+        8 => (716., 426., 144., 34.),
         _ => unreachable!(),
     }
 }
@@ -1940,9 +2239,9 @@ pub enum LibraryControl {
 }
 pub fn library_option(i: LibraryControl) -> Rect {
     match i {
-        LibraryControl::Target => (706., 566., 154., 26.),
-        LibraryControl::Learn => (546., 600., 154., 30.),
-        LibraryControl::Clear => (706., 600., 154., 30.),
+        LibraryControl::Target => (602., 586., 116., 28.),
+        LibraryControl::Learn => (724., 586., 94., 28.),
+        LibraryControl::Clear => (822., 586., 24., 28.),
     }
 }
 pub const LOAD_PARTS: [&str; 6] = [

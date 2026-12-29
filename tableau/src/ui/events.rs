@@ -41,6 +41,7 @@ pub(super) enum Drag {
     Draw(usize, (usize, f32)),
     Node(usize, usize),
     Bend(usize, usize, f32, f32),
+    GalaxyCamera { last: (f32, f32) },
 }
 
 // Single 1–16 voice parameter with integer stepping and Eco clamp at 4.
@@ -228,7 +229,8 @@ impl Surface {
             return;
         }
         let source = match over {
-            Some(Hit::Source(s) | Hit::EditSource(s)) => s,
+            Some(Hit::Source(s) | Hit::MotionExpand(s)) => s,
+            Some(Hit::EditGroup(g)) => self.last_group_source[g as usize],
             Some(Hit::Curve(j) | Hit::Lfo(j, _) | Hit::Speed(j)) => {
                 if j < 2 {
                     j
@@ -560,8 +562,14 @@ impl Surface {
             }
         }
         self.highlight = None;
+        self.expression = None;
         self.assets.error = None;
         self.rack_motion.set(None);
+        if let Page::Motion(s) = page {
+            if let Some(g) = ModGroup::for_source(s) {
+                self.last_group_source[g as usize] = s;
+            }
+        }
         if from == Page::Library {
             self.browser.searching = false;
             self.browser.naming = None;
@@ -665,7 +673,8 @@ impl Surface {
             Hit::Pin => self.inspector.pinned = !self.inspector.pinned,
             Hit::InspectScene(i) => self.inspector.inspect_scene(i),
             Hit::InspectBack => self.inspector.back(),
-            Hit::EditSource(s) => self.edit_source(s),
+            Hit::EditGroup(group) => self.edit_group(group),
+            Hit::MotionExpand(s) => self.edit_source(s),
             Hit::Reveal(k) => self.reveal(k),
             Hit::Oscillator(j) => self.focus_control(Page::Oscillators(j), osc_column(j)),
             Hit::Eco => {
@@ -865,8 +874,12 @@ impl Surface {
                 self.centre_orbit(cx);
                 self.set_morphs(cx, Default::default(), None);
                 self.record_path = false;
+                if self.orbit_expanded {
+                    self.galaxy.borrow_mut().camera.reset();
+                }
                 self.bank_edited(cx);
             }
+            Hit::GalaxyPreset(index) => self.warp_to_galaxy_preset(cx, index),
             Hit::DuplicateFrame | Hit::DeleteFrame => {
                 if let Page::Oscillators(osc) = self.page {
                     let mut drawing = self.table_drawing(osc);
@@ -943,11 +956,11 @@ impl Surface {
                 self.store_timbre(i);
                 self.controls.set_solo(None);
                 self.bank_edited(cx);
-                self.armed = None;
+                self.disarm();
                 self.recall(cx, FIRST + i);
             }
-            Hit::Arm(i) => self.armed = Some(i),
-            Hit::Cancel => self.armed = None,
+            Hit::Arm(i) => self.arm_scene(i),
+            Hit::Cancel => self.disarm(),
             Hit::Clear => {
                 if let Some(i) = self.armed {
                     if self.confirm_clear {
@@ -959,7 +972,7 @@ impl Surface {
                         }
                         self.bank_edited(cx);
                         self.confirm_clear = false;
-                        self.armed = None;
+                        self.disarm();
                         self.recall(cx, LIVE);
                     } else {
                         self.confirm_clear = true;
@@ -969,7 +982,7 @@ impl Surface {
             Hit::Cue(cue) if cue >= FIRST => {
                 let i = cue - FIRST;
                 if self.controls.bank.read().slots[i].is_none() {
-                    self.armed = Some(i);
+                    self.arm_scene(i);
                 } else {
                     self.recall(cx, cue);
                 }
@@ -1022,12 +1035,13 @@ impl Surface {
         bar: usize,
         change: impl FnOnce(f32, Rect) -> f32,
     ) {
+        let row = gesture_row_index(EXPRESSION_SOURCES[gesture]);
         let mut design = self.controls.design.write();
         let spec = &mut design.gestures[gesture].spec;
         let (value, rect) = match bar {
-            0 => (&mut spec.curve, GESTURE_BAR_0),
-            1 => (&mut spec.key_tilt, GESTURE_BAR_1),
-            _ => (&mut spec.slide_mod, GESTURE_BAR_2),
+            0 => (&mut spec.curve, gesture_bar(row, 0)),
+            1 => (&mut spec.key_tilt, gesture_bar(row, 1)),
+            _ => (&mut spec.slide_mod, gesture_bar(row, 2)),
         };
         *value = change(*value, rect).clamp(0., 1.);
         drop(design);
@@ -1063,6 +1077,9 @@ impl Surface {
                 for i in [196, 197] {
                     Value::Knob(i).reset(self, cx);
                 }
+            }
+            Hit::GalaxySpace => {
+                self.galaxy.borrow_mut().camera.reset();
             }
             Hit::GestureBar(bar) => {
                 let Some(g) = self.page_gesture() else {
@@ -1308,11 +1325,12 @@ impl Surface {
         x: f32,
         y: f32,
     ) -> bool {
+        let expr_row_y = self.expression_row_y();
         if let Some((j, text)) = &mut self.expression {
             match *e {
                 WindowEvent::MouseDown(MouseButton::Left) => {
-                    if let Some(ci) =
-                        (0..FORMULA_CHIPS.len()).find(|&ci| point_in_rect(x, y, formula_chip(ci)))
+                    if let Some(ci) = (0..FORMULA_CHIPS.len())
+                        .find(|&ci| point_in_rect(x, y, formula_chip(expr_row_y, ci)))
                     {
                         let tok = FORMULA_CHIPS[ci];
                         if text.len() + tok.len() <= 128 {
@@ -1444,7 +1462,9 @@ impl Surface {
                             return true;
                         }
                         let span = match self.page {
-                            Page::Library if i == GLIDE => Some((GLIDE_BAR.0 + 3., GLIDE_BAR.2 - 6.)),
+                            Page::Library if i == GLIDE => {
+                                Some((GLIDE_BAR.0 + 14., GLIDE_BAR.2 - 28.))
+                            }
                             Page::Noise(_) => noise_bars()
                                 .find(|&(k, _)| k == i)
                                 .map(|(_, r)| (r.0 + 3., r.2 - 6.)),
@@ -1580,15 +1600,22 @@ impl Surface {
                                 }
                                 _ if fine => self.near_node(x, y).unwrap_or_else(|| {
                                     let pad = self.controls.design.read().pad;
-                                    pad.path
-                                        .iter()
-                                        .take(pad.count as usize)
-                                        .enumerate()
-                                        .min_by_key(|(_, v)| {
-                                            let (a, b) = orbit_screen(self.orbit_graph(), **v);
-                                            (x - a).hypot(y - b) as u32
-                                        })
-                                        .map_or(10, |(i, _)| 11 + i)
+                                    if self.orbit_expanded {
+                                        self.galaxy
+                                            .borrow()
+                                            .nearest_path_node_3d(WIDE_ORBIT, &pad, x, y)
+                                            .map_or(10, |i| 11 + i)
+                                    } else {
+                                        pad.path
+                                            .iter()
+                                            .take(pad.count as usize)
+                                            .enumerate()
+                                            .min_by_key(|(_, v)| {
+                                                let (a, b) = orbit_screen(self.orbit_graph(), **v);
+                                                (x - a).hypot(y - b) as u32
+                                            })
+                                            .map_or(10, |(i, _)| 11 + i)
+                                    }
                                 }),
                                 _ => {
                                     self.begin_orbit(cx);
@@ -1597,6 +1624,9 @@ impl Surface {
                             };
                             self.drag = Some(Drag::Graph(action));
                             self.plot_edit(cx, action, x, y);
+                        }
+                        Some(Hit::GalaxySpace) => {
+                            self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
                         }
                         Some(Hit::Pencil) => {
                             if let Page::Oscillators(osc) = self.page {
@@ -1680,7 +1710,15 @@ impl Surface {
                         d.pad.disabled[i] = !d.pad.disabled[i];
                         drop(d);
                         self.bank_edited(cx);
+                    } else if self.orbit_expanded {
+                        self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
+                        cx.capture();
                     }
+                } else if self.orbit_expanded
+                    && matches!(over, Some(Hit::GalaxySpace | Hit::GalaxyPreset(_)))
+                {
+                    self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
+                    cx.capture();
                 } else if let Some(key @ Value::SceneDepth(s, i)) = self.key_for(over) {
                     self.matrix.select(key);
                     self.remove_route(cx, s, i);
@@ -1691,7 +1729,22 @@ impl Surface {
                     self.selected = None;
                 }
             }
+            WindowEvent::MouseDown(MouseButton::Middle)
+                if self.drag.is_none()
+                    && self.orbit_expanded
+                    && point_in_rect(x, y, WIDE_ORBIT) =>
+            {
+                self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
+                cx.capture();
+            }
             WindowEvent::MouseMove(..) => match self.drag {
+                Some(Drag::GalaxyCamera { last }) => {
+                    self.galaxy
+                        .borrow_mut()
+                        .camera
+                        .orbit_by(x - last.0, y - last.1);
+                    self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
+                }
                 Some(Drag::Offset {
                     target,
                     voice,
@@ -1911,6 +1964,11 @@ impl Surface {
                 }
                 self.stop(cx);
             }
+            WindowEvent::MouseUp(MouseButton::Right | MouseButton::Middle)
+                if matches!(self.drag, Some(Drag::GalaxyCamera { .. })) =>
+            {
+                self.stop(cx);
+            }
             WindowEvent::MouseDoubleClick(MouseButton::Left) => {
                 self.stop(cx);
                 if reset {
@@ -1953,6 +2011,16 @@ impl Surface {
                 }
             }
             WindowEvent::MouseScroll(dx, dy) if self.drag.is_none() => {
+                if self.orbit_expanded && point_in_rect(x, y, WIDE_ORBIT) && self.source().is_none()
+                {
+                    if dy != 0. {
+                        self.galaxy
+                            .borrow_mut()
+                            .camera
+                            .zoom_by(dy * if fine { 0.35 } else { 1. });
+                    }
+                    return true;
+                }
                 if let Some(Hit::Offset(target, v)) = over {
                     let mut offsets = self.controls.edit_offsets();
                     let n = offsets.coeff(target, v);
@@ -2030,7 +2098,7 @@ impl Surface {
                     self.set_rack_view(None);
                 } else if self.selected.take().is_none() {
                     self.confirm_clear = false;
-                    self.armed = None;
+                    self.disarm();
                     self.controls.set_solo(None);
                 }
             }
@@ -2387,6 +2455,15 @@ impl Surface {
                     _ => "Add filtered hiss to the delay returns. The noise fades as the input falls silent.",
                 }.into();
             }
+            if let Some((crate::effects::STEREOIZER, column @ 0..=4)) = crate::effects::parameter(i) {
+                return match column {
+                    0 => "Set the Haas decorrelation delay in milliseconds. Added side energy cancels cleanly in mono.",
+                    1 => "High-pass the decorrelated side signal so low frequencies stay centered.",
+                    2 => "Set how much delayed decorrelated energy is injected into the side channel.",
+                    3 => "Scale Mid/Side stereo width. Centre keeps 100%; fully left folds to mono.",
+                    _ => "Roll off high frequencies on the decorrelated side signal to soften comb brightness.",
+                }.into();
+            }
             if crate::studio::choices(i).is_some() {
                 return format!(
                     "{}    Choose a value or drop a source to modulate it.",
@@ -2575,14 +2652,30 @@ impl Surface {
             Some(Hit::OrbitButton(4))=>"Latch Orbit to the mouse. Move over the graph to blend without dragging.",
             Some(Hit::OrbitButton(5)) if self.orbit_expanded=>"Collapse Orbit and return to the editor. Escape also closes it.",
             Some(Hit::OrbitButton(5))=>"Expand Orbit across the editor while keeping Scenes and the keyboard available.",
+            Some(Hit::OrbitPad) if self.orbit_expanded && self.orbit_latch => "3D Orbit follows the mouse. Hold Shift to move a planet or knot. Right-drag space to orbit camera; scroll to zoom.",
+            Some(Hit::OrbitPad) if self.orbit_expanded => "Drag on the 3D ecliptic to blend scenes. Shift-drag a planet or knot. Right-click a planet to exclude it; right-drag space to orbit camera; scroll to zoom.",
             Some(Hit::OrbitPad) if self.orbit_latch=>"Orbit follows the mouse. Hold Shift to move a planet or path point without changing the blend.",
             Some(Hit::OrbitPad)=>"Drag from the centre towards a scene to blend it in. Shift-drag a planet or path point to move it. Right-click a planet to exclude it.",
+            Some(Hit::GalaxyPreset(i)) => {
+                self.ensure_galaxy_neighbors();
+                return self
+                    .galaxy
+                    .borrow()
+                    .neighbor(i)
+                    .map(paint::galaxy::neighbor_tooltip)
+                    .unwrap_or_else(|| "Click to warp to this preset in the galaxy.".into());
+            }
+            Some(Hit::GalaxySpace) => "Click any nearby star to warp to that preset. Drag interstellar space to orbit camera, scroll to zoom, double-click to reset view.",
             Some(Hit::InspectBack)=>"Return to the previous parameter and its input list.",
-            Some(Hit::EditSource(2)) if self.controls.view_design().split_envelopes => "Env 1–4 are independent. Click to open the editor, where you can link them using Env 1’s shape.",
-            Some(Hit::EditSource(2)) => "Env 1–4 share one shape. Click to open the editor, where you can unlink them for separate edits.",
-            Some(Hit::EditSource(VELOCITY | PRESSURE | SLIDE)) => "Choose Direct, Shaped or Formula for all routes from this source.",
-            Some(Hit::EditSource(MAIN_MOD | AUX_MOD)) => "Open Inputs and focus this bus. Drag its name to route the selected analysis feature.",
-            Some(Hit::EditSource(_))=>"Open this source’s editor. Drag the source name to assign it.",
+            Some(Hit::EditGroup(ModGroup::Macros)) => "Open Macros 1–4 to edit math operations, drawable generators and formulas.",
+            Some(Hit::EditGroup(ModGroup::Lfos)) => "Open LFO 1–4 to edit curves, rates, tempo sync, audio rate and stereo phase.",
+            Some(Hit::EditGroup(ModGroup::AmpEnvs)) if self.controls.view_design().split_envelopes => "Env 1–4 are independent. Click to open the editor, where you can link them using Env 1’s shape.",
+            Some(Hit::EditGroup(ModGroup::AmpEnvs)) => "Env 1–4 share one shape. Click to open the editor, where you can unlink them for separate edits.",
+            Some(Hit::EditGroup(ModGroup::ModEnvs)) => "Open Env 5–8 to edit multi-stage curves, hold and loop points, and timing.",
+            Some(Hit::EditGroup(ModGroup::Random)) => "Open Sample hold and Smooth random traces and rate controls.",
+            Some(Hit::EditGroup(ModGroup::Expression)) => "Open Velocity, Pressure and Slide shapers (Direct, Shaped or Formula).",
+            Some(Hit::EditGroup(ModGroup::Inputs)) => "Open Inputs to configure Main and Aux buses, voice trigger and audio routing.",
+            Some(Hit::MotionExpand(s)) => return format!("Expand {} to edit its controls.", SOURCES[s]),
             Some(Hit::Reveal(Value::Knob(BLEND_X))) if self.page == Page::Paths => "Gain reaching the mix after the serial send and filter blend. Click to edit the blend.",
             Some(Hit::Reveal(Value::Knob(SERIES | PATHS))) if self.page == Page::Paths => "Share of this filter’s output sent to the next filter in the chain. Click to edit the link.",
             Some(Hit::Reveal(Value::Knob(k))) if self.page == Page::Paths && FILTER_MIX.contains(&k) => "Wet signal mixed with the dry input at this filter. Click to edit the mix.",
@@ -2722,7 +2815,7 @@ impl Surface {
             Some(Hit::Page(Page::Motion(s))) if AMP_SOURCES.contains(&s) => "Open the four amp envelopes to edit destinations, Add or Multiply, retrigger and shape.",
             Some(Hit::Page(Page::Motion(_)))=>"Edit LFO curves, timing, stereo phase, modulation envelopes and random rates.",
             Some(Hit::Page(Page::Matrix)) => "Scroll through scene and sound destinations. Drag a cell to edit or right-click to clear.",
-            _ if self.orbit_expanded => "Escape returns to the editor. The hand toggles mouse follow.",
+            _ if self.orbit_expanded => "Click nearby stars to warp presets. Drag space to orbit camera, scroll to zoom. Escape returns to the editor.",
             _ if self.selected.is_some() => "Drag right or up to increase depth. Click another source to switch. Press Tab to return to control values.",
             _ if self.controls.solo().is_some()=>"Solo edits the scene directly. Gravity inputs are paused. Press Escape to hear the full mix.",
             _ if self.armed.is_some() => "Choose a scene or edit the sound, then press Save to replace the armed scene.",
@@ -2782,21 +2875,46 @@ impl Surface {
     }
 
     fn near_node(&self, x: f32, y: f32) -> Option<usize> {
+        if self.orbit_expanded {
+            let pad = self.controls.design.read().pad;
+            let bank = self.controls.bank.read();
+            let gravity = self.controls.weights();
+            let f = self.monitor.frame.read();
+            let amounts = self.scene_weights(&bank, &self.sound(), &f);
+            return self
+                .galaxy
+                .borrow()
+                .near_planet_3d(WIDE_ORBIT, &pad, &bank, &gravity, &amounts, x, y);
+        }
         self.controls.design.read().pad.nodes.iter().position(|&v| {
             let (a, b) = orbit_screen(self.orbit_graph(), v);
             (x - a).hypot(y - b) < 12.
         })
     }
     fn plot_edit(&mut self, cx: &mut EventContext, action: usize, x: f32, y: f32) {
-        let graph = if action == 8 {
-            GENERATOR_GRAPH
+        let v = if action == 8 {
+            let graph = generator_graph_rect(self.generator(), self.expression.is_some());
+            [
+                ((x - graph.0) / graph.2).clamp(0., 1.),
+                ((y - graph.1) / graph.3).clamp(0., 1.),
+            ]
+        } else if self.orbit_expanded && action != 7 {
+            let Some(uv) = self
+                .galaxy
+                .borrow()
+                .active_camera()
+                .unproject_ecliptic(WIDE_ORBIT, x, y)
+            else {
+                return;
+            };
+            [uv[0].clamp(0., 1.), uv[1].clamp(0., 1.)]
         } else {
-            self.orbit_graph()
+            let graph = self.orbit_graph();
+            [
+                ((x - graph.0) / graph.2).clamp(0., 1.),
+                ((y - graph.1) / graph.3).clamp(0., 1.),
+            ]
         };
-        let v = [
-            ((x - graph.0) / graph.2).clamp(0., 1.),
-            ((y - graph.1) / graph.3).clamp(0., 1.),
-        ];
         match action {
             i if i < SLOTS.len() => self.controls.design.write().pad.nodes[i] = v,
             idx if (11..11 + crate::studio::ORBIT_POINTS).contains(&idx) => {

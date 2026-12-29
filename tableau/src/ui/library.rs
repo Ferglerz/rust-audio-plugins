@@ -98,6 +98,10 @@ impl Default for Browser {
 }
 
 impl Browser {
+    pub(super) fn all_entries(&self) -> &[PresetEntry] {
+        &self.all
+    }
+
     pub fn meta_for(&self, name: &str) -> (u16, bool) {
         if let Some(meta) = self.catalog.get(name) {
             let refs: Vec<&str> = meta.tags.iter().map(String::as_str).collect();
@@ -248,7 +252,15 @@ impl Browser {
 }
 
 impl Surface {
-    fn restore_program(&mut self, cx: &mut EventContext, p: Program, preset_load: bool) {
+    fn restore_program(
+        &mut self,
+        cx: &mut EventContext,
+        p: Program,
+        preset_load: bool,
+        swap_scenes: bool,
+    ) {
+        let outgoing_scenes = swap_scenes.then(|| self.capture_scene_rows());
+        let incoming_occupied = std::array::from_fn(|i| p.bank.slots[i].is_some());
         let c = self.controls.clone();
         let mut revision = c.patch_load.write();
         if preset_load {
@@ -295,13 +307,17 @@ impl Surface {
         self.assets.inspect = None;
         drop(design);
         *c.setup.write() = p.setup;
-        self.armed = None;
+        self.disarm();
         self.selected = None;
         self.confirm_clear = false;
+        self.rename = None;
         self.assets.error = None;
         self.browser.status = None;
         self.browser.selected = None;
         self.bank_edited(cx);
+        if let Some(before) = outgoing_scenes {
+            self.start_scene_swap(before, incoming_occupied);
+        }
         if preset_load {
             let next = c.next_patch_revision(revision.unwrap_or(c.patch_revision.value()));
             *revision = Some(next);
@@ -315,7 +331,7 @@ impl Surface {
                 if patch_changed {
                     self.browser.loaded_bank = PresetBank::User;
                 }
-                self.restore_program(cx, *p, patch_changed);
+                self.restore_program(cx, *p, patch_changed, patch_changed);
             }
             Some(Edit::Voicing(mode)) => {
                 *self.controls.mode_override.write() = mode;
@@ -831,9 +847,12 @@ impl Surface {
                         | Hit::InputAction(InputControl::ScListen | InputControl::FreezeRing(_))
                         | Hit::Eco
                         | Hit::Rail(_)
-                        | Hit::EditSource(_)
+                        | Hit::EditGroup(_)
+                        | Hit::MotionExpand(_)
+                        | Hit::FilterExpand(_)
                         | Hit::Oscillator(_)
                         | Hit::OrbitButton(0 | 2 | 4 | 5)
+                        | Hit::GalaxySpace
                         | Hit::EqToggle
                         | Hit::VocToggle
                         | Hit::RackSlot(_)
@@ -939,6 +958,35 @@ impl Surface {
         }
     }
 
+    pub(super) fn warp_to_galaxy_preset(&mut self, cx: &mut EventContext, index: usize) {
+        self.ensure_galaxy_neighbors();
+        let Some(star) = self.galaxy.borrow().neighbor(index).cloned() else {
+            return;
+        };
+        let loaded = match star.source {
+            PresetSource::Shipped(idx) => Ok(Program::shipped(idx)),
+            PresetSource::File(path) => Program::load(&path).map(|mut p| {
+                p.setup.name = star.name.clone();
+                p
+            }),
+        };
+        if let Ok(p) = loaded {
+            if self.browser.load_parts == LOAD_ALL {
+                self.browser.tag_target = None;
+            }
+            self.load_component(cx, p);
+            if self.browser.load_parts != 0 {
+                self.browser.selected = Some(star.key);
+                if self.browser.load_parts == LOAD_ALL {
+                    self.browser.loaded_bank = star.bank;
+                }
+            }
+            self.galaxy.borrow_mut().start_warp(star.world_pos, star.color);
+            self.ensure_galaxy_neighbors();
+            self.animating.set(true);
+        }
+    }
+
     fn step_preset(&mut self, cx: &mut EventContext, down: bool) {
         let current = self.controls.setup.read();
         let name = self.browser.selected.as_deref().unwrap_or(&current.name);
@@ -968,7 +1016,7 @@ impl Surface {
             return;
         }
         if mask == LOAD_ALL {
-            self.restore_program(cx, source, true);
+            self.restore_program(cx, source, true, true);
             return;
         }
         let mut p = Program::capture(&self.controls);
@@ -1045,7 +1093,7 @@ impl Surface {
             p.cue = LIVE;
             p.morph = [0.; SLOTS.len()];
         }
-        self.restore_program(cx, p, true);
+        self.restore_program(cx, p, true, has(4));
         self.browser.status = Some("Loaded");
     }
     fn library_option(&mut self, cx: &mut EventContext, i: LibraryControl) {
@@ -1123,5 +1171,47 @@ fn live_editor_partial_load_keeps_the_selected_input_with_its_engine() {
             "{}",
             NAMES[key]
         );
+    }
+}
+
+#[test]
+fn preset_load_starts_staggered_scene_swap_with_previous_rows() {
+    let monitor = Arc::<Monitor>::default();
+    let keyboard = Rc::new(PlayableKeyboard::new(monitor.keyboard.clone(), || {}));
+    let mut ui = Surface::new(Arc::default(), monitor, keyboard);
+    let mut cx = Context::default();
+    let entity = Element::new(&mut cx).entity();
+    let mut ev = EventContext::new_with_current(&mut cx, entity);
+
+    let first_name = ui
+        .controls
+        .bank
+        .read()
+        .slots[0]
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+
+    // Partial load without the Scenes part (bit 4) must not swap scene rows.
+    ui.browser.load_parts = 1 << 1;
+    ui.load_component(&mut ev, Program::shipped(1));
+    assert!(ui.scene_swap.borrow().is_none());
+
+    // Full preset load captures the outgoing scenes and arms animation.
+    ui.browser.load_parts = LOAD_ALL;
+    ui.load_component(&mut ev, Program::shipped(1));
+    {
+        let swap = ui.scene_swap.borrow();
+        let active = swap.as_ref().expect("full preset load starts scene swap");
+        assert_eq!(active.outgoing(0).name, first_name);
+    }
+    assert!(ui.animating.get());
+
+    // Immediate second preset load preserves outgoing rows that have not exited yet.
+    ui.load_component(&mut ev, Program::shipped(2));
+    {
+        let swap = ui.scene_swap.borrow();
+        let active = swap.as_ref().expect("chained preset load keeps scene swap");
+        assert_eq!(active.outgoing(0).name, first_name);
     }
 }

@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 mod j_chorus;
+mod stereoizer;
 pub(crate) use j_chorus::sweep as j_sweep;
 use j_chorus::JChorus;
+use stereoizer::Stereoizer;
 
 pub const BANDS: usize = 24;
 pub const TITLES: [&str; UNITS] = [
@@ -24,6 +26,7 @@ pub const TITLES: [&str; UNITS] = [
     "Spectral",
     "Waveshaper",
     "J Chorus",
+    "Stereoizer",
 ];
 pub const LABELS: [[&str; 6]; UNITS] = [
     ["Rate", "Depth", "Tap delay", "Stereo", "Feedback", "Mix"],
@@ -45,6 +48,7 @@ pub const LABELS: [[&str; 6]; UNITS] = [
     ["Amount", "Tilt", "Attack", "Release", "Smooth", "Mix"],
     ["Pre gain", "Bias", "Asymmetry", "Crush", "Output", "Mix"],
     ["Mode", "Rate", "Depth", "Width", "Noise", "Mix"],
+    ["Delay", "High pass", "Spread", "Width", "Tone", "Mix"],
 ];
 pub const CHORUS: usize = 0;
 pub const PHASER: usize = 1;
@@ -58,6 +62,7 @@ pub const VOCODER: usize = 8;
 pub const SPECTRAL: usize = 9;
 pub const SHAPER: usize = 10;
 pub const J_CHORUS: usize = 11;
+pub const STEREOIZER: usize = 12;
 pub const J_MODE: usize = effect(J_CHORUS);
 pub const J_MODES: [&str; 3] = ["I", "II", "I+II"];
 pub const POWER: usize = 6;
@@ -69,7 +74,7 @@ impl Default for Order {
     fn default() -> Self {
         Self([
             CHORUS, J_CHORUS, PHASER, FLANGER, DELAY, REVERB, EQ, COMP, SC_COMP, VOCODER, SPECTRAL,
-            SHAPER,
+            SHAPER, STEREOIZER,
         ])
     }
 }
@@ -107,6 +112,10 @@ pub(crate) fn scale(unit: usize, index: usize, x: f32) -> f32 {
         (J_CHORUS, 1) => (2. * x - 1.).exp2(),
         // Leave at least 0.27 ms of delay at maximum excursion.
         (J_CHORUS, 2) => (2. * x).min(0.25 + 1.5 * x),
+        (STEREOIZER, 0) => 2. + 33. * x,
+        (STEREOIZER, 1) => 40. * 50f32.powf(x),
+        (STEREOIZER, 3) => 2. * x,
+        (STEREOIZER, 4) => 1000. * 18f32.powf(x),
         (CHORUS | PHASER | FLANGER, 0) => 0.04 * 200f32.powf(x),
         (CHORUS, 2) => 8. + 22. * x,
         (PHASER, 2) => 80. * 64f32.powf(x),
@@ -165,16 +174,21 @@ pub fn readout(key: usize, x: f32) -> String {
         (J_CHORUS, 0) => J_MODES[v as usize].into(),
         (J_CHORUS, 1 | 2) => format!("{v:.2}×"),
         (CHORUS | PHASER | FLANGER, 0) => format!("{v:.2} Hz"),
-        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) if v >= 1000. => {
+        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) | (STEREOIZER, 1 | 4)
+            if v >= 1000. =>
+        {
             format!("{:.2} k", v * 0.001)
         }
-        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) => format!("{v:.0} Hz"),
-        (FLANGER, 2) | (COMP | SC_COMP, 2) if v < 10. => format!("{v:.2} ms"),
+        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) | (STEREOIZER, 1 | 4) => {
+            format!("{v:.0} Hz")
+        }
+        (FLANGER, 2) | (COMP | SC_COMP, 2) | (STEREOIZER, 0) if v < 10. => format!("{v:.2} ms"),
         (CHORUS | FLANGER, 2)
         | (DELAY, 0)
         | (REVERB, 4)
         | (COMP | SC_COMP | SPECTRAL, 2 | 3)
-        | (VOCODER, 1 | 2) => time_label(v),
+        | (VOCODER, 1 | 2)
+        | (STEREOIZER, 0) => time_label(v),
         (PHASER | FLANGER, 3) => format!("{:.0}°", 180. * v),
         (REVERB, 1) => format!("{v:.2} s"),
         (EQ, 0 | 2 | 4) | (COMP, 0 | 4) | (SC_COMP, 0) => format!("{v:+.1} dB"),
@@ -893,6 +907,7 @@ pub struct Rack {
     sr: f32,
     chorus: ModDelay,
     j_chorus: JChorus,
+    stereoizer: Stereoizer,
     phaser: Phaser,
     flanger: ModDelay,
     delay: Echo,
@@ -925,6 +940,7 @@ impl Rack {
             sr,
             chorus: ModDelay::new(sr),
             j_chorus: JChorus::new(sr),
+            stereoizer: Stereoizer::new(sr),
             phaser: Phaser::default(),
             flanger: ModDelay::new(sr),
             delay: Echo::new(sr),
@@ -978,6 +994,7 @@ impl Rack {
     fn clear(&mut self, u: usize) {
         match u {
             J_CHORUS => self.j_chorus.reset(),
+            STEREOIZER => self.stereoizer.reset(),
             CHORUS => {
                 self.chorus.line.reset();
                 self.chorus.phase = 0.;
@@ -1114,6 +1131,11 @@ impl Rack {
                     p[2] = 1. - (-1000. / (sr * p[2])).exp();
                     p[3] = 1. - (-1000. / (sr * p[3])).exp();
                 }
+                STEREOIZER => {
+                    p[0] *= sr * 0.001;
+                    p[1] = pole(p[1], sr);
+                    p[4] = pole(p[4], sr);
+                }
                 _ => (),
             }
             self.params[u] = p;
@@ -1177,6 +1199,7 @@ impl Rack {
                 }
                 CHORUS => self.chorus.tick(x, p, self.sr, true),
                 J_CHORUS => self.j_chorus.tick(x, p),
+                STEREOIZER => self.stereoizer.tick(x, p),
                 PHASER => self.phaser.tick(x, p, self.sr),
                 FLANGER => self.flanger.tick(x, p, self.sr, false),
                 DELAY => self.delay.tick(x, p),

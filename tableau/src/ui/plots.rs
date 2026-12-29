@@ -196,6 +196,63 @@ pub fn low_freq(d: &mut Draw, s: usize, r: Rect, frame: &Frame, c: Ink, global: 
     }
 }
 
+pub fn curve_env_preview(
+    d: &mut Draw,
+    s: usize,
+    r: Rect,
+    frame: &Frame,
+    c: Ink,
+    global: bool,
+    lfo: &Lfo,
+) {
+    let (x, y, w, h) = r;
+    let bottom = y + h - 3.;
+    let span = (h - 6.).max(2.);
+    let point = |t: f32| {
+        let n = (0.5 + 0.5 * lfo.sample(t, 0.)).clamp(0., 1.);
+        (x + t * w, bottom - n * span)
+    };
+    let row: [_; 81] = std::array::from_fn(|i| point(i as f32 / 80.));
+    d.area(&row, bottom, tint(c, 0.12));
+    d.poly(&row, c, 1.4);
+    if frame.voices != 0 {
+        let phase = frame.extra_phases[usize::from(!global)][s - 15];
+        let (px, py) = point(phase);
+        d.circle(px, py, 2.8, c, true);
+    }
+}
+
+pub fn generator_preview(
+    d: &mut Draw,
+    r: Rect,
+    g: &crate::studio::Generator,
+    frame: &Frame,
+    c: Ink,
+) {
+    let (x, y, w, h) = r;
+    let bottom = y + h - 3.;
+    let span = (h - 6.).max(2.);
+    let at = |t: f32, n: f32| (x + t * w, bottom - n.clamp(0., 1.) * span);
+    if g.mode == 5 {
+        let src = if frame.voices > 0 {
+            &frame.sources
+        } else {
+            &frame.shared
+        };
+        let preview: [_; 81] = std::array::from_fn(|i| {
+            let t = i as f32 / 80.;
+            at(t, g.formula.evaluate(t, g.sample(t), src))
+        });
+        d.poly(&preview, super::paint::SOURCE[3], 1.3);
+    }
+    let pts: [_; 65] = std::array::from_fn(|i| {
+        let t = i as f32 / 64.;
+        at(t, g.sample(t))
+    });
+    d.area(&pts, bottom, tint(c, 0.12));
+    d.poly(&pts, c, 1.4);
+}
+
 pub(super) fn dial(d: &mut Draw, center: (f32, f32), radius: f32, origin: f32, value: f32, c: Ink) {
     d.circle(
         center.0,

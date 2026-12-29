@@ -1623,6 +1623,7 @@ impl Voice {
             gain,
             balance,
         );
+        let released = !self.gated();
         let k = &self.values;
         if STUDIO && self.fast.filter {
             self.rack.prepare_fast(k);
@@ -1649,6 +1650,7 @@ impl Voice {
                     self.gesture.dz,
                     settings.amp_mode != crate::performance::AmpMode::Envelope,
                     settings.design.eco,
+                    released,
                 );
                 let delta = shaped - pre_body_in;
                 buses[0][ch] += delta;
@@ -1665,6 +1667,7 @@ impl Voice {
                         self.gesture.dz,
                         settings.amp_mode != crate::performance::AmpMode::Envelope,
                         settings.design.eco,
+                        released,
                     ),
                     crate::studio::BodyPlace::Parallel => {
                         let wet = mem[ch].body.tick_expressive(
@@ -1676,6 +1679,7 @@ impl Voice {
                             self.gesture.dz,
                             settings.amp_mode != crate::performance::AmpMode::Envelope,
                             settings.design.eco,
+                            released,
                         );
                         post + k[BODY] * (wet - post)
                     }

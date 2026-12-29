@@ -5,7 +5,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, COMP, DELAY, PHASER, REVERB},
+    effects::{CHORUS, COMP, DELAY, PHASER, REVERB, STEREOIZER},
     morph::{connection, Route},
     patch::*,
     performance::{AmpMode, GlideCurve, GlideMode, Mode},
@@ -329,6 +329,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[CHORD_SPAN][additive(0)] = 0.54;
             p.live.depth[CHORD_SPAN][FILTER_SPREAD[0]] = 0.62;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.26;
+            set_fx(&mut p.live.knobs, STEREOIZER, [0.44, 0.40, 0.48, 0.54, 0.76, 0.38]);
             set_fx(&mut p.live.knobs, REVERB, [0.84, 0.80, 0.46, 0.94, 0.16, 0.36]);
         }
         15 => {
@@ -346,6 +347,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[12][POS_A] = 0.48;
             p.live.depth[CHORD_SIZE][DRIVE_A] = 0.28;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.24;
+            set_fx(&mut p.live.knobs, STEREOIZER, [0.48, 0.42, 0.52, 0.56, 0.74, 0.40]);
             set_fx(&mut p.live.knobs, REVERB, [0.88, 0.86, 0.46, 0.94, 0.18, 0.24]);
         }
 

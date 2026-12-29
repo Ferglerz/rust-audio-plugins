@@ -1,8 +1,341 @@
 use super::*;
 use crate::{
-    performance::{GlideMode, Mode, Zone},
+    performance::{GlideMode, Mode, Scale, Setup, Zone},
     program,
 };
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+fn inline_select(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, align_right: bool) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    if hover {
+        d.rounded_rect(x, y, w, h, 5., tint(c, 0.12));
+    }
+    let ink = if on || hover {
+        if d.light && c == AQUA { TEXT } else { c }
+    } else {
+        TEXT
+    };
+    let cy = y + h * 0.5;
+    let max_text = (w - 18.).max(12.);
+    let text_w = d.with_label_font(|d| {
+        let fitted = d.fit_text(label, max_text, 11.5);
+        let tw = d.text_width(&fitted, 11.5);
+        if align_right {
+            d.text_middle(x + w - 15. - tw, cy, &fitted, 11.5, ink);
+        } else {
+            d.text_middle(x + 4., cy, &fitted, 11.5, ink);
+        }
+        tw
+    });
+    let ax = if align_right {
+        x + w - 7.
+    } else {
+        (x + 4. + text_w + 8.).min(x + w - 7.)
+    };
+    d.poly(
+        &[(ax - 2.6, cy - 1.1), (ax, cy + 1.7), (ax + 2.6, cy - 1.1)],
+        if on || hover { ink } else { MUTED },
+        1.4,
+    );
+}
+
+fn inline_action(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    if on || hover {
+        d.rounded_rect(x, y, w, h, 5., tint(c, if on { 0.15 } else { 0.10 }));
+        if on {
+            d.outline_rounded(
+                x + 0.5,
+                y + 0.5,
+                w - 1.,
+                h - 1.,
+                4.5,
+                tint(c, if hover { 0.85 } else { 0.55 }),
+                1.,
+            );
+        }
+    }
+    let ink = if on || hover {
+        if d.light && c == AQUA { TEXT } else { c }
+    } else {
+        MUTED
+    };
+    d.with_label_font(|d| {
+        let fitted = d.fit_text(label, (w - 8.).max(8.), 11.);
+        d.text_centered(x + w * 0.5, y + h * 0.5 + 3.5, &fitted, 11., ink);
+    });
+}
+
+fn graph_badge(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, chevron: bool) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    let fill = if on || hover {
+        tint(c, if hover { 0.18 } else { 0.12 })
+    } else {
+        PANEL
+    };
+    let border = if on || hover {
+        tint(c, if hover { 0.8 } else { 0.5 })
+    } else {
+        LINE
+    };
+    d.rounded_rect(x, y, w, h, 4.5, fill);
+    d.outline_rounded(x + 0.5, y + 0.5, w - 1., h - 1., 4., border, 1.);
+    let ink = if on || hover {
+        if d.light && c == AQUA { TEXT } else { c }
+    } else {
+        MUTED
+    };
+    let cy = y + h * 0.5;
+    if chevron {
+        d.with_label_font(|d| {
+            let fitted = d.fit_text(label, (w - 16.).max(8.), 10.);
+            d.text_middle(x + 5., cy, &fitted, 10., ink);
+        });
+        let ax = x + w - 7.;
+        d.poly(
+            &[(ax - 2.2, cy - 0.9), (ax, cy + 1.4), (ax + 2.2, cy - 0.9)],
+            ink,
+            1.25,
+        );
+    } else {
+        d.with_label_font(|d| {
+            let fitted = d.fit_text(label, (w - 8.).max(8.), 10.);
+            d.text_centered(x + w * 0.5, cy + 3.2, &fitted, 10., ink);
+        });
+    }
+}
+
+fn glide_graph(
+    d: &mut Draw,
+    p: &Patch,
+    f: &Frame,
+    setup: &Setup,
+    source: Option<usize>,
+) {
+    let (x, y, w, h) = GLIDE_BAR;
+    let hover = d.is_hovered(GLIDE_BAR)
+        && !d.is_hovered(GLIDE_MODE)
+        && !d.is_hovered(GLIDE_CURVE);
+    d.rounded_rect(x, y, w, h, 8., BG);
+    for i in 1..4 {
+        let gx = x + w * i as f32 / 4.;
+        d.line(gx, y + 2., gx, y + h - 2., tint(LINE, 0.42), 0.8);
+    }
+    let frame_ink = if let Some(s) = source {
+        SOURCE[s]
+    } else if hover {
+        tint(AQUA, 0.55)
+    } else {
+        LINE
+    };
+    d.outline_rounded(x + 0.5, y + 0.5, w - 1., h - 1., 7.5, frame_ink, 1.);
+
+    let left = x + 14.;
+    let right = x + w - 14.;
+    let bottom = y + h - 11.;
+    let top = y + 28.;
+    let sample = |val: f32| -> (f32, [(f32, f32); 26]) {
+        let gx = left + (right - left) * val.clamp(0., 1.);
+        let mut pts = [(0., 0.); 26];
+        for (i, pt) in pts[..25].iter_mut().enumerate() {
+            let t = i as f32 / 24.;
+            *pt = (
+                left + (gx - left) * t,
+                bottom - (bottom - top) * setup.glide_curve.position(t),
+            );
+        }
+        pts[25] = (right, top);
+        (gx, pts)
+    };
+
+    let rate = setup.glide_mode == GlideMode::Rate;
+    if let Some(s) = source {
+        let (_, base_pts) = sample(p.knobs[GLIDE]);
+        d.poly(&base_pts, tint(MUTED, 0.45), 1.2);
+        let depth = p.depth[s][GLIDE];
+        let mod_val = (p.knobs[GLIDE] + depth).clamp(0., 1.);
+        let (mx, mod_pts) = sample(mod_val);
+        let sc = SOURCE[s];
+        d.area(&mod_pts[..25], bottom, tint(sc, 0.14));
+        plots::glow(d, &mod_pts, sc);
+        d.soft_circle(mx, top, 8., tint(sc, 0.45));
+        d.circle(mx, top, 3.6, sc, true);
+        d.circle(mx, top, 1.5, TEXT, true);
+
+        d.with_label_font(|d| d.text(x + 11., y + 15., "Glide", 11., MUTED));
+        d.text(x + 44., y + 15., &format!("{:+.0}%", depth * 100.), 11.5, sc);
+    } else {
+        let (gx, pts) = sample(p.knobs[GLIDE]);
+        d.area(&pts[..25], bottom, tint(AQUA, 0.12));
+        plots::glow(d, &pts, AQUA);
+        if (p.knobs[GLIDE] - f.values[GLIDE]).abs() > 0.001 {
+            let lx = left + (right - left) * f.values[GLIDE].clamp(0., 1.);
+            d.line(lx, top - 5., lx, top + 5., TEXT, 2.);
+        }
+        d.soft_circle(gx, top, 9., tint(AQUA, 0.45));
+        d.circle(gx, top, 3.8, AQUA, true);
+        d.circle(gx, top, 1.6, TEXT, true);
+
+        let mut time = readout(GLIDE, p.knobs[GLIDE]);
+        if rate && p.knobs[GLIDE] > 0. {
+            time.push_str("/oct");
+        }
+        d.with_label_font(|d| d.text(x + 11., y + 15., "Glide", 11., MUTED));
+        d.text(
+            x + 44.,
+            y + 15.,
+            &time,
+            11.5,
+            if d.light { TEXT } else { AQUA },
+        );
+    }
+
+    graph_badge(
+        d,
+        GLIDE_MODE,
+        if rate { "Rate" } else { "Time" },
+        AQUA,
+        rate,
+        false,
+    );
+    graph_badge(
+        d,
+        GLIDE_CURVE,
+        setup.glide_curve.label(),
+        AQUA,
+        false,
+        true,
+    );
+}
+
+fn mpe_xy_scope(d: &mut Draw, r: Rect, pressure: f32, slide: f32) {
+    let (x, y, w, h) = r;
+    d.rounded_rect(x, y, w, h, 8., BG);
+    d.outline_rounded(x + 0.5, y + 0.5, w - 1., h - 1., 7.5, tint(LINE, 0.85), 1.);
+    d.line(x + w * 0.5, y + 2., x + w * 0.5, y + h - 2., tint(LINE, 0.42), 0.8);
+    d.line(x + 2., y + h * 0.5, x + w - 2., y + h * 0.5, tint(LINE, 0.42), 0.8);
+
+    let p_clamped = pressure.clamp(0., 1.);
+    let s_clamped = slide.clamp(0., 1.);
+    let px = x + 12. + (w - 24.) * s_clamped;
+    let py = y + h - 12. - (h - 24.) * p_clamped;
+    let pc = SOURCE[PRESSURE];
+    let sc = SOURCE[SLIDE];
+    d.line(px, y + 2., px, y + h - 2., tint(sc, 0.30), 1.);
+    d.line(x + 2., py, x + w - 2., py, tint(pc, 0.30), 1.);
+    d.soft_circle(px, py, 9., tint(sc, 0.35));
+    d.circle(px, py, 3.4, pc, true);
+    d.circle(px, py, 1.4, TEXT, true);
+
+    d.text(x + 6., y + 13., &format!("P {:.0}%", 100. * p_clamped), 9.5, pc);
+    d.text_right(
+        x + w - 6.,
+        y + h - 5.,
+        &format!("S {:.0}%", 100. * s_clamped),
+        9.5,
+        sc,
+    );
+}
+
+fn channel_telemetry(d: &mut Draw, f: &Frame, master: Option<usize>) {
+    let strip = (552., 386., 302., 24.);
+    d.rounded_rect(strip.0, strip.1, strip.2, strip.3, 6., BG);
+    d.outline_rounded(
+        strip.0 + 0.5,
+        strip.1 + 0.5,
+        strip.2 - 1.,
+        strip.3 - 1.,
+        5.5,
+        tint(LINE, 0.72),
+        1.,
+    );
+    let baseline = strip.1 + strip.3 - 4.5;
+    for (i, [live, frozen]) in f.channel_voices.into_iter().enumerate() {
+        let bx = 559. + i as f32 * 18.2;
+        let bw = 14.2;
+        if master == Some(i) {
+            d.rounded_rect(bx, baseline - 11., bw, 11., 2., GOLD);
+        } else if live + frozen == 0 {
+            d.rounded_rect(bx, baseline - 2.5, bw, 2.5, 1.2, tint(LINE, 0.9));
+        } else {
+            let total = (live + frozen).min(6);
+            let full_h = 4.5 + 1.8 * total as f32;
+            let live_h = full_h * (live as f32 / (live + frozen) as f32);
+            let frozen_h = full_h - live_h;
+            if frozen > 0 {
+                d.rounded_rect(bx, baseline - full_h, bw, frozen_h.max(2.), 1.8, IRIS);
+            }
+            if live > 0 {
+                d.rounded_rect(bx, baseline - live_h, bw, live_h.max(2.), 1.8, AQUA);
+            }
+        }
+    }
+    d.text(553., 424., "CH 1–16", 10., MUTED);
+    for (x, name, ink) in [
+        (706., "Master", GOLD),
+        (764., "Follow", AQUA),
+        (821., "Held", IRIS),
+    ] {
+        d.circle(x, 420.5, 2.6, ink, true);
+        d.with_label_font(|d| d.text(x + 7., 424., name, 10., MUTED));
+    }
+}
+
+fn tuning_wheel(d: &mut Draw, cx: f32, cy: f32, r: f32, scale: Option<&Scale>) {
+    d.circle(cx, cy, r, BG, true);
+    d.circle(cx, cy, r, tint(LINE, 0.9), false);
+    let (count, custom) = match scale {
+        Some(sc) => {
+            let n = sc.degrees.len();
+            let period = sc.degrees.last().copied().unwrap_or(12.).max(0.01);
+            let step = (n / 48).max(1);
+            // Root degree at 12 o'clock.
+            d.line(cx, cy - r + 1., cx, cy - r + 8., IRIS, 2.1);
+            for (idx, &deg) in sc.degrees.iter().take(n.saturating_sub(1)).enumerate() {
+                if idx % step != 0 {
+                    continue;
+                }
+                let ang = (deg / period) * TAU - FRAC_PI_2;
+                let (s, c) = ang.sin_cos();
+                d.line(
+                    cx + c * (r - 6.5),
+                    cy + s * (r - 6.5),
+                    cx + c * (r - 0.5),
+                    cy + s * (r - 0.5),
+                    IRIS,
+                    1.4,
+                );
+            }
+            (n, true)
+        }
+        None => {
+            for i in 0..12 {
+                let ang = (i as f32 / 12.) * TAU - FRAC_PI_2;
+                let (s, c) = ang.sin_cos();
+                let root = i == 0;
+                d.line(
+                    cx + c * (r - if root { 8. } else { 6. }),
+                    cy + s * (r - if root { 8. } else { 6. }),
+                    cx + c * (r - 0.5),
+                    cy + s * (r - 0.5),
+                    if root { IRIS } else { tint(MUTED, 0.8) },
+                    if root { 2.1 } else { 1.35 },
+                );
+            }
+            (12, false)
+        }
+    };
+    d.text_centered(
+        cx,
+        cy + 3.8,
+        &count.to_string(),
+        11.,
+        if custom { IRIS } else { MUTED },
+    );
+}
 
 fn chip(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool) {
     let hover = d.is_hovered(r);
@@ -323,234 +656,249 @@ impl Surface {
     }
 
     fn midi_assignment(&self, d: &mut Draw) {
-        self.title(d, 546., 584., "MIDI assignment", 14., TEXT);
         let b = &self.browser;
         let design = self.controls.design.read();
         let learned = design.midi[b.target];
+        let listening = self
+            .monitor
+            .learn
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
         let target = if b.target < 4 {
             format!("Macro {}", b.target + 1)
         } else {
             format!("Gravity {}", SLOTS[b.target - 4])
         };
-        let label = if self
-            .monitor
-            .learn
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0
-        {
+        let label = if listening {
             "Listening…".to_owned()
         } else if learned > 0 {
             format!("CC {}", learned - 1)
         } else {
-            "MIDI learn".to_owned()
+            "Learn".to_owned()
         };
 
-        choices::select(
+        let strip = (552., 578., 302., 44.);
+        d.rounded_rect(strip.0, strip.1, strip.2, strip.3, 9., BG);
+        d.outline_rounded(
+            strip.0 + 0.5,
+            strip.1 + 0.5,
+            strip.2 - 1.,
+            strip.3 - 1.,
+            8.5,
+            if listening { tint(AQUA, 0.7) } else { LINE },
+            1.,
+        );
+        self.title(d, 565., 604., "MIDI", 11.5, MUTED);
+
+        inline_select(
             d,
             library_option(LibraryControl::Target),
             &target,
             AQUA,
             false,
+            false,
         );
+
+        let learn_r = library_option(LibraryControl::Learn);
         self.state(Hit::LibraryOption(LibraryControl::Learn))
             .draw(d, |d| {
-                button(
-                    d,
-                    library_option(LibraryControl::Learn),
-                    &label,
-                    AQUA,
-                    learned > 0 || label == "Listening…",
-                );
+                let hover = d.is_hovered(learn_r);
+                let active = listening || learned > 0;
+                if active || hover {
+                    d.rounded_rect(
+                        learn_r.0,
+                        learn_r.1,
+                        learn_r.2,
+                        learn_r.3,
+                        6.,
+                        tint(
+                            if listening { IRIS } else { AQUA },
+                            if hover { 0.18 } else { 0.11 },
+                        ),
+                    );
+                }
+                let cy = learn_r.1 + learn_r.3 * 0.5;
+                let led = if listening {
+                    IRIS
+                } else if learned > 0 {
+                    AQUA
+                } else {
+                    MUTED
+                };
+                if active {
+                    d.soft_circle(learn_r.0 + 11., cy, 6., tint(led, 0.45));
+                }
+                d.circle(learn_r.0 + 11., cy, 3., led, true);
+                let text_ink = if listening {
+                    IRIS
+                } else if learned > 0 || hover {
+                    if d.light { TEXT } else { AQUA }
+                } else {
+                    TEXT
+                };
+                d.with_label_font(|d| {
+                    let fitted = d.fit_text(&label, learn_r.2 - 22., 11.5);
+                    d.text_middle(learn_r.0 + 20., cy, &fitted, 11.5, text_ink);
+                });
             });
+
+        let clear_r = library_option(LibraryControl::Clear);
         self.state(Hit::LibraryOption(LibraryControl::Clear))
             .draw(d, |d| {
-                button(
-                    d,
-                    library_option(LibraryControl::Clear),
-                    "Clear CC",
-                    MUTED,
-                    false,
-                );
+                quiet(d, clear_r, "×", MUTED, false);
             });
     }
 
     pub(super) fn settings_panel(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         d.panel(SETTINGS_PANEL, PANEL, LINE);
-        for y in [218., 352., 461., 555.] {
-            d.line(546., y, 860., y, LINE, 1.);
-        }
         self.midi_assignment(d);
         let mpe = self.state(Hit::Range);
         let priority = self.state(Hit::Priority);
         let override_mode = *self.controls.mode_override.read();
         let setup = self.controls.setup.read();
-        self.title(d, 546., 94., "Voicing", 15., TEXT);
-        let saved = format!("As saved · {}", setup.mode.label());
-        for (r, mode) in VOICING {
-            let label = mode.map(Mode::label).unwrap_or(&saved);
-            button(d, r, label, AQUA, override_mode == mode);
-        }
+
+        // 1. Voicing (Recessed detent rail + direct-drag Portamento slope graph)
+        self.title(d, 552., 94., "Voicing", 15., TEXT);
         priority.draw(d, |d| {
-            choices::select(
+            let mono = override_mode.unwrap_or(setup.mode) != Mode::Poly;
+            inline_select(
                 d,
                 PRIORITY,
-                &format!("Priority   {}", setup.priority.label()),
+                &format!("Priority  {}", setup.priority.label()),
                 AQUA,
-                override_mode.unwrap_or(setup.mode) != Mode::Poly,
+                mono,
+                true,
             );
         });
-        let rate = setup.glide_mode == GlideMode::Rate;
-        choices::select(d, GLIDE_MODE, setup.glide_mode.label(), AQUA, rate);
-        choices::select(d, GLIDE_CURVE, setup.glide_curve.label(), AQUA, false);
-        menu_icons::Icons::Response.draw(
-            d,
-            (
-                GLIDE_CURVE.0 + GLIDE_CURVE.2 - 51.,
-                GLIDE_CURVE.1 + GLIDE_CURVE.3 * 0.5,
-            ),
-            AQUA,
-            setup.glide_curve as usize,
-            &p.knobs,
+
+        let rail = (552., 109., 302., 28.);
+        d.rounded_rect(rail.0, rail.1, rail.2, rail.3, 7., BG);
+        d.outline_rounded(
+            rail.0 + 0.5,
+            rail.1 + 0.5,
+            rail.2 - 1.,
+            rail.3 - 1.,
+            6.5,
+            LINE,
+            1.,
         );
-        if let Some(s) = self.source() {
-            let depth = p.depth[s][GLIDE];
-            bar(
-                d,
-                GLIDE_BAR,
-                "Glide",
-                &format!("{:+.0}%", depth * 100.),
-                0.5 + 0.5 * depth,
-                SOURCE[s],
-            );
-            d.outline(GLIDE_BAR, SOURCE[s]);
-        } else {
-            let mut time = readout(GLIDE, p.knobs[GLIDE]);
-            if rate && p.knobs[GLIDE] > 0. {
-                time.push_str("/oct");
+        let saved = format!("Saved · {}", setup.mode.label());
+        for (r, mode) in VOICING {
+            let label = mode.map(Mode::label).unwrap_or(&saved);
+            let on = override_mode == mode;
+            let hover = d.is_hovered(r);
+            if on {
+                d.rounded_rect(r.0, r.1, r.2, r.3, 5., tint(AQUA, 0.18));
+                d.outline_rounded(
+                    r.0 + 0.5,
+                    r.1 + 0.5,
+                    r.2 - 1.,
+                    r.3 - 1.,
+                    4.5,
+                    tint(AQUA, if hover { 0.85 } else { 0.6 }),
+                    1.,
+                );
+            } else if hover {
+                d.rounded_rect(r.0, r.1, r.2, r.3, 5., tint(AQUA, 0.08));
             }
-            bar(d, GLIDE_BAR, "Glide", &time, p.knobs[GLIDE], AQUA);
-            let (x, y, w, h) = GLIDE_BAR;
-            let px = x + 3. + (w - 6.) * f.values[GLIDE];
-            if (p.knobs[GLIDE] - f.values[GLIDE]).abs() > 0.001 {
-                d.line(px, y + h - 14., px, y + h - 3., TEXT, 2.);
-            }
+            let ink = if on {
+                if d.light { TEXT } else { AQUA }
+            } else if hover {
+                TEXT
+            } else {
+                MUTED
+            };
+            d.with_label_font(|d| {
+                let fitted = d.fit_text(label, r.2 - 8., 11.);
+                d.text_centered(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5 + 3.5, &fitted, 11., ink);
+            });
         }
-        self.title(d, 546., 246., "Expression", 14., TEXT);
+
+        glide_graph(d, p, f, &setup, self.source());
+
+        // 2. Expression (2D live Pressure x Slide scope + borderless specs + passive channel strip)
+        self.title(d, 552., 266., "Expression", 15., TEXT);
+        inline_action(d, EXPRESSIVE_SETUP, "Expressive setup ↗", AQUA, false);
+
+        mpe_xy_scope(
+            d,
+            (552., 282., 88., 88.),
+            f.sources[PRESSURE],
+            f.sources[SLIDE],
+        );
+
         let zone = match setup.zone {
             Zone::Off => "MPE off",
             Zone::Lower => "MPE lower",
             Zone::Upper => "MPE upper",
         };
-        choices::select(d, ZONE, zone, SKY, setup.zone != Zone::Off);
+        inline_select(d, ZONE, zone, SKY, setup.zone != Zone::Off, false);
         mpe.draw(d, |d| {
-            choices::select(
+            inline_select(
                 d,
                 RANGE,
                 &format!("±{} st", setup.range),
                 SKY,
                 setup.zone != Zone::Off,
+                true,
             );
         });
-        choices::select(
+        inline_select(
             d,
             SETTINGS_AMP_MODE,
             setup.amp_mode.label(),
             SKY,
             setup.amp_mode != crate::performance::AmpMode::Envelope,
+            false,
         );
         let p_ms = crate::timing::TIMES[setup.touch_persist as usize % crate::timing::TIMES.len()];
         let p_label = if p_ms == 0 {
-            "Persist Off".into()
+            "Off".into()
         } else {
-            format!("Persist {p_ms}ms")
+            format!("{p_ms}ms")
         };
-        choices::select(
+        inline_select(
             d,
             SETTINGS_TOUCH_PERSIST,
             &p_label,
             SKY,
             setup.amp_mode != crate::performance::AmpMode::Envelope && p_ms > 0,
+            true,
         );
-        button(d, EXPRESSIVE_SETUP, "Expressive setup", AQUA, false);
-        for (i, name) in ["Pressure", "Slide"].into_iter().enumerate() {
-            let x = 546. + i as f32 * 167.;
-            let n = f.sources[PRESSURE + i];
-            let c = SOURCE[PRESSURE + i];
-            d.with_label_font(|d| d.text(x, 339., name, 11.5, TEXT));
-            slider_fill(d, (x + 54., 335., 58.), 4., 0., n, c);
-            d.text_right(x + 147., 339., &format!("{:.0}%", 100. * n), 11., c);
-        }
-        let master = setup.zone.master();
-        self.title(d, 546., 379., "Channel takeover", 14., TEXT);
-        mpe.draw(d, |d| {
-            choices::select(d, TAKEOVER, setup.takeover.label(), SKY, master.is_some());
-        });
-        for (x, name, ink) in [
-            (550., "Master", GOLD),
-            (635., "Following", AQUA),
-            (734., "Held expression", IRIS),
-        ] {
-            d.circle(x, 446., 3., ink, true);
-            d.with_label_font(|d| d.text(x + 9., 450., name, 11., MUTED));
-        }
-        for (i, [live, frozen]) in f.channel_voices.into_iter().enumerate() {
-            let x = 546. + i as f32 * 19.75;
-            let ink = if master == Some(i) {
-                GOLD
-            } else if live > 0 {
-                AQUA
-            } else if frozen > 0 {
-                IRIS
-            } else {
-                MUTED
-            };
-            d.panel_fill(
-                (x, 396., 17.75, 38.),
-                tint(
-                    ink,
-                    if live + frozen > 0 || master == Some(i) {
-                        0.16
-                    } else {
-                        0.06
-                    },
-                ),
-            );
-            d.text_centered(x + 8.875, 409., &(i + 1).to_string(), 10., ink);
-            // Four rows of four dots cover the full 16-voice pool.
-            let n = live + frozen;
-            for j in 0..n {
-                let row = j / 4;
-                let columns = (n - row * 4).min(4);
-                let cx = x + 8.875 + 3.7 * (j % 4) as f32 - 1.85 * (columns - 1) as f32;
-                d.circle(
-                    cx,
-                    416. + row as f32 * 4.,
-                    1.55,
-                    if j < live { AQUA } else { IRIS },
-                    true,
-                );
-            }
-        }
 
-        self.title(d, 546., 483., "Tuning", 14., TEXT);
-        d.text_right(860., 483., "A4  440 Hz", 11., MUTED);
+        d.line(654., 340., 854., 340., tint(LINE, 0.55), 1.);
+        d.with_label_font(|d| d.text_middle(658., TAKEOVER.1 + TAKEOVER.3 * 0.5, "Takeover", 11., MUTED));
+        let master = setup.zone.master();
+        mpe.draw(d, |d| {
+            inline_select(d, TAKEOVER, setup.takeover.label(), SKY, master.is_some(), true);
+        });
+
+        channel_telemetry(d, f, master);
+
+        // Subtle separator into bottom utility tier
+        d.line(552., 448., 854., 448., tint(LINE, 0.58), 1.);
+
+        // 3. Tuning (360° real scale-degree pitch wheel + quiet inline actions)
+        tuning_wheel(d, 579., 508., 25., setup.scale.as_ref());
+        self.title(d, 618., 483., "Tuning", 14., TEXT);
+        d.text_right(854., 483., "A4 440 Hz", 10.5, MUTED);
         if f.voices > 0 {
             let hz = 440. * ((f.note - 69.) / 12.).exp2();
-            d.text_right(770., 483., &format!("{hz:.2} Hz"), 11., IRIS);
+            d.text_right(786., 483., &format!("{hz:.1} Hz"), 10.5, IRIS);
         }
         if let Some(message) = self.assets.error {
-            d.text(546., 507., message, 12., ROSE);
+            d.text(618., 507., message, 12., ROSE);
         } else {
             let (name, size) = setup.scale.as_ref().map_or(("Equal temperament", 12), |s| {
                 (s.name.as_str(), s.degrees.len())
             });
             d.with_label_font(|d| {
-                let name = d.fit_text(name, 230., 12.).into_owned();
-                d.text(546., 507., &name, 12., TEXT);
+                let name = d.fit_text(name, 236., 12.).into_owned();
+                d.text(618., 507., &name, 12., TEXT);
             });
-            d.text_right(860., 507., &format!("{size} steps"), 11., MUTED);
+            d.text(618., 534., &format!("{size} steps"), 10.5, MUTED);
         }
-        button(d, SCALE, "Load .scl", IRIS, setup.scale.is_some());
-        button(d, EQUAL, "12-TET", IRIS, setup.scale.is_none());
+        inline_action(d, SCALE, "Load .scl", IRIS, setup.scale.is_some());
+        inline_action(d, EQUAL, "12-TET", IRIS, setup.scale.is_none());
     }
 }

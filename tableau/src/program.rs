@@ -886,7 +886,10 @@ impl Program {
                 k[227] = 0.58; // stick-slip bow
                 k[228] = 0.62; // decay
                 k[229] = 0.35; // damping
+                k[BODY_FREQ_DAMP] = 0.62;
+                k[BODY_FEEDBACK] = 0.16;
                 k[235] = 0.38; // pickup
+                k[BODY_REL_DAMP] = 0.52;
                 k[CUTOFF] = 0.62;
                 k[effect(4) + 5] = 0.28;
                 k[effect(4) + 6] = 1.;
@@ -903,7 +906,10 @@ impl Program {
                 k[227] = 0.22; // Bow
                 k[228] = 0.55;
                 k[229] = 0.28;
+                k[BODY_FREQ_DAMP] = 0.48;
+                k[BODY_FEEDBACK] = 0.14;
                 k[237] = 0.22; // Mallet hardness
+                k[BODY_REL_DAMP] = 0.28;
                 self.live.depth[STRIKE_SOURCE][226] = 0.4;
                 self.live.depth[STRIKE_SOURCE][CUTOFF] = 0.35;
                 self.live.depth[PRESSURE][227] = 0.75;
@@ -946,6 +952,8 @@ impl Program {
                 k[BODY] = 0.22;
                 k[225] = 0.2; // Glass
                 k[226] = 0.72;
+                k[BODY_FREQ_DAMP] = 0.24;
+                k[BODY_REL_DAMP] = 0.34;
                 self.live.depth[SLIDE][BODY] = 0.12;
                 self.live.depth[SLIDE][225] = 0.4;
                 self.live.depth[PRESSURE][MODE] = 0.45;
@@ -1374,6 +1382,7 @@ impl Program {
                 k[BODY] = 0.38 - 0.042 * f;
                 k[225] = 2. / 6.; // Metal
                 k[226] = 0.55;
+                k[BODY_FREQ_DAMP] = 0.26;
                 k[effect(REVERB) + POWER] = 1.;
                 k[effect(REVERB)] = 0.78;
                 k[effect(REVERB) + 1] = 0.68;
@@ -1382,8 +1391,10 @@ impl Program {
                     k[ORBIT + 3] = 0.4;
                     k[ORBIT + 4] = 0.5;
                     let pad = &mut self.design.pad;
-                    pad.count = 4;
-                    pad.path[..4].copy_from_slice(&[pad.nodes[1], [0.5, 0.42], pad.nodes[2], pad.nodes[1]]);
+                    pad.count = 3;
+                    pad.path[..3].copy_from_slice(&[pad.nodes[1], [0.5, 0.42], pad.nodes[2]]);
+                    pad.closed = true;
+                    pad.rebuild_bends();
                 }
             }
             // 7: Rhythmic Sequences & Arps (83..88)
@@ -1523,6 +1534,10 @@ impl Program {
                 k[effect(REVERB)] = 0.86;
                 k[effect(REVERB) + 1] = 0.78;
                 k[effect(REVERB) + 5] = 0.52;
+                if idx == 0 {
+                    let s = effect(crate::effects::STEREOIZER);
+                    k[s..s + STRIDE].copy_from_slice(&[0.52, 0.38, 0.58, 0.58, 0.72, 0.46, 1.]);
+                }
             }
         }
     }
@@ -1556,7 +1571,7 @@ impl Program {
                 // Place SC Comp before Reverb
                 self.design.order = crate::effects::Order::from([
                     0, crate::effects::J_CHORUS, 1, 2, 3, SC_COMP, REVERB, 5, 6,
-                    VOCODER, SPECTRAL, crate::effects::SHAPER,
+                    VOCODER, SPECTRAL, crate::effects::SHAPER, crate::effects::STEREOIZER,
                 ]);
             }
             1 => {
@@ -1609,6 +1624,8 @@ impl Program {
                 k[226] = 0.1;
                 k[228] = 0.62;
                 k[229] = 0.32;
+                k[BODY_FREQ_DAMP] = 0.32;
+                k[BODY_FEEDBACK] = 0.18;
                 k[236] = 0.55;
                 self.design.input.body_excite = BodyExciteSource::Aux;
                 self.design.input.thru = ThruMode::VoiceThru;

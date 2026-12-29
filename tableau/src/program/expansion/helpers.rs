@@ -309,6 +309,7 @@ pub fn set_orbit_path(
     for (dst, &[x, y]) in pad.path.iter_mut().zip(path.iter().take(count)) {
         *dst = [x.clamp(0., 1.), y.clamp(0., 1.)];
     }
+    pad.closed = count >= 3;
     pad.rebuild_bends();
 }
 

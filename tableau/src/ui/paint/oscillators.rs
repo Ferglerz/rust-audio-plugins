@@ -51,8 +51,9 @@ impl Surface {
 
             let kind = library.engines[j];
             choices::engine_button(d, osc_engine(j), kind.source(j, &p.knobs), ink);
-            let r = osc_wave(j);
+            let r = osc_wave_for(j, kind.live());
             let (x, y, w, h) = r;
+            d.panel_fill(r, tint(BG, 0.45));
             if !kind.cyclic() {
                 self.generator_plot(d, f, &library, j, kind, r, ink)
             } else {
@@ -180,7 +181,7 @@ impl Surface {
                     Detail::Engine => self.oscillators(osc, d, p, f),
                     Detail::Unison => self.unison(d, p, f, osc),
                 }
-                self.knobs(d, p, f, part.page(osc), false);
+                self.knobs(d, p, f, part.page(osc));
                 if moving {
                     d.c.restore();
                     d.offset_x = origin;
@@ -290,7 +291,7 @@ impl Surface {
             button(d, OSC_RETRIGGER, "Amp envelopes", accent, false);
         }
         d.dimmed = dimmed;
-        d.line(578., 74., 578., 172., LINE, 1.);
+        d.line(538., 72., 538., 204., LINE, 1.);
         d.dimmed |= library.bypass[selected];
         self.source_page(d, selected, p, f);
         self.source_toolbar(d, selected);

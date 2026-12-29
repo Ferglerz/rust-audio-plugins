@@ -2,7 +2,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, COMP, DELAY, FLANGER, J_CHORUS, REVERB},
+    effects::{CHORUS, COMP, DELAY, FLANGER, J_CHORUS, REVERB, STEREOIZER},
     patch::*,
     performance::{GlideMode, Mode},
     program::{Program, ShippedPreset},
@@ -649,6 +649,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[PRESSURE][CUTOFF] = 0.22;
             p.live.depth[SLIDE][grain(1) + 5] = 0.24;
             p.live.depth[MOD_WHEEL][POS_A] = 0.34;
+            set_fx(&mut p.live.knobs, STEREOIZER, [0.50, 0.38, 0.54, 0.58, 0.76, 0.42]);
             set_fx(&mut p.live.knobs, REVERB, [0.92, 0.90, 0.42, 0.96, 0.20, 0.44]);
         }
         27 => {
@@ -687,6 +688,9 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.knobs[227] = 0.66;
             p.live.knobs[228] = 0.64;
             p.live.knobs[229] = 0.28;
+            p.live.knobs[BODY_FREQ_DAMP] = 0.62;
+            p.live.knobs[BODY_FEEDBACK] = 0.20;
+            p.live.knobs[BODY_REL_DAMP] = 0.44;
             p.live.knobs[GLIDE] = 0.22;
             set_core(&mut p.live.knobs, 0, CORE_PIPE);
             p.live.knobs[CUTOFF] = 0.54;
@@ -718,6 +722,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[SLIDE][additive(2) + 3] = -0.32;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.28;
             set_fx(&mut p.live.knobs, CHORUS, [0.20, 0.38, 0.48, 0.90, 0.10, 0.34]);
+            set_fx(&mut p.live.knobs, STEREOIZER, [0.46, 0.40, 0.50, 0.56, 0.78, 0.38]);
             set_fx(&mut p.live.knobs, REVERB, [0.90, 0.88, 0.46, 0.95, 0.18, 0.42]);
         }
     }

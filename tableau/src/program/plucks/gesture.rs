@@ -78,6 +78,7 @@ impl Gesture {
                 k[CUTOFF] = (k[CUTOFF] - 0.095).max(0.2);
                 k[POS_B + 4] *= 0.47;
                 k[BODY + 5] = 0.86;
+                k[BODY_REL_DAMP] = 0.85;
             }
             Harmonic(interval) => {
                 k[POS_B + 1] = k[POS_A + 1];
@@ -198,6 +199,7 @@ impl Gesture {
                 k[BODY + 2] = 0.35;
                 k[BODY + 4] = 0.67;
                 k[BODY + 5] = 0.26;
+                k[BODY_FREQ_DAMP] = (0.72 - 0.38 * material).clamp(0.24, 0.78);
                 k[BODY + 8] = 0.78;
                 extend(k, 0.085);
             }

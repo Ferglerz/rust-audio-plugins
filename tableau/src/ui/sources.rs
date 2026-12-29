@@ -712,9 +712,9 @@ impl Surface {
         d.line(282., ENGINE_PANEL.1, 830., ENGINE_PANEL.1, LINE, 1.);
         let osc_name = ["Osc A", "Osc B", "Osc C"][osc];
         if kind.live() {
-            let mut r = (282., 227., 548., 203.);
+            let mut r = (282., 256., 548., 174.);
             if kind == Kind::LiveIn {
-                r.3 = 407.;
+                r.3 = 378.;
             }
             let bus = if library.input_bus[osc] == 0 {
                 "Main"
@@ -724,7 +724,7 @@ impl Surface {
             self.title(
                 d,
                 282.,
-                211.,
+                240.,
                 &format!("{osc_name}   {bus} · {}", kind.label()),
                 14.,
                 c,
@@ -736,7 +736,7 @@ impl Surface {
             self.title(
                 d,
                 282.,
-                211.,
+                240.,
                 &format!("{osc_name}   Noise · {}", color_mode.label()),
                 14.,
                 c,
@@ -748,11 +748,11 @@ impl Surface {
         } else if kind != Kind::Table {
             let cloud_open = self.view_state().cloud[osc];
             let r = if kind == Kind::Dsf {
-                (282., 228., 548., 332.)
+                (282., 257., 548., 303.)
             } else if kind == Kind::Basic {
                 let (x, y, w, h) = WAVE_PAD;
                 let weights = core_weights(f.values[WAVE_X[osc]], f.values[WAVE_Y[osc]]);
-                d.line(587., 245., 587., 631., LINE, 1.);
+                d.line(587., 274., 587., 631., LINE, 1.);
                 for (n, wave) in ["Sine", "Triangle", "Saw", "Pulse"].into_iter().enumerate() {
                     let strength = weights[n];
                     let label = format!("{wave}  {:.0}%", 100. * strength);
@@ -764,7 +764,7 @@ impl Surface {
                         d.text_right(x + w, baseline, &label, 12., ink);
                     }
                 }
-                (282., 237., 294., 300.)
+                (282., 266., 294., 271.)
             } else if kind.player() {
                 sample_wave_rect(cloud_open)
             } else {
@@ -782,7 +782,7 @@ impl Surface {
             let label = d
                 .fit_text(&format!("{osc_name}   {name}"), max_w, 14.)
                 .into_owned();
-            self.title(d, 282., 211., &label, 14., c);
+            self.title(d, 282., 240., &label, 14., c);
             let status = if library.engines[osc] != kind {
                 format!("{} · inactive", kind.label())
             } else if kind.file() {
@@ -807,7 +807,7 @@ impl Surface {
             };
             d.text_right(
                 830.,
-                if kind.file() { 239. } else { 211. },
+                if kind.file() { 268. } else { 240. },
                 &status,
                 12.,
                 TEXT,
@@ -840,7 +840,7 @@ impl Surface {
             let name = d
                 .fit_text(&format!("{osc_name}   {name}"), 238., 13.)
                 .into_owned();
-            self.title(d, 282., 208., &name, 14., c);
+            self.title(d, 282., 237., &name, 14., c);
             let cycles = self
                 .assets
                 .drawing
@@ -869,7 +869,7 @@ impl Surface {
                 (format!("Position   {:.1}%", 100. * position), c)
             };
             let status = d.fit_text(&status, 212., 12.).into_owned();
-            d.text_right(DRAWING.0 + DRAWING.2, 208., &status, 12., ink);
+            d.text_right(DRAWING.0 + DRAWING.2, 237., &status, 12., ink);
             let (x, y, w, h) = DRAWING;
             plots::grid(d, DRAWING, 16);
             let tween_hover = count > 2 && self.drag.is_none() && d.is_hovered(TABLE_TWEEN);

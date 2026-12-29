@@ -161,7 +161,9 @@ fn voice(p: &mut Program, i: usize) {
             k[BODY] = 0.21;
             k[226] = 0.61;
             k[228] = 0.14;
+            k[BODY_FREQ_DAMP] = 0.72;
             k[231] = 0.75;
+            k[BODY_REL_DAMP] = 0.45;
             d[PRESSURE][232] = 0.26;
             d[SLIDE][235] = 0.69;
         }
@@ -202,6 +204,8 @@ fn voice(p: &mut Program, i: usize) {
             k[BODY] = 0.17;
             k[225] = 2. / 6.;
             k[226] = 0.48;
+            k[BODY_FREQ_DAMP] = 0.26;
+            k[BODY_FEEDBACK] = 0.14;
             k[235] = 0.16;
             d[snap][POS_A + 1] = -0.17 / 48.;
             d[SLIDE][235] = 0.46;
@@ -251,7 +255,9 @@ fn voice(p: &mut Program, i: usize) {
             k[BODY] = 0.19;
             k[225] = 0.5;
             k[226] = 0.58;
+            k[BODY_FREQ_DAMP] = 0.58;
             k[235] = 0.19;
+            k[BODY_REL_DAMP] = 0.48;
             d[SLIDE][235] = 0.58;
             d[PRESSURE][POS_A] = 0.26;
             d[snap][stack(0) + 4] = 0.21;

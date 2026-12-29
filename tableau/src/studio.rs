@@ -156,6 +156,9 @@ pub fn help(i: usize) -> &'static str {
  MATH..ORBIT=>"Choose inputs and an operation. Route Macro 1 or 2 to use its processed signal on a knob or scene.",
  ORBIT..GRAIN=>"Move from the centre towards a scene to blend it in. Modulate X and Y or record a path.",
  AUX=>"Set the level of the noise or audio input routed through Feed.",
+ BODY_FREQ_DAMP=>"Blend frequency-dependent damping with mode-index damping so higher pitches and overtones decay faster.",
+ BODY_FEEDBACK=>"Feed resonator output back through a nonlinear contact shaper for buzz, rattle, or self-resonance.",
+ BODY_REL_DAMP=>"Increase resonator damping when a note is released, like a damper felt or hand mute.",
  BODY..DRIFT=>"Raise Mix and Strike or Bow to excite the resonators. Tune and Stiffness shape their intervals.",
  238=>"Set the depth of slow pitch movement while a note sounds.",
  239=>"Set how far pitch varies at each note start, up to 35 cents sharp or flat.",
@@ -583,14 +586,27 @@ impl Pad {
         [pt[0] + k[196] - 0.5, pt[1] + k[197] - 0.5]
     }
 
-    pub fn xy(&self, k: &[f32; N], phase: f32, note: u8) -> [f32; 2] {
-        let offset = k[201] * (note as f32 / 12.);
-        let mut xy = self.pos(k, (phase + offset).fract());
-        if k[209] != 0. {
-            const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
-            xy[0] += sin_turns((phase * 31.416 + note as f32) * INV_TAU) * k[209] * 0.16;
-            xy[1] += sin_turns((phase * 43.982 + note as f32) * INV_TAU + 0.25) * k[209] * 0.16;
+    pub fn jitter_offset(phase: f32, note: u8, jitter: f32) -> [f32; 2] {
+        if jitter == 0. {
+            return [0., 0.];
         }
+        const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
+        [
+            sin_turns((phase * 31.416 + note as f32) * INV_TAU) * jitter * 0.16,
+            sin_turns((phase * 43.982 + note as f32) * INV_TAU + 0.25) * jitter * 0.16,
+        ]
+    }
+
+    pub fn base_xy(&self, k: &[f32; N], phase: f32, note: u8) -> [f32; 2] {
+        let offset = k[201] * (note as f32 / 12.);
+        self.pos(k, (phase + offset).fract())
+    }
+
+    pub fn xy(&self, k: &[f32; N], phase: f32, note: u8) -> [f32; 2] {
+        let mut xy = self.base_xy(k, phase, note);
+        let [jx, jy] = Self::jitter_offset(phase, note, k[209]);
+        xy[0] += jx;
+        xy[1] += jy;
         xy
     }
 
@@ -1011,13 +1027,55 @@ impl BodyPlace {
 }
 fn material_ratio(material: usize, n: f32, tension: f32, jitter: f32) -> f32 {
     match material {
-        0 => n.powf(1.24),
-        1 => n.powf(1.51),
-        2 => n * (1. + 0.27 * jitter),
+        // Tuned wooden bar (marimba-like free-free bar progression)
+        0 => ((n + 0.5) / 1.5).powf(1.88),
+        // Crystalline glass bar / chime
+        1 => ((n + 0.5) / 1.5).powf(1.62),
+        // Stiff metallic plate / bell with deterministic modal split
+        2 => n.powf(1.32) * (1. + 0.14 * jitter),
+        // Ideal harmonic string
         3 => n,
-        4 => n.sqrt(),
-        5 => n.powf(1.36),
+        // Circular drumhead (Weyl-law Bessel-zero approximation)
+        4 => 1. + 0.57 * (n - 1.).powf(0.76) * (1. + 0.03 * (n * 2.3).sin()),
+        // Hollow ceramic vessel / shell
+        5 => 1. + 1.12 * (n - 1.).powf(1.22),
+        // Continuous custom morph
         _ => n.powf(0.6 + tension),
+    }
+}
+
+fn body_mode_ratio(material_pos: f32, i: usize, stiffness: f32) -> f32 {
+    let n = i as f32 + 1.;
+    let pos = material_pos.clamp(0., 1.) * 6.;
+    let m0 = (pos as usize).min(5);
+    let frac = pos - m0 as f32;
+    let jitter = (((i as u32).wrapping_mul(2654435761) >> 8) as f32) / 16777216.;
+    let r0 = material_ratio(m0, n, stiffness, jitter);
+    let r1 = material_ratio(m0 + 1, n, stiffness, jitter);
+    let ratio = r0 + (r1 - r0) * frac;
+    let b = 0.045 * stiffness * stiffness;
+    ratio * (1. + b * (n - 1.).powi(2)).sqrt()
+}
+
+pub struct BodyModePreview {
+    pub ratio: f32,
+    pub gain: f32,
+    pub decay_weight: f32,
+}
+
+pub fn body_mode_preview(k: &[f32; N], i: usize) -> BodyModePreview {
+    let n = i as f32 + 1.;
+    let ratio = body_mode_ratio(k[225], i, k[233]);
+    let raw_gain = ((n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])).abs();
+    let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
+    let tune = (4. * (k[231] - 0.5)).exp2();
+    let freq_scale = (ratio * tune).max(0.1).powf(1.25);
+    let damp_scale = n * (1. - fd) + freq_scale * fd;
+    let decay_weight = 1. / (1. + k[229] * damp_scale * 0.65);
+    BodyModePreview {
+        ratio,
+        gain: raw_gain,
+        decay_weight,
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -1031,7 +1089,7 @@ struct Mode {
 #[derive(Default)]
 pub struct Body {
     modes: [Mode; 32],
-    mode_inputs: [f32; 9],
+    mode_inputs: [f32; 12],
     seed: u32,
     age: f32,
     count: usize,
@@ -1041,43 +1099,66 @@ pub struct Body {
     mallet_lp: f32,
     prev_dz: f32,
     restrike: f32,
+    was_released: bool,
 }
 impl Body {
-    fn prepare_modes(&mut self, k: &[f32; N], hz: f32, rate: f32, eco: bool) {
+    fn prepare_modes(&mut self, k: &[f32; N], hz: f32, rate: f32, eco: bool, released: bool) {
         let raw_count = 4 + pick(k[236], 29);
         let count = if eco { raw_count.min(12) } else { raw_count };
-        // Strike, bow and mix change the excitation, not the mode coefficients.
+        let rel_flag = if released { 1. } else { 0. };
+        // Strike, bow, feedback and mix change excitation, not mode coefficients.
         let inputs = [
-            hz, rate, k[225], k[228], k[229], k[231], k[232], k[233], k[235],
+            hz,
+            rate,
+            k[225],
+            k[228],
+            k[229],
+            k[BODY_FREQ_DAMP],
+            k[231],
+            k[232],
+            k[233],
+            k[235],
+            k[BODY_REL_DAMP],
+            rel_flag,
         ];
         if self.count == count && self.mode_inputs == inputs {
             return;
         }
         self.count = count;
         self.mode_inputs = inputs;
-        let pos = k[225].clamp(0., 1.) * 6.;
-        let m0 = (pos as usize).min(5);
-        let frac = pos - m0 as f32;
         let base = hz * (4. * (k[231] - 0.5)).exp2();
         let stiffness = k[233];
+        let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
+        let rel_damp = k[BODY_REL_DAMP].clamp(0., 1.);
+        let base_time = 0.03 + 16. * k[228].powi(2);
+        let mut sum_sq = 0f32;
         for (i, mode) in self.modes[..self.count].iter_mut().enumerate() {
             let n = i as f32 + 1.;
-            let jitter = (((i as u32).wrapping_mul(2654435761) >> 8) as f32) / 16777216.;
-            let r0 = material_ratio(m0, n, stiffness, jitter);
-            let r1 = material_ratio(m0 + 1, n, stiffness, jitter);
-            let ratio = r0 + (r1 - r0) * frac;
-            let freq = base * ratio * (1. + stiffness * (0.015 * n * n + 0.013 * n));
+            let ratio = body_mode_ratio(k[225], i, stiffness);
+            let freq = base * ratio;
             let angle = TAU * (freq / rate).min(0.46);
-            let time = (0.03 + 16. * k[228].powi(2)) / (1. + k[229] * n * 0.65);
-            let decay = (-6.91 / (time * rate)).exp();
+            let freq_scale = (freq / 261.6256).max(0.1).powf(1.25);
+            let damp_scale = n * (1. - fd) + freq_scale * fd;
+            let mut time = base_time / (1. + k[229] * damp_scale * 0.65);
+            if released && rel_damp > 0.0001 {
+                let rel_rate = 1. + 24. * rel_damp * rel_damp * (1. + 0.35 * (n - 1.).min(8.));
+                time /= rel_rate;
+            }
+            let decay = (-6.91 / (time.max(0.002) * rate)).exp();
             let (s, c) = angle.sin_cos();
             mode.a = c * decay;
             mode.b = s * decay;
             mode.gain = if freq < rate * 0.45 {
-                (n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])
+                let g = (n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232]);
+                sum_sq += g * g;
+                g
             } else {
                 0.
             };
+        }
+        let norm = 1.15 / sum_sq.sqrt().max(0.5);
+        for mode in &mut self.modes[..self.count] {
+            mode.gain *= norm;
         }
     }
 
@@ -1092,12 +1173,14 @@ impl Body {
         dz: f32,
         touch_mode: bool,
         eco: bool,
+        released: bool,
     ) -> f32 {
         if k[BODY] == 0. {
             return input;
         }
-        if self.until == 0 {
-            self.prepare_modes(k, hz, rate, eco);
+        if self.until == 0 || released != self.was_released {
+            self.was_released = released;
+            self.prepare_modes(k, hz, rate, eco, released);
             self.until = 32;
         }
         self.until -= 1;
@@ -1125,7 +1208,19 @@ impl Body {
         } else {
             0.
         };
-        let x = (self.mallet_lp + 0.04 * input + 0.25 * k[BODY_EXT_EXCITE] * ext_exciter + bow_drive)
+        let fb = k[BODY_FEEDBACK].clamp(0., 1.);
+        let fb_drive = if fb > 0.0001 {
+            let f = (fb * 1.6 * self.last_y).tanh();
+            let contact = f.max(0.).powf(1. + 1.4 * fb);
+            0.32 * fb * (0.55 * f + 0.45 * contact)
+        } else {
+            0.
+        };
+        let x = (self.mallet_lp
+            + 0.04 * input
+            + 0.25 * k[BODY_EXT_EXCITE] * ext_exciter
+            + bow_drive
+            + fb_drive)
             .tanh();
         self.age += 1. / rate;
         let mut y = 0.;
@@ -1150,17 +1245,94 @@ fn body_modes_match_uncached_refreshes_across_control_changes() {
     k[236] = 1.;
     for i in 0..1200 {
         if i % 64 == 11 {
-            let key = [225, 228, 229, 231, 232, 233, 235, 236][i / 64 % 8];
+            let key = [
+                225,
+                228,
+                229,
+                BODY_FREQ_DAMP,
+                231,
+                232,
+                233,
+                235,
+                236,
+                BODY_REL_DAMP,
+            ][i / 64 % 10];
             k[key] = 0.73 - 0.0004 * i as f32;
         }
         let hz = if i < 683 { 110. } else { 220. };
         let sr = if i < 812 { 96000. } else { 88200. };
+        let released = i >= 900;
         let tick = |body: &mut Body| {
-            body.tick_expressive(&k, 0.4, 0., hz, sr, 0., false, (321..565).contains(&i))
+            body.tick_expressive(
+                &k,
+                0.4,
+                0.,
+                hz,
+                sr,
+                0.,
+                false,
+                (321..565).contains(&i),
+                released,
+            )
         };
-        reference.mode_inputs = [0.; 9];
+        reference.mode_inputs = [0.; 12];
         assert_eq!(tick(&mut cached).to_bits(), tick(&mut reference).to_bits(), "tick {i}");
     }
+}
+
+#[test]
+fn body_freq_damp_release_damp_and_feedback_behave_as_expected() {
+    let sr = 48000.;
+    // 1. Frequency-dependent damping decays high notes faster than low notes.
+    let tail_energy = |hz: f32, fd: f32, rel_damp: f32, release_at: usize| {
+        let mut body = Body::default();
+        let mut k = Patch::default().knobs;
+        k[BODY] = 1.;
+        k[225] = 0.5; // String
+        k[226] = 0.35; // Strike (avoid output tanh saturation)
+        k[228] = 0.25; // Decay
+        k[229] = 0.7; // Damping
+        k[BODY_FREQ_DAMP] = fd;
+        k[BODY_REL_DAMP] = rel_damp;
+        let mut energy = 0f32;
+        for i in 0..12000 {
+            let y = body.tick_expressive(&k, 0., 0., hz, sr, 0., false, false, i >= release_at);
+            assert!(y.is_finite());
+            if i >= 6000 {
+                energy += y.abs();
+            }
+        }
+        energy
+    };
+    let low_fd = tail_energy(110., 1., 0., 20000);
+    let high_fd = tail_energy(880., 1., 0., 20000);
+    assert!(
+        high_fd < low_fd * 0.7,
+        "expected high pitch to damp faster with freq damp: low={low_fd}, high={high_fd}"
+    );
+
+    // 2. Release damping mutes the tail once released.
+    let held = tail_energy(220., 0.5, 0.85, 20000);
+    let muted = tail_energy(220., 0.5, 0.85, 2000);
+    assert!(
+        muted < held * 0.25,
+        "expected release damp to mute tail: held={held}, muted={muted}"
+    );
+
+    // 3. Feedback stays finite and adds sustained energy.
+    let mut fb_body = Body::default();
+    let mut k = Patch::default().knobs;
+    k[BODY] = 1.;
+    k[226] = 0.8;
+    k[228] = 0.5;
+    k[BODY_FEEDBACK] = 1.0;
+    let mut peak = 0f32;
+    for _ in 0..8000 {
+        let y = fb_body.tick_expressive(&k, 0., 0., 220., sr, 0., false, false, false);
+        assert!(y.is_finite() && y.abs() <= 1.05);
+        peak = peak.max(y.abs());
+    }
+    assert!(peak > 0.1, "expected feedback body output, got {peak}");
 }
 
 pub const BINS: usize = 24;

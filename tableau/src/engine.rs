@@ -1282,8 +1282,11 @@ impl Engine {
                 if !independent && voice.orbit_glide.position().is_none() {
                     voice.orbit_glide = shared.orbit_glide;
                 }
-                let raw_xy = design.pad.xy(drivers, voice.orbit, voice.note);
-                let xy = voice.orbit_glide.step(raw_xy, dt, self.fade_s);
+                let base_xy = design.pad.base_xy(drivers, voice.orbit, voice.note);
+                let glide_xy = voice.orbit_glide.step(base_xy, dt, self.fade_s);
+                let [jx, jy] =
+                    crate::studio::Pad::jitter_offset(voice.orbit, voice.note, drivers[209]);
+                let xy = [glide_xy[0] + jx, glide_xy[1] + jy];
                 design.pad.apply_xy(&mut weights, self.mixer.enabled, xy);
             } else {
                 voice.orbit_glide.reset();
@@ -1772,11 +1775,17 @@ impl Engine {
         frame.phase = self.shared.phase;
         frame.weights = self.shared.weights;
         frame.orbit = self.shared.orbit;
-        frame.orbit_xy = self
+        let shared_xy = self
             .shared
             .orbit_glide
             .position()
             .unwrap_or([ramp.current.knobs[196], ramp.current.knobs[197]]);
+        let [sjx, sjy] = crate::studio::Pad::jitter_offset(
+            self.shared.orbit,
+            self.shared.note,
+            ramp.current.knobs[209].max(self.shared.drivers[209]),
+        );
+        frame.orbit_xy = [shared_xy[0] + sjx, shared_xy[1] + sjy];
         frame.values.copy_from_slice(&ramp.current.knobs);
         frame.peak = self.peak;
         frame.osc_history = self.osc_history;
@@ -1815,10 +1824,13 @@ impl Engine {
             }
             frame.cards |= 1 << voice.card;
             *dot = voice.weights;
-            *orbit_dot = voice
+            let v_xy = voice
                 .orbit_glide
                 .position()
                 .unwrap_or([voice.values[196], voice.values[197]]);
+            let [vjx, vjy] =
+                crate::studio::Pad::jitter_offset(voice.orbit, voice.note, voice.values[209]);
+            *orbit_dot = [v_xy[0] + vjx, v_xy[1] + vjy];
         }
         if let Some(last) = active.max_by_key(|v| v.age) {
             if self.mixer.active {
@@ -1832,7 +1844,10 @@ impl Engine {
                 frame.moving = true;
             }
             frame.orbit = last.orbit;
-            frame.orbit_xy = last.orbit_glide.position().unwrap_or(frame.orbit_xy);
+            let last_xy = last.orbit_glide.position().unwrap_or(shared_xy);
+            let [ljx, ljy] =
+                crate::studio::Pad::jitter_offset(last.orbit, last.note, last.values[209]);
+            frame.orbit_xy = [last_xy[0] + ljx, last_xy[1] + ljy];
             frame.note = last.effective;
             frame.values = last.values;
             frame.extra_phases[1] = last.extra.phases;

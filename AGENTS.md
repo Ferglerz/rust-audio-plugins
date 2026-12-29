@@ -49,3 +49,9 @@ Quote failing test names and the decisive assertion only. Do not paste passing t
 ## Full suite
 
 CI or an explicit user request. Not every agent turn.
+
+## Disk use during iteration
+
+Check available space before heavy runs and between batches. Reuse scratch within the task. After verifying a replacement and before handoff, clear only your own reproducible, idle intermediates. Keep other work, Git data, baselines, required evidence and deliverables. Report any large leftovers with their paths and sizes.
+
+Reuse Cargo's normal target directory and the existing verification ladder. Avoid one full target tree per experiment. Iterate on short audio excerpts or a few UI states before a full render. Retire scratch WAV, PPM and numerical dumps from this run after checking their replacements. Keep listening references, presets, regression fixtures, installed and bundled plug-ins, and requested comparisons. Never run a blanket `cargo clean` as housekeeping.

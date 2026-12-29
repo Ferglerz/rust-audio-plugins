@@ -136,8 +136,10 @@ fn shape(p: &mut Program, voice: &Pluck) {
             k[BODY] = 0.18;
             k[BODY + 1] = 0.5;
             k[BODY + 2] = 0.34;
+            k[BODY_FREQ_DAMP] = 0.68;
             k[BODY + 7] = k[POS_A + 1];
             k[BODY + 11] = pickup;
+            k[BODY_REL_DAMP] = 0.35;
             d[SLIDE][BODY + 11] = 0.54 - pickup * 1.3;
             d[PRESSURE][BODY + 8] = 0.32;
             d[pick][POS_A + 1] = 0.009;
@@ -290,6 +292,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(total, 161);
+        assert_eq!(total, 168);
     }
 }

@@ -15,6 +15,7 @@ pub(super) const COLORS: [Ink; UNITS] = [
     IRIS,
     ROSE,
     rgb(122, 204, 255),
+    rgb(138, 232, 198),
 ];
 
 #[derive(Clone, Copy)]
@@ -426,6 +427,7 @@ const TRACKS: [[tracks::Track; 6]; UNITS] = {
         [Depth, Level, Attack, Decay, Depth, Mix],
         [Level, Level, Depth, Depth, Level, Mix],
         [Level, Rate, Depth, Stereo, Level, Mix],
+        [Time, CutLow, Stereo, Stereo, CutHigh, Mix],
     ]
 };
 
@@ -509,6 +511,29 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::Inp
                 });
                 d.poly(&points, tint(c, if side == 0 { 1. } else { 0.5 }), 1.55);
                 d.circle(points[0].0, points[0].1, 2., c, true);
+            }
+        }
+        STEREOIZER => {
+            let delay_pos = k[0];
+            let hp = k[1];
+            let spread = k[2];
+            let width = scale(u, 3, k[3]) * 0.5;
+            let tone = k[4];
+            let cx = x + w * 0.5;
+            let reach = (w * 0.42) * (0.18 + 0.82 * spread * width.clamp(0., 1.2));
+            let offset = (0.15 + 0.85 * delay_pos) * reach;
+            let lobe_h = (h * 0.36) * (0.3 + 0.7 * tone);
+            d.line(cx, y + 6., cx, y + h - 6., tint(c, 0.3 + 0.4 * hp), 1.4);
+            for sign in [-1f32, 1.] {
+                let pts: [_; 25] = std::array::from_fn(|i| {
+                    let t = i as f32 / 24.;
+                    let px = cx + sign * (t * offset);
+                    let env = (std::f32::consts::PI * t).sin();
+                    let py = mid - sign * env * lobe_h;
+                    (px, py)
+                });
+                d.poly(&pts, tint(c, if sign < 0. { 1. } else { 0.58 }), 1.6);
+                d.circle(cx + sign * offset, mid, 2.2, c, true);
             }
         }
         CHORUS => {

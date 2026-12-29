@@ -223,8 +223,10 @@ struct Surface {
     scope: std::cell::RefCell<scope::Analyzer>,
     motion_trace: std::cell::RefCell<paint::MotionTrace>,
     armed: Option<usize>,
+    armed_from: Option<Box<Patch>>,
     selected: Option<usize>,
     last_source: usize,
+    last_group_source: [usize; ModGroup::ALL.len()],
     timing: bool,
     active_first: usize,
     scroll: scroll::State,
@@ -235,6 +237,9 @@ struct Surface {
     input_pages: [usize; 2],
     slide: Option<(Page, std::time::Instant)>,
     animating: Rc<Cell<bool>>,
+    started: std::time::Instant,
+    scene_swap: std::cell::RefCell<Option<paint::SceneSwap>>,
+    scene_swap_seq: Cell<u64>,
     rack_motion: Cell<Option<paint::RackMotion>>,
     rack_first: usize,
     eq_expanded: bool,
@@ -248,6 +253,9 @@ struct Surface {
     orbit_tracking: bool,
     orbit_expanded: bool,
     orbit_slide: Option<(f32, std::time::Instant)>,
+    galaxy: std::cell::RefCell<paint::GalaxyState>,
+    invader: Rc<std::cell::RefCell<paint::Invader>>,
+    invader_chord: Rc<Cell<bool>>,
     group_menu: bool,
     tab_down: bool,
     alt_down: bool,
@@ -287,8 +295,10 @@ impl Surface {
             scope: Default::default(),
             motion_trace: Default::default(),
             armed: None,
+            armed_from: None,
             selected: None,
             last_source: 0,
+            last_group_source: ModGroup::ALL.map(ModGroup::default_source),
             timing: false,
             active_first: 0,
             scroll: Default::default(),
@@ -299,6 +309,9 @@ impl Surface {
             input_pages: [0; 2],
             slide: None,
             animating: Default::default(),
+            started: std::time::Instant::now(),
+            scene_swap: Default::default(),
+            scene_swap_seq: Cell::new(0),
             rack_motion: Default::default(),
             rack_first: 0,
             eq_expanded: false,
@@ -312,6 +325,9 @@ impl Surface {
             orbit_tracking: false,
             orbit_expanded: false,
             orbit_slide: None,
+            galaxy: Default::default(),
+            invader: Default::default(),
+            invader_chord: Default::default(),
             group_menu: false,
             tab_down: false,
             alt_down: false,
@@ -362,6 +378,16 @@ impl Surface {
         )
     }
 
+    fn arm_scene(&mut self, slot: usize) {
+        self.armed = Some(slot);
+        self.armed_from = Some(Box::new(self.sound()));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+        self.armed_from = None;
+    }
+
     fn scene_weights(&self, bank: &Bank, p: &Patch, f: &Frame) -> crate::morph::Weights {
         if self.controls.solo_in(bank).is_some() {
             return [0.; SLOTS.len()];
@@ -407,7 +433,31 @@ impl Surface {
         self.orbit_expanded = !self.orbit_expanded;
         self.orbit_menu = false;
         self.highlight = None;
+        if self.orbit_expanded {
+            if self.browser.all_entries().is_empty() {
+                self.browser.refresh();
+            }
+            self.ensure_galaxy_neighbors();
+        }
         self.animating.set(true);
+    }
+    pub(super) fn ensure_galaxy_neighbors(&self) {
+        let name = self.controls.setup.read().name.clone();
+        self.galaxy
+            .borrow_mut()
+            .ensure_neighbors(&name, self.browser.all_entries());
+    }
+    #[cfg(test)]
+    pub(super) fn orbit_point_screen(&self, v: [f32; 2]) -> (f32, f32) {
+        if self.orbit_expanded {
+            self.galaxy
+                .borrow()
+                .active_camera()
+                .project_orbit(WIDE_ORBIT, v, 0.)
+                .map_or_else(|| orbit_screen(wide_graph(), v), |p| (p.sx, p.sy))
+        } else {
+            orbit_screen(ORBIT_GRAPH, v)
+        }
     }
     fn orbit_graph(&self) -> Rect {
         if self.orbit_expanded {
@@ -430,7 +480,7 @@ impl Surface {
             );
         }
         let row = ORBIT_OPTIONS.iter().position(|&i| i == key).unwrap();
-        (900., 370. + 40. * row as f32, 230., 34.)
+        (900., 368. + 38. * row as f32, 230., 32.)
     }
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.raw_hit_at(x, y).filter(|&h| !self.state(h).blocked())
@@ -447,7 +497,7 @@ impl Surface {
         }
         if self.orbit_expanded {
             if point_in_rect(x, y, WIDE_ORBIT) {
-                if self.orbit_fraction() < 1. || !point_in_rect(x, y, wide_pad()) {
+                if self.orbit_fraction() < 1. {
                     return None;
                 }
                 if self.source().is_some() {
@@ -455,7 +505,16 @@ impl Surface {
                         .find(|&i| point_in_rect(x, y, self.orbit_field(i)))
                         .map(|i| Hit::Value(Value::Knob(i)));
                 }
-                return Some(Hit::OrbitPad);
+                self.ensure_galaxy_neighbors();
+                if !self.record_path {
+                    if let Some(idx) = self.galaxy.borrow().hit_neighbor(WIDE_ORBIT, x, y) {
+                        return Some(Hit::GalaxyPreset(idx));
+                    }
+                }
+                if self.record_path || self.galaxy.borrow().in_active_field(WIDE_ORBIT, x, y) {
+                    return Some(Hit::OrbitPad);
+                }
+                return Some(Hit::GalaxySpace);
             }
             if point_in_rect(x, y, ORBIT_HIT) {
                 if point_in_rect(x, y, WIDE_PER_VOICE) {
@@ -617,27 +676,28 @@ impl Surface {
         }
         if let Some(j) = self.page_gesture().filter(|_| point_in_rect(x, y, MOTION_PANEL)) {
             use crate::studio::ExpressionMode;
+            let row = gesture_row_index(EXPRESSION_SOURCES[j]);
             let mode = self.controls.design.read().gestures[j].mode;
             let over = |r| point_in_rect(x, y, r);
             if mode != ExpressionMode::Direct {
-                if over(GESTURE_RISE_BTN) {
+                if over(gesture_rise_btn(row)) {
                     return Some(Hit::GestureRise);
                 }
-                if over(GESTURE_PERSIST_BTN) {
+                if over(gesture_persist_btn(row)) {
                     return Some(Hit::GesturePersist);
                 }
             }
-            if mode == ExpressionMode::Formula && over(GESTURE_FORMULA_BTN) {
+            if mode == ExpressionMode::Formula && over(gesture_formula_btn(row)) {
                 return Some(Hit::Generator(4));
             }
             if mode == ExpressionMode::Shaped {
                 for (r, h) in [
-                    (GESTURE_RECIPE_BTN, Hit::GestureRecipe),
-                    (GESTURE_DRIVER_BTN, Hit::GestureDriver),
-                    (GESTURE_COMBINE_BTN, Hit::GestureCombine),
-                    (GESTURE_BAR_0, Hit::GestureBar(0)),
-                    (GESTURE_BAR_1, Hit::GestureBar(1)),
-                    (GESTURE_BAR_2, Hit::GestureBar(2)),
+                    (gesture_recipe_btn(row), Hit::GestureRecipe),
+                    (gesture_driver_btn(row), Hit::GestureDriver),
+                    (gesture_combine_btn(row), Hit::GestureCombine),
+                    (gesture_bar(row, 0), Hit::GestureBar(0)),
+                    (gesture_bar(row, 1), Hit::GestureBar(1)),
+                    (gesture_bar(row, 2), Hit::GestureBar(2)),
                 ] {
                     if over(r) {
                         return Some(h);
@@ -745,6 +805,20 @@ impl Surface {
             _ => None,
         }
     }
+    fn page_gesture_row(&self) -> Option<usize> {
+        match self.page {
+            Page::Motion(s) => EXPRESSION_ORDER.iter().position(|&id| id == s),
+            _ => None,
+        }
+    }
+    fn expression_row_y(&self) -> f32 {
+        if let Some(row) = self.page_gesture_row() {
+            gesture_row(row, row).1
+        } else {
+            let row = 2 + self.generator();
+            macro_row(row, row).1
+        }
+    }
     fn hovered(&self) -> Option<Hit> {
         self.hover.and_then(|(x, y)| self.hit_at(x, y))
     }
@@ -754,6 +828,18 @@ impl Surface {
     fn listen_for_tab(cx: &mut Context) {
         cx.add_listener(|ui: &mut Surface, cx, event| {
             event.map(|window: &WindowEvent, meta| {
+                if matches!(window, WindowEvent::KeyDown(..) | WindowEvent::KeyUp(..)) {
+                    let chord = cx
+                        .modifiers()
+                        .contains(Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO);
+                    if chord && !ui.invader_chord.get() {
+                        ui.invader_chord.set(true);
+                        ui.invader.borrow_mut().trigger();
+                        cx.needs_redraw();
+                    } else if !chord {
+                        ui.invader_chord.set(false);
+                    }
+                }
                 if matches!(
                     window,
                     WindowEvent::KeyDown(Code::Tab | Code::AltLeft | Code::AltRight, _)
@@ -895,10 +981,23 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<B
             surface.wake = Box::new(move || wheel_gui.request_process());
             let wheels = Cell::new([0.5, 0.]);
             let animating = surface.animating.clone();
+            let invader = surface.invader.clone();
+            let invader_chord = surface.invader_chord.clone();
             surface
                 .build(cx, |cx| {
                     Surface::listen_for_tab(cx);
                     start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, move |cx| {
+                        let chord = cx
+                            .modifiers()
+                            .contains(Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO);
+                        if chord && !invader_chord.get() {
+                            invader_chord.set(true);
+                            invader.borrow_mut().trigger();
+                        } else if !chord {
+                            invader_chord.set(false);
+                        }
+                        let invader_spawned = invader.borrow_mut().tick_idle();
+                        let invader_busy = invader_spawned || invader.borrow().is_active();
                         let busy = {
                             let frame = shared.frame.read();
                             let inputs = (
@@ -915,6 +1014,7 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<B
                                 || frame.effects.tail
                                 || frame.moving
                                 || frame.peak != [0.; 2]
+                                || invader_busy
                         };
                         let previous = last.replace(busy);
                         let learn = shared.learn.load(std::sync::atomic::Ordering::Relaxed);

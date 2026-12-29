@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::array;
 
 pub const FX: usize = 90;
-pub const UNITS: usize = 12;
+pub const UNITS: usize = 13;
 pub const STRIDE: usize = 7;
 pub const GLIDE: usize = FX + 7 * STRIDE;
 pub const INPUT_BASE: usize = GLIDE + 1;
@@ -15,6 +15,8 @@ pub const MATH: usize = 182;
 pub const ORBIT: usize = 196;
 pub const GRAIN: usize = 210;
 pub const BODY: usize = 224;
+pub const BODY_FREQ_DAMP: usize = 230;
+pub const BODY_FEEDBACK: usize = 234;
 pub const DRIFT: usize = 238;
 pub const ADD: usize = 252;
 // Only addresses in DESTINATIONS are exposed or stored.
@@ -64,7 +66,8 @@ pub const NOISE_RING: usize = NOISE_FM + 7;
 pub const NOISE_END: usize = NOISE_RING + 7;
 pub const FILTER_MODE_Y: [usize; FILTERS] = [NOISE_END, NOISE_END + 1, NOISE_END + 2];
 pub const FILTER_SPREAD: [usize; FILTERS] = [242, NOISE_END + 3, NOISE_END + 4];
-pub const N: usize = NOISE_END + 5;
+pub const BODY_REL_DAMP: usize = NOISE_END + 5;
+pub const N: usize = BODY_REL_DAMP + 1;
 
 pub const fn matrix_key(group: usize, to: usize, from: usize) -> usize {
     if to == 3 {
@@ -335,7 +338,7 @@ pub fn voice_value(count: usize) -> f32 {
     (count.clamp(1, 16) - 1) as f32 / 15.
 }
 
-pub const GROUPS: [(usize, &str); 48] = [
+pub const GROUPS: [(usize, &str); 49] = [
     (0, "Osc A"),
     (14, "A · Sampler"),
     (28, "A · Additive / scan"),
@@ -357,35 +360,36 @@ pub const GROUPS: [(usize, &str); 48] = [
     (217, "LFOs · Envelopes"),
     (235, "Macros"),
     (249, "Scene Orbit"),
-    (255, "Resonance"),
-    (267, "A · Drift"),
-    (274, "Waveshaper points"),
-    (283, "Cross modulation"),
-    (311, "Chorus"),
-    (318, "Phaser"),
-    (325, "Flanger"),
-    (332, "Delay"),
-    (339, "Reverb"),
-    (346, "EQ"),
-    (353, "Compressor"),
-    (360, "A · Intervals"),
-    (364, "B · Intervals"),
-    (370, "C · Intervals"),
-    (376, "B · Drift"),
-    (383, "C · Drift"),
-    (390, "Audio input"),
-    (399, "Sidechain comp"),
-    (406, "Vocoder"),
-    (413, "Spectral"),
-    (420, "Waveshaper"),
-    (427, "J Chorus"),
-    (434, "A · Wave / tracking"),
-    (437, "B · Wave / tracking"),
-    (440, "C · Wave / tracking"),
-    (443, "Osc symmetry"),
-    (446, "Noise modulation"),
+    (256, "Resonance"),
+    (271, "A · Drift"),
+    (278, "Waveshaper points"),
+    (287, "Cross modulation"),
+    (315, "Chorus"),
+    (322, "Phaser"),
+    (329, "Flanger"),
+    (336, "Delay"),
+    (343, "Reverb"),
+    (350, "EQ"),
+    (357, "Compressor"),
+    (364, "A · Intervals"),
+    (368, "B · Intervals"),
+    (374, "C · Intervals"),
+    (380, "B · Drift"),
+    (387, "C · Drift"),
+    (394, "Audio input"),
+    (403, "Sidechain comp"),
+    (410, "Vocoder"),
+    (417, "Spectral"),
+    (424, "Waveshaper"),
+    (431, "J Chorus"),
+    (438, "Stereoizer"),
+    (445, "A · Wave / tracking"),
+    (448, "B · Wave / tracking"),
+    (451, "C · Wave / tracking"),
+    (454, "Osc symmetry"),
+    (457, "Noise modulation"),
 ];
-pub const DESTINATIONS: [usize; 467] = [
+pub const DESTINATIONS: [usize; 477] = [
     // Osc A
     0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
     // A · Sampler
@@ -429,7 +433,8 @@ pub const DESTINATIONS: [usize; 467] = [
     // Scene Orbit
     196, 197, 199, 200, 201, 209,
     // Resonance
-    224, 225, 226, 227, 228, 229, 231, 232, 233, 235, 236, 237,
+    224, 225, 226, 227, 228, 229, BODY_FREQ_DAMP, 231, 232, 233, BODY_FEEDBACK, 235, 236, 237,
+    BODY_REL_DAMP,
     // A · Drift
     238, 239, 240, 243, 246, 247, 248,
     // Transfer curve
@@ -464,11 +469,14 @@ pub const DESTINATIONS: [usize; 467] = [
     465, 466, 467, 468, 469, 470, 471,
     472, 473, 474, 475, 476, 477, 478, // Waveshaper
     479, 480, 481, 482, 483, 484, 485, // J Chorus
-    486, 487, 488, 489, 490, 491, 492, 493, 494, // Oscillator wave blends and keyboard tracking
-    495, 496, 497, // Oscillator symmetry
-    498, 499, 500, 501, 502, 503, 504, // Noise PM
-    505, 506, 507, 508, 509, 510, 511, // Noise FM
-    512, 513, 514, 515, 516, 517, 518, // Noise Ring
+    486, 487, 488, 489, 490, 491, 492, // Stereoizer
+    WAVE_X[0], WAVE_Y[0], OSC_TRACK[0], WAVE_X[1], WAVE_Y[1], OSC_TRACK[1], WAVE_X[2], WAVE_Y[2],
+    OSC_TRACK[2], // Oscillator wave blends and keyboard tracking
+    OSC_SYMMETRY[0], OSC_SYMMETRY[1], OSC_SYMMETRY[2], // Oscillator symmetry
+    NOISE_PM, NOISE_PM + 1, NOISE_PM + 2, NOISE_PM + 3, NOISE_PM + 4, NOISE_PM + 5, NOISE_PM + 6, // Noise PM
+    NOISE_FM, NOISE_FM + 1, NOISE_FM + 2, NOISE_FM + 3, NOISE_FM + 4, NOISE_FM + 5, NOISE_FM + 6, // Noise FM
+    NOISE_RING, NOISE_RING + 1, NOISE_RING + 2, NOISE_RING + 3, NOISE_RING + 4, NOISE_RING + 5,
+    NOISE_RING + 6, // Noise Ring
 ];
 pub const CHANNEL: [usize; N] = {
     let mut slots = [usize::MAX; N];
@@ -710,11 +718,11 @@ pub const NAMES: [&str; N] = [
     "Bow",
     "Decay",
     "Damping",
-    "",
+    "Freq damp",
     "Tune",
     "Brightness",
     "Stiffness",
-    "",
+    "Feedback",
     "Pickup",
     "Modes",
     "Mallet",
@@ -966,6 +974,13 @@ pub const NAMES: [&str; N] = [
     "J Chorus noise",
     "J Chorus mix",
     "J Chorus power",
+    "Stereoizer delay",
+    "Stereoizer high pass",
+    "Stereoizer spread",
+    "Stereoizer width",
+    "Stereoizer tone",
+    "Stereoizer mix",
+    "Stereoizer power",
     "A wave X",
     "A wave Y",
     "A key tracking",
@@ -1004,6 +1019,7 @@ pub const NAMES: [&str; N] = [
     "F3 response Y",
     "F2 cutoff spread",
     "F3 cutoff spread",
+    "Rel damp",
 ];
 
 pub fn bipolar(i: usize) -> bool {
@@ -1385,11 +1401,11 @@ impl Default for Patch {
                 0.0,      // Bow
                 0.5,      // Body decay
                 0.35,     // Damping
-                0.0,      // Tension
+                0.5,      // Freq damp
                 0.5,      // Body tune
                 0.5,      // Brightness
                 0.0,      // Dispersion
-                0.0,      // Metal
+                0.0,      // Feedback
                 0.0,      // Pickup
                 0.5,      // Modes
                 0.0,      // Body attack
@@ -1635,6 +1651,7 @@ impl Default for Patch {
                 1.,   // Mix
                 0.,   // Power
                 0., 0.5, 0.5, 1., 0., 0.45, 0., // J Chorus
+                0.42, 0.35, 0.5, 0.5, 0.75, 0.5, 0., // Stereoizer
                 0., 0., 1., // A wave X/Y and keyboard tracking
                 0., 0., 1., // B
                 0., 0., 1., // C
@@ -1644,6 +1661,7 @@ impl Default for Patch {
                 0., 0., 0., 0., 0., 0., 0., // Noise Ring
                 0., 0., 0., // Filter response Y (F1, F2, F3)
                 0., 0., // Filter cutoff spread (F2, F3)
+                0., // Body release damp
             ],
             depth: [[0.; N]; SOURCES.len()],
         };
@@ -1663,6 +1681,29 @@ impl Patch {
                 row[key] = source[key];
             }
         }
+    }
+
+    pub fn scene_changes(&self, other: &Self) -> usize {
+        let knobs = self
+            .knobs
+            .iter()
+            .zip(&other.knobs)
+            .enumerate()
+            .filter(|(k, (a, b))| !ORBIT_CONTROLS.contains(k) && (*a - *b).abs() > 1e-5)
+            .count();
+        let depths: usize = self
+            .depth
+            .iter()
+            .zip(&other.depth)
+            .map(|(row, base)| {
+                row.iter()
+                    .zip(base)
+                    .enumerate()
+                    .filter(|(k, (a, b))| !ORBIT_CONTROLS.contains(k) && (*a - *b).abs() > 1e-5)
+                    .count()
+            })
+            .sum();
+        knobs + depths
     }
 
     #[cfg(test)]

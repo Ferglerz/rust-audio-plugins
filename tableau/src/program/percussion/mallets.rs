@@ -81,7 +81,9 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             k[BODY + 1] = [0., 0.17, 0.43, 0.50, 0.83][i];
             k[BODY + 2] = 0.44;
             k[BODY + 4] = [0.25, 0.13, 0.21, 0.17, 0.35][i];
+            k[BODY_FREQ_DAMP] = [0.74, 0.30, 0.28, 0.56, 0.62][i];
             k[BODY + 7] = k[POS_A + 1];
+            k[BODY_REL_DAMP] = [0.42, 0.22, 0.18, 0.38, 0.32][i];
             d[SLIDE][BODY + 11] = 0.68;
             d[PRESSURE][BODY + 8] = 0.32;
             if i == 2 {
@@ -148,6 +150,7 @@ fn stop(s: &mut Patch, body: f32, ring: f32) {
         s.knobs[a + 3] = ms(ring.min(65.));
     }
     s.knobs[BODY] *= 0.24;
+    s.knobs[BODY_REL_DAMP] = 0.82;
 }
 
 fn pulse(s: &mut Patch, hz: f32, amount: f32) {
