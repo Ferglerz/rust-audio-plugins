@@ -202,6 +202,86 @@ impl FeedNoise {
     }
 }
 
+/// Stereo color noise oscillator (White / Pink / Brown / Crackle) with tilt EQ,
+/// stereo decorrelation width, and density / crackle rate shaping.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct OscNoise {
+    color: crate::assets::NoiseColor,
+    rate: f32,
+    channels: [FeedNoise; 2],
+    tilt_lp: [f32; 2],
+    tilt_coeff: f32,
+    crackle: [f32; 2],
+    held: [f32; 2],
+    seeds: [u32; 2],
+}
+
+impl OscNoise {
+    pub fn prepare(&mut self, color: crate::assets::NoiseColor, rate: f32, seed: u32) {
+        if self.seeds == [0, 0] {
+            let base = seed.wrapping_mul(1664525).wrapping_add(1013904223) | 1;
+            self.seeds = [base, base.wrapping_mul(2246822519).wrapping_add(3266489917) | 1];
+        }
+        if self.color == color && self.rate == rate {
+            return;
+        }
+        self.color = color;
+        self.rate = rate;
+        let feed_src = match color {
+            crate::assets::NoiseColor::Pink => AuxSendSource::Pink,
+            crate::assets::NoiseColor::Brown => AuxSendSource::Brown,
+            _ => AuxSendSource::White,
+        };
+        for ch in &mut self.channels {
+            ch.prepare(feed_src, rate);
+        }
+        self.tilt_coeff = 1. - (-TAU * 1200. / rate.max(1000.)).exp();
+    }
+
+    #[inline]
+    pub fn tick(&mut self, tilt: f32, width: f32, density: f32, fm: f32) -> [f32; 2] {
+        use crate::assets::NoiseColor;
+        let rate_scale = (1. + fm).clamp(0.1, 4.);
+        let mut out = [0.; 2];
+        for ch in 0..2 {
+            let seed = &mut self.seeds[ch];
+            let raw = match self.color {
+                NoiseColor::Crackle => {
+                    let prob = (0.0008 + 0.055 * (1. - density).powi(2)) * rate_scale;
+                    if crate::studio::random(seed) < prob {
+                        let amp = 0.5 + 0.5 * crate::studio::random(seed);
+                        self.crackle[ch] = if crate::studio::random(seed) < 0.5 { amp } else { -amp };
+                    }
+                    self.crackle[ch] *= 0.86;
+                    self.crackle[ch]
+                }
+                _ => {
+                    if density > 0.001 {
+                        // Sample-and-hold stepping / thinning as density rises.
+                        let step_prob = (1. - density * 0.96).powi(2) * rate_scale;
+                        if crate::studio::random(seed) < step_prob {
+                            self.held[ch] = self.channels[ch].tick(seed);
+                        }
+                        self.held[ch]
+                    } else {
+                        self.channels[ch].tick(seed)
+                    }
+                }
+            };
+            // One-pole tilt shelf centered at 0.5 (-1 dark .. +1 bright).
+            self.tilt_lp[ch] += self.tilt_coeff * (raw - self.tilt_lp[ch]);
+            let t = 2. * tilt - 1.;
+            out[ch] = if t < 0. {
+                raw + (-t) * (self.tilt_lp[ch] * 1.45 - raw)
+            } else {
+                raw + t * ((raw - self.tilt_lp[ch]) * 1.35 - raw)
+            };
+        }
+        // Width 0 = mono (L copied to R), 1 = full decorrelated stereo.
+        [out[0], out[0] + width * (out[1] - out[0])]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum BodyExciteSource {

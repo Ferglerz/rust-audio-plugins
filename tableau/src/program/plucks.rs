@@ -109,7 +109,7 @@ fn shape(p: &mut Program, voice: &Pluck) {
     for (j, (source, _, _, _)) in voice.layers.into_iter().enumerate() {
         let pos = POSITIONS[j];
         match source {
-            Dsf | Table | Pulse | Fm => {
+            Dsf | Table | Pulse => {
                 let (at_rest, transient) = match source {
                     Dsf => (0.21, 0.51),
                     Table => (0.28, 0.39),
@@ -174,7 +174,7 @@ fn shape(p: &mut Program, voice: &Pluck) {
             d[SLIDE][additive(0) + 3] = -0.24;
         }
         Ladder(sweep) => {
-            k[MODEL] = 1. / 3.;
+            k[TONE] = Program::core(crate::studio::CORE_CASCADE_24);
             k[RES] = 0.43;
             k[MIX] = 0.19;
             d[AMP_SOURCES[1]][CUTOFF] = sweep;
@@ -275,7 +275,7 @@ mod tests {
                         "{name} repeats {prev} in {slot}"
                     );
                 }
-                if i >= PLUCK_START {
+                if (PLUCK_START..BRASS_START).contains(&i) {
                     assert!(p.design.split_envelopes, "{name}");
                     for a in ADSR {
                         assert_eq!(scene.knobs[a + 2], 0., "{name} sustains in {slot}");
@@ -290,6 +290,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(total, 131);
+        assert_eq!(total, 161);
     }
 }

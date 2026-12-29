@@ -74,9 +74,6 @@ impl Availability {
             stack(0),
             stack(1),
             stack(2),
-            EXTRA_VOICES,
-            EXTRA_VOICES + 1,
-            EXTRA_VOICES + 2,
         ];
         let enabled = |s, i| design.modifiers.get(s, i) & crate::modulation::MUTE == 0;
         let modulated = |i: usize| {
@@ -124,19 +121,14 @@ impl Availability {
         }
     }
     // Bound the lanes that can sound without changing the assignments.
-    // Extra cannot be reached in Eco even when the base count is modulated.
     fn possible_voices(&self, j: usize) -> usize {
         let u = stack(j);
-        let extra = EXTRA_VOICES + j;
-        let base = if self.changes[u] { 4 } else { lanes(self.k[u]) };
-        let added = if self.design.eco {
-            0
-        } else if self.changes[extra] {
-            12
+        let max = if self.design.eco { 4 } else { 16 };
+        if self.changes[u] {
+            max
         } else {
-            voice_count(j, &self.k) - lanes(self.k[u])
-        };
-        base + added
+            voice_count(j, &self.k).min(max)
+        }
     }
     fn stack(&self, j: usize) -> State {
         if !self.engines[j].cyclic() {
@@ -184,7 +176,7 @@ impl Availability {
                 _ => kind == Kind::Resynthesis,
             }) {
                 return Blocked(match n {
-                    0..=13 => "Select Sample or Granular for this oscillator to edit WAV playback.",
+                    0..=13 => "Select Sampler for this oscillator to edit WAV playback.",
                     14..=20 => "Select Additive for this oscillator to edit its partials.",
                     _ => "Select Resynthesis for this oscillator to edit scanning.",
                 });
@@ -206,7 +198,7 @@ impl Availability {
             let u = stack(j);
             if i == OSC_SYMMETRY[j] && !kind.supports_symmetry() {
                 return Blocked(
-                    "Symmetry works with waveforms, Table, Organ, FM and Discrete Summation Formula.",
+                    "Symmetry works with waveforms, Table and Discrete Summation Formula.",
                 );
             }
             if (i == WAVE_X[j] || i == WAVE_Y[j]) && kind != Kind::Basic {
@@ -220,23 +212,23 @@ impl Availability {
                 return Blocked("Live In passes the input at its original pitch. Select Live Cloud to transpose it.");
             }
             if i == POSITIONS[j]
-                && !matches!(kind, Kind::Table | Kind::Basic | Kind::Fm | Kind::Dsf)
+                && !matches!(kind, Kind::Table | Kind::Basic | Kind::Noise | Kind::Dsf)
             {
                 return Blocked(
-                    "Choose Table for position, Pulse for width, FM for index or Discrete Summation Formula for brightness.",
+                    "Choose Table for position, Pulse for width, Noise for tilt or Discrete Summation Formula for brightness.",
                 );
             }
             if (i == u || i == VARIATION[j][3]) && !kind.cyclic() {
                 return CYCLIC;
             }
-            if i == u + 1 || i == u + 2 || i == DRIFT_MIX + j {
+            if i == u + 1 || i == u + 2 {
                 return self.stack(j);
             }
-            if (i == u + 3 || i == u + 4) && !matches!(kind, Kind::Table | Kind::Dsf) {
-                return Blocked("Select Table or Discrete Summation Formula for this oscillator.");
-            }
-            if i == EXTRA_VOICES + j && self.design.eco {
-                return Blocked("Turn Eco off to use the saved lanes above four.");
+            if (i == u + 3 || i == u + 4) && !matches!(kind, Kind::Table | Kind::Noise | Kind::Dsf)
+            {
+                return Blocked(
+                    "Select Table, Noise or Discrete Summation Formula for this oscillator.",
+                );
             }
             if i == SYNC_DEPTH + j && !self.changes[175 + j] {
                 let src = crate::studio::modulator(j, k[175 + j]);
@@ -245,11 +237,8 @@ impl Availability {
                 }
             }
             let t = FILTER_TONES[j];
-            if i == FILTER_MODELS[j] && !uses_original_model(k, j) {
-                return Quiet("Lower Blend to hear the original filter model.");
-            }
             if i == t + 3 && k[t + 2] == 0. {
-                return Quiet("Raise Input to hear this filter input shaper.");
+                return Quiet("Raise Drive to hear this filter shaper.");
             }
             if i == t + 6 {
                 // A filter's delay can also feed the next filter via Crossfeed.
@@ -262,9 +251,6 @@ impl Availability {
             }
             if i == t + 5 && !feedback(k, j) {
                 return Quiet("Raise Return to hear feedback damping.");
-            }
-            if (core_axes(j).contains(&i) || core_corners(j).contains(&i)) && k[t + 1] == 0. {
-                return Quiet("Blend is zero. The original filter response is active.");
             }
             for keys in [LOWER[j], UPPER[j]] {
                 if keys[1..].contains(&i) && k[keys[0]] == 0. {
@@ -355,15 +341,13 @@ impl Availability {
             Hit::Value(v) | Hit::Response(v) | Hit::Via(v) | Hit::Silence(v) => self.value(v),
             Hit::Wave(i) | Hit::EqPoint(i) => self.knob(i),
             Hit::Speed(j) if self.design.curves.shapes[j - 2].division != 0 => SYNC,
-            Hit::Offset(j, 5.., v) => {
+            Hit::Offset(crate::unison::SpreadRow::Osc { osc: j, stack: true, .. }, v) => {
                 let state = self.stack(j);
                 if state.blocked() {
                     return state;
                 }
                 if v >= self.possible_voices(j) {
                     Blocked("Increase the unison voice count to edit this lane.")
-                } else if self.k[DRIFT_MIX + j] == 0. {
-                    Quiet("Move Poly / Stack toward Stack to hear lane offsets.")
                 } else {
                     Active
                 }
@@ -527,7 +511,7 @@ impl Surface {
         if !self.controls.library.read().engines[j].cyclic() {
             1
         } else if self.controls.design.read().eco {
-            lanes(k[stack(j)])
+            voice_count(j, k).min(4)
         } else {
             voice_count(j, k)
         }
@@ -539,17 +523,24 @@ impl Surface {
             }
         }
         if let Some(j) = (0..3).find(|&j| stack(j) == i) {
-            return ["A base voices", "B base voices", "C base voices"][j];
-        }
-        if let Some(j) = (0..3).find(|&j| EXTRA_VOICES + j == i) {
-            return ["A added voices", "B added voices", "C added voices"][j];
+            return ["A voices", "B voices", "C voices"][j];
         }
         if let Some(j) = POSITIONS.iter().position(|&p| p == i) {
             return match self.controls.library.read().engines[j] {
                 Kind::Basic => ["A pulse width", "B pulse width", "C pulse width"][j],
-                Kind::Fm => ["A FM index", "B FM index", "C FM index"][j],
+                Kind::Noise => ["A color tilt", "B color tilt", "C color tilt"][j],
                 _ => NAMES[i],
             };
+        }
+        if let Some(j) = (0..3).find(|&j| i == stack(j) + 3) {
+            if self.controls.library.read().engines[j] == Kind::Noise {
+                return ["A stereo width", "B stereo width", "C stereo width"][j];
+            }
+        }
+        if let Some(j) = (0..3).find(|&j| i == stack(j) + 4) {
+            if self.controls.library.read().engines[j] == Kind::Noise {
+                return ["A noise density", "B noise density", "C noise density"][j];
+            }
         }
         NAMES[i]
     }
@@ -599,12 +590,14 @@ fn uses_core(k: &[f32; N], j: usize, kinds: std::ops::RangeInclusive<usize>) -> 
         .zip(core_weights(k[x], k[y]))
         .any(|(id, w)| w > 0. && kinds.contains(&pick(k[id], crate::studio::CORES.len())))
 }
-pub(super) fn uses_original_model(k: &[f32; N], j: usize) -> bool {
-    k[FILTER_TONES[j] + 1] < 1. || uses_core(k, j, 0..=0)
-}
 pub(super) fn feedback(k: &[f32; N], j: usize) -> bool {
     let t = FILTER_TONES[j];
-    k[t + 4] > 0. || k[t + 1] > 0. && uses_core(k, j, 5..=7)
+    k[t + 4] > 0.
+        || uses_core(
+            k,
+            j,
+            crate::studio::CORE_COMB_PLUS..=crate::studio::CORE_PIPE,
+        )
 }
 pub(super) fn curve_users(k: &[f32; N]) -> String {
     let mut users = Vec::new();

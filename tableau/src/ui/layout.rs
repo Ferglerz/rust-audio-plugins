@@ -23,7 +23,13 @@ pub const FADE: Rect = (900., 607., 230., 38.);
 pub const LIVE_BUTTON: Rect = (984., 73., 64., 26.);
 pub const CANCEL: Rect = (1064., 73., 67., 26.);
 pub const CLEAR: Rect = (986., 73., 71., 26.);
-pub const STAGES: [usize; 7] = [DRIVE_A, DRIVE_B, DRIVE_C, MIX, FILTER, DRIVE2, DRIVE3];
+pub const STAGES: [usize; 4] = [DRIVE_A, DRIVE_B, DRIVE_C, MIX];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewState {
+    pub expanded_filter: usize,
+    pub cloud: [bool; 3],
+}
 pub const MOD_STRIP: Rect = (16. - LEFT, 64., RAIL_WIDTH, 588.);
 pub const SOURCE_X: f32 = MOD_STRIP.0 + MACRO_WIDTH;
 pub const SOURCE_WIDTH: f32 = RAIL_WIDTH - MACRO_WIDTH;
@@ -202,6 +208,7 @@ pub enum Hit {
     InputAction(InputControl),
     CaptureLive(usize),
     OscInputBus(usize),
+    OscNoiseColor(usize, usize),
     Retrigger(usize),
     EnvTarget(usize, usize),
     EnvOp(usize),
@@ -210,7 +217,7 @@ pub enum Hit {
     Rail(bool),
     EditSource(usize),
     Oscillator(usize),
-    Offset(usize, usize, usize),
+    Offset(crate::unison::SpreadRow, usize),
     Reveal(Value),
     InspectBack,
     Pin,
@@ -239,10 +246,14 @@ pub enum Hit {
     DeleteFrame,
     OscRate(usize),
     OscBypass(usize),
+    NoiseBypass,
+    OscModBypass,
+    ResonanceBypass,
     Pencil,
     MotionGraph,
     Generator(usize),
-    FilterFm,
+    FilterExpand(usize),
+    FilterDrivePlace(usize),
     OrbitPad,
     OrbitButton(usize),
     Wavetable(TableTool),
@@ -297,52 +308,44 @@ pub fn scene_name(slot: usize) -> Rect {
 }
 
 pub const MOTION_SOURCE: Rect = (28., 75., 174., 35.);
+const MACRO_STEP: f32 = 63.;
+const RANDOM_ROW: f32 = 42.;
+pub const RANDOM_PANEL: Rect = (MOD_STRIP.0 + 3., 358., MACRO_WIDTH - 6., 26. + 2. * RANDOM_ROW);
+
 /// Source IDs are stable host IDs. The display order groups related gestures.
 pub fn source(s: usize) -> Rect {
-    let l = SOURCE_X + 5.;
-    let width = SOURCE_WIDTH - 10.;
-    let line = |y, h| (l, y, width, h);
-    let half = |i: usize, y, h| {
-        (
-            l + (i % 2) as f32 * (width * 0.5 + 1.),
-            y,
-            width * 0.5 - 1.,
-            h,
-        )
-    };
+    let left = |y, h| (MOD_STRIP.0 + 3., y, MACRO_WIDTH - 6., h);
+    let right = |y, h| (SOURCE_X + 5., y, SOURCE_WIDTH - 10., h);
     match s {
-        0 | 1 => line(102. + s as f32 * 27., 27.),
-        15 | 16 => line(156. + (s - 15) as f32 * 27., 27.),
+        9..=12 => left(102. + (s - 9) as f32 * MACRO_STEP, 19.),
+        7 | 8 => left(RANDOM_PANEL.1 + 24. + (s - 7) as f32 * RANDOM_ROW, RANDOM_ROW),
+        MAIN_MOD | AUX_MOD => left(471. + (s - MAIN_MOD) as f32 * 25., 25.),
+        GAIN_REDUCTION => left(521., 25.),
+        VELOCITY | PRESSURE | SLIDE | GLIDE_VELOCITY => {
+            let row = [VELOCITY, PRESSURE, SLIDE, GLIDE_VELOCITY]
+                .iter()
+                .position(|&id| id == s)
+                .unwrap();
+            left(552. + row as f32 * 24., 24.)
+        }
+        0 | 1 => right(102. + s as f32 * 34., 34.),
+        15 | 16 => right(170. + (s - 15) as f32 * 34., 34.),
         2 | 5 | 6 | ENV4_SOURCE => {
             let j = AMP_SOURCES.iter().position(|&k| k == s).unwrap();
-            line(238. + j as f32 * 25., 25.)
+            right(ENV_OPEN.1 + ENV_OPEN.3 + j as f32 * 32., 32.)
         }
-        17..=20 => line(342. + 25. * (s - 17) as f32, 25.),
-        3 | PRESSURE | SLIDE | GLIDE_VELOCITY => {
-            let row = [3, PRESSURE, SLIDE, GLIDE_VELOCITY]
-                .iter().position(|&id| id == s).unwrap();
-            (MOD_STRIP.0 + 4., 528. + row as f32 * 30., MACRO_WIDTH - 6., 30.)
-        }
+        17..=20 => right(410. + 32. * (s - 17) as f32, 32.),
+        KEY_SOURCE | STRIKE_SOURCE => right(552. + (s - KEY_SOURCE) as f32 * 30., 30.),
         PITCH_WHEEL | MOD_WHEEL => {
             let (x, y, w, _) = wheel_rect(usize::from(s == MOD_WHEEL));
             (x - 5., y - 20., w + 10., 20.)
         }
-        21 | 22 => line(458. + (s - 21) as f32 * 27., 27.),
         CHORD_SIZE | CHORD_SPAN => (
             WHEEL_PANEL.0 + 108.,
             659. + 31. * (s - CHORD_SIZE) as f32,
             WHEEL_PANEL.2 - 115.,
             28.,
         ),
-        7 | 8 => half(s - 7, 523., 40.),
-        9..=12 => (
-            MOD_STRIP.0 + 4.,
-            102. + (s - 9) as f32 * 108.,
-            MACRO_WIDTH - 6.,
-            25.,
-        ),
-        MAIN_MOD | AUX_MOD => half(s - MAIN_MOD, 567., 25.),
-        GAIN_REDUCTION => line(592., 25.),
         _ => unreachable!(),
     }
 }
@@ -352,7 +355,7 @@ pub fn source_link(s: usize) -> Option<Rect> {
 }
 pub fn macro_dial(j: usize) -> Rect {
     let (x, y, w, h) = source(9 + j);
-    (x + 4., y + h, w - 8., 74.)
+    (x + 4., y + h, w - 8., MACRO_STEP - h)
 }
 pub const MOTION_PANEL: Rect = (16., 64., 858., 588.);
 pub const MOTION_AMOUNT: Rect = (35., 598., 820., 41.);
@@ -363,8 +366,8 @@ pub fn curve(_j: usize) -> Rect {
 }
 pub const ENV_OPS: [&str; 2] = ["Add", "Multiply"];
 pub const ENV_TARGETS: [&str; AMP_SOURCES.len()] = ["Osc A", "Osc B", "Osc C", "Feed"];
-pub const ENV_LINK: Rect = (SOURCE_X + 5., 213., 34., 24.);
-pub const ENV_OPEN: Rect = (SOURCE_X + 41., 212., 130., 26.);
+pub const ENV_LINK: Rect = (SOURCE_X + 5., 246., 34., 26.);
+pub const ENV_OPEN: Rect = (SOURCE_X + 41., 245., 130., 28.);
 pub const ENV_PAGE_LINK: Rect = (216., 75., 38., 30.);
 // Keep both preview types in the same column, clear of the LFO chevrons.
 pub const MOD_PREVIEW_X: f32 = SOURCE_X + 64.;
@@ -530,16 +533,24 @@ pub fn matrix(row: usize, s: usize) -> Rect {
 pub fn position_slider(kind: Kind) -> Rect {
     match kind {
         Kind::Basic => (282., 563., 294., 44.),
-        Kind::Fm => (282., 578., 548., 44.),
+        Kind::Noise => noise_osc_field(0),
         Kind::Dsf => dsf_field(0),
         _ => FRAME_POSITION,
     }
 }
 #[cfg(test)]
 pub fn knobs(page: Page, visit: impl FnMut(usize, Rect, &'static str)) {
-    knobs_for(page, [Kind::Table; 3], visit)
+    knobs_for_view(page, [Kind::Table; 3], ViewState::default(), visit)
 }
-pub fn knobs_for(page: Page, engines: [Kind; 3], mut visit: impl FnMut(usize, Rect, &'static str)) {
+pub fn knobs_for(page: Page, engines: [Kind; 3], visit: impl FnMut(usize, Rect, &'static str)) {
+    knobs_for_view(page, engines, ViewState::default(), visit)
+}
+pub fn knobs_for_view(
+    page: Page,
+    engines: [Kind; 3],
+    view: ViewState,
+    mut visit: impl FnMut(usize, Rect, &'static str),
+) {
     fn group(
         visit: &mut impl FnMut(usize, Rect, &'static str),
         r: Rect,
@@ -560,46 +571,55 @@ pub fn knobs_for(page: Page, engines: [Kind; 3], mut visit: impl FnMut(usize, Re
         visit(drive, r, name);
         visit(drive + 1, pad, "Curve");
     };
-    let row_stage = |visit: &mut dyn FnMut(usize, Rect, &'static str), drive: usize, j: usize| {
-        let y = voice_row(j).1;
-        stage(
-            visit,
-            drive,
-            (737., y + 6., 125., 54.),
-            (733., y + 60., 133., 88.),
-            "Drive",
-        );
-    };
     if page.overview_osc().is_some() {
         for (j, pos) in POSITIONS.into_iter().enumerate() {
-            let (x, y, _, _) = osc_column(j);
+            let (x, y, _, h) = osc_column(j);
+            // Live inputs keep their bus and Capture row below the header.
+            let top = if engines[j].live() {
+                let (_, t, _, height) = osc_capture_rect(j);
+                t + height + 1.
+            } else {
+                y + osc_header(j).3 + 4.
+            };
+            let row = |left, width| (x + left, top, width, y + h - top - 1.);
             // Each caption and its readout belong to the same hit target.
-            visit(pos + 1, (x + 4., y + 65., 89., 84.), "Pitch");
-            visit(pos + 3, (x + 94., y + 65., 82., 84.), "Pan");
-            visit(pos + 4, (x + 177., y + 65., 66., 84.), "Level");
+            visit(pos + 4, row(3., 66.), "Level");
+            visit(pos + 3, row(70., 82.), "Pan");
+            visit(pos + 1, row(153., 89.), "Pitch");
         }
     }
     match page {
-        Page::OscMod(_) | Page::Noise(_) => (),
+        Page::Noise(_) => {
+            visit(AUX, NOISE_LEVEL, "Level");
+        }
+        Page::OscMod(_) => {
+            for i in 0..3 {
+                stage(
+                    &mut visit,
+                    DRIVES[i],
+                    osc_mod_drive(i),
+                    osc_mod_curve(i),
+                    "Drive",
+                );
+            }
+        }
         Page::Oscillators(selected) => {
             visit(OSC_SYMMETRY[selected], OSC_SYMMETRY_BAR, "Symmetry");
-            visit(OSC_TRACK[selected], OSC_KEYBOARD, "Tracking");
-            stage(
-                &mut visit,
-                DRIVES[selected],
-                (586., 72., 82., 100.),
-                (671., 72., 159., 100.),
-                "Drive",
-            );
-            engine_fields(selected, engines[selected], &mut visit);
+            visit(OSC_TRACK[selected], OSC_TRACK_BAR, "Tracking");
+            let u = stack(selected);
+            visit(u, OSC_UNISON_VOICES, "Voices");
+            visit(u + 1, OSC_UNISON_DETUNE, "Detune");
+            visit(u + 2, OSC_UNISON_SPREAD, "Spread");
+            engine_fields(selected, engines[selected], view.cloud[selected], &mut visit);
         }
         Page::Filters => {
-            for (j, drive) in FILTER_DRIVES.into_iter().enumerate() {
-                row_stage(&mut visit, drive, j);
-            }
             let keys = ["Stereo", "Crossfeed", "Loop drive", "Loop curve", "Loop HP"];
             let fields: [_; 5] = std::array::from_fn(|n| (PATHS + 1 + n, keys[n]));
-            group(&mut visit, (328., 550., 412., 94.), &fields);
+            let (bx, by, bw, bh) = FILTER_BUS_TRACKS;
+            let w = bw / 5.;
+            for (i, &(k, name)) in fields.iter().enumerate() {
+                visit(k, (bx + i as f32 * w, by, w - 6., bh), name);
+            }
         }
         Page::Paths => {
             stage(
@@ -611,49 +631,42 @@ pub fn knobs_for(page: Page, engines: [Kind; 3], mut visit: impl FnMut(usize, Re
             );
         }
         Page::Resonance(_) => {
-            // Five, five and four leaves room for the longest material labels.
-            for i in 0..14 {
-                let row = i / 5;
-                let cols = if row == 2 { 4. } else { 5. };
-                let w = 570. / cols;
-                let r = (286. + (i % 5) as f32 * w, 337. + 105. * row as f32, w, 90.);
-                visit(BODY + i, r, NAMES[BODY + i]);
+            for (band, keys) in RESONANCE_BANDS.into_iter().enumerate() {
+                for (col, key) in keys.into_iter().enumerate() {
+                    visit(key, resonance_cell(band, col), NAMES[key]);
+                }
             }
         }
         Page::Unison(j) => {
-            let u = stack(j);
-            group(
-                &mut visit,
-                STACK_PANEL,
-                &[(u, "Voices"), (u + 1, "Detune"), (u + 2, "Spread")],
-            );
             for (panel, [level, wave, shift]) in [(LOW_PANEL, LOWER[j]), (HIGH_PANEL, UPPER[j])] {
-                group(
-                    &mut visit,
-                    panel,
-                    &[(level, "Level"), (wave, "Wave"), (shift, "Shift")],
-                );
+                // Circular Level knob on the left, bespoke Shift and Wave tracks on the right.
+                visit(level, (panel.0 + 8., panel.1 + 28., 84., 94.), "Level");
+                visit(shift, (panel.0 + 98., panel.1 + 30., panel.2 - 108., 44.), "Shift");
+                visit(wave, (panel.0 + 98., panel.1 + 78., panel.2 - 108., 44.), "Wave");
             }
             let [depth, scatter, _, phase, _, _, rate] = VARIATION[j];
-            for (row, keys) in [
-                [(depth, "Drift"), (rate, "Rate")],
-                [(scatter, "Scatter"), (phase, "Free phase")],
+            for (i, &(k, name)) in [
+                (depth, "Drift"),
+                (rate, "Rate"),
+                (scatter, "Scatter"),
+                (phase, "Free phase"),
             ]
             .iter()
             .enumerate()
             {
-                group(&mut visit, drift_row(row), keys);
+                visit(k, drift_cell(i), name);
             }
-            group(
-                &mut visit,
-                drift_row(2),
-                &[(DRIFT_MIX + j, "Poly / Stack"), (WARMTH[j], "Warmth")],
-            );
             for (row, label) in SPREAD_LABELS.into_iter().enumerate() {
-                visit(crate::unison::row_key(j, row), spread_row(row), label);
+                let target = crate::unison::SpreadRow::Osc {
+                    osc: j,
+                    row,
+                    stack: false,
+                };
+                visit(target.key(), spread_row(row), label);
             }
         }
         Page::Motion(s) if AMP_SOURCES.contains(&s) => {
+            visit(241, ENV_SPREAD_SLIDER, "Amp timing");
             for (row, a) in ADSR.into_iter().enumerate() {
                 group(
                     &mut visit,
@@ -684,11 +697,21 @@ pub fn knobs_for(page: Page, engines: [Kind; 3], mut visit: impl FnMut(usize, Re
 
 #[cfg(test)]
 pub fn hit(page: Page, armed: Option<usize>, x: f32, y: f32) -> Option<Hit> {
-    hit_for(page, [Kind::Table; 3], armed, x, y)
+    hit_for_view(page, [Kind::Table; 3], ViewState::default(), armed, x, y)
 }
 pub fn hit_for(
     page: Page,
     engines: [Kind; 3],
+    armed: Option<usize>,
+    x: f32,
+    y: f32,
+) -> Option<Hit> {
+    hit_for_view(page, engines, ViewState::default(), armed, x, y)
+}
+pub fn hit_for_view(
+    page: Page,
+    engines: [Kind; 3],
+    view: ViewState,
     armed: Option<usize>,
     x: f32,
     y: f32,
@@ -813,20 +836,20 @@ pub fn hit_for(
                 }
             }
         }
-        if over(RESONANCE_TAB) {
-            return Some(Hit::Page(Page::Resonance(osc)));
-        }
-        if over(NOISE_TAB) {
-            return Some(Hit::Page(Page::Noise(osc)));
-        }
-        if over(OSC_MOD_TAB) {
-            return Some(Hit::Page(Page::OscMod(osc)));
+        for (tab, page, toggle) in [
+            (NOISE_TAB, Page::Noise(osc), Hit::NoiseBypass),
+            (OSC_MOD_TAB, Page::OscMod(osc), Hit::OscModBypass),
+            (RESONANCE_TAB, Page::Resonance(osc), Hit::ResonanceBypass),
+        ] {
+            if over(tab) {
+                return Some(if over(power_rect(tab)) { toggle } else { Hit::Page(page) });
+            }
         }
         for (j, kind) in engines.into_iter().enumerate() {
             if over(osc_bypass(j)) {
                 return Some(Hit::OscBypass(j));
             }
-            if over(engine_rect(j, kind)) {
+            if over(osc_engine(j)) {
                 return Some(Hit::Engine(j));
             }
             if kind.live() {
@@ -840,16 +863,21 @@ pub fn hit_for(
         }
     }
     if let Page::Unison(j) = page {
-        for row in 0..8 {
-            let r = offset_grid(row);
-            if over(r) {
-                let v = (((x - r.0) * 16. / r.2) as usize).min(15);
-                return Some(Hit::Offset(j, row, v));
+        for stack in [false, true] {
+            for row in 0..3 {
+                let r = offset_grid(row, stack);
+                if over(r) {
+                    let v = (((x - r.0) * 16. / r.2) as usize).min(15);
+                    return Some(Hit::Offset(
+                        crate::unison::SpreadRow::Osc { osc: j, row, stack },
+                        v,
+                    ));
+                }
             }
         }
     }
     let mut result = None;
-    knobs_for(page, engines, |k, r, _| {
+    knobs_for_view(page, engines, view, |k, r, _| {
         if over(r) {
             result = Some(Hit::Value(Value::Knob(k)));
         }
@@ -874,9 +902,6 @@ pub fn hit_for(
             if let Some((key, _)) = noise_bars().find(|&(_, r)| over(r)) {
                 return Some(Hit::Value(Value::Knob(key)));
             }
-            if let Some(key) = (NOISE_PM..NOISE_END).find(|&key| over(noise_cell(key))) {
-                return Some(Hit::Value(Value::Knob(key)));
-            }
         }
         Page::Resonance(_) => {
             if over(BODY_PLACE) {
@@ -885,16 +910,11 @@ pub fn hit_for(
         }
         Page::Filters | Page::Paths | Page::Unison(_) | Page::OscMod(_) => {
             if matches!(page, Page::Filters) {
+                let exp = view.expanded_filter;
                 if over(FILTER_BLEND) {
                     return Some(Hit::Value(Value::Knob(BLEND_X)));
                 }
-                if over(FILTER_FM) {
-                    return Some(Hit::FilterFm);
-                }
-                if let Some(j) = FILTER_RATES.iter().position(|&r| over(r)) {
-                    return Some(Hit::Reveal(Value::Knob(AUDIO + j)));
-                }
-                filter_bars(|k, r, _| {
+                filter_bars_view(exp, |k, r, _| {
                     if over(r) {
                         result = Some(Hit::Value(Value::Knob(k)));
                     }
@@ -902,17 +922,34 @@ pub fn hit_for(
                 if result.is_some() {
                     return result;
                 }
+                if over(filter_spread_grid(exp)) {
+                    let r = filter_spread_grid(exp);
+                    let v = (((x - r.0) * 16. / r.2) as usize).min(15);
+                    return Some(Hit::Offset(
+                        crate::unison::SpreadRow::FilterCutoff(exp),
+                        v,
+                    ));
+                }
+                if over(filter_drive_place(exp)) {
+                    return Some(Hit::FilterDrivePlace(exp));
+                }
+                if over(filter_response_pad(exp)) {
+                    return Some(Hit::Value(Value::Knob(FILTER_KEYS[exp] + 2)));
+                }
+                if over(filter_plot(exp, exp)) {
+                    return Some(Hit::Filter(exp));
+                }
+                if over(core_pad(exp, exp)) {
+                    return Some(Hit::Value(Value::Knob(core_axes(exp)[0])));
+                }
+                for (n, key) in core_corners(exp).into_iter().enumerate() {
+                    if over(core_rect(exp, n, exp)) {
+                        return Some(Hit::Value(Value::Knob(key)));
+                    }
+                }
                 for j in 0..FILTERS {
-                    if over(filter_plot(j)) {
-                        return Some(Hit::Filter(j));
-                    }
-                    if over(core_pad(j)) {
-                        return Some(Hit::Value(Value::Knob(core_axes(j)[0])));
-                    }
-                    for (n, key) in core_corners(j).into_iter().enumerate() {
-                        if over(core_rect(j, n)) {
-                            return Some(Hit::Value(Value::Knob(key)));
-                        }
+                    if j != exp && over(filter_row(j, exp)) {
+                        return Some(Hit::FilterExpand(j));
                     }
                 }
             }
@@ -933,9 +970,6 @@ pub fn hit_for(
                 if over(noise_link()) {
                     return Some(Hit::Page(Page::Noise(osc)));
                 }
-                if let Some(j) = (0..3).find(|&j| over(osc_rate(j))) {
-                    return Some(Hit::OscRate(j));
-                }
                 if let Some(key) = matrix_controls().find(|&k| over(network_cell(k))) {
                     return Some(Hit::Value(Value::Knob(key)));
                 }
@@ -954,6 +988,11 @@ pub fn hit_for(
                 }
                 if over(ENV_MODE) {
                     return Some(Hit::AmpMode);
+                }
+                if over(ENV_SPREAD_GRID) {
+                    let r = ENV_SPREAD_GRID;
+                    let v = (((x - r.0) * 16. / r.2) as usize).min(15);
+                    return Some(Hit::Offset(crate::unison::SpreadRow::AmpTiming, v));
                 }
                 for row in 0..ADSR.len() {
                     if let Some(source) = (0..4).find(|&i| over(env_target(row, i))) {
@@ -1025,10 +1064,18 @@ pub fn hit_for(
             }
         }
         Page::Oscillators(osc) => {
+            if over(OSC_RATE_BTN) {
+                return Some(Hit::OscRate(osc));
+            }
             if over(OSC_RETRIGGER) {
                 return Some(Hit::Retrigger(osc));
             }
             let kind = engines[osc];
+            if kind == Kind::Noise {
+                if let Some(color_idx) = (0..4).find(|&i| over(noise_color_pill(i))) {
+                    return Some(Hit::OscNoiseColor(osc, color_idx));
+                }
+            }
             if kind.file() || kind == Kind::Table {
                 if over(file_action(kind, IMPORT)) {
                     return Some(Hit::Import);
@@ -1129,10 +1176,14 @@ pub fn hit_for(
 
 pub const WAVE_PAD: Rect = (601.0, 298.0, 218.0, 218.0);
 pub const OSC_DETAIL: Rect = (268.0, 64.0, 606.0, 588.0);
-pub const OSC_RETRIGGER: Rect = (282.0, 97.0, 126.0, 26.0);
-pub const OSC_SYMMETRY_BAR: Rect = (423.0, 73.0, 144.0, 45.0);
+pub const OSC_RATE_BTN: Rect = (282.0, 88.0, 122.0, 26.0);
+pub const OSC_RETRIGGER: Rect = (282.0, 134.0, 122.0, 26.0);
+pub const OSC_SYMMETRY_BAR: Rect = (423.0, 77.0, 144.0, 38.0);
+pub const OSC_TRACK_BAR: Rect = (423.0, 128.0, 144.0, 38.0);
+pub const OSC_UNISON_VOICES: Rect = (586.0, 72.0, 244.0, 48.0);
+pub const OSC_UNISON_DETUNE: Rect = (586.0, 124.0, 118.0, 48.0);
+pub const OSC_UNISON_SPREAD: Rect = (712.0, 124.0, 118.0, 48.0);
 pub const ENGINE_PANEL: Rect = (273.0, 183.0, 565.0, 463.0);
-pub const OSC_KEYBOARD: Rect = (281.0, 122.0, 286.0, 56.0);
 pub const IMPORT: Rect = (404.0, 530.0, 80.0, 30.0);
 pub const RESTORE: Rect = (490.0, 530.0, 70.0, 30.0);
 pub const FRAME_STRIP: Rect = (282.0, 409.0, 548.0, 56.0);
@@ -1153,39 +1204,76 @@ pub const PERIOD: Rect = (282.0, 530.0, 116.0, 30.0);
 pub const PERIODS: [usize; 5] = [2048, 1024, 512, 256, 0];
 pub const DRAWING: Rect = (282.0, 219.0, 548.0, 181.0);
 
-pub const SAMPLE_WAVE: Rect = (282.0, 247.0, 548.0, 192.0);
-fn dsf_field(column: usize) -> Rect {
-    (282. + 188. * column as f32, 600., 172., 36.)
-}
-
-// Wrap each group after three controls. Keep the gap between groups larger
-// than the gap within each pair of rows.
-fn engine_field(index: usize, group_size: usize, top: f32) -> Rect {
-    let group = index / group_size;
-    let in_group = index % group_size;
-    let (column, columns, dy) = if in_group < 3 {
-        (in_group, 3, 0.)
+pub const SAMPLE_WAVE: Rect = (282.0, 247.0, 548.0, 186.0);
+pub const SAMPLE_WAVE_TALL: Rect = (282.0, 247.0, 548.0, 276.0);
+pub fn sample_wave_rect(cloud_open: bool) -> Rect {
+    if cloud_open {
+        SAMPLE_WAVE
     } else {
-        (in_group - 3, group_size - 3, 46.)
-    };
-    let step = 566. / columns as f32;
-    (
-        282. + column as f32 * step,
-        top + group as f32 * 101. + dy,
-        step - 18.,
-        36.,
-    )
+        SAMPLE_WAVE_TALL
+    }
+}
+pub const SAMPLE_TRIM_IN: Rect = (448.0, 193.0, 92.0, 28.0);
+pub const SAMPLE_TRIM_OUT: Rect = (546.0, 193.0, 92.0, 28.0);
+pub fn noise_color_pill(i: usize) -> Rect {
+    let w = (548. - 18.) / 4.;
+    (282. + i as f32 * (w + 6.), 226., w, 28.)
+}
+pub const NOISE_OSC_PLOT: Rect = (282.0, 266.0, 548.0, 256.0);
+pub fn noise_osc_field(col: usize) -> Rect {
+    let w = (548. - 24.) / 3.;
+    (282. + col as f32 * (w + 12.), 538., w, 92.)
+}
+fn dsf_field(column: usize) -> Rect {
+    (282. + 188. * column as f32, 576., 172., 62.)
+}
+pub fn sampler_cloud_cell(n: usize) -> Rect {
+    let col = n % 4;
+    let row = n / 4;
+    let w = (548. - 30.) / 4.;
+    (282. + col as f32 * (w + 10.), 446. + row as f32 * 66., w, 58.)
+}
+pub fn sampler_simple_cell(is_cloud: bool) -> Rect {
+    if is_cloud {
+        (466., 540., 364., 90.)
+    } else {
+        (282., 540., 172., 90.)
+    }
+}
+pub fn spectral_cell(n: usize) -> Rect {
+    if n < 4 {
+        let w = (548. - 30.) / 4.;
+        (282. + n as f32 * (w + 10.), 494., w, 66.)
+    } else {
+        let w = (548. - 20.) / 3.;
+        (282. + (n - 4) as f32 * (w + 10.), 572., w, 66.)
+    }
+}
+pub fn live_cloud_cell(n: usize) -> Rect {
+    let col = n % 5;
+    let row = n / 5;
+    let w = (548. - 32.) / 5.;
+    (282. + col as f32 * (w + 8.), 448. + row as f32 * 96., w, 84.)
 }
 
 // Engine controls belong to the selected tab.
-fn engine_fields(j: usize, kind: Kind, visit: &mut dyn FnMut(usize, Rect, &'static str)) {
+fn engine_fields(
+    j: usize,
+    kind: Kind,
+    cloud_open: bool,
+    visit: &mut dyn FnMut(usize, Rect, &'static str),
+) {
     let u = stack(j);
     match kind {
         Kind::Basic => {
             visit(WAVE_X[j], WAVE_PAD, "Wave mix");
             visit(POSITIONS[j], position_slider(kind), "Pulse width");
         }
-        Kind::Fm => visit(POSITIONS[j], position_slider(kind), "FM index  ·  2:1"),
+        Kind::Noise => {
+            visit(POSITIONS[j], noise_osc_field(0), "Color tilt");
+            visit(u + 3, noise_osc_field(1), "Stereo width");
+            visit(u + 4, noise_osc_field(2), "Density");
+        }
         Kind::Table => {
             visit(u + 3, TABLE_FIELDS[0], "Spectral");
             visit(u + 4, TABLE_FIELDS[1], "Phase warp");
@@ -1195,36 +1283,58 @@ fn engine_fields(j: usize, kind: Kind, visit: &mut dyn FnMut(usize, Rect, &'stat
             visit(u + 3, dsf_field(1), "Ratio");
             visit(u + 4, dsf_field(2), "Tilt");
         }
-        Kind::LiveCloud | Kind::Sample | Kind::Granular | Kind::Resynthesis | Kind::Additive => {
-            let (start, count, group_size) = match kind {
-                Kind::LiveCloud => (grain(j) + 1, 10, 5),
-                Kind::Additive => (additive(j), 7, 7),
-                Kind::Resynthesis => (scan(j), 7, 7),
-                _ => (grain(j), 14, 7),
-            };
-            for n in 0..count {
-                let key = if kind.player() {
-                    match n {
-                        0 | 1 => trim(j) + n,
-                        2 => PLAYBACK + j,
-                        _ => start + n - 3,
-                    }
-                } else {
-                    start + n
-                };
-                let label = if kind == Kind::LiveCloud && n == 0 {
+        Kind::Sample => {
+            visit(trim(j), SAMPLE_TRIM_IN, "In");
+            visit(trim(j) + 1, SAMPLE_TRIM_OUT, "Out");
+            if cloud_open {
+                let keys = [
+                    (PLAYBACK + j, "Playback"),
+                    (grain(j), "Cloud"),
+                    (grain(j) + 1, "Position"),
+                    (grain(j) + 2, "Size"),
+                    (grain(j) + 3, "Density"),
+                    (grain(j) + 4, "Scatter"),
+                    (grain(j) + 5, "Detune"),
+                    (grain(j) + 6, "Width"),
+                    (grain(j) + 7, "Reverse"),
+                    (grain(j) + 8, "Window"),
+                    (grain(j) + 9, "Freeze"),
+                    (grain(j) + 10, "Grain pitch"),
+                ];
+                for (n, (key, label)) in keys.into_iter().enumerate() {
+                    visit(key, sampler_cloud_cell(n), label);
+                }
+            } else {
+                visit(PLAYBACK + j, sampler_simple_cell(false), "Playback");
+                visit(grain(j), sampler_simple_cell(true), "Cloud");
+            }
+        }
+        Kind::LiveCloud => {
+            for n in 0..10 {
+                let key = grain(j) + 1 + n;
+                let label = if n == 0 {
                     "Lookback"
                 } else {
                     ENGINE_LABELS[engine_control(key).unwrap().1]
                 };
-                visit(
-                    key,
-                    engine_field(n, group_size, if count == 7 { 548. } else { 450. }),
-                    label,
-                );
+                visit(key, live_cloud_cell(n), label);
             }
         }
-        _ => (),
+        Kind::Additive => {
+            let start = additive(j);
+            for n in 0..7 {
+                let key = start + n;
+                visit(key, spectral_cell(n), ENGINE_LABELS[engine_control(key).unwrap().1]);
+            }
+        }
+        Kind::Resynthesis => {
+            let start = scan(j);
+            for n in 0..7 {
+                let key = start + n;
+                visit(key, spectral_cell(n), ENGINE_LABELS[engine_control(key).unwrap().1]);
+            }
+        }
+        Kind::LiveIn => (),
     }
 }
 
@@ -1257,7 +1367,27 @@ pub fn shape_points(i: usize) -> [f32; 9] {
     })
 }
 pub const BODY_PLACE: Rect = (659.0, 82.0, 195.0, 31.0);
-pub const BODY_GRAPH: Rect = (287.0, 131.0, 566.0, 185.0);
+pub const BODY_GRAPH: Rect = (287.0, 126.0, 566.0, 152.0);
+pub const RESONANCE_BAND_TITLES: [&str; 3] = ["Exciter", "Body", "Decay & Output"];
+pub const RESONANCE_BANDS: [[usize; 4]; 3] = [
+    [225, 226, 237, 227],
+    [231, 233, 236, 235],
+    [228, 229, 232, 224],
+];
+pub fn resonance_band_y(band: usize) -> f32 {
+    292. + band as f32 * 114.
+}
+pub fn resonance_cell(band: usize, col: usize) -> Rect {
+    let w = (566. - 30.) / 4.;
+    (
+        287. + col as f32 * (w + 10.),
+        resonance_band_y(band) + 22.,
+        w,
+        82.,
+    )
+}
+pub const ENV_SPREAD_SLIDER: Rect = (274., 74., 160., 32.);
+pub const ENV_SPREAD_GRID: Rect = (444., 74., 246., 32.);
 pub const ENV_MODE: Rect = (706., 75., 150., 30.);
 pub const SETTINGS_AMP_MODE: Rect = (546., 292., 154., 26.);
 pub const SETTINGS_TOUCH_PERSIST: Rect = (706., 292., 154., 26.);
@@ -1283,25 +1413,30 @@ pub fn knot(x: f32) -> usize {
     SHAPE + crate::studio::pick((x - TRANSFER.0) / TRANSFER.2, 9)
 }
 pub fn osc_column(j: usize) -> Rect {
-    (16., 64. + 156. * j as f32, 246., 150.)
+    (16., 64. + 156. * j as f32, 246., 136.)
 }
 pub fn osc_header(j: usize) -> Rect {
     let (x, y, w, _) = osc_column(j);
-    (x, y, w, 36.)
+    (x, y, w, 39.)
 }
 pub fn osc_bypass(j: usize) -> Rect {
-    (osc_column(j).0 + 5., osc_column(j).1 + 5., 24., 26.)
+    power_rect(osc_header(j))
+}
+pub fn power_rect((x, y, _, h): Rect) -> Rect {
+    (x + 5., y + (h * 0.5).round() - 13., 24., 26.)
 }
 pub fn osc_engine(j: usize) -> Rect {
-    let (x, _, w, _) = osc_column(j);
-    (x + 7., osc_column(j).1 + 37., w - 14., 27.)
-}
-pub fn engine_rect(j: usize, kind: Kind) -> Rect {
-    let (x, y, w, h) = osc_engine(j);
-    (x, y, if kind.live() { 115. } else { w }, h)
+    let (x, y, ..) = osc_header(j);
+    (x + 75., y + 6., 90., 28.)
 }
 pub fn osc_wave(j: usize) -> Rect {
-    (osc_column(j).0 + 84., osc_column(j).1 + 4., 155., 29.)
+    let (x, y, w, _) = osc_header(j);
+    let (left, _, width, _) = osc_engine(j);
+    let start = left + width + 5.;
+    (start, y + 6., x + w - 7. - start, 28.)
+}
+pub fn osc_control_y((_, y, _, h): Rect) -> f32 {
+    y + (h - 16.) * 0.5
 }
 pub fn frame_index(x: f32, count: usize) -> usize {
     (((x - FRAME_STRIP.0) / FRAME_STRIP.2 * count as f32) as usize).min(count - 1)
@@ -1313,58 +1448,88 @@ pub fn frame_span(count: usize) -> (f32, f32) {
 }
 
 pub const FILTER_BUS: Rect = (16., 541., 858., 111.);
-pub const FILTER_BLEND: Rect = (185., 548., 124., 96.);
-pub const ORDER_MENU: Rect = (28., 549., 146., 26.);
-pub const FILTER_FM: Rect = (758., 551., 104., 28.);
-pub const FILTER_RATES: [Rect; 2] = [(758., 584., 104., 26.), (758., 614., 104., 26.)];
-pub fn voice_row(j: usize) -> Rect {
-    (16., 64. + j as f32 * 159., 858., 151.)
+pub const FILTER_BLEND: Rect = (218., 548., 136., 98.);
+pub const ORDER_MENU: Rect = (28., 549., 180., 26.);
+pub const FILTER_BUS_TRACKS: Rect = (368., 552., 496., 90.);
+pub fn filter_row(j: usize, expanded: usize) -> Rect {
+    let mut y = 64.;
+    for i in 0..j {
+        y += if i == expanded { 334. } else { 61. } + 7.;
+    }
+    let h = if j == expanded { 334. } else { 61. };
+    (16., y, 858., h)
 }
-pub fn filter_plot(j: usize) -> Rect {
-    (28., voice_row(j).1 + 40., 179., 62.)
+pub fn filter_plot(j: usize, expanded: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, expanded);
+    if j == expanded {
+        (28., y + 44., 424., 180.)
+    } else {
+        (114., y + 8., 120., 45.)
+    }
 }
-pub fn filter_sends(j: usize) -> Rect {
-    (95., voice_row(j).1 + 6., 277., 27.)
+pub fn filter_mod_overlay(j: usize, expanded: usize, is_res: bool) -> Rect {
+    let (gx, gy, gw, gh) = filter_plot(j, expanded);
+    let h = 34.;
+    let top = gy + gh - (if is_res { h + 6. } else { h * 2. + 12. });
+    (gx + 10., top, gw - 20., h)
+}
+pub fn filter_response_pad(j: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, j);
+    (28., y + 232., 154., 92.)
+}
+pub fn filter_sends(j: usize, expanded: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, expanded);
+    if j == expanded {
+        (114., y + 8., 338., 28.)
+    } else {
+        (244., y + 16., 304., 28.)
+    }
+}
+pub fn filter_spread_bar(j: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, j);
+    (476., y + 8., 154., 28.)
+}
+pub fn filter_spread_grid(j: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, j);
+    (638., y + 8., 222., 28.)
+}
+pub fn filter_drive_place(j: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, j);
+    (770., y + 196., 90., 30.)
+}
+pub fn filter_expand_btn(j: usize, expanded: usize) -> Rect {
+    let (_, y, _, h) = filter_row(j, expanded);
+    (776., y + (h - 28.) * 0.5, 84., 28.)
 }
 pub fn is_send(k: usize) -> bool {
     (SEND..FX).contains(&k) || (SEND3..CHAIN_ORDER).contains(&k)
 }
-pub fn horizontal_filter(k: usize) -> bool {
-    is_send(k)
-        || FILTER_MODELS.contains(&k)
-        || FILTER_KEYS.iter().any(|&cut| k == cut || k == cut + 1)
-        || matches!(k, SERIES | PATHS | CHAIN_ORDER)
-}
-/// Each row has a response column and its own four-corner core column.
-/// The same compact fields handle automation, depth edits and route drops.
-pub fn filter_bars(mut visit: impl FnMut(usize, Rect, &'static str)) {
-    for (j, cut) in FILTER_KEYS.into_iter().enumerate() {
-        let y = voice_row(j).1;
-        let (left, top, width, height) = filter_sends(j);
+/// Visit interactive filter controls for the current expanded filter plus all sends and bus controls.
+pub fn filter_bars_view(expanded: usize, mut visit: impl FnMut(usize, Rect, &'static str)) {
+    for j in 0..FILTERS {
+        let (left, top, width, height) = filter_sends(j, expanded);
+        let narrow = ((width - 110.) / 3.).floor();
         for (i, label) in ["A", "B", "C", "Feed"].into_iter().enumerate() {
-            let offset = 64. * i as f32;
-            let w = if i == 3 { width - offset } else { 59. };
-            visit(FILTER_SENDS[j] + i, (left + offset, top, w, height), label);
-        }
-        visit(cut, (217., y + 37., 154., 31.), "Cutoff");
-        visit(cut + 1, (217., y + 71., 154., 31.), "Resonance");
-        visit(FILTER_MODELS[j], (28., y + 109., 157., 36.), "Model");
-        visit(cut + 2, (188., y + 106., 59., 39.), "Type");
-        visit(FILTER_TRACKS[j], (249., y + 106., 65., 39.), "Tracking");
-        visit(FILTER_MIX[j], (316., y + 106., 56., 39.), "Mix");
-        let mut x = 389.;
-        for (n, label) in ["Blend", "Input", "Shape", "Return", "Damp", "Delay"]
-            .into_iter()
-            .enumerate()
-        {
-            let w = [47., 44., 80., 49., 43., 58.][n];
-            visit(FILTER_TONES[j] + 1 + n, (x, y + 106., w, 39.), label);
-            x += w + 2.;
+            let x = left + narrow * i as f32;
+            let w = if i == 3 { width - narrow * 3. } else { narrow - 4. };
+            visit(FILTER_SENDS[j] + i, (x, top, w, height), label);
         }
     }
+    let j = expanded;
+    let y = filter_row(j, j).1;
+    visit(FILTER_TRACKS[j], (192., y + 240., 124., 78.), "Tracking");
+    visit(FILTER_MIX[j], (324., y + 240., 128., 78.), "Mix");
+    visit(FILTER_SPREAD[j], filter_spread_bar(j), "Spread");
+    let t = FILTER_TONES[j];
+    visit(t + 2, (476., y + 178., 156., 66.), "Drive");
+    visit(t + 3, (640., y + 188., 122., 46.), "Shape");
+    visit(t + 4, (476., y + 252., 122., 72.), "Return");
+    visit(t + 5, (606., y + 252., 122., 72.), "Damp");
+    visit(t + 6, (736., y + 252., 124., 72.), "Delay");
+
     visit(CHAIN_ORDER, ORDER_MENU, "Order");
-    visit(SERIES, (28., 579., 146., 31.), "F1 → F2");
-    visit(PATHS, (28., 613., 146., 31.), "F2 → F1");
+    visit(SERIES, (28., 582., 88., 62.), "F1 → F2");
+    visit(PATHS, (122., 582., 88., 62.), "F2 → F3");
 }
 
 pub const RACK_VISIBLE: usize = 7;
@@ -1542,10 +1707,12 @@ pub fn audio_destination(bus: usize, i: usize) -> Rect {
     (AUDIO_BUS_CARD[bus].0 + 8., 516. + i as f32 * 32., 408., 31.)
 }
 pub fn osc_input_rect(j: usize) -> Rect {
-    (osc_column(j).0 + 126., osc_column(j).1 + 37., 51., 27.)
+    let (x, y, w, h) = osc_header(j);
+    (x + 7., y + h, (w - 20.) * 0.5, 23.)
 }
 pub fn osc_capture_rect(j: usize) -> Rect {
-    (osc_column(j).0 + 181., osc_column(j).1 + 37., 58., 27.)
+    let (x, y, w, h) = osc_input_rect(j);
+    (x + w + 6., y, w, h)
 }
 pub fn insert_preview(slot: usize) -> Rect {
     (173., insert_row(slot).1 + 15., 105., 42.)
@@ -1689,75 +1856,63 @@ pub fn orbit_control(key: usize) -> Rect {
     )
 }
 pub const NOISE_TAB: Rect = (16.0, 532.0, 246.0, 36.0);
-pub const NOISE_SOURCE: Rect = (372.0, 84.0, 161.0, 32.0);
-pub const NOISE_LEVEL: Rect = (571.0, 78.0, 278.0, 42.0);
-pub const NOISE_MATRIX: Rect = (685.0, 343.0, 165.0, 32.0);
+pub const NOISE_SOURCE: Rect = (372.0, 84.0, 178.0, 32.0);
+pub const NOISE_PREVIEW: Rect = (286.0, 134.0, 564.0, 224.0);
+pub const NOISE_LEVEL: Rect = (296.0, 410.0, 128.0, 132.0);
+pub const NOISE_MATRIX: Rect = (685.0, 84.0, 165.0, 32.0);
 pub fn noise_link() -> Rect {
     (281., path_y(3) + 7., 80., 32.)
 }
 pub fn noise_send(j: usize) -> Rect {
-    (571., 167. + j as f32 * 51., 278., 42.)
+    (458., 410. + j as f32 * 56., 392., 46.)
 }
 pub fn noise_bars() -> impl Iterator<Item = (usize, Rect)> {
-    std::iter::once((AUX, NOISE_LEVEL)).chain(
-        FILTER_SENDS
-            .into_iter()
-            .enumerate()
-            .map(|(j, key)| (key + 3, noise_send(j))),
-    )
-}
-// Each group has three outgoing and four incoming amounts, including self.
-pub fn noise_cell(key: usize) -> Rect {
-    let k = key - NOISE_PM;
-    let col = k % 7;
-    (
-        389. + col as f32 * 61. + if col >= 3 { 27. } else { 0. },
-        437. + 71. * (k / 7) as f32,
-        61.,
-        46.,
-    )
+    FILTER_SENDS
+        .into_iter()
+        .enumerate()
+        .map(|(j, key)| (key + 3, noise_send(j)))
 }
 pub const OSC_MOD_TAB: Rect = (16.0, 574.0, 246.0, 36.0);
 pub const RESONANCE_TAB: Rect = (16.0, 616.0, 246.0, 36.0);
-pub const LOW_PANEL: Rect = (306.0, 71.0, 181.0, 120.0);
-pub const HIGH_PANEL: Rect = (490.0, 71.0, 180.0, 120.0);
-pub const STACK_PANEL: Rect = (673.0, 71.0, 192.0, 120.0);
-pub const SPREAD_PANEL: Rect = (305.0, 203.0, 560.0, 295.0);
-pub const PITCH_MOTION: Rect = (305.0, 511.0, 560.0, 128.0);
-fn drift_row(row: usize) -> Rect {
-    let (x, y, w, h) = PITCH_MOTION;
-    let ww = w / 3.;
-    (x + ww * row as f32, y + 26., ww, h - 30.)
+pub const LOW_PANEL: Rect = (306.0, 71.0, 274.0, 132.0);
+pub const HIGH_PANEL: Rect = (590.0, 71.0, 275.0, 132.0);
+pub const SPREAD_PANEL: Rect = (305.0, 215.0, 560.0, 242.0);
+pub const PITCH_MOTION: Rect = (305.0, 469.0, 560.0, 170.0);
+pub fn drift_cell(col: usize) -> Rect {
+    let w = (PITCH_MOTION.2 - 36.) / 4.;
+    (
+        PITCH_MOTION.0 + 10. + col as f32 * (w + 6.),
+        PITCH_MOTION.1 + 36.,
+        w,
+        122.,
+    )
 }
-pub fn voice_depth_rect(r: Rect, extra: bool) -> Rect {
-    (r.0 + 1., r.1 + if extra { 45. } else { 0. }, r.2 - 2., 45.)
-}
-pub const SPREAD_LABELS: [&str; 5] = ["Pitch", "Pan", "Level", "Amp timing", "Filter cutoff"];
+pub const SPREAD_LABELS: [&str; 3] = ["Pitch", "Pan", "Level"];
 pub fn spread_row(i: usize) -> Rect {
     (
         SPREAD_PANEL.0 + 6.,
-        SPREAD_PANEL.1 + 33. + 51. * i as f32,
-        100.,
-        50.,
+        SPREAD_PANEL.1 + 36. + 66. * i as f32,
+        102.,
+        60.,
     )
 }
 pub fn offset_travel(row: usize) -> f32 {
-    let height = spread_row(row % 5).3 - 12.;
-    if row % 5 == 2 {
+    let height = spread_row(row % 3).3 - 12.;
+    if row % 3 == 2 {
         height
     } else {
         height * 0.5
     }
 }
-pub fn offset_grid(row: usize) -> Rect {
-    let (_, y, _, h) = spread_row(row % 5);
-    if row >= 5 {
+pub fn offset_grid(row: usize, stack: bool) -> Rect {
+    let (_, y, _, h) = spread_row(row % 3);
+    if stack {
         (610., y, 192., h)
     } else {
-        (412., y, if row >= 3 { 390. } else { 192. }, h)
+        (412., y, 192., h)
     }
 }
-pub const SCAN_PLOT: Rect = (282.0, 247.0, 548.0, 283.0);
+pub const SCAN_PLOT: Rect = (282.0, 247.0, 548.0, 234.0);
 pub fn orbit_screen((x, y, w, h): Rect, v: [f32; 2]) -> (f32, f32) {
     (x + w * v[0], y + h * v[1])
 }
@@ -1794,16 +1949,17 @@ pub const LOAD_PARTS: [&str; 6] = [
     "Voice shape",
 ];
 pub const LOAD_ALL: u8 = (1 << 6) - 1;
-pub fn core_pad(j: usize) -> Rect {
-    (499., voice_row(j).1 + 9., 105., 92.)
+pub fn core_pad(j: usize, expanded: usize) -> Rect {
+    let (_, y, _, _) = filter_row(j, expanded);
+    (602., y + 46., 132., 120.)
 }
-pub fn core_rect(j: usize, n: usize) -> Rect {
-    let (_, y, _, h) = core_pad(j);
+pub fn core_rect(j: usize, n: usize, expanded: usize) -> Rect {
+    let (_, y, _, h) = core_pad(j, expanded);
     (
-        if n.is_multiple_of(2) { 390. } else { 611. },
-        if n < 2 { y } else { y + h - 42. },
-        102.,
-        42.,
+        if n.is_multiple_of(2) { 476. } else { 742. },
+        if n < 2 { y } else { y + h - 40. },
+        118.,
+        40.,
     )
 }
 // The direct and matrix modulation controls share a row per receiving oscillator.
@@ -1831,7 +1987,7 @@ pub const PATH_EXCITE: Rect = (594., 270., 110., 28.);
 pub const PATH_FX: Rect = (730., 199., 69., 42.);
 pub const PATH_OUT: Rect = (816., 199., 46., 42.);
 pub fn path_enabled(engines: [Kind; 3], key: usize) -> bool {
-    if (SYNC_DEPTH..EXTRA_VOICES).contains(&key) {
+    if (SYNC_DEPTH..SYNC_DEPTH + 3).contains(&key) {
         return engines[key - SYNC_DEPTH].cyclic();
     }
     if let Some((0 | 1, to @ 0..=2, _)) = matrix_address(key) {
@@ -1842,8 +1998,14 @@ pub fn path_enabled(engines: [Kind; 3], key: usize) -> bool {
 pub fn path_y(i: usize) -> f32 {
     355. + i as f32 * MOD_ROW_HEIGHT
 }
-pub fn osc_rate(j: usize) -> Rect {
-    (388., 146. + j as f32 * 49., 78., 32.)
+pub fn osc_mod_row_y(i: usize) -> f32 {
+    126. + i as f32 * 54.
+}
+pub fn osc_mod_drive(i: usize) -> Rect {
+    (560., osc_mod_row_y(i), 118., 50.)
+}
+pub fn osc_mod_curve(i: usize) -> Rect {
+    (684., osc_mod_row_y(i), 168., 50.)
 }
 pub fn path_preview(i: usize) -> Rect {
     (28., 124. + 68. * i as f32, 162., 56.)
@@ -1857,11 +2019,9 @@ pub fn path_filter(j: usize) -> Rect {
 }
 pub fn path_controls(mut visit: impl FnMut(usize, Rect)) {
     for i in 0..3 {
-        let y = osc_rate(i).1;
-        visit(175 + i, (489., y, 139., 32.));
-        for (j, key) in [SYNC_DEPTH + i, 178 + i].into_iter().enumerate() {
-            visit(key, (649. + j as f32 * 102., y - 7., 87., 46.));
-        }
+        let y = osc_mod_row_y(i);
+        visit(175 + i, (348., y + 9., 112., 32.));
+        visit(SYNC_DEPTH + i, (468., y + 2., 84., 46.));
     }
 }
 

@@ -144,7 +144,7 @@ impl Chord {
         voices: &[Voice],
         right: Option<&[Voice]>,
         routing: AmpRouting,
-        bypass: [bool; 3],
+        bypass: [bool; 4],
         knobs: &[f32; N],
         dt: f32,
     ) -> [f32; 2] {
@@ -321,7 +321,7 @@ mod tests {
             knobs[a + 2] = 1.;
         }
         let step =
-            |c: &mut Chord| c.advance(&[], None, AmpRouting::default(), [false; 3], &knobs, 0.01);
+            |c: &mut Chord| c.advance(&[], None, AmpRouting::default(), [false; 4], &knobs, 0.01);
         for note in [24, 24] {
             chord.press(Key {
                 note,
@@ -369,7 +369,7 @@ mod tests {
         }
         let dt = 0.001;
         let step = |chord: &mut Chord, off| {
-            chord.advance(&[], None, AmpRouting::default(), [off; 3], &knobs, dt)
+            chord.advance(&[], None, AmpRouting::default(), [off; 4], &knobs, dt)
         };
         // Two attacks of 2 ms and two of 128 ms. The fastest is halfway up.
         let up = step(&mut chord, false);

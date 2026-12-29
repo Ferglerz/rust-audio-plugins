@@ -34,18 +34,18 @@ fn menu_width(hit: Hit) -> f32 {
 const ROW: f32 = 29.;
 
 pub(super) fn select(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool) {
-    selector(d, r, label, c, on, None, 12.);
+    selector(d, r, label, c, on, 12.);
 }
 
 pub(super) fn table_select(d: &mut Draw, r: Rect, label: &str, c: Ink) {
-    selector(d, r, label, c, false, None, 13.);
+    selector(d, r, label, c, false, 13.);
 }
 
 pub(super) fn engine_button(d: &mut Draw, r: Rect, kind: Source, c: Ink) {
-    selector(d, r, kind.label(), c, false, Some(kind), 12.);
+    selector(d, r, kind.label(), c, false, 11.5);
 }
 
-fn selector(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, engine: Option<Source>, size: f32) {
+fn selector(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, size: f32) {
     let (x, y, w, h) = r;
     let hover = d.is_hovered(r);
     d.panel_fill(
@@ -57,25 +57,11 @@ fn selector(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool, engine: Option
         },
     );
     let ink = if on || hover { c } else { TEXT };
-    // The live input and oscillator rate menus share the narrowest buttons.
     let narrow = w <= 55.;
-    let inset = if let Some(kind) = engine {
-        let pad = if w < 130. { 4. } else { 9. };
-        menu_icons::engine(d, x + pad, y + h / 2., c, kind);
-        22. + 2. * pad
-    } else if narrow {
-        4.
-    } else {
-        7.
-    };
+    let inset = if narrow { 4. } else { 7. };
     let arrow = if narrow { 9. } else { 11. };
     d.with_label_font(|d| {
         let width = w - inset - arrow - 7.;
-        let label = if engine == Some(Source::Dsf) && d.text_width(DSF_NAME, size) <= width {
-            DSF_NAME
-        } else {
-            label
-        };
         let text = d.fit_text(paint::pressure_label(d, label, width, size), width, size);
         d.text_middle(x + inset, y + h / 2., &text, size, ink);
     });
@@ -257,8 +243,8 @@ impl Surface {
         Some(match hit {
             Hit::InputAction(a) => a.anchor(self, x, y)?,
             Hit::OscInputBus(j) => osc_input_rect(j),
-            Hit::OscRate(j) => osc_rate(j),
-            Hit::Engine(j) => engine_rect(j, self.engines()[j]),
+            Hit::OscRate(_) => OSC_RATE_BTN,
+            Hit::Engine(j) => osc_engine(j),
             Hit::Value(Value::Knob(i)) => {
                 let (_, r) = self.locate(i)?;
                 if r.3 == 90. {
@@ -693,9 +679,6 @@ impl Surface {
                         if kind == Kind::Basic && matches!(self.page, Page::Oscillators(_)) {
                             self.open_page(Page::Oscillators(j));
                         }
-                        if kind.player() {
-                            Value::Knob(grain(j)).once(self, cx, f32::from(kind == Kind::Granular));
-                        }
                         self.bank_edited(cx);
                     }
                     Hit::Value(Value::Knob(i)) => {
@@ -714,9 +697,6 @@ impl Surface {
                             n
                         };
                         Value::Knob(i).once(self, cx, index as f32 / (names.len() - 1) as f32);
-                        if let Some(j) = (0..FILTERS).find(|&j| core_corners(j).contains(&i)) {
-                            self.enable_blend(cx, j);
-                        }
                     }
                     Hit::TimingValue(k, steps) => self.set_timing(cx, k, steps, n),
                     Hit::Via(k) => self.set_via(cx, k, n.checked_sub(1)),

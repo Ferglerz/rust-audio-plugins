@@ -40,10 +40,8 @@ pub fn logo(d: &mut Draw) {
     }
 }
 
-pub fn response(d: &mut Draw, frame: &Frame, c: Ink, j: usize) {
-    let r = filter_plot(j);
-    let (x, y, w, h) = r;
-    grid(d, r, 8);
+pub fn response(d: &mut Draw, frame: &Frame, c: Ink, j: usize, expanded: usize) {
+    let (x, y, w, h) = filter_plot(j, expanded);
     let k = &frame.values;
     let rate = frame.rate * 2.;
     let section = filters::Section::new(k, j, frame.note, rate);
@@ -53,12 +51,17 @@ pub fn response(d: &mut Draw, frame: &Frame, c: Ink, j: usize) {
         let n = (0.65 + 0.36 * mag.max(0.001).log10()).clamp(0., 1.);
         (x + 2. + (w - 4.) * t, y + h - 4. - (h - 9.) * n)
     });
-    d.area_gradient_span(&points, y + h - 2., x, x + w, tint(c, 0.16), tint(c, 0.045));
+    // Float cleanly on PANEL without a black grid backdrop.
+    d.area_gradient_span(&points, y + h - 2., x, x + w, tint(c, 0.16), tint(c, 0.04));
     glow(d, &points, c);
     let px = x + w * filters::tracked(k, j, frame.note).clamp(0., 1.);
     let py = y + h * (1. - k[FILTER_KEYS[j] + 1]);
-    d.line(px, y, px, y + h, tint(c, 0.42), 1.);
-    bead(d, px, py, c);
+    d.line(px, y, px, y + h, tint(c, 0.35), 1.);
+    if j == expanded {
+        bead(d, px, py, c);
+    } else {
+        d.circle(px, py, 2.8, c, true);
+    }
 }
 
 pub(super) fn envelope_nodes(k: &[f32; N], start: usize, r: Rect) -> [(f32, f32); 3] {

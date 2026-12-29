@@ -95,12 +95,11 @@ pub(super) fn build(p: &mut Program, i: usize) {
     k[CUT2] = lp;
     k[RES2] = q;
     k[TRACK + 1] = if matches!(i, 7 | 9 | 17) { 1. } else { 0.54 };
-    k[VCF] = Program::core(18);
-    k[VCF + 1] = if matches!(i, 3 | 6 | 8 | 9 | 17) {
-        0.
+    k[VCF] = Program::core(if matches!(i, 3 | 6 | 8 | 9 | 17) {
+        crate::studio::CORE_SVF_12
     } else {
-        1.
-    };
+        crate::studio::CORE_IR3109
+    });
     d[ENV][CUT2] = amount;
     d[3][CUT2] = 0.065;
     d[PRESSURE][CUT2] = 0.16;

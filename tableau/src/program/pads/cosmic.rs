@@ -59,15 +59,15 @@ pub(super) fn voice(p: &mut Program, i: usize) {
     #[rustfmt::skip]
     let (layers, cutoff, resonance) = match i {
         0 => ([(Triangle, -12, 0, 0.35), (Table, -12, 3, 0.33), (Sine, 19, -2, 0.09)], 0.57, 0.20),
-        1 => ([(Dsf, 0, -3, 0.25), (Dsf, 0, 3, 0.25), (Organ, 7, 2, 0.15)], 0.48, 0.22),
-        2 => ([(Organ, 0, 0, 0.39), (Additive, 12, -2, 0.26), (Fm, 24, 4, 0.07)], 0.51, 0.16),
+        1 => ([(Dsf, 0, -3, 0.25), (Dsf, 0, 3, 0.25), (Table, 7, 2, 0.15)], 0.48, 0.22),
+        2 => ([(Table, 0, 0, 0.39), (Additive, 12, -2, 0.26), (Dsf, 24, 4, 0.07)], 0.51, 0.16),
         3 => ([(Saw, -12, 0, 0.34), (Table, 0, 5, 0.23), (Dsf, 12, -4, 0.12)], 0.47, 0.36),
         4 => ([(Sine, 0, 0, 0.24), (Triangle, 7, 2, 0.22), (Sine, 12, -1, 0.14)], 0.52, 0.12),
         5 => ([(Table, 0, 0, 0.37), (Pulse, -12, 3, 0.13), (Additive, 19, 2, 0.19)], 0.41, 0.25),
-        6 => ([(Fm, 0, 0, 0.29), (Sine, 12, -4, 0.14), (Sine, 12, 4, 0.14)], 0.49, 0.24),
+        6 => ([(Dsf, 0, 0, 0.29), (Sine, 12, -4, 0.14), (Sine, 12, 4, 0.14)], 0.49, 0.24),
         7 => ([(Dsf, -12, 0, 0.34), (Saw, -12, 4, 0.25), (Table, 0, -3, 0.22)], 0.29, 0.32),
-        8 => ([(Additive, 0, 0, 0.49), (Organ, 7, 2, 0.19), (Dsf, 19, -4, 0.10)], 0.55, 0.17),
-        9 => ([(Triangle, 0, 0, 0.34), (Fm, -12, -3, 0.21), (Pulse, 12, 1, 0.09)], 0.43, 0.29),
+        8 => ([(Additive, 0, 0, 0.49), (Table, 7, 2, 0.19), (Dsf, 19, -4, 0.10)], 0.55, 0.17),
+        9 => ([(Triangle, 0, 0, 0.34), (Dsf, -12, -3, 0.21), (Pulse, 12, 1, 0.09)], 0.43, 0.29),
         _ => unreachable!(),
     };
     let k = &mut p.live.knobs;
@@ -118,20 +118,24 @@ pub(super) fn voice(p: &mut Program, i: usize) {
         }
         3 => {
             // Slowly move between formants and an open pipe.
-            for (key, core) in core_corners(0).into_iter().zip([15, 8, 14, 9]) {
+            for (key, core) in core_corners(0).into_iter().zip([
+                crate::studio::CORE_FORMANT,
+                crate::studio::CORE_HARMONIC,
+                crate::studio::CORE_PIPE,
+                crate::studio::CORE_BANK,
+            ]) {
                 k[key] = Program::core(core);
             }
             let [x, y] = core_axes(0);
             k[x] = 0.5;
             k[y] = 0.5;
-            k[TONE + 1] = 0.54;
             k[POS_B] = 0.37;
             k[POS_C] = 0.55;
             d[0][x] = 0.41;
             d[1][y] = -0.44;
             d[15][POS_B] = 0.27;
             d[16][POS_C] = -0.25;
-            d[PRESSURE][TONE + 1] = 0.33;
+            d[PRESSURE][x] = 0.33;
         }
         4 => {
             // The fifth phase-modulates the octave in a slow arc.
@@ -166,7 +170,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             d[SLIDE][POS_A] = 0.25;
         }
         7 => {
-            k[MODEL] = 1. / 3.;
+            k[TONE] = Program::core(crate::studio::CORE_CASCADE_24);
             k[POS_A] = 0.56;
             k[POS_C] = 0.46;
             k[stack(1)..stack(1) + 3].copy_from_slice(&[1. / 3., 0.12, 0.78]);

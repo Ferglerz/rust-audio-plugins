@@ -238,9 +238,30 @@ impl AmpRouting {
     }
 }
 
+/// Shared by all scenes. An empty set leaves every section in circuit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionBypass {
+    pub noise: bool,
+    pub osc_mod: bool,
+    pub resonance: bool,
+}
+
+impl SectionBypass {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn sources(self, [a, b, c]: [bool; 3]) -> [bool; 4] {
+        [a, b, c, self.noise]
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Design {
     pub amp_routing: AmpRouting,
+    #[serde(default, skip_serializing_if = "SectionBypass::is_empty")]
+    pub bypass: SectionBypass,
     #[serde(default)]
     pub offsets: crate::unison::Offsets,
     maps: Modifiers,
@@ -252,7 +273,8 @@ pub struct Design {
     #[serde(default)]
     pub input: crate::input::InputDesign,
     pub eco: bool,
-    pub filter_fm: bool,
+    #[serde(default)]
+    pub filter_post_drive: [bool; FILTERS],
     pub split_envelopes: bool,
     pub midi: [u8; 4 + SLOTS.len()],
     pub pad: crate::studio::Pad,

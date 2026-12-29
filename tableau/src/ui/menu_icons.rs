@@ -53,12 +53,6 @@ pub(super) fn engine(d: &mut Draw, x: f32, y: f32, ink: Ink, kind: Source) {
             let line = std::array::from_fn::<_, 15, _>(|i| (x + 1.55 * i as f32, y + points[i]));
             d.poly(&line, ink, 1.35);
         }
-        Source::Organ => {
-            for (i, h) in [7., 11., 15., 11., 7.].into_iter().enumerate() {
-                d.rounded_rect(x + 1. + i as f32 * 4.5, y + 7. - h, 2.8, h, 1., ink);
-            }
-        }
-        Source::Fm => trace(d, x, y, ink, |t| (TAU * t + 1.5 * wave(t * 2.)).sin()),
         Source::Sample => {
             for (i, h) in [2., 4., 7., 4., 6., 3., 4., 2., 3., 1.5, 1.]
                 .into_iter()
@@ -66,20 +60,6 @@ pub(super) fn engine(d: &mut Draw, x: f32, y: f32, ink: Ink, kind: Source) {
             {
                 let u = x + 1. + i as f32 * 2.;
                 d.line(u, y - h, u, y + h, ink, 1.35);
-            }
-        }
-        Source::Granular => {
-            for (a, b) in [
-                (1., 0.),
-                (5., -4.),
-                (6., 4.),
-                (10., 0.),
-                (13., -6.),
-                (16., 3.),
-                (21., -2.),
-                (20., 6.),
-            ] {
-                d.circle(x + a, y + b, 1.55, ink, true);
             }
         }
         Source::Additive => {

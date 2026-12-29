@@ -342,11 +342,21 @@ impl Surface {
                     let label = if j >= 4 { "duration" } else { "rate" };
                     (format!("{} {label}", SOURCES[j + 13]), value)
                 }
-                Hit::Offset(osc, row, voice) => {
-                    let n = self.controls.view_design().offsets.coefficient(osc, row, voice);
-                    let slot = if row >= 5 { "lane" } else { "voice" };
+                Hit::Offset(target, voice) => {
+                    let n = self.controls.view_design().offsets.coeff(target, voice);
+                    let (name, slot) = match target {
+                        crate::unison::SpreadRow::Osc { row, stack, .. } => (
+                            SPREAD_LABELS[row],
+                            if stack { "lane" } else { "voice" },
+                        ),
+                        crate::unison::SpreadRow::AmpTiming => ("Amp timing", "voice"),
+                        crate::unison::SpreadRow::FilterCutoff(j) => (
+                            ["F1 cutoff", "F2 cutoff", "F3 cutoff"][j],
+                            "voice",
+                        ),
+                    };
                     (
-                        format!("{} · {slot} {}", SPREAD_LABELS[row % 5], voice + 1),
+                        format!("{name} · {slot} {}", voice + 1),
                         format!("{:+.1}% of spread", 100. * n),
                     )
                 }

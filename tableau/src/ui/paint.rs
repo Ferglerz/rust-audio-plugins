@@ -82,10 +82,15 @@ pub(super) fn color(i: usize) -> Ink {
             || LOWER[j].contains(&i)
             || UPPER[j].contains(&i)
             || VARIATION[j].contains(&i)
-            || i == WARMTH[j]
-            || i == DRIFT_MIX + j
     }) {
         return LFO_COLORS[j];
+    }
+    if let Some(j) = FILTER_MODE_Y
+        .iter()
+        .position(|&k| k == i)
+        .or_else(|| FILTER_SPREAD.iter().position(|&k| k == i))
+    {
+        return [APRICOT, SKY, LIME][j];
     }
     match i {
         AUX | NOISE_PM..NOISE_END => LFO_COLORS[3],
@@ -101,9 +106,9 @@ pub(super) fn color(i: usize) -> Ink {
         INPUT_BASE.. => AQUA,
         0..=4 | 17..=18 => AQUA,
         5..=9 | 19..=20 => IRIS,
-        CUTOFF..=MODE | TRACK | MODEL | WET | SEND..=85 => APRICOT,
-        CUT2..=MODE2 | 74 | 76 | 78..=80 | 86.. => SKY,
-        DRIVE_A..=30 => STAGE[(i - DRIVE_A) / 2],
+        CUTOFF..=MODE | TRACK | WET | SEND..=85 => APRICOT,
+        CUT2..=MODE2 | 74 | 78 | 86.. => SKY,
+        DRIVE_A..=26 => STAGE[(i - DRIVE_A) / 2],
         42..=48 | 59..=63 => LFO_COLORS[2],
         49..=53 => AQUA,
         54..=58 => IRIS,
@@ -164,10 +169,14 @@ pub(super) fn quiet(d: &mut Draw, r: Rect, text: &str, c: Ink, on: bool) {
 }
 
 pub(super) fn bar(d: &mut Draw, r: Rect, name: &str, value: &str, n: f32, c: Ink) {
+    bar_from(d, r, name, value, 0., n, c);
+}
+
+fn bar_from(d: &mut Draw, r: Rect, name: &str, value: &str, start: f32, n: f32, c: Ink) {
     let (x, y, w, h) = r;
     d.with_label_font(|d| d.text(x + 2., y + 15., name, 12., TEXT));
     d.text_right(x + w - 2., y + 15., value, 12., c);
-    slider_fill(d, (x + 3., y + h - 8.5, w - 6.), 7.2, 0., n, c);
+    slider_fill(d, (x + 3., y + h - 8.5, w - 6.), 7.2, start, n, c);
 }
 
 pub(super) fn slider_fill(
@@ -194,9 +203,27 @@ pub(super) fn osc_caption(d: &mut Draw, r: Rect, label: &str, value: &str, ink: 
     // A signed two-digit pitch can be wider than the default readout.
     let scale = ((r.2 - 2.) / (label_width + gap + value_width)).min(1.);
     let x = r.0 + (r.2 - scale * (label_width + gap + value_width)) * 0.5;
-    let y = r.1 + 76.;
+    let y = r.1 + r.3 - 10.;
     d.with_label_font(|d| d.text(x, y, label, 12. * scale, TEXT));
     d.text(x + (label_width + gap) * scale, y, value, 11.5 * scale, ink);
+}
+
+pub(super) fn osc_knob_dots(d: &mut Draw, p: &Patch, key: usize, mut r: Rect, cy: f32) {
+    // Leave the modulation arc clear even with the live input toolbar above it.
+    r.1 = (r.1 + 6.).min(cy - 27.);
+    oscillators::route_dots(d, p, key, r, "", 11.5, 0.);
+}
+
+pub(super) fn oscillators_route_dots(
+    d: &mut Draw,
+    p: &Patch,
+    key: usize,
+    r: Rect,
+    label: &str,
+    size: f32,
+    reserved: f32,
+) {
+    oscillators::route_dots(d, p, key, r, label, size, reserved);
 }
 
 fn labeled_dial(
@@ -264,6 +291,17 @@ fn envelope_link(d: &mut Draw, r: Rect, linked: bool) {
     if linked {
         d.poly(&[point(-4., 0.), point(4., 0.)], ink, 1.65);
     }
+}
+
+fn random_group(d: &mut Draw) {
+    let (x, y, ..) = RANDOM_PANEL;
+    d.panel_fill(RANDOM_PANEL, tint(TEXT, 0.065));
+    let (cx, cy) = (x + 13., y + 13.);
+    d.outline_rounded(cx - 6.5, cy - 6.5, 13., 13., 3., TEXT, 1.3);
+    for (dx, dy) in [(-3., -3.), (3., -3.), (0., 0.), (-3., 3.), (3., 3.)] {
+        d.circle(cx + dx, cy + dy, 1.1, TEXT, true);
+    }
+    d.with_label_font(|d| d.text(x + 25., cy + 4., "Random", 12.5, TEXT));
 }
 
 fn eco_leaf(d: &mut Draw, on: bool) {
@@ -590,12 +628,10 @@ impl Surface {
             );
         }
         d.line(SOURCE_X, 104., SOURCE_X, 642., LINE, 1.);
-        let dividers = [
-            top,
-            source(KEY_SOURCE).1 - 8.,
-            source(7).1 - 2.,
-            source(MAIN_MOD).1 - 2.,
-        ];
+        random_group(d);
+        let divider = source(VELOCITY).1 - 3.;
+        d.line(MOD_STRIP.0 + 10., divider, SOURCE_X - 10., divider, LINE, 1.);
+        let dividers = [top, source(KEY_SOURCE).1 - 7.];
         for &y in &dividers[usize::from(linked)..] {
             d.line(
                 SOURCE_X + 12.,
@@ -650,10 +686,14 @@ impl Surface {
                 22 => "Strike",
                 MAIN_MOD => "Main",
                 AUX_MOD => "Aux",
+                GAIN_REDUCTION => "Gain red",
                 GLIDE_VELOCITY => "Glide",
                 _ => SOURCES[s],
             };
-            let meter_below = matches!(s, 3..=6 | 13 | 14 | 23..=26 | GLIDE_VELOCITY);
+            let meter_below = matches!(
+                s,
+                MAIN_MOD | AUX_MOD | GAIN_REDUCTION | VELOCITY | PRESSURE | SLIDE | GLIDE_VELOCITY
+            );
             let cy = y + if matches!(s, 7 | 8) {
                 10.
             } else if meter_below {
@@ -746,7 +786,7 @@ impl Surface {
             if manual {
                 let j = s - 9;
                 let r = macro_dial(j);
-                let center = (r.0 + r.2 * 0.5, r.1 + 29.);
+                let center = (r.0 + r.2 * 0.5, r.1 + 18.);
                 let n = self.controls.macros[j].amount.value();
                 let value = if j >= 2 && design.generators[j - 2].mode != 0 {
                     availability::macro_rate(design.generators[j - 2].sync, n)
@@ -754,22 +794,20 @@ impl Surface {
                     format!("{:.0}%", n * 100.)
                 };
                 if d.is_hovered(r) {
-                    d.soft_circle(center.0, center.1, 32., tint(c, 0.27));
+                    d.soft_circle(center.0, center.1, 22., tint(c, 0.27));
                 }
-                plots::amount_dial(d, center, 21., n, c);
+                plots::amount_dial(d, center, 14., n, c);
                 if f.voices > 0 && (live - n).abs() > 0.002 {
-                    plots::range(d, center, 25., n, live, TEXT);
+                    plots::range(d, center, 17.5, n, live, TEXT);
                 }
-                d.text_centered(center.0, r.1 + 66., &value, 11.5, c);
+                d.text_centered(center.0, r.1 + r.3 - 3., &value, 11., c);
                 continue;
             }
             let n = live;
-            let (left, width, cy) = if matches!(s, 17..=22) {
-                (MOD_PREVIEW_X, MOD_PREVIEW_WIDTH, cy)
-            } else if meter_below {
+            let (left, width, cy) = if meter_below {
                 (x + 10., w - 14., y + h - 3.)
             } else {
-                (x + 103., w - 111., cy)
+                (MOD_PREVIEW_X, MOD_PREVIEW_WIDTH, cy)
             };
             if bipolar_source(s) {
                 slider_fill(d, (left, cy, width), 3., 0.5, 0.5 + 0.5 * n, c);
@@ -786,8 +824,10 @@ impl Surface {
     fn knobs(&self, d: &mut Draw, p: &Patch, f: &Frame, page: Page, overview: bool) {
         let drop = destination(self.hovered());
         let bypass = self.controls.library.read().bypass;
+        let engines = self.engines();
+        let view = self.view_state();
         let dimmed = d.dimmed;
-        knobs_for(page, self.engines(), |key, r, label| {
+        knobs_for_view(page, engines, view, |key, r, label| {
             // The overview includes all three strips. Only the lower editor
             // follows the selected oscillator. Shared voice settings stay lit.
             let owner = POSITIONS
@@ -800,18 +840,24 @@ impl Surface {
             d.dimmed = dimmed
                 || match (owner, page) {
                     (Some(j), _) | (_, Page::Oscillators(j)) => bypass[j],
-                    (_, Page::Unison(j)) => bypass[j] && !matches!(key, 241 | 242),
+                    (_, Page::Unison(j)) => bypass[j],
+                    (None, Page::OscMod(_)) => {
+                        let osc = DRIVES
+                            .iter()
+                            .position(|&dr| key == dr || key == dr + 1)
+                            .unwrap_or(0);
+                        bypass[osc]
+                    }
                     _ => false,
                 };
             let state = self.knob_state(key);
-            if let Page::Unison(j) = page {
+            if let Page::Unison(_) = page {
                 if point_in_rect(r.0, r.1, SPREAD_PANEL) {
                     return; // Spread rows draw their own depth and amount bars.
                 }
-                if key == stack(j) {
-                    self.voices(d, j, p, r);
-                    return;
-                }
+            }
+            if matches!(page, Page::Motion(_)) && key == 241 {
+                return; // Source envelopes header draws Amp timing spread inline.
             }
             state.draw(d, |d| {
                 if let Some(pad) = pads::Pad::triangle(key, r) {
@@ -822,20 +868,25 @@ impl Surface {
                     self.draw_pad(d, p, f, pads::Pad::wave(j));
                     return;
                 }
-                if let Some(j) = OSC_TRACK.iter().position(|&i| i == key) {
-                    self.tracking_keyboard(d, p, f, j);
-                    return;
-                }
                 if STAGES.contains(&key) {
                     self.osc_dial(d, p, f, key, r, label);
                     return;
                 }
-                if OSC_SYMMETRY.contains(&key) || POSITIONS.contains(&key) {
-                    self.osc_slider(d, p, f, key, r, label);
+                if let Some((style, bipolar_track, compact)) =
+                    self.track_for_knob(page, engines, key, p, f)
+                {
+                    if compact {
+                        self.draw_compact_track(d, p, f, key, r, label, style, bipolar_track);
+                    } else {
+                        self.draw_track_cell(d, p, f, key, r, label, style, bipolar_track);
+                    }
                     return;
                 }
-                if engine && r.3 <= 36. {
-                    self.osc_field(d, p, f, key, r, label);
+                if OSC_SYMMETRY.contains(&key)
+                    || OSC_TRACK.contains(&key)
+                    || POSITIONS.contains(&key)
+                {
+                    self.osc_slider(d, p, f, key, r, label);
                     return;
                 }
                 if self.source().is_none() && self.discrete(d, r, key, label, p, f) {
@@ -850,9 +901,18 @@ impl Surface {
                 let n = p.knobs[key];
                 let paired = overview && self.source().is_none();
                 if paired {
-                    layout.cy = r.1 + 36.;
+                    layout.cy = osc_control_y(r);
+                } else if overview {
+                    layout.label_y = r.1 + 12.;
+                    layout.cy = r.1 + r.3 * 0.5;
+                    layout.value_y = r.1 + r.3 - 4.;
+                } else if key == AUX && matches!(page, Page::Noise(_)) {
+                    layout.radius = 30.;
+                    layout.cy = r.1 + r.3 * 0.5 + 2.;
+                    layout.label_y = r.1 + 16.;
+                    layout.value_y = r.1 + r.3 - 10.;
                 }
-                if self.source().is_none() {
+                if self.source().is_none() && matches!(key, 3 | 8 | 45) {
                     if let Some(field) = fields::Field::new(key, r) {
                         field.draw(d, label, p, f, c, self);
                         return;
@@ -903,7 +963,7 @@ impl Surface {
                     }
                 }
                 if last.is_some() && engine {
-                    oscillators::route_dots(d, p, key, (r.0, r.1 + 6., r.2, r.3), "", 11.5, 0.);
+                    osc_knob_dots(d, p, key, r, layout.cy);
                 }
                 if let Some(s) = self.source().or(last) {
                     let depth = p.depth[s][key];
@@ -1412,16 +1472,22 @@ impl Surface {
             Page::Noise(osc) | Page::OscMod(osc) | Page::Resonance(osc) | Page::Unison(osc) | Page::Oscillators(osc) => {
                 self.osc_overview(current, d, p, f);
                 self.knobs(d, p, f, current, true);
+                let dimmed = d.dimmed;
                 if let Some(active) = current.detail() {
                     self.accordion(d, p, f, osc, active);
                 } else if matches!(current, Page::Noise(_)) {
+                    d.dimmed |= self.controls.design.read().bypass.noise;
                     self.noise(d, p, f);
+                    self.knobs(d, p, f, current, false);
                 } else if matches!(current, Page::Resonance(_)) {
+                    d.dimmed |= self.controls.design.read().bypass.resonance;
                     self.resonance(d, f);
                     self.knobs(d, p, f, current, false);
                 } else {
                     self.osc_modulation(d, p, f);
+                    self.knobs(d, p, f, current, false);
                 }
+                d.dimmed = dimmed;
                 return;
             }
             Page::Filters => self.filters(d, p, f),
@@ -1534,7 +1600,7 @@ impl Surface {
             d.outline(OUTPUT, tint(SOURCE[s], 0.48));
         }
         self.performance_wheels(d, p, f);
-        self.keyboard_with_spectrum(d, f.rate);
+        self.keyboard_with_spectrum(d, p, f.rate);
         self.chord_bracket(d, f.chord);
         self.cable(d);
         self.state(Hit::History(false))
@@ -1589,6 +1655,158 @@ impl Surface {
 }
 
 impl Surface {
+    fn track_for_knob(
+        &self,
+        page: Page,
+        engines: [Kind; 3],
+        key: usize,
+        p: &Patch,
+        f: &Frame,
+    ) -> Option<(tracks::Track, bool, bool)> {
+        use tracks::Track;
+        match page {
+            Page::Oscillators(j) => {
+                let u = stack(j);
+                let kind = engines[j];
+                if key == u {
+                    return Some((
+                        Track::VoicesFan {
+                            count: self.effective_voices(j, &f.values),
+                        },
+                        false,
+                        true,
+                    ));
+                }
+                if key == u + 1 {
+                    return Some((Track::DetuneFan, false, true));
+                }
+                if key == u + 2 {
+                    return Some((Track::Stereo, false, true));
+                }
+                if kind == Kind::Table {
+                    if key == u + 3 {
+                        return Some((Track::HarmonicsSkyline, false, true));
+                    }
+                    if key == u + 4 {
+                        return Some((Track::Phase, false, true));
+                    }
+                }
+                if kind == Kind::Noise {
+                    if key == POSITIONS[j] {
+                        return Some((Track::NoiseColorTilt, true, false));
+                    }
+                    if key == u + 3 {
+                        return Some((Track::Stereo, false, false));
+                    }
+                    if key == u + 4 {
+                        return Some((Track::NoiseDensity, false, false));
+                    }
+                }
+                if kind == Kind::Dsf {
+                    if key == POSITIONS[j] {
+                        return Some((Track::SpectralTilt, false, false));
+                    }
+                    if key == u + 3 {
+                        return Some((Track::HarmonicsSkyline, false, false));
+                    }
+                    if key == u + 4 {
+                        return Some((Track::SpectralTilt, false, false));
+                    }
+                }
+                if let Some((owner, n)) = engine_control(key) {
+                    if owner == j {
+                        return Some(match n {
+                            0 | 1 => (Track::Time, false, true),
+                            2 => (Track::PlaybackToggle, false, false),
+                            3 => (Track::CloudMorph, false, false),
+                            4 => (Track::Time, false, false),
+                            5 => (Track::GrainSize, false, false),
+                            6 => (Track::GrainDensity, false, false),
+                            7 => (Track::ScatterDots, false, false),
+                            8 => (Track::DetuneFan, false, false),
+                            9 => (Track::Stereo, false, false),
+                            10 => (Track::ReverseSplit, false, false),
+                            11 => (Track::GrainWindow, false, false),
+                            12 => (Track::FreezeLock, false, false),
+                            13 => (Track::PitchRuler, true, false),
+                            14 => (Track::PartialsHorizon, false, false),
+                            15 => (Track::StretchAccordion, true, false),
+                            16 => (Track::OddBiasWave, false, false),
+                            17 => (Track::RollOffDynamic, false, false),
+                            18 => (Track::Phase, false, false),
+                            19 => (Track::FadeRibbons, false, false),
+                            20 => (Track::InharmonicBeat, false, false),
+                            21 => (Track::SpectralTilt, true, false),
+                            22 => (Track::Time, false, false),
+                            23 => (Track::ScanRate, true, false),
+                            24 => (Track::BlurPeaks, false, false),
+                            25 => (Track::HarmonicsSkyline, false, false),
+                            26 => (Track::TransientSpike, false, false),
+                            _ => (Track::FormantShift, true, false),
+                        });
+                    }
+                }
+                None
+            }
+            Page::Unison(j) => {
+                if key == LOWER[j][1] || key == UPPER[j][1] {
+                    return Some((Track::WaveMorph, false, true));
+                }
+                if key == LOWER[j][2] {
+                    return Some((Track::ShiftRuler { upper: false }, false, true));
+                }
+                if key == UPPER[j][2] {
+                    return Some((Track::ShiftRuler { upper: true }, false, true));
+                }
+                let [depth, scatter, _, phase, _, _, rate] = VARIATION[j];
+                if key == depth {
+                    return Some((Track::DriftDiverge, false, false));
+                }
+                if key == rate {
+                    return Some((Track::Rate, false, false));
+                }
+                if key == scatter {
+                    return Some((Track::ScatterDots, false, false));
+                }
+                if key == phase {
+                    return Some((Track::FreePhase, false, false));
+                }
+                None
+            }
+            Page::Resonance(_) => match key {
+                226 => Some((Track::StrikeImpulse, false, false)),
+                237 => Some((Track::MalletHardness, false, false)),
+                227 => Some((Track::BowFriction, false, false)),
+                231 => Some((Track::PitchRuler, true, false)),
+                233 => Some((Track::StiffnessWispBlock, false, false)),
+                236 => Some((Track::PartialsHorizon, false, false)),
+                235 => Some((Track::PickupNode, false, false)),
+                228 => Some((Track::Decay, false, false)),
+                229 => Some((Track::CutHigh, false, false)),
+                232 => Some((Track::SpectralTilt, false, false)),
+                224 => Some((Track::Mix, false, false)),
+                _ => None,
+            },
+            Page::Filters => match key {
+                k if k == PATHS + 1 => Some((Track::Stereo, false, false)),
+                k if k == PATHS + 2 => Some((Track::CrossfeedX, false, false)),
+                k if k == PATHS + 3 => Some((
+                    Track::ShaperCurve {
+                        shape: crate::studio::pick(
+                            p.knobs[PATHS + 4],
+                            crate::studio::MEMORYLESS_SHAPES,
+                        ),
+                    },
+                    false,
+                    false,
+                )),
+                k if k == PATHS + 5 => Some((Track::CutLow, false, false)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn resonance(&self, d: &mut Draw, f: &Frame) {
         let k = &f.values;
         let c = color(BODY);
@@ -1611,14 +1829,19 @@ impl Surface {
         );
         d.text(404., 103., &format!("{n} modes"), 13., c);
         self.knob_state(236).draw(d, |d| {
-            plots::grid(d, BODY_GRAPH, 16);
             let (x, y, w, h) = BODY_GRAPH;
+            d.line(x, y + h, x + w, y + h, LINE, 1.);
             for i in 0..n {
                 let x = x + w * (i as f32 + 0.5) / n as f32;
-                let level = (h - 12.) / (1. + k[229] * i as f32 * 0.65);
+                let level = (h - 14.) / (1. + k[229] * i as f32 * 0.65);
                 d.line(x, y + h, x, y + h - level, tint(c, 0.55), 4.);
                 d.circle(x, y + h - level, 3.5, c, true);
             }
         });
+        for (band, title) in RESONANCE_BAND_TITLES.into_iter().enumerate() {
+            let y = resonance_band_y(band);
+            d.line(287., y, 853., y, LINE, 1.);
+            d.with_label_font(|d| d.text(287., y + 15., title, 11.5, MUTED));
+        }
     }
 }

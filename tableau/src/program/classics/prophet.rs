@@ -110,14 +110,12 @@ pub(super) fn build(p: &mut Program, i: usize) {
     k[RATE_1] = 0.745;
     k[RATE_2] = if pad { 0.26 } else { 0.43 };
     k[RATE_2 + 1] = 0.;
-    k[MODEL] = 1. / 3.;
-    // Early and later filter colours. Use the first corner with full Blend.
+    // Early and later filter colours on the first quadrant corner.
     k[TONE] = Program::core(if matches!(i, 0 | 2 | 3 | 6 | 8 | 9 | 13 | 16 | 18 | 19) {
-        20 // SSM2040
+        crate::studio::CORE_SSM2040
     } else {
-        19 // CEM3320
+        crate::studio::CORE_CEM3320
     });
-    k[TONE + 1] = 1.;
     k[CUTOFF] = cut;
     k[RES] = res;
     k[TRACK] = if matches!(i, 14..=17) { 1. } else { 0.5 };
@@ -204,8 +202,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.setup.priority = Priority::Low;
             k[GLIDE] = 0.15;
             for j in 0..2 {
-                k[stack(j)..stack(j) + 3].copy_from_slice(&[1., 0.13, 0.16]);
-                k[EXTRA_VOICES + j] = 1. / 12.;
+                k[stack(j)..stack(j) + 3].copy_from_slice(&[voice_value(5), 0.13, 0.16]);
             }
             k[TONE + 2] = 0.21;
             k[TONE + 3] = 0.90;

@@ -11,24 +11,24 @@ const TARGETS: [usize; FILTER_ROUTES + 44] = [
     CUTOFF,
     RES,
     MODE,
+    FILTER_MODE_Y[0],
+    FILTER_TONES[0] + 2,
+    158,
+    160,
     CUT2,
     RES2,
     MODE2,
-    FILTER_DRIVES[0],
-    FILTER_DRIVES[1],
-    158,
-    160,
+    FILTER_MODE_Y[1],
+    FILTER_TONES[1] + 2,
     165,
     167,
-    155,
-    162,
     CUT3,
     RES3,
     MODE3,
-    DRIVE3,
+    FILTER_MODE_Y[2],
+    FILTER_TONES[2] + 2,
     TONE3 + 4,
     TONE3 + 6,
-    TONE3 + 1,
     MATRIX_FM,
     MATRIX_FM + 1,
     MATRIX_FM + 2,
@@ -75,8 +75,8 @@ const TARGETS: [usize; FILTER_ROUTES + 44] = [
     DRIVE_C,
 ];
 
-pub fn supports(key: usize, filter_fm: bool) -> bool {
-    TARGETS[if filter_fm { 0 } else { FILTER_ROUTES }..].contains(&key)
+pub fn supports(key: usize) -> bool {
+    TARGETS.contains(&key)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -160,7 +160,7 @@ impl Fast {
         }
         self.ext_depth = [target[AUDIO_EXT_MAIN], target[AUDIO_EXT_AUX]];
         let src_ids = [0usize, 1, MAIN_MOD, AUX_MOD];
-        for &key in &TARGETS[if design.filter_fm { 0 } else { FILTER_ROUTES }..] {
+        for &key in &TARGETS {
             let mut route = Assignment {
                 key,
                 ..Default::default()

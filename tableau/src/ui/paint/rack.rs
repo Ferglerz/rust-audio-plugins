@@ -379,14 +379,14 @@ impl Surface {
                 let end = left + span * pos;
                 let cy = y + 26.;
                 let style = TRACKS[u][i];
-                let animated = matches!(style, Track::Stereo | Track::Phase);
+                let animated = matches!(style, tracks::Track::Stereo | tracks::Track::Phase);
                 let live = source.is_none() && (f.values[key] - n).abs() > 0.002;
                 let position = if animated && live && f.voices > 0 && !d.is_hovered(r) {
                     left + span * f.values[key]
                 } else {
                     end
                 };
-                track(d, style, (left, cy, span), start, position, col);
+                tracks::draw(d, style, (left, cy, span), start, position, col);
                 if source.is_none() {
                     if live && !animated {
                         let px = left + span * f.values[key];
@@ -411,27 +411,8 @@ impl Surface {
 
 // Match the parameter order in effects::LABELS. Moving an insert never
 // changes its controls, and related parameters share the same visual scale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Track {
-    Rate,
-    Depth,
-    Time,
-    Stereo,
-    Phase,
-    PingPong,
-    Feedback,
-    Mix,
-    Frequency,
-    Level,
-    Q,
-    Attack,
-    Decay,
-    Ratio,
-    CutLow,
-    CutHigh,
-}
-const TRACKS: [[Track; 6]; UNITS] = {
-    use Track::*;
+const TRACKS: [[tracks::Track; 6]; UNITS] = {
+    use tracks::Track::*;
     [
         [Rate, Depth, Time, Stereo, Feedback, Mix],
         [Rate, Depth, Frequency, Phase, Feedback, Mix],
@@ -447,124 +428,6 @@ const TRACKS: [[Track; 6]; UNITS] = {
         [Level, Rate, Depth, Stereo, Level, Mix],
     ]
 };
-
-fn track(d: &mut Draw, style: Track, (x, y, w): (f32, f32, f32), start: f32, end: f32, c: Ink) {
-    use Track::*;
-    let range = start.min(end)..=start.max(end);
-    let ink = |px| if range.contains(&px) { c } else { LINE };
-    let at = |t: f32| x + w * t;
-    // Use the same horizontal position for dragging, automation and modulation.
-    // The contours describe the scale, while the solid handle marks the value.
-    match style {
-        Rate | Attack | Decay | Ratio | Q | CutLow | CutHigh => {
-            let curve = |t: f32| match style {
-                Rate => (TAU * (t + 3. * t * t)).sin(),
-                Attack => 2. * (1. - (-4. * t).exp()) - 1.,
-                Decay => 2. * (-4. * t).exp() - 1.,
-                Ratio => 3. * t.min(0.5) + 0.65 * (t - 0.5).max(0.) - 1.,
-                Q => 2. * (-35. * (t - 0.5).powi(2)).exp() - 1.,
-                CutLow => 1.5 * (t * 4.).min(1.) - 1.,
-                CutHigh => 1.5 * ((1. - t) * 4.).min(1.) - 1.,
-                _ => unreachable!(),
-            };
-            let draw = |d: &mut Draw, a: f32, b: f32, color: Ink| {
-                let pts: [_; 49] = std::array::from_fn(|i| {
-                    let px = a + (b - a) * (i as f32 / 48.);
-                    (px, y - 4.5 * curve((px - x) / w))
-                });
-                d.poly(&pts, color, 1.65);
-            };
-            draw(d, x, x + w, LINE);
-            if start != end {
-                draw(d, start, end, c);
-            }
-            d.line(end, y - 6., end, y + 6., c, 2.4);
-        }
-        Depth | Feedback => {
-            for i in 0..16 {
-                let t = i as f32 / 15.;
-                let px = at(t);
-                let amplitude = if style == Depth { t } else { (1. - t).powi(2) };
-                let half = 1. + 4.5 * amplitude;
-                d.line(px, y - half, px, y + half, ink(px), 2.);
-            }
-            d.line(end, y - 6., end, y + 6., c, 2.6);
-        }
-        PingPong => {
-            for sign in [-1., 1.] {
-                d.line(x, y, x + w, y + 5. * sign, LINE, 1.4);
-                d.line(
-                    start,
-                    y + 5. * sign * (start - x) / w,
-                    end,
-                    y + 5. * sign * (end - x) / w,
-                    c,
-                    1.5,
-                );
-            }
-            d.line(end, y - 6., end, y + 6., c, 2.4);
-        }
-        Stereo => {
-            let spread = 10. * ((end - x) / w).clamp(0., 1.);
-            for sign in [-1., 1.] {
-                let cx = at(0.5) + sign * spread;
-                d.circle(cx, y, 7., tint(c, 0.19), true);
-                d.circle(cx, y, 7., c, false);
-            }
-        }
-        Phase => {
-            let offset = 0.5 * (end - x) / w;
-            for (shift, ink) in [(0., LINE), (offset, c)] {
-                let wave: [_; 49] = std::array::from_fn(|i| {
-                    let t = i as f32 / 48.;
-                    (at(t), y - 5.5 * (TAU * (t + shift)).sin())
-                });
-                d.poly(&wave, ink, 1.5);
-            }
-            d.circle(at(1. - offset), y, 2.2, c, true);
-        }
-        Time | Frequency | Level | Mix => {
-            if matches!(style, Time | Frequency) {
-                for i in 0..=12 {
-                    let t = i as f32 / 12.;
-                    let px = at(if style == Time {
-                        t
-                    } else {
-                        (1. + 9. * t).log10()
-                    });
-                    let half = if i % 3 == 0 { 4.5 } else { 2.5 };
-                    d.line(px, y - half, px, y + half, ink(px), 1.2);
-                }
-            } else if style == Level {
-                d.line(start, y - 5., start, y + 5., MUTED, 1.2);
-            }
-            if style == Level {
-                d.line(x, y, x + w, y, LINE, 1.8);
-                d.line(start, y, end, y, c, 1.8);
-                d.poly(
-                    &[
-                        (end - 4., y),
-                        (end, y - 4.),
-                        (end + 4., y),
-                        (end, y + 4.),
-                        (end - 4., y),
-                    ],
-                    c,
-                    1.8,
-                );
-            } else {
-                slider_fill(
-                    d,
-                    (x, y, w),
-                    if style == Mix { 8. } else { 6.2 },
-                    (start - x) / w,
-                    (end - x) / w,
-                    c,
-                );
-            }
-        }
-    }
-}
 
 fn missing_bus(u: usize, f: &Frame, input: &crate::input::InputDesign) -> Option<&'static str> {
     use crate::input::ScSource;

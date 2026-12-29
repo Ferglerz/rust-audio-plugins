@@ -46,7 +46,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
     let (layers, cutoff, resonance) = match i {
         0 => {
             // Two almost coincident fundamentals with a wandering octave above.
-            k[MODEL] = 1. / 3.;
+            k[TONE] = Program::core(crate::studio::CORE_CASCADE_24);
             k[DRIVE_A] = 0.22;
             k[POS_B] = 0.43;
             d[0][POS_B] = 0.31;
@@ -57,7 +57,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Triangle, -12, 0, 0.50, 0.40),
                     (Table, -12, 3, 0.42, 0.23),
-                    (Organ, 0, -4, 0.63, 0.17),
+                    (Table, 0, -4, 0.63, 0.17),
                 ],
                 0.41,
                 0.28,
@@ -93,8 +93,8 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             d[16][POS_C + 1] = -0.028 / 48.;
             (
                 [
-                    (Organ, 0, 0, 0.50, 0.43),
-                    (Organ, -12, 1, 0.46, 0.25),
+                    (Table, 0, 0, 0.50, 0.43),
+                    (Table, -12, 1, 0.46, 0.25),
                     (Sine, 12, -5, 0.66, 0.13),
                 ],
                 0.60,
@@ -113,7 +113,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Sine, -12, 0, 0.50, 0.35),
                     (Saw, -12, -2, 0.47, 0.25),
-                    (Fm, 0, 2, 0.59, 0.14),
+                    (Dsf, 0, 2, 0.59, 0.14),
                 ],
                 0.52,
                 0.19,
@@ -123,7 +123,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             ensemble(k, 0, 3, 6.2, 0.67);
             ensemble(k, 1, 2, 3.1, 0.79);
             k[POS_B] = 0.25;
-            k[MODEL] = 1. / 3.;
+            k[TONE] = Program::core(crate::studio::CORE_CASCADE_24);
             d[0][POS_B] = 0.21;
             d[1][CUTOFF] = 0.09;
             d[15][stack(0) + 1] = 0.074;
@@ -171,7 +171,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Table, 0, -3, 0.38, 0.39),
                     (Pulse, 0, 4, 0.64, 0.14),
-                    (Organ, -12, -1, 0.50, 0.19),
+                    (Table, -12, -1, 0.50, 0.19),
                 ],
                 0.49,
                 0.32,
@@ -182,7 +182,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             k[POS_A] = 0.37;
             k[POS_B] = 0.29;
             for (j, pos) in POSITIONS.into_iter().enumerate() {
-                k[WARMTH[j]] = 0.25;
+                k[DRIVES[j]] = 0.14;
                 k[VARIATION[j][0]] = [0.04, 0.075, 0.06][j];
                 k[VARIATION[j][6]] = [0.11, 0.18, 0.23][j];
                 d[0][pos + 1] = 0.032 / 48.;
@@ -201,7 +201,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             )
         }
         8 => {
-            k[MODEL] = 1. / 3.;
+            k[TONE] = Program::core(crate::studio::CORE_CASCADE_24);
             k[POS_B] = 0.11;
             k[POS_C] = 0.58;
             k[stack(2) + 3] = 0.40;
@@ -211,8 +211,8 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             d[16][stack(2) + 3] = 0.32;
             (
                 [
-                    (Organ, -12, 0, 0.50, 0.45),
-                    (Fm, -12, 4, 0.32, 0.19),
+                    (Table, -12, 0, 0.50, 0.45),
+                    (Dsf, -12, 4, 0.32, 0.19),
                     (Table, 0, -3, 0.70, 0.22),
                 ],
                 0.39,
@@ -232,7 +232,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Triangle, 0, 1, 0.50, 0.37),
                     (Table, -12, -1, 0.47, 0.24),
-                    (Organ, 7, 2, 0.63, 0.13),
+                    (Table, 7, 2, 0.63, 0.13),
                 ],
                 0.54,
                 0.22,
@@ -250,7 +250,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             d[16][MIX] = 0.15;
             (
                 [
-                    (Fm, 0, -2, 0.50, 0.34),
+                    (Dsf, 0, -2, 0.50, 0.34),
                     (Saw, 0, 5, 0.51, 0.23),
                     (Table, -12, -4, 0.43, 0.16),
                 ],
@@ -271,7 +271,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             k[DRIVE_A] = 0.16;
             (
                 [
-                    (Organ, 0, 0, 0.43, 0.45),
+                    (Table, 0, 0, 0.43, 0.45),
                     (Sine, 0, 3, 0.71, 0.19),
                     (Dsf, 12, -6, 0.45, 0.10),
                 ],
@@ -292,7 +292,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Table, 0, 0, 0.50, 0.40),
                     (Saw, 12, 5, 0.33, 0.18),
-                    (Organ, 0, -5, 0.69, 0.19),
+                    (Table, 0, -5, 0.69, 0.19),
                 ],
                 0.57,
                 0.24,
@@ -311,7 +311,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             (
                 [
                     (Table, 0, -1, 0.42, 0.38),
-                    (Organ, 12, 2, 0.71, 0.20),
+                    (Table, 12, 2, 0.71, 0.20),
                     (Pulse, -12, 6, 0.50, 0.095),
                 ],
                 0.46,
@@ -322,7 +322,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             ensemble(k, 2, 3, 3.8, 0.83);
             k[POS_B] = 0.44;
             k[POS_C] = 0.25;
-            k[MODEL] = 1. / 3.;
+            k[TONE] = Program::core(crate::studio::CORE_CASCADE_24);
             d[0][POS_C] = 0.23;
             d[1][POS_B] = -0.35;
             d[15][RES] = 0.22;

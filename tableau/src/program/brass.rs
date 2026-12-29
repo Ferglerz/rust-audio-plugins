@@ -92,8 +92,7 @@ fn rate_hz(hz: f32) -> f32 {
 }
 
 fn section(k: &mut [f32; N], count: usize, cents: f32) {
-    k[stack(0)] = (count.min(4) - 1) as f32 / 3.;
-    k[EXTRA_VOICES] = (count.saturating_sub(4)) as f32 / 12.;
+    k[stack(0)] = voice_value(count);
     k[stack(0) + 1] = cents / 50.;
     k[stack(0) + 2] = if count > 1 { 0.78 } else { 0. };
 }

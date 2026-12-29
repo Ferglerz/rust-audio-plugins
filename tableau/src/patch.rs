@@ -8,8 +8,7 @@ pub const STRIDE: usize = 7;
 pub const GLIDE: usize = FX + 7 * STRIDE;
 pub const INPUT_BASE: usize = GLIDE + 1;
 pub const SYNC_DEPTH: usize = INPUT_BASE + 6;
-pub const EXTRA_VOICES: usize = SYNC_DEPTH + 3;
-pub const AUDIO: usize = EXTRA_VOICES + 3;
+pub const AUDIO: usize = SYNC_DEPTH + 6;
 pub const TONE: usize = 154;
 pub const PATHS: usize = 168;
 pub const MATH: usize = 182;
@@ -33,11 +32,7 @@ pub const CUT3: usize = CORE_PAD + 10;
 pub const RES3: usize = CUT3 + 1;
 pub const MODE3: usize = CUT3 + 2;
 pub const TRACK3: usize = CUT3 + 3;
-pub const MODEL3: usize = CUT3 + 4;
 pub const WET3: usize = CUT3 + 5;
-pub const DRIVE3: usize = CUT3 + 6;
-pub const CURVE3: usize = CUT3 + 7;
-pub const CURVE3_Y: usize = CUT3 + 8;
 pub const TONE3: usize = CUT3 + 9;
 pub const PAD3: usize = TONE3 + 7;
 pub const SEND3: usize = PAD3 + 5;
@@ -67,8 +62,9 @@ pub const NOISE_PM: usize = FX_END + 12;
 pub const NOISE_FM: usize = NOISE_PM + 7;
 pub const NOISE_RING: usize = NOISE_FM + 7;
 pub const NOISE_END: usize = NOISE_RING + 7;
-pub const WARMTH: [usize; 3] = [244, 245, NOISE_END];
-pub const N: usize = NOISE_END + 1;
+pub const FILTER_MODE_Y: [usize; FILTERS] = [NOISE_END, NOISE_END + 1, NOISE_END + 2];
+pub const FILTER_SPREAD: [usize; FILTERS] = [242, NOISE_END + 3, NOISE_END + 4];
+pub const N: usize = NOISE_END + 5;
 
 pub const fn matrix_key(group: usize, to: usize, from: usize) -> usize {
     if to == 3 {
@@ -102,7 +98,6 @@ pub fn matrix_address(key: usize) -> Option<(usize, usize, usize)> {
 pub fn matrix_controls() -> impl Iterator<Item = usize> {
     (NETWORK..=MATRIX_MIX).chain(NOISE_PM..NOISE_END)
 }
-pub const DRIFT_MIX: usize = 446;
 pub const LOWER: [[usize; 3]; 3] = [[222, 223, 416], [420, 421, 422], [426, 427, 428]];
 pub const UPPER: [[usize; 3]; 3] = [[417, 418, 419], [423, 424, 425], [429, 430, 431]];
 // Motion, scatter, pitch, free phase, pan, level, rate.
@@ -115,7 +110,7 @@ pub fn interval(n: f32) -> f32 {
     (24. * n).round()
 }
 pub fn variation_key(i: usize) -> usize {
-    if (432..DRIFT_MIX).contains(&i) {
+    if (432..446).contains(&i) {
         VARIATION[0][(i - 432) % 7]
     } else {
         i
@@ -192,23 +187,17 @@ pub const ENGINE_LABELS: [&str; 28] = [
 
 pub const FILTERS: usize = 3;
 pub const FILTER_TONES: [usize; FILTERS] = [TONE, TONE + 7, TONE3];
-pub const FILTER_MODELS: [usize; FILTERS] = [MODEL, MODEL + 1, MODEL3];
 pub const FILTER_TRACKS: [usize; FILTERS] = [TRACK, TRACK + 1, TRACK3];
 pub const FILTER_MIX: [usize; FILTERS] = [WET, WET + 1, WET3];
 pub const FILTER_SENDS: [usize; FILTERS] = [SEND, SEND + 4, SEND3];
 const FILTER_PADS: [usize; FILTERS] = [CORE_PAD, CORE_PAD + 5, PAD3];
 pub const fn curve_y(drive: usize) -> usize {
-    if drive == DRIVE3 {
-        return CURVE3_Y;
-    }
     CURVE_Y
         + match drive {
             DRIVE_A => 0,
             DRIVE_B => 1,
             DRIVE_C => 2,
             MIX => 3,
-            FILTER => 4,
-            DRIVE2 => 5,
             _ => panic!("Unknown shaper"),
         }
 }
@@ -233,7 +222,7 @@ pub fn audio_hz(n: f32) -> f32 {
     }
 }
 pub fn voice_count(osc: usize, k: &[f32; N]) -> usize {
-    lanes(k[stack(osc)]) + (k[EXTRA_VOICES + osc] * 12.).round() as usize
+    1 + (k[stack(osc)].clamp(0., 1.) * 15.).round() as usize
 }
 pub const MOD_WHEEL: usize = 4;
 pub const PRESSURE: usize = 13;
@@ -324,7 +313,6 @@ pub const RATE_2: usize = 19;
 pub const DRIVE_A: usize = 21;
 pub const DRIVE_B: usize = 23;
 pub const MIX: usize = 25;
-pub const FILTER: usize = 27;
 pub const OUT: usize = 31;
 pub const POS_C: usize = 42;
 pub const DRIVE_C: usize = 47;
@@ -334,120 +322,138 @@ pub const CUT2: usize = 70;
 pub const RES2: usize = 71;
 pub const MODE2: usize = 72;
 pub const TRACK: usize = 73;
-pub const MODEL: usize = 75;
 pub const WET: usize = 77;
-pub const DRIVE2: usize = 79;
 pub const SERIES: usize = 81;
 pub const SEND: usize = 82;
 pub const FILTER_KEYS: [usize; FILTERS] = [CUTOFF, CUT2, CUT3];
-pub const FILTER_DRIVES: [usize; FILTERS] = [FILTER, DRIVE2, DRIVE3];
-pub const MODEL_NAMES: [&str; 4] = ["SVF 12", "Cascade 24", "Notch", "Bell"];
 pub const POSITIONS: [usize; 3] = [POS_A, POS_B, POS_C];
 pub const DRIVES: [usize; 3] = [DRIVE_A, DRIVE_B, DRIVE_C];
 pub const fn stack(osc: usize) -> usize {
     STACK + osc * 5
 }
-pub fn lanes(value: f32) -> usize {
-    1 + (value.clamp(0., 1.) * 3.).round() as usize
+pub fn voice_value(count: usize) -> f32 {
+    (count.clamp(1, 16) - 1) as f32 / 15.
 }
 
-pub const GROUPS: [(usize, &str); 50] = [
+pub const GROUPS: [(usize, &str); 48] = [
     (0, "Osc A"),
-    (16, "A · Sample / grains"),
-    (30, "A · Additive / scan"),
-    (44, "Osc B"),
-    (60, "B · Sample / grains"),
-    (74, "B · Additive / scan"),
-    (88, "Osc C"),
-    (104, "C · Sample / grains"),
-    (118, "C · Additive / scan"),
-    (132, "Feed · Mix"),
-    (138, "Filter 1"),
-    (151, "F1 · Cores"),
-    (163, "Filter 2"),
-    (176, "F2 · Cores"),
-    (188, "Filter 3"),
-    (201, "F3 · Cores"),
-    (213, "Filter routing"),
-    (225, "Amp · Output"),
-    (231, "LFOs · Envelopes"),
-    (249, "Macros"),
-    (263, "Scene Orbit"),
-    (269, "Resonance"),
-    (283, "Drift · Character"),
-    (294, "Waveshaper points"),
-    (303, "Cross modulation"),
-    (331, "Chorus"),
-    (338, "Phaser"),
-    (345, "Flanger"),
-    (352, "Delay"),
-    (359, "Reverb"),
-    (366, "EQ"),
-    (373, "Compressor"),
-    (380, "A · Intervals"),
-    (384, "B · Intervals"),
-    (390, "C · Intervals"),
-    (396, "B · Drift"),
-    (403, "C · Drift"),
-    (410, "Drift balance"),
-    (413, "Audio input"),
-    (422, "Sidechain comp"),
-    (429, "Vocoder"),
-    (436, "Spectral"),
-    (443, "Waveshaper"),
-    (450, "J Chorus"),
-    (457, "A · Wave / tracking"),
-    (460, "B · Wave / tracking"),
-    (463, "C · Wave / tracking"),
-    (466, "Osc symmetry"),
-    (469, "Noise modulation"),
-    (490, "C · Warmth"),
+    (14, "A · Sampler"),
+    (28, "A · Additive / scan"),
+    (42, "Osc B"),
+    (56, "B · Sampler"),
+    (70, "B · Additive / scan"),
+    (84, "Osc C"),
+    (98, "C · Sampler"),
+    (112, "C · Additive / scan"),
+    (126, "Feed · Mix"),
+    (132, "Filter 1"),
+    (143, "F1 · Cores"),
+    (154, "Filter 2"),
+    (165, "F2 · Cores"),
+    (176, "Filter 3"),
+    (187, "F3 · Cores"),
+    (198, "Filter routing"),
+    (210, "Amp · Output"),
+    (217, "LFOs · Envelopes"),
+    (235, "Macros"),
+    (249, "Scene Orbit"),
+    (255, "Resonance"),
+    (267, "A · Drift"),
+    (274, "Waveshaper points"),
+    (283, "Cross modulation"),
+    (311, "Chorus"),
+    (318, "Phaser"),
+    (325, "Flanger"),
+    (332, "Delay"),
+    (339, "Reverb"),
+    (346, "EQ"),
+    (353, "Compressor"),
+    (360, "A · Intervals"),
+    (364, "B · Intervals"),
+    (370, "C · Intervals"),
+    (376, "B · Drift"),
+    (383, "C · Drift"),
+    (390, "Audio input"),
+    (399, "Sidechain comp"),
+    (406, "Vocoder"),
+    (413, "Spectral"),
+    (420, "Waveshaper"),
+    (427, "J Chorus"),
+    (434, "A · Wave / tracking"),
+    (437, "B · Wave / tracking"),
+    (440, "C · Wave / tracking"),
+    (443, "Osc symmetry"),
+    (446, "Noise modulation"),
 ];
-pub const DESTINATIONS: [usize; 491] = [
+pub const DESTINATIONS: [usize; 467] = [
     // Osc A
-    0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 178, 175, 146, 149,
-    // A · Sample / grains
+    0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
+    // A · Sampler
     64, 65, 249, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220,
     // A · Additive / scan
-    252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, // Osc B
-    5, 6, 8, 9, 54, 55, 56, 57, 58, 23, 24, 323, 179, 176, 147, 150,
-    // B · Sample / grains
+    252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265,
+    // Osc B
+    5, 6, 8, 9, 54, 55, 56, 57, 58, 23, 24, 323, 176, 147,
+    // B · Sampler
     66, 67, 250, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376,
     // B · Additive / scan
-    377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, // Osc C
-    42, 43, 45, 46, 59, 60, 61, 62, 63, 47, 48, 324, 180, 177, 148, 151,
-    // C · Sample / grains
+    377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390,
+    // Osc C
+    42, 43, 45, 46, 59, 60, 61, 62, 63, 47, 48, 324, 177, 148,
+    // C · Sampler
     68, 69, 251, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401,
     // C · Additive / scan
-    402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, // Aux · Mix
-    221, 222, 223, 25, 26, 325, // Filter 1
-    10, 11, 12, 73, 75, 77, 27, 28, 326, 82, 83, 84, 85, // F1 · Cores
-    154, 155, 156, 157, 158, 159, 160, 329, 330, 331, 332, 333, // Filter 2
-    70, 71, 72, 74, 76, 78, 79, 80, 327, 86, 87, 88, 89, // F2 · Cores
-    161, 162, 163, 164, 165, 166, 167, 334, 335, 336, 337, 338, // Filter 3
-    339, 340, 341, 342, 343, 344, 345, 346, 347, 360, 361, 362, 363, // F3 · Cores
-    348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, // Filter routing
-    364, 81, 168, 169, 170, 171, 172, 173, 174, 365, 152, 153, // Amp · Output
-    13, 14, 15, 16, 31, 139, // LFOs · Envelopes
-    17, 18, 19, 20, 32, 33, 34, 35, 36, 37, 38, 39, 276, 277, 278, 279, 40, 41, // Macros
-    182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, // Scene Orbit
-    196, 197, 199, 200, 201, 209, // Body
-    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, // Drift
-    238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248,
+    402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415,
+    // Feed · Mix
+    221, 222, 223, 25, 26, 325,
+    // Filter 1
+    10, 11, 12, FILTER_MODE_Y[0], 73, 77, FILTER_SPREAD[0], 82, 83, 84, 85,
+    // F1 · Cores
+    154, 156, 157, 158, 159, 160, 329, 330, 331, 332, 333,
+    // Filter 2
+    70, 71, 72, FILTER_MODE_Y[1], 74, 78, FILTER_SPREAD[1], 86, 87, 88, 89,
+    // F2 · Cores
+    161, 163, 164, 165, 166, 167, 334, 335, 336, 337, 338,
+    // Filter 3
+    339, 340, 341, FILTER_MODE_Y[2], 342, 344, FILTER_SPREAD[2], 360, 361, 362, 363,
+    // F3 · Cores
+    348, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359,
+    // Filter routing
+    364, 81, 168, 169, 170, 171, 172, 173, 174, 365, 152, 153,
+    // Amp · Output
+    13, 14, 15, 16, 31, 139, 241,
+    // LFOs · Envelopes
+    17, 18, 19, 20, 32, 33, 34, 35, 36, 37, 38, 39, 276, 277, 278, 279, 40, 41,
+    // Macros
+    182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195,
+    // Scene Orbit
+    196, 197, 199, 200, 201, 209,
+    // Resonance
+    224, 225, 226, 227, 228, 229, 231, 232, 233, 235, 236, 237,
+    // A · Drift
+    238, 239, 240, 243, 246, 247, 248,
     // Transfer curve
     280, 281, 282, 283, 284, 285, 286, 287, 288,
     // Cross modulation
     294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312,
-    313, 314, 315, 316, 317, 318, 319, 320, 321, // Chorus
-    90, 91, 92, 93, 94, 95, 96, // Phaser
-    97, 98, 99, 100, 101, 102, 103, // Flanger
-    104, 105, 106, 107, 108, 109, 110, // Delay
-    111, 112, 113, 114, 115, 116, 117, // Reverb
-    118, 119, 120, 121, 122, 123, 124, // EQ
-    125, 126, 127, 128, 129, 130, 131, // Compressor
-    132, 133, 134, 135, 136, 137, 138, // Oscillator intervals and drift
+    313, 314, 315, 316, 317, 318, 319, 320, 321,
+    // Chorus
+    90, 91, 92, 93, 94, 95, 96,
+    // Phaser
+    97, 98, 99, 100, 101, 102, 103,
+    // Flanger
+    104, 105, 106, 107, 108, 109, 110,
+    // Delay
+    111, 112, 113, 114, 115, 116, 117,
+    // Reverb
+    118, 119, 120, 121, 122, 123, 124,
+    // EQ
+    125, 126, 127, 128, 129, 130, 131,
+    // Compressor
+    132, 133, 134, 135, 136, 137, 138,
+    // Oscillator intervals and drift
     416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434,
-    435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448,
+    435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445,
     // Audio input
     140, 141, 142, 143, IN_THRU_LEVEL, 144, 145, 449, 450,
     // Sidechain comp
@@ -463,7 +469,6 @@ pub const DESTINATIONS: [usize; 491] = [
     498, 499, 500, 501, 502, 503, 504, // Noise PM
     505, 506, 507, 508, 509, 510, 511, // Noise FM
     512, 513, 514, 515, 516, 517, 518, // Noise Ring
-    519, // Osc C warmth
 ];
 pub const CHANNEL: [usize; N] = {
     let mut slots = [usize::MAX; N];
@@ -630,15 +635,15 @@ pub const NAMES: [&str; N] = [
     "LFO 1 audio rate",
     "LFO 2 audio rate",
     "F1 core",
-    "F1 blend",
-    "F1 input",
+    "",
+    "F1 drive",
     "F1 shape",
     "F1 return",
     "F1 damp",
     "F1 delay",
     "F2 core",
-    "F2 blend",
-    "F2 input",
+    "",
+    "F2 drive",
     "F2 shape",
     "F2 return",
     "F2 damp",
@@ -699,28 +704,28 @@ pub const NAMES: [&str; N] = [
     "Feed level",
     "A sub",
     "A sub wave",
-    "Resonance mix",
+    "Mix",
     "Material",
     "Strike",
     "Bow",
-    "Resonance decay",
+    "Decay",
     "Damping",
-    "Tension",
-    "Resonance tune",
+    "",
+    "Tune",
     "Brightness",
-    "Dispersion",
-    "Metal",
+    "Stiffness",
+    "",
     "Pickup",
     "Modes",
-    "Resonance attack",
+    "Mallet",
     "A drift",
     "A note scatter",
     "A card tune",
-    "Env spread",
-    "Filter var",
+    "Amp timing",
+    "F1 cutoff spread",
     "A free phase",
-    "A warmth",
-    "B warmth",
+    "",
+    "",
     "A pan spread",
     "A level spread",
     "A drift rate",
@@ -824,8 +829,8 @@ pub const NAMES: [&str; N] = [
     "F3 curve X",
     "F3 curve Y",
     "F3 core",
-    "F3 blend",
-    "F3 input",
+    "",
+    "F3 drive",
     "F3 shape",
     "F3 return",
     "F3 damp",
@@ -994,7 +999,11 @@ pub const NAMES: [&str; N] = [
     "Ring B to Noise",
     "Ring C to Noise",
     "Ring Noise to Noise",
-    "C warmth",
+    "F1 response Y",
+    "F2 response Y",
+    "F3 response Y",
+    "F2 cutoff spread",
+    "F3 cutoff spread",
 ];
 
 pub fn bipolar(i: usize) -> bool {
@@ -1047,7 +1056,8 @@ pub fn readout(i: usize, n: f32) -> String {
     }
 
     match variation_key(i) {
-        i if WARMTH.contains(&i) => format!("{:.1}%", n * 100.),
+        i if FILTER_MODE_Y.contains(&i) => format!("{:.0}%", n * 100.),
+        i if FILTER_SPREAD.contains(&i) => format!("{:.0}%", n * 100.),
         FX_EXT..FX_END => crate::effects::readout(i, n),
         FX_END.. => format!("{:.0}%", n * 100.),
         IN_MAIN_GAIN | IN_AUX_GAIN if n <= 0.001 => "Mute".into(),
@@ -1057,7 +1067,6 @@ pub fn readout(i: usize, n: f32) -> String {
         IN_THRU_LEVEL | BODY_EXT_EXCITE | AUDIO_EXT_MAIN | AUDIO_EXT_AUX => {
             format!("{:.0}%", 100. * n)
         }
-        DRIFT_MIX.. => format!("{:.0} / {:.0}", 100. * (1. - n), 100. * n),
         416 | 422 | 428 => format!("−{:.0} st", interval(n)),
         419 | 425 | 431 => format!("+{:.0} st", interval(n)),
         238 | 239 => format!(
@@ -1074,6 +1083,7 @@ pub fn readout(i: usize, n: f32) -> String {
         ),
         CUTOFF | CUT2 | CUT3 if cutoff(n) >= 1000. => format!("{:.2} k", cutoff(n) / 1000.),
         CUTOFF | CUT2 | CUT3 => format!("{:.0} Hz", cutoff(n)),
+        RES3 | TRACK3 | WET3 | SEND3..CHAIN_ORDER => format!("{:.0}%", 100. * n),
         MODE | MODE2 | MODE3 => {
             ["LP", "LP / BP", "BP", "BP / HP", "HP"][(n * 4.).round() as usize].into()
         }
@@ -1081,31 +1091,15 @@ pub fn readout(i: usize, n: f32) -> String {
         278 => format!("{:.0}%", n * 100.),
         RATE_1 | RATE_2 | 40 | 41 => format!("{:.2} Hz", rate(n)),
         18 | 20 => ["Sine", "Tri", "Saw", "Pulse"][(n * 3.).round() as usize].into(),
-        22 | 24 | 26 | 28 | 30 | 48 | 80 | CURVE3 => format!("{:.1}% X", 100. * n),
-        49 | 54 | 59 => format!("{}x", lanes(n)),
+        22 | 24 | 26 | 48 => format!("{:.1}% X", 100. * n),
+        49 | 54 | 59 => format!("{}x", 1 + (n.clamp(0., 1.) * 15.).round() as usize),
         50 | 55 | 60 => format!("{:.1} ct", n * 50.),
-
-        MODEL | 76 | MODEL3 => {
-            let x = 3. * n;
-            let left = (x as usize).min(2);
-            let percent = ((x - left as f32) * 100.).round() as u32;
-            match percent {
-                0 => MODEL_NAMES[left].into(),
-                100 => MODEL_NAMES[left + 1].into(),
-                _ => format!(
-                    "{} → {} {percent}%",
-                    MODEL_NAMES[left],
-                    MODEL_NAMES[left + 1]
-                ),
-            }
-        }
         SERIES | PATHS => format!("{:.0}%", 100. * n),
         GLIDE if n == 0. => "Off".into(),
         GLIDE => time_label(glide_time(n) * 1000.),
         TONE.. => crate::studio::label(i, n),
         AUDIO.. if audio_hz(n) == 0. => "Off".into(),
         AUDIO.. => format!("{:.1} Hz", audio_hz(n)),
-        EXTRA_VOICES.. => format!("+{}", (n * 12.).round() as usize),
         SYNC_DEPTH.. => format!("{:.1}%", 100. * n),
         FX.. => crate::effects::readout(i, n),
         OUT if n <= 0. => "Mute".into(),
@@ -1490,35 +1484,35 @@ impl Default for Patch {
                 0.,       // F1 curve Y
                 0.,       // F2 curve Y
                 0.,       // Amp curve Y
-                crate::studio::core_value(1), // F1 top right
-                crate::studio::core_value(10), // F1 lower left
-                crate::studio::core_value(6), // F1 lower right
+                crate::studio::core_value(crate::studio::CORE_TRANSISTOR), // F1 top right
+                crate::studio::core_value(crate::studio::CORE_FORMANT), // F1 lower left
+                crate::studio::core_value(crate::studio::CORE_COMB_MINUS), // F1 lower right
                 0.,       // F1 core X
                 0.,       // F1 core Y
-                crate::studio::core_value(1), // F2 top right
-                crate::studio::core_value(10), // F2 lower left
-                crate::studio::core_value(6), // F2 lower right
+                crate::studio::core_value(crate::studio::CORE_TRANSISTOR), // F2 top right
+                crate::studio::core_value(crate::studio::CORE_FORMANT), // F2 lower left
+                crate::studio::core_value(crate::studio::CORE_COMB_MINUS), // F2 lower right
                 0.,       // F2 core X
                 0.,       // F2 core Y
                 0.55,     // F3 cutoff
                 0.25,     // F3 resonance
                 0.,       // F3 type
                 0.,       // F3 tracking
-                0.,       // F3 model
+                0.,       // F3 model (retired)
                 1.,       // F3 mix
-                0.,       // F3 drive
-                0.,       // F3 curve X
-                0.,       // F3 curve Y
+                0.,       // F3 drive (retired)
+                0.,       // F3 curve X (retired)
+                0.,       // F3 curve Y (retired)
                 0.,       // F3 core
-                0.,       // F3 blend
-                0.,       // F3 input
+                0.,       // F3 blend (retired)
+                0.,       // F3 drive
                 0.,       // F3 shape
                 0.,       // F3 return
                 0.,       // F3 damp
                 0.,       // F3 delay
-                crate::studio::core_value(1), // F3 top right
-                crate::studio::core_value(10), // F3 lower left
-                crate::studio::core_value(6), // F3 lower right
+                crate::studio::core_value(crate::studio::CORE_TRANSISTOR), // F3 top right
+                crate::studio::core_value(crate::studio::CORE_FORMANT), // F3 lower left
+                crate::studio::core_value(crate::studio::CORE_COMB_MINUS), // F3 lower right
                 0.,       // F3 core X
                 0.,       // F3 core Y
                 0.,       // Osc A to F3
@@ -1648,7 +1642,8 @@ impl Default for Patch {
                 0., 0., 0., 0., 0., 0., 0., // Noise PM
                 0., 0., 0., 0., 0., 0., 0., // Noise FM
                 0., 0., 0., 0., 0., 0., 0., // Noise Ring
-                0., // C warmth
+                0., 0., 0., // Filter response Y (F1, F2, F3)
+                0., 0., // Filter cutoff spread (F2, F3)
             ],
             depth: [[0.; N]; SOURCES.len()],
         };
@@ -1864,7 +1859,7 @@ impl Bank {
                 (SUSTAIN, 0.36),
                 (RELEASE, 0.47),
                 (MIX, 0.42),
-                (FILTER, 0.24),
+                (FILTER_TONES[0] + 2, 0.24),
             ],
             &[(2, CUTOFF, 0.48), (3, MIX, 0.26)],
         );
@@ -1894,7 +1889,7 @@ impl Bank {
                 (RELEASE, 0.48),
                 (DRIVE_A, 0.34),
                 (DRIVE_A + 1, 0.94),
-                (FILTER, 0.42),
+                (FILTER_TONES[0] + 2, 0.42),
             ],
             &[(2, CUTOFF, 0.37), (2, DRIVE_A, 0.22), (0, POS_A, 0.04)],
         );

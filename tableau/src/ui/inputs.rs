@@ -221,9 +221,7 @@ impl Surface {
             }
             let mode = if design.modifiers.get(source, i) & crate::modulation::MUTE != 0 {
                 "Muted"
-            } else if p.knobs[AUDIO_EXT_MAIN + bus] > 0.0001
-                && crate::audio_rate::supports(i, design.filter_fm)
-            {
+            } else if p.knobs[AUDIO_EXT_MAIN + bus] > 0.0001 && crate::audio_rate::supports(i) {
                 "Audio rate"
             } else {
                 input.buses[bus].feature.label()

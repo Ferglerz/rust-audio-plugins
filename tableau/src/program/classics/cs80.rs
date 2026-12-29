@@ -130,8 +130,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
         .enumerate()
     {
         let tone = FILTER_TONES[j];
-        k[tone] = Program::core(21); // OTA
-        k[tone + 1] = 1.;
+        k[tone] = Program::core(crate::studio::CORE_OTA);
         k[FILTER_KEYS[j]] = cut;
         k[FILTER_KEYS[j] + 1] = resonance;
         k[FILTER_TRACKS[j]] = [0.64, 0.55, 0.7][j];

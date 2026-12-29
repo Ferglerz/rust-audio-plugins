@@ -102,6 +102,9 @@ impl Surface {
             let order = self.controls.view_design().order;
             self.show_insert(order.slot(unit), unit);
         }
+        if let Some(j) = Self::filter_owner(i) {
+            self.expanded_filter = j;
+        }
         if let Some((page, r)) = self.locate(i) {
             if (RANDOM..RANDOM + 2).contains(&i) {
                 self.inspector.show(false);
@@ -130,9 +133,24 @@ impl Surface {
         }
     }
 
+    fn filter_owner(i: usize) -> Option<usize> {
+        (0..FILTERS).find(|&j| {
+            let cut = FILTER_KEYS[j];
+            let t = FILTER_TONES[j];
+            (cut..=cut + 2).contains(&i)
+                || i == FILTER_MODE_Y[j]
+                || i == FILTER_TRACKS[j]
+                || i == FILTER_MIX[j]
+                || i == FILTER_SPREAD[j]
+                || (t..=t + 6).contains(&i)
+                || core_corners(j).contains(&i)
+                || core_axes(j).contains(&i)
+        })
+    }
+
     fn kind_for(&self, i: usize, j: usize) -> Kind {
         let active = self.controls.library.read().engines[j];
-        if i == POSITIONS[j] && matches!(active, Kind::Basic | Kind::Fm | Kind::Dsf) {
+        if i == POSITIONS[j] && matches!(active, Kind::Basic | Kind::Noise | Kind::Dsf) {
             return active;
         }
         if i == WAVE_X[j] || i == WAVE_Y[j] {
@@ -140,31 +158,18 @@ impl Surface {
         }
         match engine_control(i) {
             Some((_, 4..=13)) if active == Kind::LiveCloud => active,
-            Some((_, 0..=13)) => {
-                if active.player() {
-                    active
-                } else {
-                    Kind::Sample
-                }
-            }
+            Some((_, 0..=13)) => Kind::Sample,
             Some((_, 14..=20)) => Kind::Additive,
             Some(_) => Kind::Resynthesis,
-            _ if active == Kind::Dsf && (stack(j) + 3..=stack(j) + 4).contains(&i) => active,
+            _ if matches!(active, Kind::Dsf | Kind::Noise)
+                && (stack(j) + 3..=stack(j) + 4).contains(&i) =>
+            {
+                active
+            }
             _ => Kind::Table,
         }
     }
     pub(super) fn locate(&self, i: usize) -> Option<(Page, Rect)> {
-        // Both saved voice-count parameters share the Voices knob.
-        if let Some(j) = (0..3).find(|&j| EXTRA_VOICES + j == i || stack(j) == i) {
-            let mut target = None;
-            let page = Page::Unison(j);
-            knobs_for(page, self.engines(), |k, r, _| {
-                if k == stack(j) {
-                    target = Some((page, r));
-                }
-            });
-            return target;
-        }
         let engines = self.controls.library.read().engines;
         let selected = self.page.overview_osc().unwrap_or(self.last_osc);
         let overview = Page::Oscillators(selected);
@@ -234,11 +239,18 @@ impl Surface {
             _ => (),
         }
         for j in 0..FILTERS {
+            let cut = FILTER_KEYS[j];
+            if i == cut || i == cut + 1 {
+                return Some((Page::Filters, filter_plot(j, j)));
+            }
+            if i == cut + 2 || i == FILTER_MODE_Y[j] {
+                return Some((Page::Filters, filter_response_pad(j)));
+            }
             if let Some(n) = core_corners(j).iter().position(|&k| k == i) {
-                return Some((Page::Filters, core_rect(j, n)));
+                return Some((Page::Filters, core_rect(j, n, j)));
             }
             if core_axes(j).contains(&i) {
-                return Some((Page::Filters, core_pad(j)));
+                return Some((Page::Filters, core_pad(j, j)));
             }
         }
         let mut found = None;
@@ -247,7 +259,8 @@ impl Surface {
                 found = Some((modulation, r))
             }
         });
-        filter_bars(|k, r, _| {
+        let exp = Self::filter_owner(i).unwrap_or(self.expanded_filter);
+        filter_bars_view(exp, |k, r, _| {
             if k == i {
                 found = Some((Page::Filters, r))
             }
@@ -260,8 +273,16 @@ impl Surface {
             .iter()
             .find(|&&drive| curve_y(drive) == i)
             .map_or(i, |&drive| drive + 1);
+        let mut cloud = self.view_state().cloud;
+        if let Some((osc, 4..=13)) = engine_control(i) {
+            cloud[osc] = true;
+        }
+        let full_view = ViewState {
+            expanded_filter: exp,
+            cloud,
+        };
         // Follow a visible shortcut without disturbing the selected engine.
-        knobs_for(overview, engines, |k, r, _| {
+        knobs_for_view(overview, engines, full_view, |k, r, _| {
             if k == key {
                 found = Some((overview, r));
             }
@@ -270,6 +291,8 @@ impl Surface {
             return found;
         }
         for page in [
+            Page::OscMod(selected),
+            Page::Noise(selected),
             Page::Unison(0),
             Page::Unison(1),
             Page::Unison(2),
@@ -288,7 +311,7 @@ impl Surface {
             if let Page::Oscillators(j) = page {
                 shown[j] = self.kind_for(i, j);
             }
-            knobs_for(page, shown, |k, r, _| {
+            knobs_for_view(page, shown, full_view, |k, r, _| {
                 if k == key {
                     found = Some((page, r))
                 }

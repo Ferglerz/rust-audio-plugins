@@ -1,8 +1,32 @@
 use crate::patch::*;
-pub const CORES: [&str; 22] = [
-    "Clean", "Ladder", "Diode", "K35", "Vintage", "Comb +", "Comb −", "Damped", "Vowel", "Bank",
-    "Harmonic", "Cut warp", "Res warp", "String", "Pipe", "Formant",
-    "SEM", "Transistor", "IR3109", "CEM3320", "SSM2040", "OTA",
+pub const CORE_SVF_12: usize = 0;
+pub const CORE_CASCADE_24: usize = 1;
+#[allow(dead_code)]
+pub const CORE_NOTCH: usize = 2;
+pub const CORE_BELL: usize = 3;
+pub const CORE_SEM: usize = 4;
+pub const CORE_TRANSISTOR: usize = 5;
+pub const CORE_IR3109: usize = 6;
+pub const CORE_CEM3320: usize = 7;
+pub const CORE_SSM2040: usize = 8;
+pub const CORE_OTA: usize = 9;
+pub const CORE_DIODE: usize = 10;
+pub const CORE_K35: usize = 11;
+pub const CORE_COMB_PLUS: usize = 12;
+pub const CORE_COMB_MINUS: usize = 13;
+pub const CORE_STRING: usize = 14;
+pub const CORE_PIPE: usize = 15;
+pub const CORE_FORMANT: usize = 16;
+pub const CORE_BANK: usize = 17;
+pub const CORE_HARMONIC: usize = 18;
+pub const CORE_CUT_WARP: usize = 19;
+pub const CORE_RES_WARP: usize = 20;
+
+pub const CORES: [&str; 21] = [
+    "SVF 12", "Cascade 24", "Notch", "Bell",
+    "SEM", "Transistor", "IR3109", "CEM3320", "SSM2040", "OTA", "Diode", "K35",
+    "Comb +", "Comb −", "String", "Pipe", "Formant", "Bank", "Harmonic",
+    "Cut warp", "Res warp",
 ];
 pub const fn core_value(index: usize) -> f32 {
     index as f32 / (CORES.len() - 1) as f32
@@ -16,17 +40,14 @@ pub const OPS: [&str; 13] = [
     "Manual", "Add", "Multiply", "Min", "Max", "Slew", "Steps", "Hold", "Compare", "Lag", "Curve",
     "Invert", "Bipolar",
 ];
-pub const ENGINES: [&str; 16] = [
+pub const ENGINES: [&str; 13] = [
     "Table",
     "Sine",
     "Saw",
     "Pulse",
     "Triangle",
     "Noise",
-    "Organ",
-    "FM",
-    "Sample",
-    "Granular",
+    "Sampler",
     "Additive",
     "Resynthesis",
     "DSF",
@@ -40,9 +61,6 @@ pub fn pick(n: f32, len: usize) -> usize {
 pub fn choices(i: usize) -> Option<&'static [&'static str]> {
     Some(match i {
         crate::effects::J_MODE => &crate::effects::J_MODES,
-        EXTRA_VOICES..AUDIO => &[
-            "+0", "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11", "+12",
-        ],
         CHAIN_ORDER => &[
             "F1 → F2 → F3",
             "F1 → F3 → F2",
@@ -126,24 +144,23 @@ pub fn help(i: usize) -> &'static str {
  i if OSC_TRACK.contains(&i) =>"Set oscillator pitch tracking around A4. At 100% it follows notes, bend and glide. At 0% Pitch tunes a fixed frequency.",
  i if WAVE_X.contains(&i) =>"Mix Sine and Saw on the left with Triangle and Pulse on the right.",
  i if WAVE_Y.contains(&i) =>"Mix Sine and Triangle at the top with Saw and Pulse at the bottom.",
- i if WARMTH.contains(&i)=>"Softly saturate this oscillator, including its Sub and Upper voices, before the filter sends.",
+ i if FILTER_MODE_Y.contains(&i) =>"Pull down from the LP–BP–HP ridge toward a direct LP + HP bridge.",
+ i if FILTER_SPREAD.contains(&i) =>"Drag to vary this filter’s cutoff across all 16 voices.",
  NOISE_PM..NOISE_END =>"Route phase, FM or ring modulation between Noise and the oscillators. The modulation tap is before Level.",
  FX_EXT..FX_END =>"Adjust the insert effect. Power scales Mix continuously and clears history when bypassed.",
- DRIFT_MIX.. =>"Blend the played note’s variation with the individual unison lanes. One voice uses the polyphonic pattern alone.",
  416|419|422|425|428|431=>"Set the interval from the oscillator in semitones. Scroll in semitone steps up to two octaves.",
  222|417|420|423|426|429=>"Raise the added voice. Its tuning, level, pan and filter sends follow the oscillator.",
  223|418|421|424|427|430=>"Sweep the added voice from sine through triangle and saw to pulse.",
- TONE..PATHS=>"Choose a core and raise Blend to hear it. Cutoff tunes the core, Type moves the vowel, Return feeds the delayed signal back.",
+ TONE..PATHS=>"Blend between four filter cores on the quadrant pad. Drive saturates pre or post filter; Return feeds the delayed signal back.",
  PATHS..MATH=>"Adjust the shared filter feedback loop. Cycle uses the original oscillator pairings.",
  MATH..ORBIT=>"Choose inputs and an operation. Route Macro 1 or 2 to use its processed signal on a knob or scene.",
  ORBIT..GRAIN=>"Move from the centre towards a scene to blend it in. Modulate X and Y or record a path.",
  AUX=>"Set the level of the noise or audio input routed through Feed.",
- BODY..DRIFT=>"Raise Resonance mix and Strike or Bow to excite the resonators. Tune and Tension shape their intervals.",
+ BODY..DRIFT=>"Raise Mix and Strike or Bow to excite the resonators. Tune and Stiffness shape their intervals.",
  238=>"Set the depth of slow pitch movement while a note sounds.",
  239=>"Set how far pitch varies at each note start, up to 35 cents sharp or flat.",
  240=>"Set pitch spread for the note and stack patterns.",
  241=>"Drag to vary attack, decay and release across all 16 voices.",
- 242=>"Drag to vary all three filter cutoffs across all 16 voices. Uses the cutoff controls’ full travel.",
  243=>"Blend in a free-running phase at each note start. At zero each oscillator keeps its normal starting phase.",
  246=>"Set pan spread for this oscillator’s notes and stack. Higher bars shift right, lower bars shift left.",
  247=>"Drag to vary oscillator levels across all 16 voices. Lower bars mean quieter voices.",
@@ -614,7 +631,7 @@ struct Mode {
 #[derive(Default)]
 pub struct Body {
     modes: [Mode; 32],
-    mode_inputs: [f32; 11],
+    mode_inputs: [f32; 9],
     seed: u32,
     age: f32,
     count: usize,
@@ -631,7 +648,7 @@ impl Body {
         let count = if eco { raw_count.min(12) } else { raw_count };
         // Strike, bow and mix change the excitation, not the mode coefficients.
         let inputs = [
-            hz, rate, k[225], k[228], k[229], k[230], k[231], k[232], k[233], k[234], k[235],
+            hz, rate, k[225], k[228], k[229], k[231], k[232], k[233], k[235],
         ];
         if self.count == count && self.mode_inputs == inputs {
             return;
@@ -642,16 +659,16 @@ impl Body {
         let m0 = (pos as usize).min(5);
         let frac = pos - m0 as f32;
         let base = hz * (4. * (k[231] - 0.5)).exp2();
+        let stiffness = k[233];
         for (i, mode) in self.modes[..self.count].iter_mut().enumerate() {
             let n = i as f32 + 1.;
             let jitter = (((i as u32).wrapping_mul(2654435761) >> 8) as f32) / 16777216.;
-            let r0 = material_ratio(m0, n, k[230], jitter);
-            let r1 = material_ratio(m0 + 1, n, k[230], jitter);
+            let r0 = material_ratio(m0, n, stiffness, jitter);
+            let r1 = material_ratio(m0 + 1, n, stiffness, jitter);
             let ratio = r0 + (r1 - r0) * frac;
-            let freq = base * ratio * (1. + k[233] * 0.015 * n * n + k[230] * 0.013 * n);
+            let freq = base * ratio * (1. + stiffness * (0.015 * n * n + 0.013 * n));
             let angle = TAU * (freq / rate).min(0.46);
-            let time =
-                (0.03 + 8. * k[228].powi(2)) * (1. + k[234] * 2.) / (1. + k[229] * n * 0.65);
+            let time = (0.03 + 16. * k[228].powi(2)) / (1. + k[229] * n * 0.65);
             let decay = (-6.91 / (time * rate)).exp();
             let (s, c) = angle.sin_cos();
             mode.a = c * decay;
@@ -733,7 +750,7 @@ fn body_modes_match_uncached_refreshes_across_control_changes() {
     k[236] = 1.;
     for i in 0..1200 {
         if i % 64 == 11 {
-            let key = [225, 228, 229, 230, 231, 232, 233, 234, 235, 236][i / 64 % 10];
+            let key = [225, 228, 229, 231, 232, 233, 235, 236][i / 64 % 8];
             k[key] = 0.73 - 0.0004 * i as f32;
         }
         let hz = if i < 683 { 110. } else { 220. };
@@ -741,7 +758,7 @@ fn body_modes_match_uncached_refreshes_across_control_changes() {
         let tick = |body: &mut Body| {
             body.tick_expressive(&k, 0.4, 0., hz, sr, 0., false, (321..565).contains(&i))
         };
-        reference.mode_inputs = [0.; 11];
+        reference.mode_inputs = [0.; 9];
         assert_eq!(tick(&mut cached).to_bits(), tick(&mut reference).to_bits(), "tick {i}");
     }
 }

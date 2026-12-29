@@ -938,7 +938,7 @@ impl Surface {
                 || (has(5)
                     && ((CURVE_Y..CORE_PAD).contains(&i)
                         || (BODY..DRIFT).contains(&i)
-                        || matches!(i, 21..=30 | 47..=48 | 79..=80 | DRIVE3..=CURVE3_Y)));
+                        || matches!(i, 21..=26 | 47..=48)));
             if take {
                 p.live.knobs[i] = source.live.knobs[i];
                 for s in 0..SOURCES.len() {
@@ -949,16 +949,19 @@ impl Surface {
         if has(0) {
             p.setup.retrigger = source.setup.retrigger;
             p.design.input.aux_send = source.design.input.aux_send;
+            p.design.bypass.noise = source.design.bypass.noise;
+            p.design.bypass.osc_mod = source.design.bypass.osc_mod;
             p.design.offsets = source.design.offsets;
             p.library.tables = source.library.tables;
             p.library.clips = source.library.clips;
             p.library.engines = source.library.engines;
             p.library.input_bus = source.library.input_bus;
+            p.library.noise_color = source.library.noise_color;
             p.library.rates = source.library.rates;
             p.library.bypass = source.library.bypass;
         }
         if has(1) {
-            p.design.filter_fm = source.design.filter_fm;
+            p.design.filter_post_drive = source.design.filter_post_drive;
         }
         if has(2) {
             p.design.split_envelopes = source.design.split_envelopes;
@@ -971,6 +974,7 @@ impl Surface {
         }
         if has(5) {
             p.design.body_place = source.design.body_place;
+            p.design.bypass.resonance = source.design.bypass.resonance;
         }
         if has(3) {
             p.design.order = source.design.order;

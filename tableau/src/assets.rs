@@ -12,15 +12,32 @@ pub enum Kind {
     Table,
     Basic,
     Noise,
-    Organ,
-    Fm,
     Sample,
-    Granular,
     Additive,
     Resynthesis,
     Dsf,
     LiveIn,
     LiveCloud,
+}
+
+/// Spectral color for the Noise oscillator engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum NoiseColor {
+    #[default]
+    White,
+    Pink,
+    Brown,
+    Crackle,
+}
+
+impl NoiseColor {
+    pub const ALL: [Self; 4] = [Self::White, Self::Pink, Self::Brown, Self::Crackle];
+    pub const LABELS: [&'static str; 4] = ["White", "Pink", "Brown", "Crackle"];
+
+    pub fn label(self) -> &'static str {
+        Self::LABELS[self as usize]
+    }
 }
 
 /// Engine chooser commands, also used to author factory sounds. Only Kind
@@ -33,10 +50,7 @@ pub enum Source {
     Pulse,
     Triangle,
     Noise,
-    Organ,
-    Fm,
     Sample,
-    Granular,
     Additive,
     Resynthesis,
     Dsf,
@@ -45,17 +59,14 @@ pub enum Source {
     Basic,
 }
 impl Source {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 13] = [
         Self::Table,
         Self::Sine,
         Self::Saw,
         Self::Pulse,
         Self::Triangle,
         Self::Noise,
-        Self::Organ,
-        Self::Fm,
         Self::Sample,
-        Self::Granular,
         Self::Additive,
         Self::Resynthesis,
         Self::Dsf,
@@ -80,10 +91,7 @@ impl Source {
             Self::Sine | Self::Triangle | Self::Saw | Self::Pulse | Self::Basic => Kind::Basic,
             Self::Table => Kind::Table,
             Self::Noise => Kind::Noise,
-            Self::Organ => Kind::Organ,
-            Self::Fm => Kind::Fm,
             Self::Sample => Kind::Sample,
-            Self::Granular => Kind::Granular,
             Self::Additive => Kind::Additive,
             Self::Resynthesis => Kind::Resynthesis,
             Self::Dsf => Kind::Dsf,
@@ -94,14 +102,11 @@ impl Source {
 }
 impl Kind {
     #[cfg(test)]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 9] = [
         Self::Table,
         Self::Basic,
         Self::Noise,
-        Self::Organ,
-        Self::Fm,
         Self::Sample,
-        Self::Granular,
         Self::Additive,
         Self::Resynthesis,
         Self::Dsf,
@@ -132,19 +137,14 @@ impl Kind {
     pub fn cyclic(self) -> bool {
         !matches!(
             self,
-            Self::Sample
-                | Self::Granular
-                | Self::Additive
-                | Self::Resynthesis
-                | Self::LiveIn
-                | Self::LiveCloud
+            Self::Sample | Self::Additive | Self::Resynthesis | Self::LiveIn | Self::LiveCloud
         )
     }
     pub fn supports_symmetry(self) -> bool {
         self.cyclic() && self != Self::Noise
     }
     pub fn player(self) -> bool {
-        matches!(self, Self::Sample | Self::Granular)
+        self == Self::Sample
     }
     pub fn file(self) -> bool {
         self.player() || self == Self::Resynthesis
@@ -187,6 +187,8 @@ pub struct Library {
     pub bypass: [bool; 3],
     #[serde(default)]
     pub input_bus: [u8; 3],
+    #[serde(default)]
+    pub noise_color: [NoiseColor; 3],
     pub clips: Clips,
 }
 
@@ -216,6 +218,7 @@ impl Library {
             && self.rates == other.rates
             && self.bypass == other.bypass
             && self.input_bus == other.input_bus
+            && self.noise_color == other.noise_color
             && same(&self.snapshots, &other.snapshots)
             && same(&self.tables, &other.tables)
             && same(&self.clips, &other.clips)
@@ -426,6 +429,8 @@ struct LibraryData {
     bypass: [bool; 3],
     #[serde(default)]
     input_bus: [u8; 3],
+    #[serde(default)]
+    noise_color: [NoiseColor; 3],
     tables: [Option<Arc<Custom>>; 3],
     snapshots: [Option<Arc<Timbre>>; crate::patch::SLOTS.len()],
     pool: Vec<Arc<Clip>>,
@@ -456,6 +461,7 @@ impl From<Library> for LibraryData {
             rates: l.rates,
             bypass: l.bypass,
             input_bus: l.input_bus,
+            noise_color: l.noise_color,
             tables: l.tables,
             snapshots: l.snapshots,
             pool,
@@ -495,6 +501,7 @@ impl TryFrom<LibraryData> for Library {
             rates: d.rates,
             bypass: d.bypass,
             input_bus: d.input_bus,
+            noise_color: d.noise_color,
             tables: d.tables,
             snapshots: d.snapshots,
             clips: files(0),

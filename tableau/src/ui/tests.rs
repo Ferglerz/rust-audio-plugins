@@ -55,19 +55,67 @@ fn all_destinations_and_slots_have_distinct_pointer_targets() {
         );
         seen[i] = true;
     }
-    filter_bars(|key, (x, y, w, h), _| {
+    for exp in 0..FILTERS {
+        let vs = ViewState {
+            expanded_filter: exp,
+            cloud: [false; 3],
+        };
+        filter_bars_view(exp, |key, (x, y, w, h), _| {
+            assert_eq!(
+                hit_for_view(
+                    Page::Filters,
+                    [Kind::Table; 3],
+                    vs,
+                    None,
+                    x + w * 0.5,
+                    y + h * 0.5
+                ),
+                Some(Hit::Value(Value::Knob(key)))
+            );
+            seen[key] = true;
+        });
+        let (x, y, _, _) = filter_plot(exp, exp);
         assert_eq!(
-            hit(Page::Filters, None, x + w * 0.5, y + h * 0.5),
-            Some(Hit::Value(Value::Knob(key)))
+            events::destination(hit_for_view(
+                Page::Filters,
+                [Kind::Table; 3],
+                vs,
+                None,
+                x + 35.,
+                y + 35.
+            )),
+            Some(FILTER_KEYS[exp])
         );
-        seen[key] = true;
-    });
-    for j in 0..FILTERS {
-        let (x, y, _, _) = filter_plot(j);
+        seen[FILTER_KEYS[exp]] = true;
+        let mut filter_ui = view();
+        filter_ui.page = Page::Filters;
+        filter_ui.expanded_filter = exp;
+        filter_ui.selected = Some(0);
+        for (is_res, key) in [(false, FILTER_KEYS[exp]), (true, FILTER_KEYS[exp] + 1)] {
+            let (ox, oy, ow, oh) = filter_mod_overlay(exp, exp, is_res);
+            assert_eq!(
+                filter_ui.raw_hit_at(ox + ow * 0.5, oy + oh * 0.5),
+                Some(Hit::Value(Value::Knob(key)))
+            );
+            seen[key] = true;
+        }
+        let pad = pads::Pad::response(exp);
+        let (px, py, pw, ph) = filter_response_pad(exp);
         assert_eq!(
-            events::destination(hit(Page::Filters, None, x + 35., y + 35.)),
-            Some(FILTER_KEYS[j])
+            hit_for_view(
+                Page::Filters,
+                [Kind::Table; 3],
+                vs,
+                None,
+                px + pw * 0.5,
+                py + ph * 0.5
+            ),
+            Some(Hit::Value(Value::Knob(FILTER_KEYS[exp] + 2)))
         );
+        assert_eq!(pad.axis(py + 4.), FILTER_KEYS[exp] + 2);
+        assert_eq!(pad.axis(py + ph - 4.), FILTER_MODE_Y[exp]);
+        seen[FILTER_KEYS[exp] + 2] = true;
+        seen[FILTER_MODE_Y[exp]] = true;
     }
     let order = crate::effects::Order::default();
     for (slot, u) in order.ids().into_iter().enumerate() {
@@ -133,23 +181,40 @@ fn all_destinations_and_slots_have_distinct_pointer_targets() {
     for kind in [
         Kind::Basic,
         Kind::Sample,
-        Kind::Granular,
+        Kind::Noise,
         Kind::Additive,
         Kind::Resynthesis,
     ] {
-        for j in 0..3 {
-            let page = Page::Oscillators(j);
-            knobs_for(page, [kind; 3], |key, (x, y, w, h), _| {
-                assert_eq!(
-                    hit_for(page, [kind; 3], None, x + w / 2., y + h / 2.),
-                    Some(Hit::Value(Value::Knob(key)))
-                );
-                seen[key] = true;
-            });
+        let clouds: &[bool] = if kind == Kind::Sample {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &cloud in clouds {
+            let view = ViewState {
+                expanded_filter: 0,
+                cloud: [cloud; 3],
+            };
+            for j in 0..3 {
+                let page = Page::Oscillators(j);
+                knobs_for_view(page, [kind; 3], view, |key, (x, y, w, h), _| {
+                    assert_eq!(
+                        hit_for_view(page, [kind; 3], view, None, x + w / 2., y + h / 2.),
+                        Some(Hit::Value(Value::Knob(key)))
+                    );
+                    seen[key] = true;
+                });
+            }
         }
     }
     for j in 0..3 {
-        let pad = pads::Pad::find(Page::Oscillators(j), [Kind::Basic; 3], WAVE_X[j]).unwrap();
+        let pad = pads::Pad::find(
+            Page::Oscillators(j),
+            [Kind::Basic; 3],
+            ViewState::default(),
+            WAVE_X[j],
+        )
+        .unwrap();
         assert_eq!(pad.axis(WAVE_PAD.1 + 4.), WAVE_X[j]);
         assert_eq!(pad.axis(WAVE_PAD.1 + WAVE_PAD.3 - 4.), WAVE_Y[j]);
         seen[WAVE_Y[j]] = true;
@@ -183,22 +248,7 @@ fn all_destinations_and_slots_have_distinct_pointer_targets() {
         assert!(!seen[key]);
         seen[key] = true;
     });
-    // The Voices dial has separate targets for the two legacy modulation channels.
     let mut matrix_ui = view();
-    for j in 0..3 {
-        matrix_ui.page = Page::Unison(j);
-        matrix_ui.selected = Some(0);
-        let (_, r) = matrix_ui.locate(stack(j)).unwrap();
-        for i in [stack(j), EXTRA_VOICES + j] {
-            let (x, y, w, h) = voice_depth_rect(r, i != stack(j));
-            assert_eq!(
-                matrix_ui.raw_hit_at(x + w / 2., y + h / 2.),
-                Some(Hit::Value(Value::Knob(i)))
-            );
-            seen[i] = true;
-        }
-    }
-    matrix_ui.selected = None;
     matrix_ui.page = Page::OscMod(0);
     for key in matrix_controls() {
         let (x, y, w, h) = network_cell(key);
@@ -215,10 +265,21 @@ fn all_destinations_and_slots_have_distinct_pointer_targets() {
     );
     seen[AUX] = true;
     for j in 0..FILTERS {
+        let view = ViewState {
+            expanded_filter: j,
+            cloud: [false; 3],
+        };
         for (n, k) in core_corners(j).into_iter().enumerate() {
-            let r = core_rect(j, n);
+            let r = core_rect(j, n, j);
             assert_eq!(
-                hit(Page::Filters, None, r.0 + 10., r.1 + 10.),
+                hit_for_view(
+                    Page::Filters,
+                    [Kind::Table; 3],
+                    view,
+                    None,
+                    r.0 + 10.,
+                    r.1 + 10.
+                ),
                 Some(Hit::Value(Value::Knob(k)))
             );
             seen[k] = true;
@@ -229,15 +290,13 @@ fn all_destinations_and_slots_have_distinct_pointer_targets() {
     }
     for k in STAGES {
         let page = matrix_ui.locate(k).unwrap().0;
-        let expected = if FILTER_DRIVES.contains(&k) {
-            Page::Filters
-        } else if k == MIX {
+        let expected = if k == MIX {
             Page::Paths
         } else {
-            Page::Oscillators(DRIVES.iter().position(|&drive| drive == k).unwrap())
+            Page::OscMod(0)
         };
         assert_eq!(page, expected);
-        assert!(pads::Pad::find(page, [Kind::Table; 3], k + 1).is_some());
+        assert!(pads::Pad::find(page, [Kind::Table; 3], ViewState::default(), k + 1).is_some());
         seen[curve_y(k)] = true;
     }
     assert_eq!(GROUPS[0].0, 0);
@@ -400,7 +459,7 @@ fn active_routes_reveal_destinations_and_inspector_returns_from_scene_inputs() {
     tap(&mut ui, &mut ev, (155., 145. + 45. * n as f32, 140., 34.));
     assert_eq!(ui.page, Page::Oscillators(0));
     assert_eq!(ui.highlight.unwrap().0, FRAME_POSITION);
-    assert_eq!(N, 520);
+    assert_eq!(N, 524);
     for (i, name) in NAMES.iter().enumerate() {
         if retired(i) {
             assert!(ui.locate(i).is_none());
@@ -414,8 +473,19 @@ fn active_routes_reveal_destinations_and_inspector_returns_from_scene_inputs() {
         let actual = events::destination(h);
         if let Some(&stage) = STAGES.iter().find(|&&stage| curve_y(stage) == i) {
             assert_eq!(actual, Some(stage + 1));
-        } else if let Some(j) = (0..3).find(|&j| EXTRA_VOICES + j == i) {
-            assert_eq!(actual, Some(stack(j)));
+        } else if let Some(j) = FILTER_KEYS.iter().position(|&cut| cut + 1 == i) {
+            assert_eq!(actual, Some(FILTER_KEYS[j]));
+            ui.selected = Some(0);
+            let ov = filter_mod_overlay(j, j, true);
+            let hit = ui.raw_hit_at(ov.0 + ov.2 / 2., ov.1 + ov.3 / 2.);
+            assert_eq!(events::destination(hit), Some(i));
+            ui.selected = None;
+        } else if let Some(j) = FILTER_MODE_Y.iter().position(|&k| k == i) {
+            assert_eq!(actual, Some(FILTER_KEYS[j] + 2));
+            ui.selected = Some(0);
+            let hit = ui.raw_hit_at(r.0 + r.2 / 2., r.1 + 0.75 * r.3);
+            assert_eq!(events::destination(hit), Some(i));
+            ui.selected = None;
         } else if i == IN_GATE_THRESH {
             assert_eq!(h, Some(Hit::InputAction(InputControl::Trigger(2))));
             assert_eq!(
@@ -470,7 +540,7 @@ fn matrix_jumps_between_morphs_and_sound_without_losing_a_route_or_editing_it() 
     let before = ui.sound();
     ui.open_page(Page::Matrix);
     assert_eq!(Page::Active.section_index(), None);
-    assert_eq!(MATRIX_TOTAL, 491 + 5);
+    assert_eq!(MATRIX_TOTAL, DESTINATIONS.len() + SLOTS.len());
     // Use a position between group boundaries and a cell away from row one.
     let target = MATRIX_FM + 1;
     let offset = matrix_index(target) - 1;
@@ -847,14 +917,12 @@ fn render_editor() {
         let mut gl = pleasant_ui::preview::OffscreenGl::new();
         ui.controls.library.write().engines[0] = Kind::Basic;
         set_live(&mut ui, stack(0), 1.);
-        set_live(&mut ui, EXTRA_VOICES, 0.5);
-        set_live(&mut ui, DRIFT_MIX, 0.5);
         for (name, page, hit) in [
-            ("Voices", Page::Unison(0), None),
-            ("VoiceDepth", Page::Unison(0), None),
+            ("Voices", Page::Oscillators(0), None),
+            ("VoiceDepth", Page::Oscillators(0), None),
             ("Engine", Page::Oscillators(0), Some(Hit::Engine(0))),
             ("EngineC", Page::Oscillators(0), Some(Hit::Engine(2))),
-            ("Shaper", Page::Filters, Some(Hit::Value(Value::Knob(157)))),
+            ("Shaper", Page::OscMod(0), Some(Hit::Value(Value::Knob(DRIVE_A)))),
             (
                 "Mapping",
                 Page::Matrix,
@@ -892,13 +960,13 @@ fn render_editor() {
         ui.controls.design.write().generators[0].mode = 1;
         set_live(&mut ui, 199, 1.);
         set_live(&mut ui, 200, 0.5);
-        set_live(&mut ui, EXTRA_VOICES, 0.5);
+        set_live(&mut ui, stack(0), 1.);
         ui.controls.design.write().eco = true;
         for (name, page, target) in [
             ("Sync", Page::Motion(0), motion_bar(RATE_1)),
             ("Free", Page::Oscillators(0), panel_button(0)),
-            ("Single", Page::Unison(0), ui.locate(DRIFT_MIX).unwrap().1),
-            ("Core", Page::Filters, core_pad(0)),
+            ("Single", Page::Oscillators(0), ui.locate(stack(0) + 1).unwrap().1),
+            ("Core", Page::Filters, core_pad(0, 0)),
             ("Manual", Page::Motion(9), ui.locate(MATH + 1).unwrap().1),
         ] {
             ui.page = page;
@@ -1072,7 +1140,6 @@ fn render_editor() {
             (48, 0.63),
             (CURVE_Y + 2, 0.25),
             (49, 1.),
-            (EXTRA_VOICES, 0.33),
             (238, 0.25),
             (222, 0.28),
             (418, 0.55),
@@ -1263,7 +1330,7 @@ fn render_editor() {
             ) {
                 let wav = Arc::new(crate::assets::Clip::strike());
                 lib.clips = [Some(wav.clone()), None, Some(wav)];
-                [Kind::Granular, Kind::Additive, Kind::Resynthesis]
+                [Kind::Sample, Kind::Additive, Kind::Resynthesis]
             } else if name == "LiveOverview" {
                 [Kind::LiveCloud; 3]
             } else {
@@ -1337,7 +1404,7 @@ fn render_editor() {
             ui.hover = Some((r.0 + 16., r.1 + 15.));
             Some(menu)
         } else if name == "Corners" {
-            let (x, y, w, h) = core_rect(0, 0);
+            let (x, y, w, h) = core_rect(0, 0, 0);
             ui.menu_for(Hit::Value(Value::Knob(TONE)), x + w * 0.5, y + h * 0.5)
         } else if matches!(
             name,
@@ -2015,13 +2082,15 @@ fn second_plot_edits_only_its_own_parameters_and_accepts_modulation() {
         let mut ev = EventContext::new_with_current(&mut cx, target);
         let down = WindowEvent::MouseDown(MouseButton::Left);
         let up = WindowEvent::MouseUp(MouseButton::Left);
-        let (x, y, w, h) = filter_plot(1);
-        let (x, y) = (x + 0.25 * w, y + 0.25 * h);
-        ui.input(&mut ev, &down, x, y);
-        ui.input(&mut ev, &up, x, y);
+        ui.expanded_filter = 1;
+        let (x, y, w, h) = filter_plot(1, 1);
+        let (px, py) = (x + 0.25 * w, y + 0.25 * h);
+        ui.input(&mut ev, &down, px, py);
+        ui.input(&mut ev, &up, px, py);
+        let (ox, oy, ow, oh) = filter_mod_overlay(1, 1, false);
         let r = source(6);
         ui.input(&mut ev, &down, r.0 + 8., r.1 + 8.);
-        ui.input(&mut ev, &up, x, y);
+        ui.input(&mut ev, &up, ox + ow * 0.5, oy + oh * 0.5);
     }
     BackendContext::new_with_event_manager(&mut cx).process_events();
     assert_eq!(
@@ -2349,8 +2418,8 @@ fn studio_records_edits_and_restores_controls() {
         ui.input(&mut ev, &WindowEvent::MouseUp(MouseButton::Left), x, y);
     };
     ui.page = Page::Filters;
-    drag(&mut ui, FILTER_FM, 0);
-    assert!(ui.controls.design.read().filter_fm);
+    drag(&mut ui, filter_drive_place(0), 0);
+    assert!(ui.controls.design.read().filter_post_drive[0]);
     ui.page = Page::Oscillators(0);
     drag(&mut ui, arm(4), 0);
     drag(&mut ui, full_arm(4), 0);
@@ -2732,6 +2801,37 @@ fn compact_navigation_and_destination_picker_are_non_destructive() {
 }
 
 #[test]
+fn macro_column_keeps_random_rates_and_audio_sources_above_expression() {
+    let ui = view();
+    let mut bottom = rail_tab(false).1 + rail_tab(false).3;
+    let (left, top, width, height) = RANDOM_PANEL;
+    for j in 0..4 {
+        let (_, y, _, h) = source(9 + j);
+        let (_, dial_y, _, dial_h) = macro_dial(j);
+        assert!(bottom <= y && y + h <= dial_y);
+        bottom = dial_y + dial_h;
+    }
+    assert!(bottom < top && left + width < SOURCE_X);
+    assert_eq!(ui.hit_at(left + 12., top + 12.), None);
+    for s in [
+        7, 8, MAIN_MOD, AUX_MOD, GAIN_REDUCTION, VELOCITY, PRESSURE, SLIDE, GLIDE_VELOCITY,
+    ] {
+        let (x, y, w, h) = source(s);
+        assert!(x >= MOD_STRIP.0 && x + w <= SOURCE_X && y >= bottom);
+        assert_eq!(ui.hit_at(x + 12., y + 10.), Some(Hit::Source(s)));
+        if matches!(s, 7 | 8) {
+            let (l, t, bar_w, bar_h) = motion_bar(RANDOM + s - 7);
+            assert!(l >= x && l + bar_w <= x + w && t > y && t + bar_h <= y + h);
+            assert!(y >= top + 24. && y + h <= top + height);
+        } else {
+            assert!(y >= top + height);
+        }
+        bottom = y + h;
+    }
+    assert!(bottom <= MOD_STRIP.1 + MOD_STRIP.3);
+}
+
+#[test]
 fn source_labels_and_tuning_fields_keep_separate_edit_and_route_targets() {
     let mut ui = view();
     for j in 0..4 {
@@ -2886,16 +2986,14 @@ fn sources_reserve_full_width_pan_fields_on_every_oscillator() {
         let (x, y, w, h) = osc_column(osc);
         let (_, pitch) = view().locate(first + 1).unwrap();
         let (_, level) = view().locate(first + 4).unwrap();
-        assert!(pitch.0 + pitch.2 <= pan.0);
-        let capture = osc_capture_rect(osc);
-        assert!(capture.1 + capture.3 <= pan.1);
+        assert!(level.0 + level.2 <= pan.0);
         let field = fields::Field::new(first + 3, pan).unwrap();
         assert_eq!(field.value(pan.0 + pan.2 / 2.), 0.5);
         assert_eq!(field.value(pan.0), 0.);
         assert_eq!(field.value(pan.0 + pan.2), 1.);
         assert!(retired(first + 2));
-        assert!(pan.0 + pan.2 <= level.0);
-        assert!(level.0 + level.2 < x + w);
+        assert!(pan.0 + pan.2 <= pitch.0);
+        assert!(pitch.0 + pitch.2 < x + w);
         let mut found = 0;
         knobs(Page::Oscillators(osc), |key, r, _| {
             if !(first + 1..first + 5).contains(&key) {
@@ -2971,8 +3069,11 @@ fn inline_paths_transfer_and_grain_controls_edit_the_intended_scene_values() {
             tap(&mut ui, &mut ev, r);
             choose(&mut ui, &mut ev, 2);
             assert_eq!(ui.sound().knobs[key], 0.75);
-        } else if (178..=180).contains(&key) {
-            let (x, y) = (r.0 + 25., r.1 + 20.);
+        }
+    });
+    knobs(Page::OscMod(0), |key, r, _| {
+        if DRIVES.contains(&key) {
+            let (x, y) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
             let before = ui.sound().knobs[key];
             ui.input(&mut ev, &WindowEvent::MouseDown(MouseButton::Left), x, y);
             ui.input(&mut ev, &WindowEvent::MouseMove(x, y - 17.), x, y - 17.);
@@ -3007,6 +3108,11 @@ fn inline_paths_transfer_and_grain_controls_edit_the_intended_scene_values() {
     ui.controls.set_solo(Some(0));
     ui.controls.library.write().engines[0] = Kind::Sample;
     ui.controls.library.write().clips[0] = Some(Arc::new(crate::assets::Clip::strike()));
+    ui.controls.bank.write().slots[0]
+        .as_mut()
+        .unwrap()
+        .sound
+        .knobs[GRAIN] = 0.5;
     ui.page = Page::Oscillators(0);
     let (x, y, w, h) = SAMPLE_WAVE;
     for (key, fraction, dy) in [
@@ -3037,8 +3143,13 @@ fn drift_rows_edit_shared_spread_and_signed_depth_in_solo() {
         ui.input(ev, &WindowEvent::MouseMove(row_x, y + dy), row_x, y + dy);
         ui.input(ev, &WindowEvent::MouseUp(MouseButton::Left), row_x, y + dy);
     };
-    for i in 0..5 {
-        let key = crate::unison::row_key(0, i);
+    for i in 0..3 {
+        let key = crate::unison::SpreadRow::Osc {
+            osc: 0,
+            row: i,
+            stack: false,
+        }
+        .key();
         let r = spread_row(i);
         ui.reveal(Value::Depth(0, key));
         assert_eq!(ui.page, Page::Unison(0));
@@ -3053,8 +3164,13 @@ fn drift_rows_edit_shared_spread_and_signed_depth_in_solo() {
         ui.history_step(&mut ev, false);
         assert_eq!(ui.sound(), before);
     }
-    let key = crate::unison::row_key(0, 3);
-    let y = spread_row(3).1 + 22.;
+    let key = crate::unison::SpreadRow::Osc {
+        osc: 0,
+        row: 1,
+        stack: false,
+    }
+    .key();
+    let y = spread_row(1).1 + 22.;
     let amount = ui.sound().knobs[key];
     let (x, top, _, _) = source(1);
     ui.input(
@@ -3145,25 +3261,19 @@ fn left_sources_and_signal_path_links_work_across_the_compact_pages() {
             );
         }
     }
-    for (j, r) in FILTER_RATES.into_iter().enumerate() {
-        ui.page = Page::Filters;
-        tap(&mut ui, &mut ev, r);
-        assert_eq!(ui.page, Page::Motion(j));
-        assert_eq!(ui.highlight.unwrap().0, motion_bar(AUDIO + j));
-    }
     for link in [path_filter(0), path_filter(1), path_filter(2), PATH_SERIAL] {
         ui.page = Page::Paths;
         tap(&mut ui, &mut ev, link);
         assert_eq!(ui.page, Page::Filters);
     }
-    for drive in FILTER_DRIVES.into_iter().chain([MIX]) {
+    for drive in DRIVES.into_iter().chain([MIX]) {
         ui.reveal(Value::Knob(drive));
         assert_eq!(
             ui.page,
             if drive == MIX {
                 Page::Paths
             } else {
-                Page::Filters
+                Page::OscMod(0)
             }
         );
         assert_eq!(ui.inspector.target, Value::Knob(drive));
@@ -3431,7 +3541,7 @@ fn presets_and_route_lists_scroll_independently_and_eco_survives_recall() {
     assert!(!ui.controls.design.read().eco);
 
     let controls = Arc::get_mut(&mut ui.controls).unwrap();
-    for i in 0..12 {
+    for &i in &DESTINATIONS[..12] {
         let amount = &mut controls.live[CHANNEL[i]].routes[0].amount;
         *amount = nih_plug::prelude::FloatParam::new(amount.name(), 0.2, amount.range());
     }
@@ -3501,7 +3611,7 @@ fn unified_preset_browser_merges_overwrites_filters_and_partial_loads() {
 
     ui.browser.filter_tags = tag_mask(&["Deep"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 60);
+    assert_eq!(ui.browser.entries.len(), 95);
     assert!(ui
         .browser
         .entries
@@ -3510,7 +3620,7 @@ fn unified_preset_browser_merges_overwrites_filters_and_partial_loads() {
 
     ui.browser.filter_tags = tag_mask(&["Cosmic"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 10);
+    assert_eq!(ui.browser.entries.len(), 17);
     assert!(ui
         .browser
         .entries
@@ -3519,15 +3629,15 @@ fn unified_preset_browser_merges_overwrites_filters_and_partial_loads() {
 
     ui.browser.filter_tags = tag_mask(&["Percussion"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 91);
+    assert_eq!(ui.browser.entries.len(), 116);
 
     ui.browser.filter_tags = tag_mask(&["Pluck"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 131);
+    assert_eq!(ui.browser.entries.len(), 161);
 
     ui.browser.filter_tags = tag_mask(&["Brass"]);
     ui.browser.refresh_in(Some(&folder));
-    assert_eq!(ui.browser.entries.len(), 54);
+    assert_eq!(ui.browser.entries.len(), 67);
 
     // Filter Any vs All mode
     ui.browser.filter_tags = tag_mask(&["Pad", "Texture"]);
@@ -3950,7 +4060,7 @@ fn eq_bell_drag_groups_frequency_and_gain_and_honours_solo() {
 }
 
 #[test]
-fn classic_core_choices_raise_blend_and_undo_together() {
+fn core_choices_set_corner_and_undo_cleanly() {
     let mut ui = view();
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
@@ -3959,13 +4069,12 @@ fn classic_core_choices_raise_blend_and_undo_together() {
     ui.page = Page::Filters;
     let before = ui.sound();
     for (j, tone) in FILTER_TONES.into_iter().enumerate() {
-        for kind in 16..=21 {
-            tap(&mut ui, &mut ev, core_rect(j, 0));
+        ui.expanded_filter = j;
+        for kind in [0, 4, 8, 12, 16, 20] {
+            tap(&mut ui, &mut ev, core_rect(j, 0, j));
             choose(&mut ui, &mut ev, kind);
             let patch = ui.sound();
             assert_eq!(patch.knobs[tone], crate::studio::core_value(kind));
-            assert_eq!(patch.knobs[tone + 1], 1.);
-            assert!(!availability::uses_original_model(&patch.knobs, j));
             ui.history_step(&mut ev, false);
             assert_eq!(ui.sound(), before);
         }
@@ -3973,7 +4082,7 @@ fn classic_core_choices_raise_blend_and_undo_together() {
 }
 
 #[test]
-fn pad_route_preview_and_commit_share_blend_and_undo() {
+fn pad_route_preview_and_commit_undo_cleanly() {
     let mut ui = view();
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
@@ -3982,11 +4091,9 @@ fn pad_route_preview_and_commit_share_blend_and_undo() {
     ui.page = Page::Filters;
     let before = ui.sound();
     let (sx, sy, _, _) = source(0);
-    let (x, y, w, h) = core_pad(0);
+    let (x, y, w, h) = core_pad(0, 0);
     let (x, y) = (x + w * 0.5, y + h * 0.25);
     let axis = core_axes(0)[0];
-    let blend = TONE + 1;
-    assert_eq!(before.knobs[blend], 0.);
     ui.input(
         &mut ev,
         &WindowEvent::MouseDown(MouseButton::Left),
@@ -3996,20 +4103,16 @@ fn pad_route_preview_and_commit_share_blend_and_undo() {
     ui.input(&mut ev, &WindowEvent::MouseMove(x, y), x, y);
     assert_eq!(ui.preview(), Some(Preview::Sound(0, axis, None)));
     let audition = ui.display_patch(&Frame::default());
-    assert_eq!(audition.knobs[blend], 1.);
     assert_eq!(ui.sound(), before);
     ui.input(&mut ev, &WindowEvent::MouseUp(MouseButton::Left), x, y);
-    assert_eq!(ui.sound().knobs[blend], 1.);
     assert!((ui.sound().depth[0][axis] - audition.depth[0][axis]).abs() < 1e-6);
     assert_eq!(ui.history.undo.len(), 1);
     ui.history_step(&mut ev, false);
     assert_eq!(ui.sound(), before);
 
     let mut modulated = before;
-    modulated.depth[3][blend] = 0.5;
     modulated.knobs[axis] = 1.;
     modulated.preview_route(0, axis, None);
-    assert_eq!(modulated.knobs[blend], 0.);
     assert!(modulated.depth[0][axis] < 0.);
     modulated.knobs[CURVE_Y] = 1.;
     modulated.preview_route(0, CURVE_Y, None);
@@ -4069,9 +4172,9 @@ fn pad_gestures_route_each_axis_and_edit_solo_as_one_gesture() {
     let mut ev = EventContext::new_with_current(&mut cx, target);
     ui.controls.set_solo(Some(1));
     let original = ui.sound();
-    ui.page = Page::Oscillators(0);
+    ui.page = Page::OscMod(0);
     let mut rect = (0., 0., 0., 0.);
-    knobs(Page::Oscillators(0), |key, r, _| {
+    knobs(Page::OscMod(0), |key, r, _| {
         if key == DRIVE_A + 1 {
             rect = r;
         }
@@ -4083,9 +4186,11 @@ fn pad_gestures_route_each_axis_and_edit_solo_as_one_gesture() {
     ui.history_step(&mut ev, false);
     assert_eq!(ui.sound(), original);
     ui.selected = Some(2);
+    ui.expanded_filter = 1;
     for (page, r, keys) in [
-        (Page::Oscillators(0), rect, [DRIVE_A + 1, CURVE_Y]),
-        (Page::Filters, core_pad(1), core_axes(1)),
+        (Page::OscMod(0), rect, [DRIVE_A + 1, CURVE_Y]),
+        (Page::Filters, core_pad(1, 1), core_axes(1)),
+        (Page::Filters, filter_response_pad(1), [MODE2, FILTER_MODE_Y[1]]),
         (Page::Filters, FILTER_BLEND, [BLEND_X, BLEND_Y]),
     ] {
         ui.page = page;
@@ -4105,13 +4210,13 @@ fn pad_gestures_route_each_axis_and_edit_solo_as_one_gesture() {
     assert_eq!(ui.sound().knobs[BLEND_Y], original.knobs[BLEND_Y]);
     ui.history_step(&mut ev, false);
     assert_eq!(ui.sound(), original);
-    tap(&mut ui, &mut ev, core_rect(1, 3));
+    tap(&mut ui, &mut ev, core_rect(1, 3, 1));
     choose(&mut ui, &mut ev, 9);
     assert_eq!(
         ui.sound().knobs[core_corners(1)[3]],
         9. / (crate::studio::CORES.len() - 1) as f32
     );
-    tap(&mut ui, &mut ev, core_pad(1));
+    tap(&mut ui, &mut ev, core_pad(1, 1));
     tap(&mut ui, &mut ev, rail_tab(true));
     tap(&mut ui, &mut ev, inspector::axis_button(1));
     assert_eq!(ui.inspector.target, Value::Knob(core_axes(1)[1]));
@@ -4179,15 +4284,11 @@ fn oscillator_engine_choices_and_shortcuts_keep_scenes_structural() {
     ui.controls.library.write().clips[1] = Some(clip.clone());
     ui.controls.set_solo(Some(0));
     tap(&mut ui, &mut ev, osc_engine(1));
-    choose(&mut ui, &mut ev, crate::assets::Source::Granular as usize);
+    choose(&mut ui, &mut ev, crate::assets::Source::Sample as usize);
     assert_eq!(ui.page, Page::Oscillators(0));
-    assert_eq!(ui.engines(), [Kind::Table, Kind::Granular, Kind::Table]);
-    assert_eq!(ui.sound().knobs[grain(1)], 1.);
+    assert_eq!(ui.engines(), [Kind::Table, Kind::Sample, Kind::Table]);
     tap(&mut ui, &mut ev, osc_wave(1));
     assert_eq!(ui.page, Page::Oscillators(1));
-    tap(&mut ui, &mut ev, osc_engine(1));
-    choose(&mut ui, &mut ev, crate::assets::Source::Sample as usize);
-    assert_eq!(ui.sound().knobs[grain(1)], 0.);
     assert!(Arc::ptr_eq(
         &clip,
         ui.controls.library.read().clips[1].as_ref().unwrap()
@@ -4202,14 +4303,15 @@ fn oscillator_engine_choices_and_shortcuts_keep_scenes_structural() {
     assert_eq!(ui.engines()[1], Kind::Sample);
     assert_eq!(ui.history.undo.len(), old);
     ui.history_step(&mut ev, false);
-    assert_eq!(ui.engines()[1], Kind::Granular);
+    assert_eq!(ui.engines()[1], Kind::Table);
 }
 
 #[test]
 fn unison_offsets_follow_tabs_and_undo_one_drag() {
+    use crate::unison::SpreadRow;
     let mut ui = view();
     let voices = &mut Arc::get_mut(&mut ui.controls).unwrap().live[CHANNEL[stack(2)]].knob;
-    *voices = nih_plug::prelude::FloatParam::new(voices.name(), 1. / 3., voices.range());
+    *voices = nih_plug::prelude::FloatParam::new(voices.name(), voice_value(4), voices.range());
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
@@ -4220,7 +4322,7 @@ fn unison_offsets_follow_tabs_and_undo_one_drag() {
     tap(&mut ui, &mut ev, osc_wave(2));
     assert_eq!(ui.page, Page::Unison(2));
     ui.accordion = None;
-    let (x, y, w, h) = offset_grid(5);
+    let (x, y, w, h) = offset_grid(0, true);
     let (x, y) = (x + w / 32., y + h / 2.);
     let before = ui.controls.view_design().offsets;
     ui.input(&mut ev, &WindowEvent::MouseDown(MouseButton::Left), x, y);
@@ -4234,9 +4336,24 @@ fn unison_offsets_follow_tabs_and_undo_one_drag() {
         y + 10.,
     );
     let after = ui.controls.view_design().offsets;
-    assert_ne!(before.coefficient(2, 5, 0), after.coefficient(2, 5, 0));
-    assert_eq!(before.coefficient(1, 5, 0), after.coefficient(1, 5, 0));
-    assert_eq!(before.coefficient(2, 0, 0), after.coefficient(2, 0, 0));
+    let stack_row = SpreadRow::Osc {
+        osc: 2,
+        row: 0,
+        stack: true,
+    };
+    let other_osc = SpreadRow::Osc {
+        osc: 1,
+        row: 0,
+        stack: true,
+    };
+    let note_row = SpreadRow::Osc {
+        osc: 2,
+        row: 0,
+        stack: false,
+    };
+    assert_ne!(before.coeff(stack_row, 0), after.coeff(stack_row, 0));
+    assert_eq!(before.coeff(other_osc, 0), after.coeff(other_osc, 0));
+    assert_eq!(before.coeff(note_row, 0), after.coeff(note_row, 0));
     assert_eq!(ui.history.undo.len(), 1);
     ui.history_step(&mut ev, false);
     assert!(ui.controls.view_design().offsets == before);
@@ -4371,16 +4488,23 @@ fn availability_blocks_gestures_and_route_previews_before_automation() {
 
 #[test]
 fn availability_follows_engine_modes_and_modulated_prerequisites() {
+    use crate::unison::SpreadRow;
     let mut ui = view();
     set_live(&mut ui, stack(0), 0.);
-    set_live(&mut ui, EXTRA_VOICES, 0.);
     assert!(ui.knob_state(stack(0) + 1).blocked());
-    set_live(&mut ui, EXTRA_VOICES, 1.);
-    assert!(!ui.knob_state(DRIFT_MIX).blocked());
+    set_live(&mut ui, stack(0), voice_value(8));
+    assert!(!ui.knob_state(stack(0) + 1).blocked());
+    assert!(!ui.knob_state(stack(0) + 2).blocked());
     ui.controls.design.write().eco = true;
-    assert!(ui.knob_state(EXTRA_VOICES).blocked());
-    assert!(ui.knob_state(stack(0) + 2).blocked());
-    assert_eq!(ui.sound().knobs[EXTRA_VOICES], 1.);
+    assert_eq!(ui.effective_voices(0, &ui.sound().knobs), 4);
+    let row = SpreadRow::Osc {
+        osc: 0,
+        row: 0,
+        stack: true,
+    };
+    assert!(!ui.state(Hit::Offset(row, 2)).blocked());
+    assert!(ui.state(Hit::Offset(row, 4)).blocked());
+    ui.controls.design.write().eco = false;
     ui.controls.set_solo(Some(0));
     ui.controls.bank.write().slots[0]
         .as_mut()
@@ -4388,8 +4512,6 @@ fn availability_follows_engine_modes_and_modulated_prerequisites() {
         .sound
         .depth[1][stack(0)] = 0.8;
     assert!(!ui.knob_state(stack(0) + 2).blocked());
-    assert!(!ui.state(Hit::Offset(0, 5, 2)).blocked());
-    assert!(ui.state(Hit::Offset(0, 5, 4)).blocked());
     ui.controls.set_solo(None);
     ui.controls.library.write().engines[0] = Kind::Sample;
     assert!(ui.knob_state(stack(0)).blocked());
@@ -4409,8 +4531,8 @@ fn availability_follows_engine_modes_and_modulated_prerequisites() {
     ui.controls.library.write().engines[0] = Kind::Basic;
     assert_eq!(ui.destination_name(POS_A), "A pulse width");
     assert!(!ui.knob_state(POS_A).blocked());
-    ui.controls.library.write().engines[0] = Kind::Fm;
-    assert_eq!(ui.destination_name(POS_A), "A FM index");
+    ui.controls.library.write().engines[0] = Kind::Noise;
+    assert_eq!(ui.destination_name(POS_A), "A color tilt");
 }
 
 #[test]
@@ -4481,7 +4603,7 @@ fn unavailable_assignment_can_be_removed_but_not_edited() {
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
-    ui.controls.library.write().engines[0] = Kind::Organ;
+    ui.controls.library.write().engines[0] = Kind::LiveIn;
     ui.controls.set_solo(Some(0));
     let before = ui.sound();
     let key = Value::Depth(0, POS_A);
@@ -4549,19 +4671,19 @@ fn availability_separates_stored_settings_from_unavailable_tools() {
     ui.publish_table(0, drawing).unwrap();
     assert!(!ui.state(Hit::Restore).blocked());
     assert!(ui.state(Hit::DuplicateFrame).blocked());
-    ui.controls.library.write().engines[0] = Kind::Granular;
+    ui.controls.library.write().engines[0] = Kind::Sample;
     assert!(ui.state(Hit::Restore).blocked());
     assert!(!ui.state(Hit::Import).blocked());
 }
 
 #[test]
-fn voice_dial_crosses_both_channels_in_one_history_step() {
+fn voice_dial_steps_through_all_sixteen_voices_in_one_history_step() {
     let mut ui = view();
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
     ui.controls.set_solo(Some(0));
-    ui.page = Page::Unison(0);
+    ui.page = Page::Oscillators(0);
     let before = ui.sound();
     let (x, y, w, h) = ui.locate(stack(0)).unwrap().1;
     let (x, y) = (x + w / 2., y + h / 2.);
@@ -4586,10 +4708,8 @@ fn voice_dial_crosses_both_channels_in_one_history_step() {
     ui.input(&mut ev, &WindowEvent::MouseScroll(0., -1.), x, y);
     assert_eq!(voice_count(0, &ui.sound().knobs), 15);
     ui.controls.design.write().eco = true;
-    let extra = ui.sound().knobs[EXTRA_VOICES];
     ui.input(&mut ev, &WindowEvent::MouseScroll(0., -1.), x, y);
     assert_eq!(ui.effective_voices(0, &ui.sound().knobs), 3);
-    assert_eq!(ui.sound().knobs[EXTRA_VOICES], extra);
     ui.controls.design.write().eco = false;
     *BackendContext::new(&mut cx).modifiers() = Modifiers::SHIFT;
     let mut ev = EventContext::new_with_current(&mut cx, target);
@@ -4638,14 +4758,14 @@ fn engine_menus_center_below_buttons_and_ignore_click_offset() {
     }
     ui.page = Page::Oscillators(0);
     tap(&mut ui, &mut ev, osc_engine(2));
-    choose(&mut ui, &mut ev, 11);
+    choose(&mut ui, &mut ev, crate::assets::Source::Resynthesis as usize);
     assert_eq!(ui.engines()[2], Kind::Resynthesis);
 }
 
 #[test]
-fn voice_dial_groups_host_writes_and_leaves_untouched_channels_alone() {
+fn voice_dial_groups_host_writes_cleanly() {
     let mut ui = view();
-    ui.page = Page::Unison(0);
+    ui.page = Page::Oscillators(0);
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let log = Rc::new(RefCell::new(Vec::new()));
@@ -4678,26 +4798,21 @@ fn voice_dial_groups_host_writes_and_leaves_untouched_channels_alone() {
             );
         }
         BackendContext::new_with_event_manager(&mut cx).process_events();
-        for (i, writes) in [
-            (stack(0), steps.min(3)),
-            (EXTRA_VOICES, steps.saturating_sub(3)),
-        ] {
-            let ptr = ui.controls.live[CHANNEL[i]].knob.as_ptr();
-            let trace = log
-                .borrow()
-                .iter()
-                .filter_map(|&(p, e)| (p == ptr).then_some(e))
-                .collect::<Vec<_>>();
-            let expected = if writes == 0 {
-                vec![]
-            } else {
-                let mut events = vec![0];
-                events.extend(vec![1; writes]);
-                events.push(2);
-                events
-            };
-            assert_eq!(trace, expected);
-        }
+        let ptr = ui.controls.live[CHANNEL[stack(0)]].knob.as_ptr();
+        let trace = log
+            .borrow()
+            .iter()
+            .filter_map(|&(p, e)| (p == ptr).then_some(e))
+            .collect::<Vec<_>>();
+        let expected = if steps == 0 {
+            vec![]
+        } else {
+            let mut events = vec![0];
+            events.extend(vec![1; steps]);
+            events.push(2);
+            events
+        };
+        assert_eq!(trace, expected);
         log.borrow_mut().clear();
     }
 }
@@ -4744,7 +4859,6 @@ fn motion_follows_rail_and_orbit_is_independent_of_the_center_editor() {
         assert!(!ui.record_path);
         assert_eq!(ui.page, page);
     }
-    assert!(!ui.controls.design.read().filter_fm);
     assert_eq!(ui.sound(), before);
     assert!(ui.history.undo.is_empty());
 }
@@ -4934,9 +5048,9 @@ fn rate_selector_and_two_axis_slider_edits() {
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
-    ui.open_page(Page::OscMod(0));
     for j in [0, 2] {
-        tap(&mut ui, &mut ev, osc_rate(j));
+        ui.open_page(Page::Oscillators(j));
+        tap(&mut ui, &mut ev, OSC_RATE_BTN);
         choose(&mut ui, &mut ev, j);
     }
     let mut json = serde_json::to_value(ui.controls.view_library()).unwrap();
@@ -4992,13 +5106,20 @@ fn triangle_pads_are_strictly_equilateral() {
             "{label} is not equilateral: {d1}, {d2}, {d3}"
         );
     };
-    for page in [Page::Oscillators(0), Page::Filters, Page::Paths] {
+    for page in [
+        Page::Oscillators(0),
+        Page::OscMod(0),
+        Page::Filters,
+        Page::Paths,
+    ] {
         for engines in [[Kind::Table; 3], [Kind::Sample; 3]] {
             knobs_for(page, engines, |key, r, label| {
                 if let Some(pad) = pads::Pad::triangle(key, r) {
                     assert_equilateral(pad, label);
                     assert_eq!(
-                        pads::Pad::find(page, engines, key).unwrap().plot(),
+                        pads::Pad::find(page, engines, ViewState::default(), key)
+                            .unwrap()
+                            .plot(),
                         pad.plot()
                     );
                 }
@@ -5006,6 +5127,9 @@ fn triangle_pads_are_strictly_equilateral() {
         }
     }
     assert_equilateral(pads::Pad::blend(), "FILTER_BLEND");
+    for j in 0..FILTERS {
+        assert_equilateral(pads::Pad::response(j), "FILTER_RESPONSE");
+    }
 }
 
 #[test]
@@ -5140,10 +5264,17 @@ fn oscillator_overview_stays_interactive_beside_all_detail_panels() {
         RESONANCE_TAB,
     ];
     let mut top = OSC_DETAIL.1;
-    for (x, y, w, h) in tabs {
+    for (i, (x, y, w, h)) in tabs.into_iter().enumerate() {
         assert_eq!(y, top);
         assert_eq!(x + w + 6., OSC_DETAIL.0);
-        top = y + h + 6.;
+        let gap = if i < 3 { 20. } else { 6. };
+        if i < 3 {
+            assert_eq!(
+                hit(Page::Oscillators(i), None, x + w / 2., y + h + gap / 2.),
+                None
+            );
+        }
+        top = y + h + gap;
     }
     assert_eq!(top - 6., OSC_DETAIL.1 + OSC_DETAIL.3);
     for page in [
@@ -5155,7 +5286,7 @@ fn oscillator_overview_stays_interactive_beside_all_detail_panels() {
     ] {
         for j in 0..3 {
             for (r, expected) in [
-                (engine_rect(j, Kind::LiveCloud), Hit::Engine(j)),
+                (osc_engine(j), Hit::Engine(j)),
                 (RESONANCE_TAB, Hit::Page(Page::Resonance(1))),
                 (osc_bypass(j), Hit::OscBypass(j)),
                 (osc_wave(j), Hit::Page(page.select_osc(j))),
@@ -5197,7 +5328,7 @@ fn oscillator_backgrounds_and_accordion_select_without_editing_sound() {
             osc_wave(j),
             (x + 1., y + h - 8., 3., 5.),
             (x + w - 2., y + 86., 1., 16.),
-            (x + 93., y + 80., 1., 40.),
+            (x + 69., y + 80., 1., 40.),
         ] {
             ui.open_page(Page::Oscillators((j + 1) % 3));
             tap(&mut ui, &mut ev, area);
@@ -5268,7 +5399,7 @@ fn sliding_details_only_accept_folded_tabs_and_remember_the_current_oscillator()
     ui.open_page(Page::Filters);
     assert!(ui.accordion.is_none());
     assert_eq!(ui.last_osc, 2);
-    let (x, y, w, h) = filter_plot(0);
+    let (x, y, w, h) = filter_plot(0, 0);
     assert_eq!(ui.hit_at(x + w * 0.5, y + h * 0.5), Some(Hit::Filter(0)));
     ui.open_page(Page::Paths);
     ui.reveal(Value::Knob(CUTOFF));
@@ -5314,28 +5445,39 @@ fn accordion_tabs_span_the_editor_and_share_their_painted_hit_bounds() {
 
 #[test]
 fn unison_drift_sits_below_spread_and_leaves_all_lanes_editable() {
-    assert!(STACK_PANEL.1 + STACK_PANEL.3 < SPREAD_PANEL.1);
+    use crate::unison::SpreadRow;
+    assert!(LOW_PANEL.1 + LOW_PANEL.3 < SPREAD_PANEL.1);
+    assert!(HIGH_PANEL.1 + HIGH_PANEL.3 < SPREAD_PANEL.1);
     assert!(SPREAD_PANEL.1 + SPREAD_PANEL.3 < PITCH_MOTION.1);
     assert_eq!(PITCH_MOTION.0, SPREAD_PANEL.0);
     assert_eq!(PITCH_MOTION.2, SPREAD_PANEL.2);
     assert_eq!(
-        STACK_PANEL.0 + STACK_PANEL.2,
+        HIGH_PANEL.0 + HIGH_PANEL.2,
         SPREAD_PANEL.0 + SPREAD_PANEL.2
     );
     assert!(PITCH_MOTION.1 + PITCH_MOTION.3 <= OSC_DETAIL.1 + OSC_DETAIL.3);
-    for row in 0..8 {
-        let (x, y, w, h) = offset_grid(row);
-        assert!(x + w <= SPREAD_PANEL.0 + SPREAD_PANEL.2 && w / 16. >= 12.);
-        for lane in 0..16 {
-            assert_eq!(
-                hit(
-                    Page::Unison(2),
-                    None,
-                    x + (lane as f32 + 0.5) * w / 16.,
-                    y + h / 2.
-                ),
-                Some(Hit::Offset(2, row, lane))
-            );
+    for stack in [false, true] {
+        for row in 0..3 {
+            let (x, y, w, h) = offset_grid(row, stack);
+            assert!(x + w <= SPREAD_PANEL.0 + SPREAD_PANEL.2 && w / 16. >= 11.);
+            for lane in 0..16 {
+                assert_eq!(
+                    hit(
+                        Page::Unison(2),
+                        None,
+                        x + (lane as f32 + 0.5) * w / 16.,
+                        y + h / 2.
+                    ),
+                    Some(Hit::Offset(
+                        SpreadRow::Osc {
+                            osc: 2,
+                            row,
+                            stack
+                        },
+                        lane
+                    ))
+                );
+            }
         }
     }
 }
@@ -5357,22 +5499,21 @@ fn noise_controls_and_matrix_links_preserve_selection_and_share_the_same_sound()
             NAMES[key]
         );
     }
-    let key = matrix_key(2, 3, 0);
-    let (x, y, _, _) = noise_cell(key);
-    ui.input(&mut ev, &WindowEvent::MouseScroll(0., 1.), x + 10., y + 10.);
-    assert_eq!(ui.active_adjustment(), Some(Value::Knob(key)));
-    let amount = ui.sound().knobs[key];
-    assert!(amount > 0.);
     tap(&mut ui, &mut ev, NOISE_MATRIX);
     assert_eq!(ui.page, Page::OscMod(2));
+    let key = matrix_key(2, 3, 0);
     let (x, y, _, _) = network_cell(key);
     assert_eq!(
         ui.hit_at(x + 4., y + 4.),
         Some(Hit::Value(Value::Knob(key)))
     );
-    assert_eq!(ui.sound().knobs[key], amount);
+    ui.input(&mut ev, &WindowEvent::MouseScroll(0., 1.), x + 4., y + 4.);
+    assert_eq!(ui.active_adjustment(), Some(Value::Knob(key)));
+    let amount = ui.sound().knobs[key];
+    assert!(amount > 0.);
     tap(&mut ui, &mut ev, noise_link());
     assert_eq!(ui.page, Page::Noise(2));
+    assert_eq!(ui.sound().knobs[key], amount);
     tap(&mut ui, &mut ev, tab(0));
     assert_eq!(ui.page, Page::Oscillators(2));
 }
@@ -5401,6 +5542,11 @@ fn feed_noise_selectors_agree_and_input_drive_has_separate_loop_choices() {
     tap(&mut ui, &mut ev, tab(1));
     ui.controls.set_solo(Some(0));
     for (j, t) in FILTER_TONES.into_iter().enumerate() {
+        if ui.expanded_filter != j {
+            let btn = filter_expand_btn(j, ui.expanded_filter);
+            tap(&mut ui, &mut ev, btn);
+            assert_eq!(ui.expanded_filter, j);
+        }
         Value::Knob(t + 2).once(&ui, &mut ev, 0.3);
         let (_, button) = ui.locate(t + 3).unwrap();
         for i in [8, 9, 10] {
@@ -5603,7 +5749,7 @@ fn audio_workflow_modulation_links_and_paging_follow_the_chosen_feature() {
         Some(Hit::Reveal(Value::Depth(MAIN_MOD, DRIVE_A)))
     );
     tap(&mut ui, &mut ev, r);
-    assert_eq!(ui.page, Page::Oscillators(0));
+    assert_eq!(ui.page, Page::OscMod(0));
     assert_eq!(ui.inspector.target, Value::Knob(DRIVE_A));
     tap(&mut ui, &mut ev, BACK);
     assert!(ui.page.inputs());
@@ -5616,20 +5762,14 @@ fn audio_workflow_modulation_links_and_paging_follow_the_chosen_feature() {
 #[test]
 fn shared_shaping_and_unison_have_dedicated_destinations() {
     let ui = view();
-    for kind in Kind::ALL {
-        for j in 0..3 {
-            knobs_for(Page::Oscillators(j), [kind; 3], |key, _, _| {
-                assert!(!(0..3).any(|i| (stack(i)..stack(i) + 3).contains(&key)));
-                assert!(!matches!(key, MIX | AUX) && !(SHAPE..SHAPE + 14).contains(&key));
-            });
-        }
-    }
     for j in 0..3 {
         for key in stack(j)..stack(j) + 3 {
-            assert_eq!(ui.locate(key).unwrap().0, Page::Unison(j));
+            assert_eq!(ui.locate(key).unwrap().0, Page::Oscillators(j));
         }
-        assert_eq!(ui.locate(WARMTH[j]).unwrap().0, Page::Unison(j));
+        assert_eq!(ui.locate(DRIVES[j]).unwrap().0, Page::OscMod(0));
+        assert_eq!(ui.locate(FILTER_SPREAD[j]).unwrap().0, Page::Filters);
     }
+    assert_eq!(ui.locate(241).unwrap().0, Page::Motion(2));
     for key in SHAPE..SHAPE + 9 {
         assert_eq!(ui.locate(key).unwrap().0, Page::Effects);
     }
@@ -5648,9 +5788,8 @@ fn routing_shortcuts_do_not_interrupt_a_drag_to_control() {
     for control in [
         DRIVE_A,
         MIX,
-        WARMTH[0],
-        WARMTH[1],
-        WARMTH[2],
+        241,
+        FILTER_SPREAD[0],
         AUDIO,
         AUDIO + 1,
         AUDIO_EXT_MAIN,
@@ -5724,7 +5863,7 @@ fn shared_editor_keeps_common_targets_fixed_and_follows_detail_links() {
         (POS_B + 4, 0),
         (stack(1) + 3, 1),
         (POS_C, 2),
-        (DRIVE_A, 0),
+        (stack(0), 0),
         (OSC_SYMMETRY[2], 2),
         (OSC_TRACK[1], 1),
     ] {
@@ -5779,13 +5918,13 @@ fn selected_oscillator_owns_symmetry_drive_and_retrigger() {
     let mut ev = EventContext::new_with_current(&mut cx, target);
     for j in 0..3 {
         ui.open_page(Page::Oscillators(j));
-        let mut drives = Vec::new();
+        let mut voices = Vec::new();
         knobs(ui.page, |key, _, _| {
-            if DRIVES.contains(&key) {
-                drives.push(key);
+            if key == stack(j) {
+                voices.push(key);
             }
         });
-        assert_eq!(drives, [DRIVES[j]]);
+        assert_eq!(voices, [stack(j)]);
         assert_eq!(
             ui.locate(OSC_SYMMETRY[j]),
             Some((ui.page, OSC_SYMMETRY_BAR))
@@ -5827,9 +5966,30 @@ fn all_engine_panels_keep_controls_inside_their_bounds() {
         for j in 0..3 {
             let page = Page::Oscillators(j);
             let engines = [kind; 3];
+            let (left, top, width, height) = osc_header(j);
+            let (ex, ey, ew, eh) = osc_engine(j);
+            let (wx, wy, ww, wh) = osc_wave(j);
+            assert!(left + 74. <= ex && ex + ew < wx && wx + ww <= left + width);
+            assert!(ey >= top && ey + eh <= top + height);
+            assert_eq!((ey, eh), (wy, wh));
+            let mut controls_top = top + height;
+            if kind.live() {
+                let (ix, iy, iw, ih) = osc_input_rect(j);
+                let (cx, cy, cw, ch) = osc_capture_rect(j);
+                assert!(ix >= left && ix + iw < cx && cx + cw <= left + width);
+                assert!(iy >= controls_top);
+                assert_eq!((iy, ih), (cy, ch));
+                controls_top = cy + ch;
+            }
             let mut targets = Vec::new();
             knobs_for(page, engines, |key, r, _| {
                 let (x, y, w, h) = r;
+                if x < OSC_DETAIL.0 && y >= top && y < top + osc_column(j).3 {
+                    assert!(
+                        y >= controls_top,
+                        "{kind:?} {key} overlaps the header or live input"
+                    );
+                }
                 assert!(
                     x >= 16. && x + w <= 874. && y >= 64. && y + h <= 652.,
                     "{kind:?} {key} {r:?}"
@@ -5871,7 +6031,7 @@ fn render_oscillator_engines() {
     std::fs::create_dir_all(&folder).unwrap();
     let mut gl = pleasant_ui::preview::OffscreenGl::new();
     let clip = Arc::new(crate::assets::Clip::strike());
-    for (index, kind) in Kind::ALL.into_iter().chain([Kind::Table; 22]).enumerate() {
+    for (index, kind) in Kind::ALL.into_iter().chain([Kind::Table; 24]).enumerate() {
         let mut ui = view();
         let j = index % 3;
         let name = if index == Kind::ALL.len() {
@@ -5882,12 +6042,21 @@ fn render_oscillator_engines() {
             format!("{kind:?}")
         };
         let (name, page) = match index.checked_sub(Kind::ALL.len()) {
+            Some(23) => {
+                ui.controls.design.write().bypass.osc_mod = true;
+                ui.controls.design.write().bypass.noise = true;
+                ("SectionBypass".to_owned(), Page::OscMod(j))
+            }
+            Some(22) => {
+                set_live(&mut ui, POSITIONS[j] + 1, pitch_value(6.));
+                ui.hover = Some((OSC_TRACK_BAR.0 + 12., OSC_TRACK_BAR.1 + 10.));
+                ("Tracking".to_owned(), Page::Oscillators(j))
+            }
             Some(i @ 18..=21) => {
                 use nih_plug::prelude::FloatParam;
                 let pos = POSITIONS[j];
                 ui.controls.library.write().bypass[j] = true;
                 set_live(&mut ui, pos + 1, 1.);
-                set_live(&mut ui, pos + 2, 1.);
                 set_live(&mut ui, stack(j), 0.75);
                 let key = pos + 4;
                 let controls = Arc::get_mut(&mut ui.controls).unwrap();
@@ -6020,6 +6189,7 @@ fn render_oscillator_engines() {
         }
         let light = index % 2 == 1;
         if matches!(kind, Kind::Basic | Kind::Dsf) {
+            ui.hover = Some((OSC_TRACK_BAR.0 + 12., OSC_TRACK_BAR.1 + 10.));
             ui.controls.set_solo(Some(0));
             ui.controls.bank.write().slots[0]
                 .as_mut()
@@ -6306,6 +6476,40 @@ fn keep_patch_tails_is_a_browser_preference() {
 }
 
 #[test]
+fn section_bypass_switches_are_independent_of_tab_selection_and_undoable() {
+    use crate::modulation::SectionBypass;
+    let mut ui = view();
+    let mut cx = Context::default();
+    let target = Element::new(&mut cx).entity();
+    let mut ev = EventContext::new_with_current(&mut cx, target);
+    let on = SectionBypass::default();
+    let before = ui.sound();
+    for (tab, page, off) in [
+        (NOISE_TAB, Page::Noise(2), SectionBypass { noise: true, ..on }),
+        (OSC_MOD_TAB, Page::OscMod(2), SectionBypass { osc_mod: true, ..on }),
+        (RESONANCE_TAB, Page::Resonance(2), SectionBypass { resonance: true, ..on }),
+    ] {
+        ui.page = Page::Oscillators(2);
+        tap(&mut ui, &mut ev, power_rect(tab));
+        assert_eq!(ui.page, Page::Oscillators(2));
+        assert_eq!(ui.controls.design.read().bypass, off);
+        let saved = Controls::default();
+        saved.deserialize_fields(&ui.controls.serialize_fields());
+        assert_eq!(saved.design.read().bypass, off);
+        ui.history_step(&mut ev, false);
+        assert_eq!(ui.controls.design.read().bypass, on);
+        ui.history_step(&mut ev, true);
+        assert_eq!(ui.controls.design.read().bypass, off);
+        tap(&mut ui, &mut ev, tab);
+        assert_eq!(ui.page, page);
+        assert_eq!(ui.controls.design.read().bypass, off);
+        tap(&mut ui, &mut ev, power_rect(tab));
+        assert_eq!(ui.controls.design.read().bypass, on);
+        assert_eq!(ui.sound(), before);
+    }
+}
+
+#[test]
 fn oscillator_bypass_and_fm_editor_keep_their_own_targets() {
     let mut ui = view();
     let mut cx = Context::default();
@@ -6323,14 +6527,14 @@ fn oscillator_bypass_and_fm_editor_keep_their_own_targets() {
         assert_eq!(saved.library.read().bypass, expected);
         ui.history_step(&mut ev, false);
         assert_eq!(ui.controls.library.read().bypass, [false; 3]);
-        ui.controls.library.write().engines[j] = Kind::Fm;
-        let (x, y, w, h) = position_slider(Kind::Fm);
+        ui.controls.library.write().engines[j] = Kind::Noise;
+        let (x, y, w, h) = position_slider(Kind::Noise);
         assert_eq!(
             ui.hit_at(x + w / 2., y + h / 2.),
             Some(Hit::Value(Value::Knob(pos)))
         );
         ui.controls.set_solo(Some(0));
-        tap(&mut ui, &mut ev, position_slider(Kind::Fm));
+        tap(&mut ui, &mut ev, position_slider(Kind::Noise));
         assert!((ui.sound().knobs[pos] - 0.5).abs() < 1e-5);
         ui.controls.set_solo(None);
     }
@@ -6381,7 +6585,7 @@ fn performance_wheels_spring_latch_and_keep_mod_routing() {
 }
 
 #[test]
-fn tracking_keyboard_edits_the_selected_oscillator_only() {
+fn tracking_slider_edits_the_selected_oscillator_only() {
     let mut ui = view();
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
@@ -6390,13 +6594,40 @@ fn tracking_keyboard_edits_the_selected_oscillator_only() {
     for (j, key) in OSC_TRACK.into_iter().enumerate() {
         ui.page = Page::Oscillators(j);
         let before = ui.sound();
-        let (x, y, w, _) = OSC_KEYBOARD;
+        let (x, y, w, h) = OSC_TRACK_BAR;
         for n in [0., 0.5, 1.] {
-            tap(&mut ui, &mut ev, (x + 2. + n * (w - 6.), y + 27., 2., 14.));
+            tap(&mut ui, &mut ev, (x + 2. + n * (w - 6.), y, 2., h));
             assert!((ui.sound().knobs[key] - n).abs() < 1e-6);
+            assert_eq!(ui.tracking_oscillator(), Some(j));
         }
         assert_eq!(before, ui.sound());
     }
+}
+
+#[test]
+fn tracking_preview_follows_pitch_or_tracking_only_while_hovering_or_dragging() {
+    let mut ui = view();
+    let mut cx = Context::default();
+    let target = Element::new(&mut cx).entity();
+    let mut ev = EventContext::new_with_current(&mut cx, target);
+    ui.page = Page::Oscillators(1);
+    ui.controls.set_solo(Some(0));
+    let (px, py) = (KEYS.0 + 12., KEYS.1 + 10.);
+    for (key, osc) in [(OSC_TRACK[1], 1), (POS_C + 1, 2)] {
+        let (_, (x, y, w, h)) = ui.locate(key).unwrap();
+        let (x, y) = (x + w / 2., y + h / 2.);
+        ui.input(&mut ev, &WindowEvent::MouseMove(x, y), x, y);
+        assert_eq!(ui.tracking_oscillator(), Some(osc));
+        ui.input(&mut ev, &WindowEvent::MouseDown(MouseButton::Left), x, y);
+        ui.input(&mut ev, &WindowEvent::MouseMove(px, py), px, py);
+        assert_eq!(ui.tracking_oscillator(), Some(osc));
+        assert_eq!(ui.hit_at(px, py), Some(Hit::Piano));
+        ui.input(&mut ev, &WindowEvent::MouseUp(MouseButton::Left), px, py);
+        assert_eq!(ui.tracking_oscillator(), None);
+    }
+    ui.controls.library.write().engines[1] = Kind::LiveIn;
+    ui.hover = Some((OSC_TRACK_BAR.0 + 10., OSC_TRACK_BAR.1 + 10.));
+    assert_eq!(ui.tracking_oscillator(), None);
 }
 
 #[test]

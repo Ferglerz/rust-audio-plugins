@@ -86,16 +86,18 @@ pub(super) fn build(p: &mut Program, i: usize) {
     k[CUTOFF] = cut;
     k[RES] = q;
     k[TRACK] = if matches!(i, 15..=17) { 1. } else { 0.56 };
-    k[MODEL] = if matches!(i, 0 | 2 | 6 | 9 | 14 | 17 | 18) {
-        1. / 3.
+    let four_pole = matches!(i, 0 | 2 | 6 | 9 | 14 | 17 | 18);
+    k[TONE] = if matches!(i, 0 | 1 | 4 | 6) {
+        Program::core(if four_pole {
+            crate::studio::CORE_CEM3320
+        } else {
+            crate::studio::CORE_SEM
+        })
+    } else if four_pole {
+        Program::core(crate::studio::CORE_CASCADE_24)
     } else {
-        0.
+        Program::core(crate::studio::CORE_SVF_12)
     };
-    if matches!(i, 0 | 1 | 4 | 6) {
-        // Use SEM on the two-pole patches and CEM3320 on the four-pole pair.
-        k[TONE] = Program::core(if k[MODEL] == 0. { 16 } else { 19 });
-        k[TONE + 1] = 1.;
-    }
     k[RATE_1] = 0.34;
     k[RATE_2] = 0.74;
     k[RATE_2 + 1] = 0.;
@@ -118,9 +120,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             _ => 0.28,
         };
         for card in 0..crate::engine::POLYPHONY {
-            p.design.offsets.set(
-                j,
-                1,
+            p.design.offsets.set_row(
+                crate::unison::SpreadRow::Osc { osc: j, row: 1, stack: false },
                 card,
                 [-0.58, 0.58, -0.2, 0.2, 0.94, -0.94, 0.4, -0.4][card % 8],
             );
@@ -218,7 +219,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
             k[SYNC_DEPTH + 1] = 1.;
             d[ENV][POS_B + 1] = 0.36;
             for j in 0..2 {
-                k[stack(j)..stack(j) + 3].copy_from_slice(&[1., 0.21, 0.42]);
+                k[stack(j)..stack(j) + 3].copy_from_slice(&[voice_value(4), 0.21, 0.42]);
             }
         }
         11 => {

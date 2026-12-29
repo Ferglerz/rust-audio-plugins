@@ -30,8 +30,7 @@ pub(super) enum Drag {
     ScListen,
     Route(usize),
     Offset {
-        osc: usize,
-        row: usize,
+        target: crate::unison::SpreadRow,
         voice: usize,
         last: f32,
         changed: bool,
@@ -44,78 +43,66 @@ pub(super) enum Drag {
     Bend(usize, usize, f32, f32),
 }
 
-// Presets and automation have separate base (1–4) and additional (0–12)
-// lane channels. A single drag touches only the channels it changes.
+// Single 1–16 voice parameter with integer stepping and Eco clamp at 4.
 #[derive(Clone, Copy)]
 pub(super) struct VoiceDial {
     osc: usize,
     y: f32,
     position: f32,
-    initial: [f32; 2],
-    values: [f32; 2],
-    started: [bool; 2],
+    initial: f32,
+    value: f32,
+    started: bool,
     eco: bool,
 }
 
 impl VoiceDial {
     fn new(ui: &Surface, osc: usize, y: f32) -> Self {
         let k = ui.sound().knobs;
-        let initial = [k[stack(osc)], k[EXTRA_VOICES + osc]];
+        let initial = k[stack(osc)];
         let eco = ui.controls.design.read().eco;
-        let count = if eco {
-            lanes(initial[0])
-        } else {
-            voice_count(osc, &k)
-        };
+        let count = voice_count(osc, &k).min(if eco { 4 } else { 16 });
         Self {
             osc,
             y,
             position: count as f32,
             initial,
-            values: initial,
-            started: [false; 2],
+            value: initial,
+            started: false,
             eco,
         }
     }
-    fn keys(self) -> [Value; 2] {
-        [
-            Value::Knob(stack(self.osc)),
-            Value::Knob(EXTRA_VOICES + self.osc),
-        ]
+    fn key(self) -> Value {
+        Value::Knob(stack(self.osc))
     }
     fn step(&mut self, ui: &Surface, cx: &mut EventContext, delta: f32) {
-        self.position = (self.position + delta).clamp(1., if self.eco { 4. } else { 16. });
-        let count = self.position.round();
-        let total =
-            |v: [f32; 2]| lanes(v[0]) as f32 + if self.eco { 0. } else { (12. * v[1]).round() };
-        if count == total(self.values) {
+        let max = if self.eco { 4. } else { 16. };
+        self.position = (self.position + delta).clamp(1., max);
+        let count = self.position.round() as usize;
+        let next = voice_value(count);
+        if (next - self.value).abs() < 1e-5 {
             return;
         }
-        let values = if count == total(self.initial) {
+        let target = if count == (1 + (self.initial * 15.).round() as usize) {
             self.initial
         } else {
-            [(count.min(4.) - 1.) / 3., (count - 4.).max(0.) / 12.]
+            next
         };
-        self.write(ui, cx, values);
+        self.write(ui, cx, target);
     }
-    fn write(&mut self, ui: &Surface, cx: &mut EventContext, values: [f32; 2]) {
-        for (i, key) in self.keys().into_iter().enumerate() {
-            if (i == 1 && self.eco) || self.values[i] == values[i] {
-                continue;
-            }
-            if !self.started[i] {
-                key.start(ui, cx);
-                self.started[i] = true;
-            }
-            key.set(ui, cx, values[i]);
-            self.values[i] = values[i];
+    fn write(&mut self, ui: &Surface, cx: &mut EventContext, value: f32) {
+        if (self.value - value).abs() < 1e-5 {
+            return;
         }
+        if !self.started {
+            self.key().start(ui, cx);
+            self.started = true;
+        }
+        self.key().set(ui, cx, value);
+        self.value = value;
     }
     fn finish(self, ui: &Surface, cx: &mut EventContext) {
-        for (i, key) in self.keys().into_iter().enumerate() {
-            if self.started[i] {
-                key.end(ui, cx);
-            }
+        if self.started {
+            self.key().end(ui, cx);
         }
     }
 }
@@ -190,13 +177,6 @@ impl Value {
         self.edit_group(ui, |v| v.set_one(ui, cx, n));
     }
     fn set_one(self, ui: &Surface, cx: &mut EventContext, n: f32) {
-        if let Self::Depth(s, key) = self {
-            if let Some(j) = core_axis_filter(key) {
-                if (n - 0.5).abs() > 0.000005 && ui.sound().depth[s][key].abs() < 1e-5 {
-                    ui.enable_blend(cx, j);
-                }
-            }
-        }
         if let Some(slot) = ui
             .controls
             .solo()
@@ -822,9 +802,29 @@ impl Surface {
                 self.controls.library.write().bypass[j] ^= true;
                 self.bank_edited(cx);
             }
-            Hit::FilterFm => {
+            Hit::NoiseBypass => {
+                self.controls.design.write().bypass.noise ^= true;
+                self.bank_edited(cx);
+            }
+            Hit::OscModBypass => {
+                self.controls.design.write().bypass.osc_mod ^= true;
+                self.bank_edited(cx);
+            }
+            Hit::ResonanceBypass => {
+                self.controls.design.write().bypass.resonance ^= true;
+                self.bank_edited(cx);
+            }
+            Hit::OscNoiseColor(osc, color_idx) => {
+                self.controls.library.write().noise_color[osc] =
+                    crate::assets::NoiseColor::ALL[color_idx];
+                self.bank_edited(cx);
+            }
+            Hit::FilterExpand(j) => {
+                self.expanded_filter = j;
+            }
+            Hit::FilterDrivePlace(j) => {
                 let mut d = self.controls.design.write();
-                d.filter_fm = !d.filter_fm;
+                d.filter_post_drive[j] = !d.filter_post_drive[j];
                 drop(d);
                 self.bank_edited(cx);
             }
@@ -998,7 +998,7 @@ impl Surface {
     }
 
     fn filter(&self, cx: &mut EventContext, j: usize, x: f32, y: f32) {
-        let (l, t, w, h) = filter_plot(j);
+        let (l, t, w, h) = filter_plot(j, self.expanded_filter);
         let cut = FILTER_KEYS[j];
         let frame = self.monitor.frame.read();
         let offset = crate::filters::tracked(&frame.values, j, frame.note) - frame.values[cut];
@@ -1032,15 +1032,14 @@ impl Surface {
         if let Some(key) = self.key_for(Some(hit)) {
             if let Some(j) = voice_osc(key) {
                 let mut dial = VoiceDial::new(self, j, 0.);
-                let defaults = dial
-                    .keys()
-                    .map(|v| v.param(&self.controls).default_normalized_value());
-                dial.write(self, cx, defaults);
+                let default = dial.key().param(&self.controls).default_normalized_value();
+                dial.write(self, cx, default);
                 dial.finish(self, cx);
                 return true;
             }
             if let Value::Knob(i) = key {
-                if let Some(pad) = pads::Pad::find(self.page, self.engines(), i) {
+                if let Some(pad) = pads::Pad::find(self.page, self.engines(), self.view_state(), i)
+                {
                     for axis in pad.keys {
                         Value::Knob(axis).reset(self, cx);
                     }
@@ -1078,10 +1077,10 @@ impl Surface {
                     Value::Knob(start + i).reset(self, cx);
                 }
             }
-            Hit::Offset(j, row, v) => {
+            Hit::Offset(target, v) => {
                 self.controls
                     .edit_offsets()
-                    .set(j, row, v, crate::unison::baseline(row, v));
+                    .set_row(target, v, crate::unison::baseline(target, v));
                 self.bank_edited(cx);
             }
             Hit::Speed(j) => {
@@ -1440,9 +1439,15 @@ impl Surface {
                                 let (left, _, width, _) = feed_level();
                                 Some((left + 3., width - 6.))
                             }
-                            Page::Unison(j) => (0..5)
+                            Page::Unison(j) => (0..3)
                                 .find(|&row| {
-                                    crate::unison::row_key(j, row) == i
+                                    crate::unison::SpreadRow::Osc {
+                                        osc: j,
+                                        row,
+                                        stack: false,
+                                    }
+                                    .key()
+                                        == i
                                         && y >= spread_row(row).1 + 28.
                                 })
                                 .map(|row| {
@@ -1450,7 +1455,7 @@ impl Surface {
                                     (left + 7., width - 14.)
                                 }),
                             Page::Oscillators(j) if i == OSC_TRACK[j] => {
-                                Some((OSC_KEYBOARD.0 + 3., OSC_KEYBOARD.2 - 6.))
+                                Some((OSC_TRACK_BAR.0 + 3., OSC_TRACK_BAR.2 - 6.))
                             }
                             Page::Oscillators(j) if i == POSITIONS[j] => {
                                 let kind = self.engines()[j];
@@ -1474,9 +1479,14 @@ impl Surface {
                             Page::Oscillators(j)
                                 if self.engines()[j].player()
                                     && !(self.orbit_menu && point_in_rect(x, y, ORBIT_MENU))
-                                    && point_in_rect(x, y, SAMPLE_WAVE) =>
+                                    && point_in_rect(
+                                        x,
+                                        y,
+                                        sample_wave_rect(self.view_state().cloud[j]),
+                                    ) =>
                             {
-                                Some((SAMPLE_WAVE.0, SAMPLE_WAVE.2))
+                                let w = sample_wave_rect(self.view_state().cloud[j]);
+                                Some((w.0, w.2))
                             }
                             _ => None,
                         };
@@ -1487,7 +1497,9 @@ impl Surface {
                             cx.capture();
                             return true;
                         }
-                        if let Some(pad) = pads::Pad::find(self.page, self.engines(), i) {
+                        if let Some(pad) =
+                            pads::Pad::find(self.page, self.engines(), self.view_state(), i)
+                        {
                             pad.begin(self, cx);
                             pad.drag(self, cx, x, y);
                             self.drag = Some(Drag::Pad(pad));
@@ -1586,10 +1598,9 @@ impl Surface {
                             }
                         }
                         Some(Hit::Curve(j)) => self.curve_down(cx, j, x, y, false),
-                        Some(Hit::Offset(osc, row, voice)) => {
+                        Some(Hit::Offset(target, voice)) => {
                             self.drag = Some(Drag::Offset {
-                                osc,
-                                row,
+                                target,
                                 voice,
                                 last: y,
                                 changed: false,
@@ -1669,27 +1680,27 @@ impl Surface {
             }
             WindowEvent::MouseMove(..) => match self.drag {
                 Some(Drag::Offset {
-                    osc,
-                    row,
+                    target,
                     voice,
                     last,
                     changed,
                 }) => {
                     let mut offsets = self.controls.edit_offsets();
-                    let prev = offsets.coefficient(osc, row, voice);
-                    let scale = offset_travel(row);
-                    offsets.set(
-                        osc,
-                        row,
+                    let prev = offsets.coeff(target, voice);
+                    let scale = match target {
+                        crate::unison::SpreadRow::Osc { row, .. } => offset_travel(row),
+                        _ => 14.,
+                    };
+                    offsets.set_row(
+                        target,
                         voice,
                         prev + (last - y) / scale * if fine { 0.1 } else { 1. },
                     );
                     self.drag = Some(Drag::Offset {
-                        osc,
-                        row,
+                        target,
                         voice,
                         last: y,
-                        changed: changed || prev != offsets.coefficient(osc, row, voice),
+                        changed: changed || prev != offsets.coeff(target, voice),
                     });
                 }
                 Some(Drag::EnvPoint {
@@ -1761,11 +1772,6 @@ impl Surface {
                         let n = (n + delta * step).clamp(0., 1.);
                         let value = if !fine && matches!(key, Value::Knob(1 | 6 | 43)) {
                             (n * 48.).round() / 48.
-                        } else if !fine
-                            && matches!(key, Value::Knob(i) if FILTER_MODELS.contains(&i))
-                            && (3. * n - (3. * n).round()).abs() < 0.035
-                        {
-                            (3. * n).round() / 3.
                         } else {
                             n
                         };
@@ -1930,10 +1936,10 @@ impl Surface {
                 }
             }
             WindowEvent::MouseScroll(dx, dy) if self.drag.is_none() => {
-                if let Some(Hit::Offset(j, row, v)) = over {
+                if let Some(Hit::Offset(target, v)) = over {
                     let mut offsets = self.controls.edit_offsets();
-                    let n = offsets.coefficient(j, row, v);
-                    offsets.set(j, row, v, n + dy * if fine { 0.005 } else { 0.05 });
+                    let n = offsets.coeff(target, v);
+                    offsets.set_row(target, v, n + dy * if fine { 0.005 } else { 0.05 });
                     drop(offsets);
                     self.bank_edited(cx);
                     return true;
@@ -2057,23 +2063,11 @@ impl Surface {
         if let Some(i) = destination(Some(hit)) {
             let pad = core_axis_filter(i);
             let corner = (0..FILTERS).find(|&j| core_corners(j).contains(&i));
-            if let Some(j) = pad.or(corner) {
-                let p = self.sound();
-                let source = match hit {
-                    Hit::Value(Value::Depth(s, _)) => Some(s),
-                    _ => self.source(),
-                };
-                if p.idle_blend(j).is_some() {
-                    if let Some(s) = source {
-                        if pad.is_some() && p.depth[s][i].abs() < 1e-5 {
-                            return "Assigning a nonzero depth to this axis also raises Blend to 100%. Undo restores both.".into();
-                        }
-                    } else if pad.is_some() {
-                        return "Drag to blend the four cores. This will raise Blend to 100%."
-                            .into();
-                    } else {
-                        return "Choose a filter core for this corner. This will raise Blend to 100%.".into();
-                    }
+            if pad.or(corner).is_some() {
+                if pad.is_some() {
+                    return "Drag to blend the four filter cores on the quadrant pad.".into();
+                } else {
+                    return "Choose a filter core for this corner of the quadrant pad.".into();
                 }
             }
         }
@@ -2176,9 +2170,7 @@ impl Surface {
             );
         }
         let h = match self.drag {
-            Some(Drag::Offset {
-                osc, row, voice, ..
-            }) => Some(Hit::Offset(osc, row, voice)),
+            Some(Drag::Offset { target, voice, .. }) => Some(Hit::Offset(target, voice)),
             _ => self.hovered(),
         };
         if self.group_menu {
@@ -2273,7 +2265,7 @@ impl Surface {
                     "Voices    Drag or scroll to set 1–16 voices. Larger stacks use more CPU."
                 }.into();
             }
-            if let Some(pad) = pads::Pad::find(self.page, self.engines(), i) {
+            if let Some(pad) = pads::Pad::find(self.page, self.engines(), self.view_state(), i) {
                 let sound = self.sound();
                 let [a, b] = pad.keys.map(|key| sound.knobs[key]);
                 if i == BLEND_X {
@@ -2282,6 +2274,10 @@ impl Surface {
                 }
                 if WAVE_X.contains(&i) {
                     return format!("X {:.0}%   Y {:.0}%    Drag to mix the four waveforms. Drop a source on X or Y.", 100. * a, 100. * b);
+                }
+                if FILTER_KEYS.iter().any(|&cut| i == cut + 2) {
+                    let [lp, bp, hp] = crate::waves::shape_weights(a, b);
+                    return format!("LP {:.0}%   BP {:.0}%   HP {:.0}%    Drag to blend response. Drop a source on X or Y.", lp * 100., bp * 100., hp * 100.);
                 }
                 if core_axis_filter(i).is_some() {
                     return format!("X {:.0}%   Y {:.0}%    Drag to blend the four cores. Drop a source on X or Y.",100.*a,100.*b);
@@ -2294,14 +2290,14 @@ impl Surface {
             }
             if let Some(j) = OSC_TRACK.iter().position(|&key| key == i) {
                 if self.controls.library.read().engines[j].native_c4() {
-                    return "Drag across the keys to change tracking. At 0%, playback stays at the C4 rate plus Pitch.".into();
+                    return "Drag to set tracking. The piano previews the range around C3 plus Pitch. At 0%, playback stays at the C4 rate plus Pitch.".into();
                 }
-                return "Drag across the keys to change tracking. At 0%, pitch stays at A4 plus Pitch. At 100%, it follows every note.".into();
+                return "Drag to set tracking. The piano previews the range around C3 plus Pitch. At 0%, the oscillator holds A4 plus Pitch.".into();
             }
             if let Some(j) = POSITIONS.iter().position(|&p| p == i) {
                 match self.controls.library.read().engines[j] {
                     Kind::Basic=>return "Pulse width. Sweep the high portion of the cycle from 10% to 90%.".into(),
-                    Kind::Fm=>return "FM index. The internal sine modulator runs at twice the carrier frequency. Raise the index to add harmonics.".into(),
+                    Kind::Noise=>return "Color tilt. Tilt the noise spectrum warmer on the left or brighter on the right.".into(),
                     _=>()
                 }
             }
@@ -2408,24 +2404,21 @@ impl Surface {
                 52|57|62=>"Stretch the upper harmonics while keeping the fundamental in tune.",
                 53|58|63=>"Bend the oscillator phase to reshape each cycle.",
                 SEND..=89 | SEND3..CHAIN_ORDER => "Drag horizontally to send this source to the filter. Turn all three sends down to silence the source.",
-                MODE | MODE2 | MODE3 => "Sweep low-pass to band-pass to high-pass. In Notch, blend toward all-pass. In Bell, sweep from boost to cut.",
+                MODE | MODE2 | MODE3 => "Drag the LP / BP / HP triangle to blend low-pass, band-pass and high-pass responses.",
                 TRACK | 74 | TRACK3 => "At 100% the cutoff follows pitch by one octave per octave, centered on MIDI note 60.",
-                MODEL | 76 | MODEL3 => "Drag horizontally to blend between 12 dB, 24 dB, notch and bell responses. Shift bypasses snapping.",
-                CUTOFF | RES | CUT2 | RES2 | CUT3 | RES3 => "Drag this value horizontally or move the graph handle for cutoff and resonance together.",
+                CUTOFF | RES | CUT2 | RES2 | CUT3 | RES3 => "Drag the graph handle for cutoff and resonance together, or drag a modulator onto the graph.",
                 WET | 78 | WET3 => "Blend the dry input with the filtered and shaped signal.",
                 SERIES | PATHS => "Divert this share of the first named filter into the next one. Set both links to zero for parallel or both to 100% for a full chain.",
-                155 | 162 | 349 => "Blend from the response above to the four cores in the pad. Drag the pad to set their proportions.",
-                156 | 163 | 350 => "Drive the filter input using the adjacent Shape setting.",
+                156 | 163 | 350 => "Drive this filter using the adjacent Shape setting and Pre / Post toggle.",
                 158 | 165 | 352 => "Feed the delayed output back into the filter. Crossfeed blends in another filter’s delay tap.",
                 159 | 166 | 353 => "Roll off high frequencies in the feedback loop.",
                 160 | 167 | 354 => "Add delay to the cutoff-tuned feedback path. Comb cores also use this delay.",
                 MIX => "Drive the oscillator mix going into each filter. Zero bypasses the stage.",
-                DRIVE_A | DRIVE_B | DRIVE_C | FILTER | DRIVE2 | DRIVE3 => "Drag the knob to change output drive. Blend Soft, Clip and Fold on the triangle. Zero bypasses this stage.",
+                DRIVE_A | DRIVE_B | DRIVE_C => "Drag the knob to change oscillator output drive. Blend Soft, Clip and Fold on the triangle. Zero bypasses this stage.",
                 FX..GLIDE | FX_EXT..FX_END if matches!(crate::effects::parameter(i), Some((_, crate::effects::POWER)))=>"Click to toggle this effect. Power can also be morphed or modulated without changing Mix.",
                 FX..GLIDE | FX_EXT..FX_END if matches!(crate::effects::parameter(i), Some((_, 5)))=>"Drag horizontally to blend this effect with its input. Power and Mix are both stored in scenes.",
                 FX_EXT..FX_END =>"Drag horizontally to adjust. Shift for fine changes. The newest voice drives modulation of this stereo effect.",
-                TONE.. =>crate::studio::help(i), AUDIO.. =>"Run this waveform at 20–5120 Hz independently of tempo on supported oscillator and Filter FM routes. Off uses the regular LFO rate.",
-                EXTRA_VOICES.. => "Add up to twelve voices to the unison stack.",
+                TONE.. =>crate::studio::help(i), AUDIO.. =>"Run this waveform at 20–5120 Hz independently of tempo on supported oscillator and filter routes. Off uses the regular LFO rate.",
                 SYNC_DEPTH.. => "Blend toward hard sync. The selected source restarts this oscillator on each cycle.",
                 GLIDE=>"Set glide between overlapping notes, up to two seconds per interval in Time or per octave in Rate. Drag horizontally or drop a source here.",
                 111=>"Set delay time from 10 ms to two seconds. Changes bend the pitch of the echoes.",
@@ -2511,19 +2504,43 @@ impl Surface {
             },
             Some(Hit::Page(Page::Noise(_)))=>"Choose noise or an audio input. Level controls the filter feed. Osc Modulation uses the signal before Level.",
             Some(Hit::Page(Page::Resonance(_)))=>"Edit the resonator and choose its position in the signal path.",
-            Some(Hit::Page(Page::OscMod(_)))=>"Set oscillator rates, sync and fold, or route phase, FM and ring modulation between oscillators and Noise.",
-            Some(Hit::Page(Page::Unison(_)))=>"Edit the oscillator stack, sub and upper voices, drift and polyphonic variation.",
-            Some(Hit::Offset(j,row,v))=>{
-                let coeff=self.controls.view_design().offsets.coefficient(j,row,v);
-                return format!("{} {} {:02}    {:+.1}% of spread    Drag vertically or scroll. Hold Shift for fine changes. {}", SPREAD_LABELS[row%5],if row>=5 {"lane"}else{"voice"},v+1,coeff*100.,if matches!(row,3|4) {"Shared by A, B and C."}else{"Dots on active lanes show blended offsets."});
+            Some(Hit::Page(Page::OscMod(_)))=>"Set oscillator sync, drive and curve, or route phase, FM and ring modulation between oscillators and Noise.",
+            Some(Hit::Page(Page::Unison(_)))=>"Edit sub and upper companions, per-oscillator voice spread and analog pitch drift.",
+            Some(Hit::Offset(target, v))=>{
+                let coeff=self.controls.view_design().offsets.coeff(target, v);
+                let (name, slot, extra) = match target {
+                    crate::unison::SpreadRow::Osc { row, stack, .. } => (
+                        SPREAD_LABELS[row],
+                        if stack { "lane" } else { "voice" },
+                        "Dots on active lanes show blended offsets.",
+                    ),
+                    crate::unison::SpreadRow::AmpTiming => (
+                        "Amp timing",
+                        "voice",
+                        "Shared across Env 1–4.",
+                    ),
+                    crate::unison::SpreadRow::FilterCutoff(j) => (
+                        ["F1 cutoff", "F2 cutoff", "F3 cutoff"][j],
+                        "voice",
+                        "Per-voice cutoff offset for this filter.",
+                    ),
+                };
+                return format!("{name} {slot} {:02}    {:+.1}% of spread    Drag vertically or scroll. Hold Shift for fine changes. {extra}", v+1, coeff*100.);
             }
+            Some(Hit::OscNoiseColor(_, i)) => match i {
+                0 => "White noise — flat spectrum across all frequencies.",
+                1 => "Pink noise — −3 dB/octave warm spectrum.",
+                2 => "Brown noise — −6 dB/octave deep rumble.",
+                _ => "Crackle — sparse high-voltage impulses shaped by Density.",
+            },
+            Some(Hit::FilterExpand(_)) => "Expand this filter to edit its response, four-corner core pad, drive and feedback.",
+            Some(Hit::FilterDrivePlace(_)) => "Switch this filter’s Drive stage between Pre-filter and Post-filter.",
             Some(Hit::Page(Page::Filters))=>"Open Filters to edit all three responses, core blends, input sends and feedback.",
-            Some(Hit::Reveal(Value::Knob(AUDIO..TONE))) if matches!(self.page, Page::Filters) => "Open this LFO’s speed controls and highlight Audio rate.",
             Some(Hit::Page(Page::Paths))=>"Trace oscillators, filter sends, Resonance and direct audio to Effects. Select a node to edit it.",
             Some(Hit::EqPoint(_))=>"Drag vertically for gain. Move the bell horizontally for frequency and scroll over it for Q.",
             Some(Hit::Theme) => "Cycle dark, light and system appearance.",
             Some(Hit::FinishRouting) if self.selected.is_some() => "Click or press Tab to return to control values. Tab again resumes depth editing.",
-            Some(Hit::Engine(_))=>"Choose this oscillator’s engine across all scenes. Sample and Granular share a WAV. Selecting them sets Cloud to 0% and 100% respectively.",
+            Some(Hit::Engine(_))=>"Choose this oscillator’s engine across all scenes. Sampler blends straight playback into granular clouds with Cloud.",
             Some(Hit::Reveal(Value::Knob(BODY))) if self.page == Page::Paths =>"Edit Resonance and place it before, after or in parallel with the filters.",
             Some(Hit::Page(Page::Oscillators(_)))=>"Select the oscillator to edit its engine on the right. Drag a modulator onto a control to assign it.",
             Some(Hit::Oscillator(_)) if self.page == Page::Paths => "Live waveform across playing voices before the filter sends. Click to edit the oscillator.",
@@ -2533,7 +2550,6 @@ impl Surface {
             Some(Hit::Generator(4))=>"Edit a formula, e.g. tri(3*t+x*d)*v. Enter selects Formula mode. An empty expression restores the default.",
             Some(Hit::Generator(_))=>"Choose a mode, then draw. Its macro knob controls speed. Formula uses Macro 1 and 2 for phase modulation.",
             Some(Hit::MotionGraph)=>"Draw the 16 segments. Gated holds at segment 12 until release. Drag the macro label onto a knob or scene.",
-            Some(Hit::FilterFm) =>"Enable audio-rate LFO 1 and 2 routes to cutoff, resonance, type, drive, return, delay and core blend. Set Audio rate in each LFO editor.",
             Some(Hit::OrbitButton(4)) if self.orbit_latch=>"Turn off mouse follow. Orbit will hold its position until you drag again.",
             Some(Hit::OrbitButton(4))=>"Latch Orbit to the mouse. Move over the graph to blend without dragging.",
             Some(Hit::OrbitButton(5)) if self.orbit_expanded=>"Collapse Orbit and return to the editor. Escape also closes it.",
@@ -2566,6 +2582,9 @@ impl Surface {
             Some(Hit::DuplicateFrame)=>"Insert a copy immediately after this frame, up to 60 frames.",
             Some(Hit::DeleteFrame)=>"Remove this frame. Undo restores it.",
             Some(Hit::OscBypass(_)) => "Bypass this oscillator across all scenes, including its modulation output. Click again to restore it.",
+            Some(Hit::NoiseBypass) => "Toggle the Noise or input feed across all scenes, including its filter sends and oscillator modulation routes.",
+            Some(Hit::OscModBypass) => "Toggle Phase, FM, Ring, Sync and Fold across all scenes. Oscillator sample rates stay active.",
+            Some(Hit::ResonanceBypass) => "Toggle the resonator across all scenes. Bypassing it passes the dry signal through in any placement.",
             Some(Hit::OscRate(_))=>"Choose this oscillator’s processing rate. Higher rates reduce aliasing and use more CPU.",
             Some(Hit::Frame(_))=>"Click, drag or scroll to select a frame to draw. The position marker follows the sounding blend.",
             Some(Hit::Wavetable(tool))=>tool.help(),

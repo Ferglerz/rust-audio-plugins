@@ -18,35 +18,35 @@ struct Coeff {
     damping: f32,
     norm: f32,
     mode: f32,
+    bridge: f32,
 }
 
 impl Coeff {
-    fn new(g: f32, damping: f32, mode: f32) -> Self {
+    fn new(g: f32, damping: f32, mode: f32, bridge: f32) -> Self {
         Self {
             g,
             damping,
             norm: (1. + g * (g + damping)).recip(),
             mode,
+            bridge,
         }
     }
     #[inline]
     fn tick(self, state: &mut State, input: f32) -> (f32, f32) {
-        // Keep the original SVF operation order for 0.1–0.4 patches.
         let hp = (input - (self.damping + self.g) * state.s1 - state.s2) * self.norm;
         let bp = self.g * hp + state.s1;
         state.s1 = self.g * hp + bp;
         let lp = self.g * bp + state.s2;
         state.s2 = self.g * bp + lp;
-        let m = self.mode * 2. - 1.;
-        (bp + m.abs() * ((if m < 0. { lp } else { hp }) - bp), bp)
+        let [w_lp, w_bp, w_hp] = crate::waves::shape_weights(self.mode, self.bridge);
+        (w_lp * lp + w_bp * bp + w_hp * hp, bp)
     }
     fn response(self, w: f32) -> (Complex32, Complex32) {
         let omega = w / self.g;
         let denom = Complex32::new(1. - omega * omega, self.damping * omega);
-        let m = 2. * self.mode - 1.;
-        let real = if m < 0. { -m } else { -m * omega * omega };
+        let [w_lp, w_bp, w_hp] = crate::waves::shape_weights(self.mode, self.bridge);
         (
-            Complex32::new(real, omega * (1. - m.abs())) / denom,
+            Complex32::new(w_lp - w_hp * omega * omega, omega * w_bp) / denom,
             Complex32::new(0., omega) / denom,
         )
     }
@@ -56,15 +56,25 @@ impl Coeff {
 pub struct Section {
     first: Coeff,
     second: Coeff,
-    model: f32,
+    linear_weights: [f32; 4],
     wet: f32,
-    drive: f32,
-    curve: f32,
-    bridge: f32,
 }
 
 pub fn tracked(k: &[f32; N], j: usize, note: f32) -> f32 {
     k[FILTER_KEYS[j]] + k[FILTER_TRACKS[j]] * (note - 60.) / (12. * 9.55)
+}
+
+fn quadrant_linear_weights(k: &[f32; N], j: usize) -> [f32; 4] {
+    let [x, y] = core_axes(j);
+    let weights = core_weights(k[x], k[y]);
+    let mut linear = [0.; 4];
+    for (id, w) in core_corners(j).into_iter().zip(weights) {
+        let kind = crate::studio::pick(k[id], crate::studio::CORES.len());
+        if kind <= crate::studio::CORE_BELL {
+            linear[kind] += w;
+        }
+    }
+    linear
 }
 
 impl Section {
@@ -73,43 +83,44 @@ impl Section {
         let g = (PI * (cutoff(tracked(k, j, note)) / rate).min(0.225)).tan();
         let damping = 1.85 - 1.69 * k[cut + 1];
         let mode = k[cut + 2];
-        let drive = FILTER_DRIVES[j];
+        let bridge = k[FILTER_MODE_Y[j]];
         Self {
-            first: Coeff::new(g, damping, mode),
-            second: Coeff::new(g, std::f32::consts::SQRT_2, mode),
-            model: 3. * k[FILTER_MODELS[j]],
+            first: Coeff::new(g, damping, mode, bridge),
+            second: Coeff::new(g, std::f32::consts::SQRT_2, mode, bridge),
+            linear_weights: quadrant_linear_weights(k, j),
             wet: k[FILTER_MIX[j]],
-            drive: k[drive],
-            curve: k[drive + 1],
-            bridge: k[curve_y(drive)],
         }
     }
     #[inline(always)]
     fn linear(self, state: &mut [State; 2], x: f32) -> f32 {
+        let [w_svf, w_cas, w_notch, w_bell] = self.linear_weights;
         let (svf, bp) = self.first.tick(&mut state[0], x);
-        if self.model == 0. {
-            svf
-        } else {
+        if w_cas == 0. && w_notch == 0. && w_bell == 0. {
+            return w_svf * svf;
+        }
+        let mut out = w_svf * svf;
+        if w_cas > 0. {
             // Butterworth damping on the second stage avoids another
             // large resonance peak while retaining the steeper skirt.
-            let cascade = if self.model < 2. {
-                self.second.tick(&mut state[1], svf).0
-            } else {
-                0.
-            };
-            let band = bp * self.first.damping;
-            let notch = x - (1. + self.first.mode) * band;
-            let bell = x + (1.5 - 2.25 * self.first.mode) * band;
-            interpolate([svf, cascade, notch, bell], self.model)
+            out += w_cas * self.second.tick(&mut state[1], svf).0;
         }
+        if w_notch > 0. || w_bell > 0. {
+            let band = bp * self.first.damping;
+            if w_notch > 0. {
+                out += w_notch * (x - (1. + self.first.mode) * band);
+            }
+            if w_bell > 0. {
+                out += w_bell * (x + (1.5 - 2.25 * self.first.mode) * band);
+            }
+        }
+        out
     }
     #[inline(always)]
     fn output(self, wet: f32, x: f32) -> f32 {
-        let y = shape(wet, self.drive, self.curve, self.bridge);
         if self.wet == 1. {
-            y
+            wet
         } else {
-            x + self.wet * (y - x)
+            x + self.wet * (wet - x)
         }
     }
     #[inline]
@@ -117,28 +128,8 @@ impl Section {
         self.output(self.linear(state, x), x)
     }
 
-    // Only the integrators depend on the previous sample. Keep them
-    // local across a block, then run the memoryless shaper separately.
-    fn process<const LEN: usize>(
-        self,
-        state: &mut [State; 2],
-        input: &[f32; LEN],
-        output: &mut [f32; LEN],
-    ) {
-        let mut local = *state;
-        for i in 0..LEN {
-            output[i] = self.linear(&mut local, input[i]);
-        }
-        *state = local;
-        if self.drive > 0. || self.wet != 1. {
-            for i in 0..LEN {
-                output[i] = self.output(output[i], input[i]);
-            }
-        }
-    }
-
-    // Small-signal transfer before the nonlinear output shaper. The
-    // bilinear transform matches the two-times-oversampled processing path.
+    // Small-signal transfer before nonlinear shaping. The bilinear transform
+    // matches the two-times-oversampled processing path.
     pub fn magnitude(self, hz: f32, rate: f32, k: &[f32; N], j: usize) -> f32 {
         let w = (PI * (hz / rate).min(0.49)).tan();
         let (svf, bp) = self.first.response(w);
@@ -147,37 +138,32 @@ impl Section {
         let unity = Complex32::new(1., 0.);
         let notch = unity - band * (1. + self.first.mode);
         let bell = unity + band * (1.5 - 2.25 * self.first.mode);
-        let base = interpolate([svf, cascade, notch, bell], self.model);
-        let mut wet = base;
-        let blend = k[FILTER_TONES[j] + 1];
-        if blend > 0. {
-            let [x, y] = core_axes(j);
-            let weights = core_weights(k[x], k[y]);
-            for (id, weight) in core_corners(j).into_iter().zip(weights) {
-                let kind = crate::studio::pick(k[id], crate::studio::CORES.len());
-                if weight > 0. && (classic::SEM..=classic::OTA).contains(&kind) {
-                    let core = Classic::new(kind, self.first.g, k[FILTER_KEYS[j] + 1], self.first.mode);
-                    wet += (core.response(w) - base) * (weight * blend);
-                }
+        let linear = [svf, cascade, notch, bell];
+        let [x, y] = core_axes(j);
+        let weights = core_weights(k[x], k[y]);
+        let mut wet = Complex32::new(0., 0.);
+        for (id, weight) in core_corners(j).into_iter().zip(weights) {
+            if weight == 0. {
+                continue;
             }
+            let kind = crate::studio::pick(k[id], crate::studio::CORES.len());
+            let resp = if kind <= crate::studio::CORE_BELL {
+                linear[kind]
+            } else if (classic::SEM..=classic::OTA).contains(&kind) {
+                Classic::new(
+                    kind,
+                    self.first.g,
+                    k[FILTER_KEYS[j] + 1],
+                    self.first.mode,
+                    self.first.bridge,
+                )
+                .response(w)
+            } else {
+                svf
+            };
+            wet += resp * weight;
         }
         (unity + (wet - unity) * self.wet).norm()
-    }
-}
-fn interpolate<T>(values: [T; 4], x: f32) -> T
-where
-    T: Copy
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + std::ops::Mul<f32, Output = T>,
-{
-    let [a, b, c, d] = values;
-    if x < 1. {
-        a + (b - a) * x
-    } else if x < 2. {
-        b + (c - b) * (x - 1.)
-    } else {
-        c + (d - c) * (x - 2.)
     }
 }
 
@@ -281,22 +267,34 @@ pub struct Rack {
     note: f32,
     rate: f32,
     filters: [Section; FILTERS],
-    section_keys: [[u32; 9]; FILTERS],
+    section_keys: [[u32; 12]; FILTERS],
     tones: [Tone; FILTERS],
     states: [[[State; 2]; 2]; FILTERS],
     input_drive: [InputDrive; FILTERS],
+    pub post_drive: [bool; FILTERS],
     pub split: bool,
     pub extra: bool,
     second_active: bool,
     third_active: bool,
     chain: Chain,
 }
+fn filter_needs_extended(k: &[f32; N], j: usize) -> bool {
+    let t = FILTER_TONES[j];
+    if k[t + 2] != 0. || k[t + 4] != 0. || k[t + 5] != 0. || k[t + 6] != 0. {
+        return true;
+    }
+    let [x, y] = core_axes(j);
+    let weights = core_weights(k[x], k[y]);
+    core_corners(j).into_iter().zip(weights).any(|(id, w)| {
+        w > 0. && crate::studio::pick(k[id], crate::studio::CORES.len()) > crate::studio::CORE_BELL
+    })
+}
 fn extended_path(k: &[f32; N], chain: Chain) -> bool {
-    k[TONE..PATHS + 6].iter().any(|&x| x != 0.)
+    (0..FILTERS).any(|j| filter_needs_extended(k, j))
+        || k[PATHS..PATHS + 6].iter().any(|&x| x != 0.)
         || k[BLEND_X] != 0.5
         || k[BLEND_Y] != 1. / 3.
         || (k[SERIES] != 0. && chain.order != [0, 1, 2])
-        || k[TONE3..PAD3].iter().any(|&x| x != 0.)
 }
 impl Rack {
     pub fn prepare(&mut self, k: &[f32; N], raw: &[f32; N], note: f32, rate: f32) {
@@ -318,23 +316,27 @@ impl Rack {
                 continue;
             }
             let cut = FILTER_KEYS[j];
-            let drive = FILTER_DRIVES[j];
+            let [cx, cy] = core_axes(j);
+            let [c0, c1, c2, c3] = core_corners(j);
             let section_key = [
                 tracked(k, j, note).to_bits(),
                 rate.to_bits(),
                 k[cut + 1].to_bits(),
                 k[cut + 2].to_bits(),
-                k[FILTER_MODELS[j]].to_bits(),
+                k[FILTER_MODE_Y[j]].to_bits(),
                 k[FILTER_MIX[j]].to_bits(),
-                k[drive].to_bits(),
-                k[drive + 1].to_bits(),
-                k[curve_y(drive)].to_bits(),
+                k[cx].to_bits(),
+                k[cy].to_bits(),
+                k[c0].to_bits(),
+                k[c1].to_bits(),
+                k[c2].to_bits(),
+                k[c3].to_bits(),
             ];
             if self.section_keys[j] != section_key {
                 self.section_keys[j] = section_key;
                 let section = Section::new(k, j, note, rate);
                 // Clear dormant cascade state once on the control clock.
-                if section.model == 0. || section.model >= 2. {
+                if section.linear_weights[crate::studio::CORE_CASCADE_24] == 0. {
                     for channel in &mut self.states[j] {
                         channel[1] = State::default();
                     }
@@ -539,32 +541,41 @@ mod tests {
         k[CUT2] = 0.59;
         k[RES2] = 0.78;
         k[TRACK + 1] = 0.8;
-        for model in [0., 0.17, 1. / 3., 0.5, 2. / 3., 0.81, 1.] {
-            k[MODEL + 1] = model;
+        let corners = core_corners(1);
+        for (i, &c) in corners.iter().enumerate() {
+            k[c] = crate::studio::core_value(i);
+        }
+        let [cx, cy] = core_axes(1);
+        for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.), (0.35, 0.65)] {
+            k[cx] = x;
+            k[cy] = y;
             for mode in [0., 0.33, 0.5, 0.8, 1.] {
                 k[MODE2] = mode;
-                for mix in [0., 0.57, 1.] {
-                    k[WET + 1] = mix;
-                    let section = Section::new(&k, 1, 67., RATE);
-                    for hz in [375., 1500., 6000.] {
-                        let mut state = [State::default(); 2];
-                        let mut power = 0.;
-                        for i in 0..8192 {
-                            let sample = (2. * PI * hz * (i % 256) as f32 / RATE).sin();
-                            let out = section.tick(&mut state, sample);
-                            if mix == 0. {
-                                assert_eq!(out, sample);
+                for bridge in [0., 0.5, 1.] {
+                    k[FILTER_MODE_Y[1]] = bridge;
+                    for mix in [0., 0.57, 1.] {
+                        k[WET + 1] = mix;
+                        let section = Section::new(&k, 1, 67., RATE);
+                        for hz in [375., 1500., 6000.] {
+                            let mut state = [State::default(); 2];
+                            let mut power = 0.;
+                            for i in 0..8192 {
+                                let sample = (2. * PI * hz * (i % 256) as f32 / RATE).sin();
+                                let out = section.tick(&mut state, sample);
+                                if mix == 0. {
+                                    assert_eq!(out, sample);
+                                }
+                                if i >= 4096 {
+                                    power += out * out;
+                                }
                             }
-                            if i >= 4096 {
-                                power += out * out;
-                            }
+                            let gain = (power / 2048.).sqrt();
+                            let plot = section.magnitude(hz, RATE, &k, 1);
+                            assert!(
+                                (gain - plot).abs() < 0.0004,
+                                "{x}/{y} {mode}/{bridge} {mix} {hz} {gain} vs {plot}"
+                            );
                         }
-                        let gain = (power / 2048.).sqrt();
-                        let plot = section.magnitude(hz, RATE, &k, 1);
-                        assert!(
-                            (gain - plot).abs() < 0.0004,
-                            "{model} {mode} {mix} {hz} {gain} vs {plot}"
-                        );
                     }
                 }
             }
@@ -586,7 +597,7 @@ mod tests {
                 reference.prepare(&k, &k, 60., 96000.);
             }
             k[CUTOFF] = 0.5 + 0.35 * (step as f32 * 0.23).sin();
-            k[TONE + 1] = if step % 31 < 9 { 0.6 } else { 0. };
+            k[core_axes(0)[0]] = if step % 31 < 9 { 0.6 } else { 0. };
             let buses = [[0.3, -0.2], [-0.17, 0.09], [0.06, 0.11]];
             rack.prepare_fast(&k);
             for ch in 0..2 {
@@ -654,7 +665,6 @@ mod tests {
                         let kind = (block / 4 + n + j * 4) % crate::studio::CORES.len();
                         k[key] = crate::studio::core_value(kind);
                     }
-                    k[FILTER_TONES[j] + 1] = 0.72;
                     k[FILTER_TONES[j] + 2] = if block % 7 == 0 { 0. } else { 0.61 };
                     k[FILTER_TONES[j] + 3] = [0.9, 1., 0.8][(block / 4 + j) % 3];
                     k[FILTER_TONES[j] + 4] = 0.28;
@@ -864,25 +874,37 @@ struct Tone {
     pole: f32,
     kinds: [usize; 4],
     weights: [f32; 4],
-    bands: [[Coeff; 6]; 3],
+    bands: [[Coeff; 6]; 2],
     formants: [Coeff; 5],
     classic: [Classic; 4],
     scale: f32,
     comb: bool,
+    has_linear: bool,
 }
 
 impl Tone {
     fn prepare(&mut self, k: &[f32; N], index: usize, note: f32, rate: f32) {
+        use crate::studio::{
+            CORE_BANK, CORE_BELL, CORE_COMB_MINUS, CORE_COMB_PLUS, CORE_FORMANT, CORE_HARMONIC,
+        };
         let t = FILTER_TONES[index];
         let [x, y] = core_axes(index);
         let [a, b, c, d] = core_corners(index);
         let cut = FILTER_KEYS[index];
         let pitch = tracked(k, index, note);
-        // The blend amount only gates the core bank. Moving the dry/wet
-        // control between nonzero values leaves its coefficients unchanged.
         let inputs = [
-            pitch, rate, k[t + 6], if k[t + 1] == 0. { 0. } else { 1. },
-            k[cut + 1], k[cut + 2], k[x], k[y], k[a], k[b], k[c], k[d],
+            pitch,
+            rate,
+            k[t + 6],
+            k[FILTER_MODE_Y[index]],
+            k[cut + 1],
+            k[cut + 2],
+            k[x],
+            k[y],
+            k[a],
+            k[b],
+            k[c],
+            k[d],
         ]
         .map(f32::to_bits);
         if self.inputs == inputs {
@@ -892,16 +914,15 @@ impl Tone {
         let freq = cutoff(pitch).min(rate * 0.225);
         self.lag = rate / freq + k[t + 6].powi(2) * rate * 0.06;
         self.comb = false;
-        if k[t + 1] == 0. {
-            return;
-        }
+        self.has_linear = false;
         let hz = freq / rate;
         self.hz = hz;
         let g = (std::f32::consts::TAU * hz).min(1.5);
         self.pole = g / (1. + g);
         self.weights = core_weights(k[x], k[y]);
-        let mode = k[FILTER_KEYS[index] + 2];
-        let damping = 1. - 0.97 * k[FILTER_KEYS[index] + 1];
+        let mode = k[cut + 2];
+        let bridge = k[FILTER_MODE_Y[index]];
+        let damping = 1. - 0.97 * k[cut + 1];
         self.scale = damping.sqrt();
         for (n, id) in core_corners(index).into_iter().enumerate() {
             let kind = crate::studio::pick(k[id], crate::studio::CORES.len());
@@ -909,16 +930,21 @@ impl Tone {
             if self.weights[n] == 0. {
                 continue;
             }
-            if (classic::SEM..=classic::OTA).contains(&kind) {
-                self.classic[n] = Classic::new(kind, (PI * hz).tan(), k[FILTER_KEYS[index] + 1], mode);
+            if kind <= CORE_BELL {
+                self.has_linear = true;
                 continue;
             }
-            if matches!(kind, 5..=7) {
+            if (classic::SEM..=classic::OTA).contains(&kind) {
+                self.classic[n] =
+                    Classic::new(kind, (PI * hz).tan(), k[cut + 1], mode, bridge);
+                continue;
+            }
+            if matches!(kind, CORE_COMB_PLUS | CORE_COMB_MINUS) {
                 self.comb = true;
                 continue;
             }
-            if kind == 15 {
-                // 5-band vocal & acoustic body formant bank (BiqMouth-style).
+            if kind == CORE_FORMANT {
+                // 5-band vocal & acoustic body formant bank.
                 const PROFILES: [[f32; 5]; 5] = [
                     [730., 1090., 2440., 3400., 4500.],  // /a/ open
                     [530., 1840., 2480., 3500., 4600.],  // /e/ bright
@@ -930,40 +956,25 @@ impl Tone {
                 let idx = (pos as usize).min(3);
                 let frac = pos - idx as f32;
                 let tract = (freq / 650.).clamp(0.45, 2.2);
-                let q = (0.28 + 0.68 * (1. - k[FILTER_KEYS[index] + 1])).max(0.08);
+                let q = (0.28 + 0.68 * (1. - k[cut + 1])).max(0.08);
                 for (j, coeff) in self.formants.iter_mut().enumerate() {
                     let f0 = PROFILES[idx][j];
                     let f1 = PROFILES[idx + 1][j];
                     let f = ((f0 + (f1 - f0) * frac) * tract / rate).min(0.42);
-                    *coeff = Coeff::new((PI * f).tan(), q, 0.5);
+                    *coeff = Coeff::new((PI * f).tan(), q, 0.5, 0.);
                 }
                 continue;
             }
-            if !(8..=10).contains(&kind) {
-                continue;
-            }
-            for (j, coeff) in self.bands[kind - 8].iter_mut().enumerate() {
-                let f = match kind {
-                    8 => {
-                        if j >= 3 {
-                            break;
-                        }
-                        let vowels = [
-                            [800., 1150., 2900.],
-                            [400., 1700., 2600.],
-                            [300., 2250., 2900.],
-                            [450., 800., 2830.],
-                            [325., 700., 2530.],
-                        ];
-                        let t = mode * 4.;
-                        let i = (t as usize).min(3);
-                        hz * (vowels[i][j] + (vowels[i + 1][j] - vowels[i][j]) * (t - i as f32))
-                            / 1000.
-                    }
-                    9 => hz * (1. + j as f32 * (0.5 + mode * 2.)).powf(1.17),
-                    _ => hz * (j + 1) as f32,
-                };
-                *coeff = Coeff::new((PI * f.min(0.225)).tan(), damping, mode);
+            if matches!(kind, CORE_BANK | CORE_HARMONIC) {
+                let slot = usize::from(kind == CORE_HARMONIC);
+                for (j, coeff) in self.bands[slot].iter_mut().enumerate() {
+                    let f = if kind == CORE_BANK {
+                        hz * (1. + j as f32 * (0.5 + mode * 2.)).powf(1.17)
+                    } else {
+                        hz * (j + 1) as f32
+                    };
+                    *coeff = Coeff::new((PI * f.min(0.225)).tan(), damping, mode, 0.);
+                }
             }
         }
     }
@@ -1000,38 +1011,30 @@ impl Core {
         ret: &[f32; LEN],
         res: f32,
         mode: f32,
+        bridge: f32,
     ) -> [f32; LEN] {
+        use crate::studio::*;
         // Dispatch the transfer function once for the whole recurrence.
         match self.kind {
-            1 => self.poles::<LEN, 4>(input, tone, res, mode, f32::tanh),
-            2 => self.poles::<LEN, 4>(input, tone, res, mode, |d| (d + 0.2).tanh() - 0.2f32.tanh()),
-            3 => self.poles::<LEN, 2>(input, tone, res, mode, |d| (1.6 * d).tanh()),
-            4 => self.poles::<LEN, 2>(input, tone, res, mode, |d| d),
-            5..=7 => {
-                let decay = if self.kind == 7 { 0.6 } else { 0.97 };
-                let sign = if self.kind == 6 { -1. } else { 1. };
-                std::array::from_fn(|i| input[i] + ret[i] * decay * res * sign)
+            CORE_DIODE => self.poles::<LEN, 4>(input, tone, res, mode, |d| (d + 0.2).tanh() - 0.2f32.tanh()),
+            CORE_K35 => self.poles::<LEN, 2>(input, tone, res, mode, |d| (1.6 * d).tanh()),
+            CORE_COMB_PLUS | CORE_COMB_MINUS => {
+                let sign = if self.kind == CORE_COMB_MINUS { -1. } else { 1. };
+                std::array::from_fn(|i| input[i] + ret[i] * 0.97 * res * sign)
             }
-            8..=10 => {
-                let bands = &tone.bands[self.kind - 8];
-                // Keep the independent resonators local across the block.
+            CORE_BANK | CORE_HARMONIC => {
+                let bands = &tone.bands[usize::from(self.kind == CORE_HARMONIC)];
                 let mut states = self.bands;
                 let output = std::array::from_fn(|i| {
                     let mut band = |j: usize| {
                         bands[j].tick(&mut states[j], input[i]).1 * tone.scale / (j + 1) as f32
                     };
-                    let mut sum = band(0) + band(1) + band(2);
-                    if self.kind != 8 {
-                        sum += band(3);
-                        sum += band(4);
-                        sum += band(5);
-                    }
-                    sum
+                    band(0) + band(1) + band(2) + band(3) + band(4) + band(5)
                 });
                 self.bands = states;
                 output
             }
-            13 => {
+            CORE_STRING => {
                 // Allpass-tuned waveguide string with bridge damping and subtle dispersion.
                 let frac = tone.lag.fract().clamp(0.01, 0.99);
                 let ap_c = (1. - frac) / (1. + frac);
@@ -1050,7 +1053,7 @@ impl Core {
                     (input[i] + self.damp * fb_gain).tanh()
                 })
             }
-            14 => {
+            CORE_PIPE => {
                 // Inverting cylindrical pipe waveguide with nonlinear reed/jet overblowing.
                 let frac = tone.lag.fract().clamp(0.01, 0.99);
                 let ap_c = (1. - frac) / (1. + frac);
@@ -1066,7 +1069,7 @@ impl Core {
                     (emb - 0.33 * emb * emb * emb).tanh()
                 })
             }
-            15 => {
+            CORE_FORMANT => {
                 // 5-band formant bank (F1..F5).
                 std::array::from_fn(|i| {
                     let mut sum = 0.;
@@ -1080,18 +1083,20 @@ impl Core {
             kind => std::array::from_fn(|i| {
                 let x = input[i];
                 // Cut warp and Res warp depend on the instantaneous input.
-                let f = if kind == 11 {
+                let f = if kind == CORE_CUT_WARP {
                     tone.hz * (1. + mode * 2. * x.abs().min(1.))
                 } else {
                     tone.hz
                 };
-                let damping = if kind == 12 {
+                let damping = if kind == CORE_RES_WARP {
                     1.8 - 1.75 * (res + x.abs() * mode).min(1.)
                 } else {
                     1. - 0.97 * res
                 };
                 let g = (PI * f.min(0.225)).tan();
-                Coeff::new(g, damping, mode).tick(&mut self.bands[0], x).0
+                Coeff::new(g, damping, mode, bridge)
+                    .tick(&mut self.bands[0], x)
+                    .0
             }),
         }
     }
@@ -1169,7 +1174,7 @@ impl Rack {
                 core.dc += (0.001 + 0.08 * k[PATHS + 5]) * (core.low - core.dc);
                 ret[i] = core.low - core.dc;
             }
-            if (k[t + 1] > 0. && tone.comb) || k[t + 4] != 0. {
+            if tone.comb || k[t + 4] != 0. {
                 if k[PATHS + 3] != 0. {
                     for v in &mut ret {
                         *v = crate::studio::distort(k, *v, k[PATHS + 3], k[PATHS + 4]);
@@ -1185,7 +1190,8 @@ impl Rack {
             let mut input: [f32; LEN] = std::array::from_fn(|i| {
                 shape(bus[i] * side, k[MIX], k[MIX + 1], k[curve_y(MIX)]) + feed[i] * gain
             });
-            if k[t + 2] != 0. {
+            let post_drive = self.post_drive[j];
+            if !post_drive && k[t + 2] != 0. {
                 for x in &mut input {
                     *x = self.input_drive[j].tick(k, *x, k[t + 2], ch);
                 }
@@ -1194,49 +1200,58 @@ impl Rack {
                 input[i] += ret[i] * k[t + 4] * 0.98;
             }
             let section = self.filters[j];
-            section.process(&mut self.states[j][ch], &input, bus);
-            if k[t + 1] > 0. {
-                let mut delta = [0.; LEN];
-                for (n, &kind) in tone.kinds.iter().enumerate() {
-                    let state = &mut core.corners[n];
-                    let weight = tone.weights[n];
-                    if weight == 0. || kind == 0 {
-                        state.kind = 0;
-                        continue;
-                    }
-                    if kind != state.kind {
-                        *state = Core {
-                            kind,
-                            ..Core::default()
-                        };
-                    }
-                    let wg_ret;
-                    let core_ret = if matches!(kind, 13 | 14) {
-                        let d = tone.lag.floor().max(1.) as usize;
-                        wg_ret = mem.rings[j].integer_taps::<LEN>(d);
-                        &wg_ret
-                    } else {
-                        &ret
-                    };
-                    let special = if (classic::SEM..=classic::OTA).contains(&kind) {
-                        tone.classic[n].process(state, &input)
-                    } else {
-                        state.process(tone, &input, core_ret, k[key + 1], k[key + 2])
-                    };
-                    let mut shaped = special;
-                    if section.drive > 0. {
-                        for x in &mut shaped {
-                            *x = shape(*x, section.drive, section.curve, section.bridge);
-                        }
-                    }
-                    for i in 0..LEN {
-                        delta[i] +=
-                            weight * (input[i] + section.wet * (shaped[i] - input[i]) - bus[i]);
-                    }
-                }
+            let mut wet_sum = [0.; LEN];
+            if tone.has_linear {
+                let mut local = self.states[j][ch];
                 for i in 0..LEN {
-                    bus[i] += k[t + 1] * delta[i];
+                    wet_sum[i] = section.linear(&mut local, input[i]);
                 }
+                self.states[j][ch] = local;
+            }
+            for (n, &kind) in tone.kinds.iter().enumerate() {
+                let state = &mut core.corners[n];
+                let weight = tone.weights[n];
+                if weight == 0. || kind <= crate::studio::CORE_BELL {
+                    state.kind = 0;
+                    continue;
+                }
+                if kind != state.kind {
+                    *state = Core {
+                        kind,
+                        ..Core::default()
+                    };
+                }
+                let wg_ret;
+                let core_ret = if matches!(kind, crate::studio::CORE_STRING | crate::studio::CORE_PIPE) {
+                    let d = tone.lag.floor().max(1.) as usize;
+                    wg_ret = mem.rings[j].integer_taps::<LEN>(d);
+                    &wg_ret
+                } else {
+                    &ret
+                };
+                let special = if (classic::SEM..=classic::OTA).contains(&kind) {
+                    tone.classic[n].process(state, &input)
+                } else {
+                    state.process(
+                        tone,
+                        &input,
+                        core_ret,
+                        k[key + 1],
+                        k[key + 2],
+                        k[FILTER_MODE_Y[j]],
+                    )
+                };
+                for i in 0..LEN {
+                    wet_sum[i] += weight * special[i];
+                }
+            }
+            if post_drive && k[t + 2] != 0. {
+                for x in &mut wet_sum {
+                    *x = self.input_drive[j].tick(k, *x, k[t + 2], ch);
+                }
+            }
+            for i in 0..LEN {
+                bus[i] = input[i] + section.wet * (wet_sum[i] - input[i]);
             }
             mem.rings[j].push(bus);
         };

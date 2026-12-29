@@ -55,13 +55,38 @@ fn chord_bounds(chord: crate::chord::Bracket) -> Option<(f32, f32)> {
     Some((start, start + 30.))
 }
 
-fn frequency_x(hz: f32) -> Option<f32> {
-    let midi = 69. + 12. * (hz / 440.).log2();
+fn midi_x(midi: f32) -> Option<f32> {
     if !(21. ..=108.).contains(&midi) {
         return None;
     }
     let n = (midi.floor() as u8).min(107);
     Some(centre(n) + (centre(n + 1) - centre(n)) * (midi - n as f32))
+}
+
+fn frequency_x(hz: f32) -> Option<f32> {
+    midi_x(69. + 12. * (hz / 440.).log2())
+}
+
+struct Tracking {
+    root: f32,
+    radius: f32,
+    ink: Ink,
+}
+
+impl Tracking {
+    fn new(p: &Patch, osc: usize) -> Self {
+        // Use the Pitch control's tuning, independent of the sounding voice.
+        const C3: f32 = 48.;
+        Self {
+            root: C3 + pitch(p.knobs[POSITIONS[osc] + 1]),
+            radius: 12. * p.knobs[OSC_TRACK[osc]],
+            ink: color(POSITIONS[osc]),
+        }
+    }
+
+    fn amount(&self, note: u8) -> f32 {
+        (self.radius + 1. - (note as f32 - self.root).abs()).clamp(0., 1.)
+    }
 }
 
 // Interpolate local maxima in dB to avoid snapping low notes to FFT bins.
@@ -193,7 +218,23 @@ impl Surface {
         d.font = font;
     }
 
-    pub(super) fn keyboard_with_spectrum(&self, d: &mut Draw, rate: f32) {
+    pub(in crate::ui) fn tracking_oscillator(&self) -> Option<usize> {
+        self.page.overview_osc()?;
+        let key = match self.drag {
+            Some(
+                Drag::Position(Value::Knob(i), ..)
+                | Drag::Adjust {
+                    key: Value::Knob(i) | Value::Depth(_, i),
+                    ..
+                },
+            ) => i,
+            None | Some(Drag::Route(_)) => destination(self.hovered())?,
+            _ => return None,
+        };
+        (0..3).find(|&j| key == OSC_TRACK[j] || key == POSITIONS[j] + 1)
+    }
+
+    pub(super) fn keyboard_with_spectrum(&self, d: &mut Draw, p: &Patch, rate: f32) {
         let scope = self.scope.borrow();
         let (x, y, w, h) = KEYS;
         d.rect(x, y, w, h, PANEL);
@@ -219,6 +260,7 @@ impl Surface {
             );
             d.reset_scissor();
         }
+        let tracking = self.tracking_oscillator().map(|j| Tracking::new(p, j));
         let hovered = d.hover.and_then(|(x, y)| PIANO.note_at(x, y));
         let mut white = Path::new();
         let mut black = Path::new();
@@ -246,12 +288,22 @@ impl Surface {
         d.c.save();
         d.c.translate(d.ox + d.offset_x * d.s, d.oy);
         d.c.scale(d.s, d.s);
-        for (path, fill) in [
-            (&white, white_fill),
-            (&black, black_fill),
-            (&held, tint(GOLD, 0.72)),
-            (&hover, tint(GOLD, 0.28)),
-        ] {
+        d.c.fill_path(&white, &Paint::color(d.color(white_fill)));
+        d.c.fill_path(&black, &Paint::color(d.color(black_fill)));
+        // Keep the tint under held notes and inside the exact piano key outlines.
+        if let Some(range) = &tracking {
+            for note in PIANO.keys() {
+                let amount = range.amount(note);
+                if amount > 0. {
+                    let mut key = Path::new();
+                    append_key(&mut key, note, 0.);
+                    let opacity = if is_black(note) { 0.36 } else { 0.68 };
+                    let fill = tint(range.ink, amount * opacity);
+                    d.c.fill_path(&key, &Paint::color(d.color(fill)));
+                }
+            }
+        }
+        for (path, fill) in [(&held, tint(GOLD, 0.72)), (&hover, tint(GOLD, 0.28))] {
             if !path.is_empty() {
                 d.c.fill_path(path, &Paint::color(d.color(fill)));
             }
@@ -276,6 +328,13 @@ impl Surface {
         }
         d.c.fill_path(&corners, &Paint::color(d.color(BG)));
         d.c.restore();
+
+        if let Some(range) = tracking {
+            if let Some(cx) = midi_x(range.root) {
+                d.circle(cx, y + 10., 5., BG, true);
+                d.circle(cx, y + 10., 3., range.ink, true);
+            }
+        }
 
         const OCTAVE_LABELS: [&str; 8] = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"];
         for (idx, n) in (24..=108).step_by(12).enumerate() {
@@ -317,6 +376,32 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracking_range_uses_c3_plus_oscillator_tuning() {
+        let mut p = Patch::default();
+        let range = Tracking::new(&p, 0);
+        assert_eq!(range.root, 48.);
+        assert_eq!(PIANO.keys().filter(|&n| range.amount(n) > 0.).count(), 25);
+        p.knobs[POS_B + 1] = pitch_value(6.);
+        p.knobs[OSC_TRACK[1]] = 0.5;
+        let range = Tracking::new(&p, 1);
+        assert_eq!(midi_x(range.root), Some(centre(54)));
+        assert_eq!(range.amount(48), 1.);
+        assert_eq!(range.amount(60), 1.);
+        assert_eq!(range.amount(61), 0.);
+        p.knobs[POS_C + 1] = pitch_value(-1.5);
+        p.knobs[OSC_TRACK[2]] = 0.;
+        let range = Tracking::new(&p, 2);
+        assert_eq!(midi_x(range.root), Some((centre(46) + centre(47)) / 2.));
+        assert_eq!(range.amount(46), 0.5);
+        assert_eq!(range.amount(47), 0.5);
+        assert_eq!(range.amount(48), 0.);
+        p.knobs[POS_A + 1] = pitch_value(-24.);
+        let range = Tracking::new(&p, 0);
+        assert_eq!(range.root, 24.);
+        assert_eq!(PIANO.keys().filter(|&n| range.amount(n) > 0.).count(), 16);
+    }
 
     #[test]
     fn chord_bracket_tracks_black_keys_and_stays_under_the_visible_keyboard() {

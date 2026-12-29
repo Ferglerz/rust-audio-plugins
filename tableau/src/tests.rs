@@ -126,9 +126,9 @@ fn host_ids_are_unique_and_scenes_round_trip_including_names() {
         edit.knobs[key] = (key - NOISE_PM + 1) as f32 / 21.;
         edit.depth[3][key] = -0.42;
     }
-    for (osc, key) in WARMTH.into_iter().enumerate() {
-        edit.knobs[key] = 0.2 * (osc + 1) as f32;
-        edit.depth[osc][key] = -0.34;
+    for key in FILTER_MODE_Y.into_iter().chain(FILTER_SPREAD) {
+        edit.knobs[key] = 0.35;
+        edit.depth[0][key] = -0.22;
     }
     edit.knobs[RELEASE] = 0.17;
     edit.knobs[CUT3] = 0.37;
@@ -189,11 +189,11 @@ fn voice_shapers_are_independent_and_bypass_exactly() {
         (0..4000).map(|_| e.tick()[0]).collect::<Vec<_>>()
     };
     let mut p = Patch::default();
-    for k in [DRIVE_A, DRIVE_B, MIX, FILTER] {
+    for k in [DRIVE_A, DRIVE_B, MIX, FILTER_TONES[0] + 2] {
         p.knobs[k] = 0.;
     }
     let dry = render(p);
-    for k in [DRIVE_A, DRIVE_B, MIX, FILTER] {
+    for k in [DRIVE_A, DRIVE_B, MIX, FILTER_TONES[0] + 2] {
         let mut wet = p;
         wet.knobs[k] = 0.67;
         let delta: f32 = render(wet)
@@ -783,8 +783,8 @@ fn pcm_import_loop_pitch_and_table_persistence() {
     p.knobs[PLAYBACK] = 1.;
     p.knobs[SEND] = 0.;
     p.knobs[SEND + 4] = 1.;
-    p.knobs[MODEL + 1] = 0.33;
-    p.knobs[DRIVE2] = 0.25;
+    p.knobs[FILTER_TONES[1]] = crate::studio::core_value(crate::studio::CORE_CASCADE_24);
+    p.knobs[FILTER_TONES[1] + 2] = 0.25;
     let mut e = Engine::new(48000.);
     e.target(p, LIVE, 0.);
     e.note_on(0, 60, 0.9, None);
@@ -952,7 +952,7 @@ fn oscillator_sends_and_filter_scene_moves_are_independent() {
     }
     p.knobs[CUT2] = 0.36;
     p.knobs[TRACK + 1] = 1.;
-    p.knobs[MODEL + 1] = 1. / 3.;
+    p.knobs[FILTER_TONES[1]] = crate::studio::core_value(crate::studio::CORE_CASCADE_24);
     let render = |p| {
         let mut e = Engine::new(48000.);
         e.target(p, LIVE, 0.);
@@ -995,7 +995,8 @@ fn enabling_and_disabling_unrouted_stereo_lfo_preserves_filter_history() {
         first_mut(&mut b).depth.fill([0.; N]);
         first_mut(&mut b).knobs[SERIES] = 0.5;
         first_mut(&mut b).knobs[SEND + 4] = 0.3;
-        first_mut(&mut b).knobs[MODEL + 1] = 1. / 3.;
+        first_mut(&mut b).knobs[FILTER_TONES[1]] =
+            crate::studio::core_value(crate::studio::CORE_CASCADE_24);
         let mut data = [[0.; 2]; 3072];
         pleasant_test::assert_no_allocations_or_frees(|| {
             for (i, part) in data.chunks_mut(1024).enumerate() {
@@ -1838,7 +1839,7 @@ fn studio_math_and_orbit_control_scene_depth() {
 fn studio_hybrid_recall_and_no_audio_allocations() {
     use crate::{assets::Library, program::Program};
     let mut p = Program::shipped(0);
-    p.library.engines[0] = crate::assets::Kind::Granular;
+    p.library.engines[0] = crate::assets::Kind::Sample;
     p.library.clips[0] = Some(crate::assets::Clip::strike().into());
     let lib: Library = serde_json::from_slice(&serde_json::to_vec(&p.library).unwrap()).unwrap();
     let mut synth = Engine::new(48000.);
@@ -1939,7 +1940,6 @@ fn generator_clock() {
 fn audio_rate_preview_matches_saved_route_in_shared_and_per_note_scenes() {
     let render = |per_note, preview, depth| {
         let mut e = Engine::new(48000.);
-        e.settings.design.filter_fm = true;
         let mut p = Patch::default();
         p.knobs[AUDIO] = 0.37;
         if preview {
@@ -1981,17 +1981,16 @@ fn audio_rate_preview_matches_saved_route_in_shared_and_per_note_scenes() {
 }
 
 #[test]
-fn fast_filter_routing_is_opt_in() {
+fn fast_filter_routing_activates_automatically_when_routed() {
     let mut p = Patch::default();
     p.knobs[AUDIO] = 0.5;
-    p.depth[0][CUTOFF] = 0.3;
     let mut fast = crate::audio_rate::Fast::default();
-    let mut settings = crate::modulation::Settings::default();
+    let settings = crate::modulation::Settings::default();
     let mut k = p.knobs;
-    for enable in [false, true, false] {
-        settings.design.filter_fm = enable;
+    for depth in [0., 0.3, 0.] {
+        p.depth[0][CUTOFF] = depth;
         fast.prepare(&p, (&[0.; SOURCES.len()]).into(), &settings, &mut k, 96000.);
-        assert_eq!(fast.filter, enable);
+        assert_eq!(fast.filter, depth != 0.);
     }
 }
 
@@ -2566,8 +2565,7 @@ fn stereo_blocks_match_single_samples_through_modulation_and_release() {
         link_adsr(k);
         k[DRIVE_A + 1] = 0.86;
         k[POS_C + 4] = 0.37;
-        k[stack(2)] = 1.;
-        k[EXTRA_VOICES + 2] = 1.; // all 16 unison lanes
+        k[stack(2)] = 1.; // all 16 unison lanes
         k[stack(2) + 3] = 0.65;
         k[stack(2) + 4] = 0.72;
         k[9] = 0.32;
@@ -2594,7 +2592,7 @@ fn stereo_blocks_match_single_samples_through_modulation_and_release() {
             k[SEND + 2] = 0.35;
             k[SEND + 6] = 0.72;
             k[SERIES] = 0.23;
-            k[MODEL + 1] = 0.45;
+            k[FILTER_TONES[1]] = crate::studio::core_value(crate::studio::CORE_CASCADE_24);
         }
         patch.depth[0][POS_C] = 0.45;
         let bank = Bank::default();
@@ -3585,6 +3583,68 @@ fn audio_workflow_main_drives_delay_with_no_notes_and_aux_does_not_leak() {
         let f = engine.frame();
         assert_eq!(f.voices, 0);
         assert!(f.input_peaks[0][0] > 0.3 && f.input_peaks[1][0] > 0.3);
+    }
+}
+
+#[test]
+fn section_bypasses_isolate_noise_modulation_and_resonance() {
+    use crate::{modulation::SectionBypass, studio::BodyPlace};
+    let render = |patch, bypass, placement, chunk| {
+        let mut engine = Engine::new(48000.);
+        engine.settings.design.bypass = bypass;
+        engine.settings.design.body_place = placement;
+        engine.target(patch, LIVE, 0.);
+        engine.note_on(0, 52, 1., None);
+        let mut out = [[0.; 2]; 1024];
+        let lib = crate::assets::Library::default();
+        for block in out.chunks_mut(chunk) {
+            engine.render_chunk(&lib, block);
+        }
+        out
+    };
+    let on = SectionBypass::default();
+    let place = BodyPlace::PostFilters;
+    for chunk in [1, CONTROL] {
+        let mut dry = Patch::default();
+        dry.knobs[POS_B + 1] = pitch_value(7.);
+        dry.knobs[AUX] = 0.;
+        dry.knobs[BODY] = 0.;
+        let reference = render(dry, on, place, chunk);
+        assert!(reference.iter().any(|p| p[0].abs() > 0.001));
+        let mut body = dry;
+        body.knobs[BODY] = 0.75;
+        body.knobs[226] = 0.9;
+        for pos in BodyPlace::ALL {
+            let off = SectionBypass { resonance: true, ..on };
+            assert!(render(body, on, pos, chunk) != reference);
+            assert!(render(body, off, pos, chunk) == reference);
+        }
+
+        // Keep an A/B connection active to catch a muted feed accidentally
+        // multiplying an oscillator by zero through its Ring column.
+        let mut connected = dry;
+        connected.knobs[MATRIX_FM + 1] = 0.5;
+        let modulated = render(connected, on, place, chunk);
+        assert!(modulated != reference);
+        let mut noise = connected;
+        noise.knobs[AUX] = 0.7;
+        noise.knobs[NOISE_PM..NOISE_END].fill(0.65);
+        let off = SectionBypass { noise: true, ..on };
+        assert!(render(noise, on, place, chunk) != modulated);
+        assert!(render(noise, off, place, chunk) == modulated);
+
+        let mut feed = dry;
+        feed.knobs[AUX] = 0.7;
+        let off = SectionBypass { osc_mod: true, ..on };
+        noise.knobs[SYNC_DEPTH] = 1.;
+        noise.knobs[178] = 0.65;
+        assert!(render(noise, off, place, chunk) == render(feed, on, place, chunk));
+        noise.knobs[AUDIO] = 0.4;
+        feed.knobs[AUDIO] = 0.4;
+        for key in [SYNC_DEPTH, MATRIX_RING + 1, NOISE_FM] {
+            noise.depth[0][key] = 0.8;
+        }
+        assert!(render(noise, off, place, chunk) == render(feed, on, place, chunk));
     }
 }
 

@@ -125,11 +125,11 @@ pub(super) fn build(p: &mut Program, i: usize) {
     k[CUTOFF] = cut;
     k[RES] = q;
     k[TRACK] = if i == 10 { 1. } else { 0.52 };
-    k[MODEL] = 1. / 3.;
-    if matches!(i, 0 | 4 | 13) {
-        k[TONE] = Program::core(18); // IR3109
-        k[TONE + 1] = 1.;
-    }
+    k[TONE] = Program::core(if matches!(i, 0 | 4 | 13) {
+        crate::studio::CORE_IR3109
+    } else {
+        crate::studio::CORE_CASCADE_24
+    });
     if matches!(i, 0 | 2 | 6 | 9..=12 | 17 | 19) {
         k[SERIES] = 1.;
         k[MODE2] = 1.;

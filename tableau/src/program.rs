@@ -20,6 +20,7 @@ mod brass;
 mod classics;
 mod ensemble;
 mod envelopes;
+mod expansion;
 mod oberheim;
 mod pads;
 mod percussion;
@@ -219,7 +220,8 @@ const OB_START: usize = STRUCK_START + struck::PRESETS.len();
 const PERCUSSION_START: usize = OB_START + classics::COUNT;
 const PLUCK_START: usize = PERCUSSION_START + percussion::COUNT;
 const BRASS_START: usize = PLUCK_START + plucks::COUNT;
-const COUNT: usize = BRASS_START + brass::COUNT;
+pub(super) const EXPANSION_START: usize = BRASS_START + brass::COUNT;
+const COUNT: usize = EXPANSION_START + expansion::COUNT;
 
 pub static SHIPPED: [ShippedPreset; COUNT] = {
     let mut bank = [ORIGINAL[0]; COUNT];
@@ -234,7 +236,8 @@ pub static SHIPPED: [ShippedPreset; COUNT] = {
             OB_START..PERCUSSION_START => classics::entry(i - OB_START),
             PERCUSSION_START..PLUCK_START => percussion::entry(i - PERCUSSION_START),
             PLUCK_START..BRASS_START => plucks::entry(i - PLUCK_START),
-            _ => brass::entry(i - BRASS_START),
+            BRASS_START..EXPANSION_START => brass::entry(i - BRASS_START),
+            _ => expansion::entry(i - EXPANSION_START),
         };
         i += 1;
     }
@@ -336,10 +339,10 @@ impl Program {
             use crate::assets::{Clip, Kind::*};
             p.library.engines = match index {
                 43 => [Sample, Table, Table],
-                44 => [Granular, Table, Table],
+                44 => [Sample, Table, Table],
                 45 => [Additive, Table, Table],
                 46 => [Resynthesis, Table, Table],
-                _ => [Granular, Additive, Resynthesis],
+                _ => [Sample, Additive, Resynthesis],
             };
             let wav = std::sync::Arc::new(Clip::strike());
             for (j, engine) in p.library.engines.into_iter().enumerate() {
@@ -354,7 +357,7 @@ impl Program {
                 } else {
                     0.
                 };
-                if engine == Granular {
+                if engine == Sample && matches!(index, 44 | 47) {
                     k[grain(j)] = 1.;
                     k[grain(j) + 9] = 0.95;
                     k[grain(j) + 4] = 0.14;
@@ -543,7 +546,8 @@ impl Program {
             OB_START..PERCUSSION_START => classics::build(self, index - OB_START),
             PERCUSSION_START..PLUCK_START => percussion::build(self, index - PERCUSSION_START),
             PLUCK_START..BRASS_START => plucks::build(self, index - PLUCK_START),
-            _ => brass::build(self, index - BRASS_START),
+            BRASS_START..EXPANSION_START => brass::build(self, index - BRASS_START),
+            _ => expansion::build(self, index - EXPANSION_START),
         }
         self.active_positions();
     }
@@ -610,7 +614,7 @@ impl Program {
                         .any(|p| p.knobs[key] > 0. || p.depth.iter().any(|row| row[key] != 0.))
                 })
             };
-            if matches!(engine, Kind::Table | Kind::Fm | Kind::Dsf)
+            if matches!(engine, Kind::Table | Kind::Dsf)
                 || (engine == Kind::Basic && has_pulse())
             {
                 continue;
@@ -831,7 +835,6 @@ impl Program {
         if family == 5 {
             k[effect(PHASER) + POWER] = 1.;
             let [x, y] = core_axes(0);
-            k[TONE + 1] = 0.45;
             k[x] = 0.18 + 0.1 * color as f32;
             k[y] = 0.35;
             self.live.depth[0][x] = 0.15;
@@ -908,11 +911,10 @@ impl Program {
                 self.library.engines[0] = Kind::Noise;
                 k[POSITIONS[0] + 4] = 0.52;
                 k[POSITIONS[1] + 4] = 0.38;
-                k[FILTER_TONES[0] + 1] = 0.88; // Blend
-                k[core_corners(0)[0]] = Self::core(14); // Pipe
-                k[core_corners(0)[1]] = Self::core(15); // Formant
-                k[core_corners(0)[2]] = Self::core(13); // String
-                k[core_corners(0)[3]] = Self::core(1);  // Ladder
+                k[core_corners(0)[0]] = Self::core(crate::studio::CORE_PIPE);
+                k[core_corners(0)[1]] = Self::core(crate::studio::CORE_FORMANT);
+                k[core_corners(0)[2]] = Self::core(crate::studio::CORE_STRING);
+                k[core_corners(0)[3]] = Self::core(crate::studio::CORE_TRANSISTOR);
                 k[core_axes(0)[0]] = 0.2;
                 k[core_axes(0)[1]] = 0.15;
                 k[CUTOFF] = 0.55;
@@ -928,11 +930,10 @@ impl Program {
                 // Pluck to glass: String waveguide morphing into Body Glass
                 self.design.gestures[0].apply_recipe(3); // Pressure × Slide
                 k[POSITIONS[0] + 4] = 0.65;
-                k[FILTER_TONES[0] + 1] = 0.75;
-                k[core_corners(0)[0]] = Self::core(13); // String
-                k[core_corners(0)[1]] = Self::core(15); // Formant
-                k[core_corners(0)[2]] = Self::core(5);  // Comb +
-                k[core_corners(0)[3]] = Self::core(3);  // K35
+                k[core_corners(0)[0]] = Self::core(crate::studio::CORE_STRING);
+                k[core_corners(0)[1]] = Self::core(crate::studio::CORE_FORMANT);
+                k[core_corners(0)[2]] = Self::core(crate::studio::CORE_COMB_PLUS);
+                k[core_corners(0)[3]] = Self::core(crate::studio::CORE_K35);
                 k[CUTOFF] = 0.64;
                 k[RES] = 0.78;
                 k[MODE] = 0.32;
@@ -983,11 +984,10 @@ impl Program {
                 k[POSITIONS[2]] = 0.42;
                 k[POSITIONS[2] + 1] = 0.5 + 12. / 48.;
                 k[POSITIONS[2] + 4] = 0.34;
-                k[FILTER_TONES[0] + 1] = 0.92;
-                k[core_corners(0)[0]] = Self::core(15); // Formant
-                k[core_corners(0)[1]] = Self::core(8);  // Vowel
-                k[core_corners(0)[2]] = Self::core(14); // Pipe
-                k[core_corners(0)[3]] = Self::core(9);  // Bank
+                k[core_corners(0)[0]] = Self::core(crate::studio::CORE_FORMANT);
+                k[core_corners(0)[1]] = Self::core(crate::studio::CORE_HARMONIC);
+                k[core_corners(0)[2]] = Self::core(crate::studio::CORE_PIPE);
+                k[core_corners(0)[3]] = Self::core(crate::studio::CORE_BANK);
                 k[CUTOFF] = 0.58;
                 k[RES] = 0.62;
                 k[MODE] = 0.25;
@@ -1002,14 +1002,13 @@ impl Program {
             }
         }
     }
-    fn ensemble_variation(k: &mut [f32; N], drift: f32, spread: f32, warmth: f32) {
-        for (keys, warm) in VARIATION.into_iter().zip(WARMTH) {
+    fn ensemble_variation(k: &mut [f32; N], drift: f32, spread: f32, _warmth: f32) {
+        for keys in VARIATION {
             k[keys[0]] = drift;
             k[keys[2]] = spread;
-            k[warm] = warmth;
         }
         k[241] = spread;
-        k[242] = spread;
+        k[FILTER_SPREAD[0]] = spread;
     }
 
     fn extended_shipped(&mut self, n: usize) {
@@ -1038,7 +1037,7 @@ impl Program {
                     0 => [Saw, Pulse, Sine],
                     1 => [Sine, Triangle, Saw],
                     2 => [Saw, Saw, Pulse],
-                    3 => [Fm, Sine, Saw],
+                    3 => [Dsf, Sine, Saw],
                     _ => [Pulse, Saw, Triangle],
                 });
                 k[GLIDE] = 0.14 + 0.04 * f;
@@ -1057,9 +1056,13 @@ impl Program {
                 Self::timbre_envelope(&mut self.design.curves, [0.01, 0.28 + 0.05 * f, 0.05, 0.14]);
                 k[CUTOFF] = 0.26 + 0.035 * f;
                 k[RES] = [0.68, 0.22, 0.41, 0.34, 0.74][idx];
-                k[MODEL] = 0.33;
-                k[TONE] = Self::core([2, 1, 3, 4, 2][idx]);
-                k[155] = 0.8;
+                k[TONE] = Self::core([
+                    crate::studio::CORE_DIODE,
+                    crate::studio::CORE_TRANSISTOR,
+                    crate::studio::CORE_K35,
+                    crate::studio::CORE_SEM,
+                    crate::studio::CORE_DIODE,
+                ][idx]);
                 k[DRIVE_A] = 0.28 + 0.08 * f;
                 k[CURVE_Y] = 0.12 + 0.08 * f;
                 k[LOWER[0][0]] = if idx == 1 { 0.65 } else { 0.42 };
@@ -1138,8 +1141,7 @@ impl Program {
                     k[AUX] = 0.14;
                 }
                 if idx == 4 {
-                    k[TONE] = Self::core(5);
-                    k[155] = 0.75;
+                    k[TONE] = Self::core(crate::studio::CORE_COMB_PLUS);
                     k[158] = 0.62;
                     k[160] = 0.28;
                     k[170] = 0.32;
@@ -1155,11 +1157,11 @@ impl Program {
             // 2: Cinematic & Evolving Pads (58..63)
             2 => {
                 self.library.set_sources(k, match idx {
-                    0 => [Table, Organ, Table],
+                    0 => [Table, Table, Table],
                     1 => [Saw, Triangle, Table],
-                    2 => [Granular, Table, Organ],
+                    2 => [Sample, Table, Table],
                     3 => [Saw, Pulse, Sine],
-                    _ => [Resynthesis, Table, Granular],
+                    _ => [Resynthesis, Table, Sample],
                 });
                 if idx == 2 || idx == 4 {
                     let wav = std::sync::Arc::new(Clip::strike());
@@ -1194,9 +1196,9 @@ impl Program {
                 k[RELEASE] = 0.78 + 0.03 * f;
                 k[CUTOFF] = 0.39 + 0.05 * f;
                 k[RES] = 0.22 + 0.04 * f;
-                k[TONE] = Self::core(8);
-                k[155] = if idx == 0 { 0.68 } else { 0.25 };
-                k[stack(0)] = 0.67;
+                k[core_corners(0)[1]] = Self::core(crate::studio::CORE_FORMANT);
+                k[core_axes(0)[0]] = if idx == 0 { 0.68 } else { 0.25 };
+                k[stack(0)] = voice_value(3);
                 k[stack(0) + 1] = 0.28 + 0.04 * f;
                 k[stack(0) + 2] = 0.85;
                 Self::ensemble_variation(k, 0.0525 + 0.0105 * f, 0.075 + 0.015 * f, 0.45);
@@ -1205,7 +1207,7 @@ impl Program {
                 self.live.depth[0][CUTOFF] = 0.22;
                 self.live.depth[1][POS_B] = 0.38;
                 self.live.depth[PRESSURE][46] = 0.28;
-                self.live.depth[SLIDE][TONE + 1] = 0.32;
+                self.live.depth[SLIDE][core_axes(0)[0]] = 0.32;
                 k[effect(CHORUS) + POWER] = 1.;
                 k[effect(CHORUS) + 5] = 0.45;
                 k[effect(PHASER) + POWER] = if idx == 3 { 1. } else { 0. };
@@ -1218,11 +1220,11 @@ impl Program {
             // 3: Keys, Organs & E-Pianos (63..68)
             3 => {
                 self.library.set_sources(k, match idx {
-                    0 => [Organ, Organ, Sine],
-                    1 => [Sine, Fm, Table],
+                    0 => [Table, Table, Sine],
+                    1 => [Sine, Dsf, Table],
                     2 => [Triangle, Table, Sine],
                     3 => [Pulse, Saw, Table],
-                    _ => [Fm, Pulse, Triangle],
+                    _ => [Dsf, Pulse, Triangle],
                 });
                 k[1] = 0.5;
                 k[6] = [0.75, 0.5, 0.5, 0.5, 0.75][idx];
@@ -1301,7 +1303,7 @@ impl Program {
                     0 => [Saw, Saw, Pulse],
                     1 => [Saw, Pulse, Saw],
                     2 => [Saw, Triangle, Noise],
-                    3 => [Saw, Saw, Organ],
+                    3 => [Saw, Saw, Table],
                     _ => [Saw, Pulse, Triangle],
                 });
                 k[1] = if idx == 4 { 0.25 } else { 0.5 };
@@ -1319,10 +1321,10 @@ impl Program {
                 Self::timbre_envelope(&mut self.design.curves, [0.08 + 0.025 * f, 0.42, 0.38, 0.26]);
                 k[CUTOFF] = 0.28 + 0.04 * f;
                 k[RES] = 0.28 + 0.04 * f;
-                k[MODEL] = 0.33;
-                k[TONE] = Self::core(3);
-                k[155] = 0.6;
-                k[stack(0)] = 0.67;
+                k[TONE] = Self::core(crate::studio::CORE_CASCADE_24);
+                k[core_corners(0)[1]] = Self::core(crate::studio::CORE_K35);
+                k[core_axes(0)[0]] = 0.6;
+                k[stack(0)] = voice_value(3);
                 k[stack(0) + 1] = 0.22 + 0.04 * f;
                 k[stack(0) + 2] = 0.74;
                 Self::ensemble_variation(k, 0.06125, 0.0875, 0.4);
@@ -1337,11 +1339,11 @@ impl Program {
             // 6: Bells, Chimes & Metallic (78..83)
             6 => {
                 self.library.set_sources(k, match idx {
-                    0 => [Fm, Sine, Table],
-                    1 => [Fm, Additive, Triangle],
-                    2 => [Additive, Fm, Sine],
-                    3 => [Fm, Noise, Table],
-                    _ => [Table, Fm, Additive],
+                    0 => [Dsf, Sine, Table],
+                    1 => [Dsf, Additive, Triangle],
+                    2 => [Additive, Dsf, Sine],
+                    3 => [Dsf, Noise, Table],
+                    _ => [Table, Dsf, Additive],
                 });
                 k[1] = 0.5;
                 k[6] = [0.75, 0.65, 0.75, 0.42, 0.5][idx];
@@ -1385,7 +1387,7 @@ impl Program {
                     1 => [Pulse, Triangle, Table],
                     2 => [Table, Saw, Pulse],
                     3 => [Saw, Saw, Table],
-                    _ => [Triangle, Table, Fm],
+                    _ => [Triangle, Table, Dsf],
                 });
                 k[1] = if idx == 0 { 0.25 } else { 0.5 };
                 k[6] = k[1] + [0., 7. / 48., 12. / 48., 0., 12. / 48.][idx];
@@ -1426,11 +1428,11 @@ impl Program {
             // 8: Hybrid Engines (88..93)
             8 => {
                 self.library.set_sources(k, match idx {
-                    0 => [Granular, Table, Sine],
-                    1 => [Resynthesis, Organ, Table],
-                    2 => [Additive, Organ, Sine],
-                    3 => [Granular, Noise, Resynthesis],
-                    _ => [Sample, Additive, Granular],
+                    0 => [Sample, Table, Sine],
+                    1 => [Resynthesis, Table, Table],
+                    2 => [Additive, Table, Sine],
+                    3 => [Sample, Noise, Resynthesis],
+                    _ => [Sample, Additive, Sample],
                 });
                 let wav = std::sync::Arc::new(Clip::strike());
                 for (j, eng) in self.library.engines.into_iter().enumerate() {
@@ -1438,7 +1440,9 @@ impl Program {
                         self.library.clips[j] = Some(wav.clone());
                     }
                     k[POSITIONS[j] + 4] = if j == 0 { 0.72 } else { 0.32 + 0.06 * f };
-                    if eng == Kind::Granular {
+                    let cloud = eng == Kind::Sample
+                        && ((idx == 0 && j == 0) || (idx == 3 && j == 0) || (idx == 4 && j == 2));
+                    if cloud {
                         k[grain(j)] = 1.;
                         k[grain(j) + 4] = 0.16 + 0.08 * f;
                         k[grain(j) + 9] = 0.92;
@@ -1470,8 +1474,8 @@ impl Program {
             // 9: Atmospheric FX & Drones (93..98)
             _ => {
                 self.library.set_sources(k, match idx {
-                    0 => [Table, Organ, Noise],
-                    1 => [Noise, Fm, Pulse],
+                    0 => [Table, Table, Noise],
+                    1 => [Noise, Dsf, Pulse],
                     2 => [Table, Noise, Triangle],
                     3 => [Sine, Saw, Noise],
                     _ => [Table, Triangle, Saw],
@@ -1487,8 +1491,13 @@ impl Program {
                 k[RELEASE] = 0.78;
                 k[CUTOFF] = 0.46 + 0.05 * f;
                 k[RES] = 0.52 + 0.07 * f;
-                k[TONE] = Self::core([5, 11, 6, 12, 7][idx]);
-                k[155] = 0.72;
+                k[TONE] = Self::core([
+                    crate::studio::CORE_COMB_PLUS,
+                    crate::studio::CORE_CUT_WARP,
+                    crate::studio::CORE_COMB_MINUS,
+                    crate::studio::CORE_RES_WARP,
+                    crate::studio::CORE_COMB_PLUS,
+                ][idx]);
                 k[158] = 0.58;
                 k[170] = 0.42;
                 k[171] = if idx == 1 { 0.68 } else { 0.28 };
@@ -1546,7 +1555,7 @@ impl Program {
             }
             1 => {
                 // Stereo Vocoder: saw/organ chord carrier modulated by Aux
-                self.library.set_sources(k, [Saw, Organ, Pulse]);
+                self.library.set_sources(k, [Saw, Table, Pulse]);
                 k[4] = 0.72;
                 k[9] = 0.5;
                 k[46] = 0.32;
@@ -1974,13 +1983,19 @@ mod tests {
     #[test]
     #[ignore = "measure brass across registers, pressure and slide"]
     fn brass_dynamics() {
-        audit_dynamics(BRASS_START..COUNT);
+        audit_dynamics(BRASS_START..EXPANSION_START);
     }
 
     #[test]
     #[ignore = "compare one second of stereo audio for every brass articulation"]
     fn brass_scenes_render() {
-        audit_scenes(BRASS_START..COUNT);
+        audit_scenes(BRASS_START..EXPANSION_START);
+    }
+
+    #[test]
+    #[ignore = "measure non-Deep expansion presets across registers, pressure and slide"]
+    fn expansion_dynamics() {
+        audit_dynamics((EXPANSION_START..COUNT).filter(|&i| !SHIPPED[i].tags.contains(&"Deep")));
     }
 
     fn audit_scenes(indices: impl IntoIterator<Item = usize>) {

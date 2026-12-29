@@ -11,16 +11,12 @@ pub(super) struct Field {
 }
 impl Field {
     pub fn new(key: usize, r: Rect) -> Option<Self> {
-        matches!(
-            key,
-            3 | 8 | 45 | 51 | 56 | 61 | 169 | 216 | 372 | 397 | PLAYBACK..=251
-        )
-        .then_some(Self { key, r })
+        matches!(key, 3 | 8 | 45 | PLAYBACK..=251).then_some(Self { key, r })
     }
     pub fn find(page: Page, engines: [Kind; 3], key: usize) -> Option<Self> {
         let mut found = None;
         knobs_for(page, engines, |i, r, _| {
-            if key == i && (r.3 > 36. || matches!(i, 3 | 8 | 45 | PLAYBACK..=251)) {
+            if key == i && matches!(i, 3 | 8 | 45 | PLAYBACK..=251) {
                 found = Self::new(key, r)
             }
         });
@@ -32,7 +28,11 @@ impl Field {
     fn center(self) -> (f32, f32, f32) {
         (
             self.r.0 + self.r.2 * 0.5,
-            self.r.1 + if self.is_osc_pan() { 36. } else { 45. },
+            if self.is_osc_pan() {
+                osc_control_y(self.r)
+            } else {
+                self.r.1 + 45.
+            },
             (self.r.2 * 0.5 - 9.).min(55.),
         )
     }
@@ -47,7 +47,6 @@ impl Field {
                     1.
                 }
             }
-            51 | 56 | 61 | 169 | 216 | 372 | 397 => (q.abs() / 0.8).min(1.),
             _ => {
                 if q.abs() < 0.055 {
                     0.5
@@ -64,17 +63,17 @@ impl Field {
         let live = if f.voices > 0 { f.values[self.key] } else { n };
         if !paired {
             d.with_label_font(|d| d.text_centered(cx, self.r.1 + 14., label, 12., TEXT));
+            let rect = (cx - w - 3., cy - 21., w * 2. + 6., 43.);
+            d.panel(
+                rect,
+                tint(BG, 0.59),
+                if d.is_hovered(self.r) {
+                    tint(c, 0.68)
+                } else {
+                    LINE
+                },
+            );
         }
-        let rect = (cx - w - 3., cy - 21., w * 2. + 6., 43.);
-        d.panel(
-            rect,
-            tint(BG, 0.59),
-            if d.is_hovered(self.r) {
-                tint(c, 0.68)
-            } else {
-                LINE
-            },
-        );
         match self.key {
             PLAYBACK..=251 => {
                 for j in 0..2 {
@@ -127,9 +126,10 @@ impl Field {
                         cy + 12. - scale * 27. * (1. - 0.9 * a * a).sqrt(),
                     )
                 };
+                let outer = if d.is_hovered(self.r) { c } else { MUTED };
                 for radius in [0.5, 1.] {
                     let arc: [_; 41] = std::array::from_fn(|i| at(i as f32 / 40., radius));
-                    d.poly(&arc, if radius == 1. { MUTED } else { LINE }, 1.);
+                    d.poly(&arc, if radius == 1. { outer } else { LINE }, 1.);
                 }
                 d.line(cx, cy - 16., cx, cy + 12., LINE, 1.);
                 for (j, side) in ["L", "R"].into_iter().enumerate() {
@@ -166,9 +166,10 @@ impl Field {
         let value = readout(self.key, n);
         if paired {
             paint::osc_caption(d, self.r, label, &value, c);
-        } else {
-            d.text_centered(cx, self.r.1 + 82., &value, 11.5, c);
+            paint::osc_knob_dots(d, p, self.key, self.r, cy);
+            return;
         }
+        d.text_centered(cx, self.r.1 + 82., &value, 11.5, c);
         let dimmed = d.dimmed;
         d.dimmed = false;
         let mut x = cx - w;

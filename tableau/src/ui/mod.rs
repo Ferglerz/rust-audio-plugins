@@ -20,6 +20,7 @@ mod routing;
 pub(crate) mod scope;
 mod scroll;
 mod sources;
+mod tracks;
 
 use crate::assets::Kind;
 use crate::modulation::{Lfo, DIVISIONS, MAPS, MODES};
@@ -239,6 +240,7 @@ struct Surface {
     eq_expanded: bool,
     vocoder_expanded: bool,
     shaper_expanded: bool,
+    expanded_filter: usize,
     eq_transition: Option<std::time::Instant>,
     filtered: bool,
     orbit_menu: bool,
@@ -300,6 +302,7 @@ impl Surface {
             eq_expanded: false,
             vocoder_expanded: false,
             shaper_expanded: false,
+            expanded_filter: 0,
             eq_transition: None,
             filtered: false,
             orbit_menu: false,
@@ -324,6 +327,22 @@ impl Surface {
     }
     fn cue(&self) -> usize {
         self.controls.cue.value() as usize
+    }
+    fn view_state(&self) -> ViewState {
+        let p = self.sound();
+        ViewState {
+            expanded_filter: self.expanded_filter,
+            cloud: std::array::from_fn(|j| {
+                p.knobs[grain(j)] > 0.001
+                    || p.depth.iter().any(|row| row[grain(j)] != 0.)
+                    || self.highlight.is_some()
+                        && matches!(
+                            self.inspector.target,
+                            Value::Knob(k) if engine_control(k)
+                                .is_some_and(|(osc, slot)| osc == j && (4..=13).contains(&slot))
+                        )
+            }),
+        }
     }
     fn rack_expanded(&self) -> bool {
         self.eq_expanded || self.vocoder_expanded || self.shaper_expanded
@@ -565,9 +584,19 @@ impl Surface {
             }
         }
         let engines = self.engines();
+        let view = self.view_state();
         if let Page::Oscillators(j) = self.page {
-            if engines[j].player() && point_in_rect(x, y, SAMPLE_WAVE) {
+            if engines[j].player() && point_in_rect(x, y, sample_wave_rect(view.cloud[j])) {
                 return Some(Hit::Value(Value::Knob(self.sample_marker(j, x, y))));
+            }
+        }
+        if self.page == Page::Filters && self.source().is_some() {
+            let exp = view.expanded_filter;
+            if point_in_rect(x, y, filter_mod_overlay(exp, exp, false)) {
+                return Some(Hit::Value(Value::Knob(FILTER_KEYS[exp])));
+            }
+            if point_in_rect(x, y, filter_mod_overlay(exp, exp, true)) {
+                return Some(Hit::Value(Value::Knob(FILTER_KEYS[exp] + 1)));
             }
         }
         if let Some(j) = self.page_gesture().filter(|_| point_in_rect(x, y, MOTION_PANEL)) {
@@ -600,7 +629,7 @@ impl Surface {
                 }
             }
         }
-        let hit = hit_for(self.page, engines, self.armed, x, y);
+        let hit = hit_for_view(self.page, engines, view, self.armed, x, y);
         match hit {
             Some(Hit::Retrigger(osc)) if matches!(self.page, Page::Oscillators(_)) => {
                 return Some(
@@ -626,22 +655,14 @@ impl Surface {
             Some(Hit::SaveDirect) if self.browser.naming.is_some() => return None,
             _ => (),
         }
-        if let Some(h @ Hit::Offset(j, row, _)) = hit {
+        if let Some(h @ Hit::Offset(target, _)) = hit {
             if self.source().is_some() && !self.state(h).blocked() {
-                return Some(Hit::Value(Value::Knob(crate::unison::row_key(j, row % 5))));
+                return Some(Hit::Value(Value::Knob(target.key())));
             }
         }
         if let Some(Hit::Value(Value::Knob(key))) = hit {
             if self.source().is_some() {
-                if let Page::Unison(j) = self.page {
-                    if key == stack(j) {
-                        let (_, r) = self.locate(key)?;
-                        if y >= voice_depth_rect(r, true).1 {
-                            return Some(Hit::Value(Value::Knob(EXTRA_VOICES + j)));
-                        }
-                    }
-                }
-                if let Some(pad) = pads::Pad::find(self.page, self.engines(), key) {
+                if let Some(pad) = pads::Pad::find(self.page, self.engines(), view, key) {
                     return Some(Hit::Value(Value::Knob(pad.axis(y))));
                 }
             }

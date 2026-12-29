@@ -83,19 +83,15 @@ impl Patch {
     pub fn drop_depth(&self, key: usize) -> f32 {
         let pad_axis = matches!(
             key,
-            22 | 24 | 26 | 28 | 30 | 48 | 80 | CURVE3 | CURVE3_Y | BLEND_X | BLEND_Y
-        ) || (CURVE_Y..CORE_PAD).contains(&key)
+            22 | 24 | 26 | 48 | BLEND_X | BLEND_Y | MODE | MODE2 | MODE3
+        ) || FILTER_MODE_Y.contains(&key)
+            || (CURVE_Y..CORE_PAD).contains(&key)
             || core_axis_filter(key).is_some();
         if pad_axis && self.knobs[key] > 1. - SOUND_DROP {
             -SOUND_DROP
         } else {
             SOUND_DROP
         }
-    }
-
-    pub fn idle_blend(&self, j: usize) -> Option<usize> {
-        let blend = FILTER_TONES[j] + 1;
-        (self.knobs[blend] == 0. && self.depth.iter().all(|row| row[blend] == 0.)).then_some(blend)
     }
 
     pub fn preview_depth(&self, source: usize, key: usize) -> f32 {
@@ -109,11 +105,6 @@ impl Patch {
 
     pub fn preview_route(&mut self, source: usize, key: usize, amount: Option<f32>) {
         let depth = amount.unwrap_or_else(|| self.preview_depth(source, key));
-        if depth.abs() >= 1e-5 && self.depth[source][key].abs() < 1e-5 {
-            if let Some(blend) = core_axis_filter(key).and_then(|j| self.idle_blend(j)) {
-                self.knobs[blend] = 1.;
-            }
-        }
         self.depth[source][key] = depth;
     }
 }

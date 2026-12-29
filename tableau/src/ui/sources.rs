@@ -303,9 +303,10 @@ impl Surface {
         Ok(())
     }
     pub(super) fn sample_marker(&self, j: usize, x: f32, y: f32) -> usize {
-        let (l, t, w, h) = SAMPLE_WAVE;
-        // The grain playhead occupies its own lane at the bottom.
-        if y >= t + h - 20. {
+        let cloud_open = self.view_state().cloud[j];
+        let (l, t, w, h) = sample_wave_rect(cloud_open);
+        // The grain playhead occupies its own lane at the bottom when Cloud is active.
+        if cloud_open && y >= t + h - 20. {
             return grain(j) + 1;
         }
         let k = self.sound().knobs;
@@ -551,6 +552,32 @@ impl Surface {
             self.live_plot(d, f, bus, cloud, (x, y, w, h), c);
             return;
         }
+        if kind == Kind::Noise {
+            let mut gen = crate::input::OscNoise::default();
+            gen.prepare(lib.noise_color[j], f.rate.max(8000.) * 2., 0x516ab89 ^ j as u32);
+            let tilt = k[POSITIONS[j]];
+            let width = k[stack(j) + 3];
+            let density = k[stack(j) + 4];
+            for _ in 0..256 {
+                gen.tick(tilt, width, density, 0.);
+            }
+            let mid = y + h * 0.5;
+            let amp = h * 0.45;
+            let mut left = [(0., 0.); 281];
+            let mut right = [(0., 0.); 281];
+            for i in 0..281 {
+                let [l, r] = gen.tick(tilt, width, density, 0.);
+                let px = x + 1. + (w - 2.) * i as f32 / 280.;
+                left[i] = (px, mid - (l * 1.45).clamp(-1., 1.) * amp);
+                right[i] = (px, mid - (r * 1.45).clamp(-1., 1.) * amp);
+            }
+            if width > 0.02 {
+                d.poly(&right, tint(paint::IRIS, 0.55), 1.15);
+            }
+            d.area(&left, mid, tint(c, 0.12));
+            d.poly(&left, c, 1.3);
+            return;
+        }
         if kind.cyclic() {
             let points: [_; 401] = std::array::from_fn(|i| {
                 let t = i as f32 / 400.;
@@ -580,7 +607,8 @@ impl Surface {
             return;
         }
         let clip = lib.clips[j].as_ref();
-        let lane = if full && kind.player() { 22. } else { 0. };
+        let cloud_open = k[grain(j)] > 0.001;
+        let lane = if full && kind.player() && cloud_open { 22. } else { 0. };
         let spectrum = kind == Kind::Resynthesis && full;
         let band = if spectrum { h * 0.62 } else { 0. };
         let timeline_y = y + band;
@@ -665,15 +693,16 @@ impl Surface {
                 d.line(xp, timeline_y, xp, timeline_y + h, TEXT, 1.5)
             }
         }
-        if lane > 0. {
+        if full && kind.player() {
             for n in [start, end] {
                 let l = x + w * n;
                 d.line(l, y, l, y + h, c, 2.);
                 d.circle(l, y + 4., 4., c, true)
             }
-            let gy = y + h + 14.;
-            let c = if k[grain(j)] == 0. { tint(c, 0.72) } else { c };
-            paint::slider_fill(d, (x, gy, w), 8., 0., k[grain(j) + 1], c);
+            if lane > 0. {
+                let gy = y + h + 14.;
+                paint::slider_fill(d, (x, gy, w), 8., 0., k[grain(j) + 1], c);
+            }
         }
     }
     pub(super) fn source_page(&self, d: &mut Draw, osc: usize, p: &Patch, f: &Frame) {
@@ -702,9 +731,24 @@ impl Surface {
             );
             plots::grid(d, r, 16);
             self.generator_plot(d, f, &library, osc, kind, r, c);
+        } else if kind == Kind::Noise {
+            let color_mode = library.noise_color[osc];
+            self.title(
+                d,
+                282.,
+                211.,
+                &format!("{osc_name}   Noise · {}", color_mode.label()),
+                14.,
+                c,
+            );
+            for (i, mode) in crate::assets::NoiseColor::ALL.into_iter().enumerate() {
+                button(d, noise_color_pill(i), mode.label(), c, mode == color_mode);
+            }
+            self.generator_plot(d, f, &library, osc, kind, NOISE_OSC_PLOT, c);
         } else if kind != Kind::Table {
+            let cloud_open = self.view_state().cloud[osc];
             let r = if kind == Kind::Dsf {
-                (282., 228., 548., 347.)
+                (282., 228., 548., 332.)
             } else if kind == Kind::Basic {
                 let (x, y, w, h) = WAVE_PAD;
                 let weights = core_weights(f.values[WAVE_X[osc]], f.values[WAVE_Y[osc]]);
@@ -721,12 +765,8 @@ impl Surface {
                     }
                 }
                 (282., 237., 294., 300.)
-            } else if kind == Kind::Fm {
-                (282., 229., 548., 335.)
             } else if kind.player() {
-                SAMPLE_WAVE
-            } else if kind.cyclic() && kind != Kind::Dsf {
-                (282., 229., 548., 401.)
+                sample_wave_rect(cloud_open)
             } else {
                 SCAN_PLOT
             };
@@ -738,8 +778,9 @@ impl Surface {
             } else {
                 kind.source(osc, &p.knobs).label()
             };
+            let max_w = if kind.player() { 160. } else { 300. };
             let label = d
-                .fit_text(&format!("{osc_name}   {name}"), 300., 14.)
+                .fit_text(&format!("{osc_name}   {name}"), max_w, 14.)
                 .into_owned();
             self.title(d, 282., 211., &label, 14., c);
             let status = if library.engines[osc] != kind {

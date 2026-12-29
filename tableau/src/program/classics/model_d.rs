@@ -97,9 +97,7 @@ pub(super) fn build(p: &mut Program, i: usize) {
     let k = &mut p.live.knobs;
     let d = &mut p.live.depth;
     k[ATTACK..=RELEASE].copy_from_slice(&envelope(amp));
-    k[MODEL] = 1. / 3.;
-    k[TONE] = Program::core(if matches!(i, 0 | 2 | 8) { 17 } else { 1 });
-    k[TONE + 1] = 1.;
+    k[TONE] = Program::core(crate::studio::CORE_TRANSISTOR);
     k[CUTOFF] = cut;
     k[RES] = q;
     k[TRACK] = if i == 10 {
@@ -185,7 +183,6 @@ pub(super) fn build(p: &mut Program, i: usize) {
             2 => {
                 k[MIX] += 0.37;
                 k[CUTOFF] += 0.12;
-                k[FILTER] = 0.23;
                 k[TONE + 2] = 0.38;
                 k[TONE + 3] = 0.9;
             }

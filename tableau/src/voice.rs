@@ -38,8 +38,6 @@ pub(crate) fn engine_sample(
             out
         }
         Kind::Noise => ((p * 12345.).sin() * 314.15).fract(),
-        Kind::Organ => 0.6 * a.sin() + 0.25 * (2. * a).sin() + 0.15 * (3. * a).sin(),
-        Kind::Fm => (a + 5. * position * (2. * a).sin()).sin(),
         _ => table(),
     }
 }
@@ -103,6 +101,7 @@ struct Tap {
 #[derive(Clone, Copy, Default)]
 struct ModInput {
     master: Tap,
+    sync: f32,
     phase: f32,
     fm: f32,
     ring: f32,
@@ -110,11 +109,11 @@ struct ModInput {
 }
 impl ModInput {
     #[inline]
-    fn matrix(&mut self, k: &[f32; N], to: usize, previous: &[Tap; 4], bypass: [bool; 3]) -> f32 {
+    fn matrix(&mut self, k: &[f32; N], to: usize, previous: &[Tap; 4], bypass: [bool; 4]) -> f32 {
         let mix = k[MATRIX_MIX];
         let mut depth = 0.;
         for (from, tap) in previous.iter().enumerate() {
-            if from < 3 && bypass[from] {
+            if bypass[from] {
                 continue;
             }
             let pm = k[matrix_key(0, to, from)];
@@ -184,6 +183,7 @@ struct Oscillator {
     wave: Wave,
     symmetry: Symmetry,
     companions: [crate::unison::Companion; 2],
+    noise: crate::input::OscNoise,
     lanes: [Lane; 16],
     count: usize,
     varying: bool,
@@ -276,7 +276,7 @@ impl Oscillator {
             } else {
                 2. * j as f32 / (count - 1) as f32 - 1.
             };
-            let mix = if count > 1 { k[DRIFT_MIX + osc] } else { 0. };
+            let mix = if count > 1 { 0.5 } else { 0. };
             let [pitch, pan_offset, level] = response.lane(&settings.design.offsets, osc, j, mix);
             if tune_change {
                 let hz = (440. * ((semis + pitch + side * k[u + 1] * 0.5) / 12.).exp2())
@@ -412,19 +412,9 @@ impl Oscillator {
                 y
             })
         };
-        let shape_lane = |y| {
-            if !STUDIO {
-                return shape(y, k[DRIVES[osc]], k[DRIVES[osc] + 1], k[CURVE_Y + osc]);
-            }
-            crate::studio::distort(
-                k,
-                shape(y, k[DRIVES[osc]], k[DRIVES[osc] + 1], k[CURVE_Y + osc]),
-                if STUDIO { k[178 + osc] } else { 0. },
-                3. / 8.,
-            )
-        };
+        let shape_lane = |y| shape(y, k[DRIVES[osc]], k[DRIVES[osc] + 1], k[CURVE_Y + osc]);
 
-        let sync = k[SYNC_DEPTH + osc];
+        let sync = input.sync;
         // Keep the original oscillator loop for independent voices.
         if !tapped && sync == 0. {
             for lane in &mut self.lanes[..self.count] {
@@ -691,31 +681,30 @@ impl Voice {
         for (v, t) in self.values.iter_mut().zip(&target) {
             *v += (t - *v) * smooth;
         }
-        self.noise_network = self.values[MATRIX_MIX] > 0.
+        let bypass = settings.design.bypass;
+        let matrix = !bypass.osc_mod && self.values[MATRIX_MIX] > 0.;
+        self.noise_network = matrix && !bypass.noise
             && (self.values[NOISE_PM..NOISE_END] != [0.; 21] || self.fast.drives_noise());
         self.network = self.noise_network
-            || self.values[MATRIX_MIX] > 0.
+            || matrix
                 && (self.values[NETWORK..MATRIX_MIX] != [0.; 27] || self.fast.drives_matrix());
+        let feed = (!bypass.noise && (self.values[AUX] > 0. || self.noise_network))
+            .then_some(settings.design.input.aux_send);
         // A core blend only changes the filter recurrence. Independent
         // oscillators can still run a full control interval at a time.
         self.studio = self.network
             || self.fast.filter
             || self.fast.has_ext()
-            || !settings.design.input.aux_send.is_noise()
-            || settings.design.input.body_excite != crate::input::BodyExciteSource::Internal
-            || settings.engines.iter().any(|e| e.live())
+            || feed.is_some()
+            || (!bypass.resonance && (self.values[BODY] > 0.
+                || settings.design.input.body_excite != crate::input::BodyExciteSource::Internal))
+            || settings.engines.iter().any(|e| e.live() || *e == crate::assets::Kind::Noise)
             || settings.amp_mode != crate::performance::AmpMode::Envelope
-            || self.values[175..181] != [0.; 6]
+            || (!bypass.osc_mod && self.values[175..178] != [0.; 3])
             || LOWER
                 .iter()
                 .chain(&UPPER)
-                .any(|keys| self.values[keys[0]] > 0.)
-            || [AUX, BODY]
-                .iter()
-                .chain(&WARMTH)
-                .any(|&i| self.values[i] > 0.);
-        let feed =
-            (self.values[AUX] > 0. || self.noise_network).then_some(settings.design.input.aux_send);
+                .any(|keys| self.values[keys[0]] > 0.);
         if self.feed_mod.source != feed {
             // Never read samples from a previously selected input bus.
             self.feed_mod = FeedModulation {
@@ -731,6 +720,7 @@ impl Voice {
         let offset;
         let k = if self.values[238..244] == [0.; 6]
             && self.values[246..248] == [0.; 2]
+            && FILTER_SPREAD.iter().all(|&i| self.values[i] == 0.)
             && VARIATION[1..]
                 .iter()
                 .all(|keys| keys[..6].iter().all(|&i| self.values[i] == 0.))
@@ -826,6 +816,7 @@ impl Voice {
         }
         self.rate = rate_hz;
         self.hz = (440. * ((self.effective - 69.) / 12.).exp2()).min(rate_hz * 0.22);
+        self.rack.post_drive = settings.design.filter_post_drive;
         self.rack.prepare(k, &self.values, self.effective, rate_hz);
         for (index, osc) in self.oscillators.iter_mut().enumerate() {
             let start = osc.count == 0;
@@ -876,11 +867,12 @@ impl Voice {
                 .engines
                 .iter()
                 .any(|&kind| kind.cyclic() && kind != crate::assets::Kind::Table)
-            || k[SYNC_DEPTH..EXTRA_VOICES] != [0.; 3];
+            || (!settings.design.bypass.osc_mod && k[SYNC_DEPTH..SYNC_DEPTH + 3] != [0.; 3]);
         // Coupled sources use the scalar studio path at the original input
         // offsets. Body placement and audio-rate routes stay sample based.
         if self.fast.running()
-            || (coupled && (LEN != BLOCK || !self.studio || k[BODY] != 0.))
+            || (coupled && (LEN != BLOCK || !self.studio
+                || (!settings.design.bypass.resonance && k[BODY] != 0.)))
             || ((coupled || LEN != BLOCK)
                 && settings.amp_mode != crate::performance::AmpMode::Envelope)
         {
@@ -1061,6 +1053,8 @@ impl Voice {
         let mut buses = [[0.; 2]; FILTERS];
         // One oversampled sample of delay makes cyclic FM deterministic.
         let previous = self.taps;
+        let bypass = settings.design.bypass;
+        let off = bypass.sources(library.bypass);
         for (index, osc) in self.oscillators.iter_mut().enumerate() {
             if library.bypass[index] {
                 self.taps[index] = Tap::default();
@@ -1075,23 +1069,24 @@ impl Voice {
                 (index + 1) % 3
             };
             // Ignore the last pre-bypass sync edge as well as the audio.
-            let master = if library.bypass[source] {
+            let master = if bypass.osc_mod || library.bypass[source] {
                 Tap::default()
             } else {
                 previous[source]
             };
             let carrier = (index + 2) % 3;
-            let tapped = STUDIO && (self.network || k[175..178] != [0.; 3])
+            let tapped = !bypass.osc_mod && (STUDIO && (self.network || k[175..178] != [0.; 3])
                 || self.fast.active()
-                || k[SYNC_DEPTH + carrier] != 0.;
+                || k[SYNC_DEPTH + carrier] != 0.);
             let mut input = ModInput {
                 master,
                 tapped,
+                sync: if bypass.osc_mod { 0. } else { k[SYNC_DEPTH + index] },
                 ring: 1.,
                 ..Default::default()
             };
-            if STUDIO && self.network {
-                input.matrix(k, index, &previous, library.bypass);
+            if STUDIO && self.network && !bypass.osc_mod {
+                input.matrix(k, index, &previous, off);
             }
             // The filter buses and feedback edges run at 2×. Hold a 1×
             // source for two ticks or average two 4× samples after shaping.
@@ -1155,15 +1150,38 @@ impl Voice {
                         };
                         let drive = DRIVES[index];
                         for v in &mut raw {
-                            *v = crate::studio::distort(
-                                k,
-                                shape(*v, k[drive], k[drive + 1], k[curve_y(drive)]),
-                                k[178 + index],
-                                3. / 8.,
-                            );
+                            *v = shape(*v, k[drive], k[drive + 1], k[curve_y(drive)]);
                         }
                         sample =
                             std::array::from_fn(|ch| raw[ch] * osc.lanes[0].gain[ch] * input.ring);
+                        Tap {
+                            sample: ((raw[0] + raw[1]) * 0.5).clamp(-1., 1.),
+                            ..Tap::default()
+                        }
+                    } else if STUDIO && library.engines[index] == crate::assets::Kind::Noise {
+                        let u = stack(index);
+                        let noise_rate = self.rate / rate.scale();
+                        osc.noise.prepare(
+                            library.noise_color[index],
+                            noise_rate,
+                            self.seed.wrapping_add((index as u32 + 1) * 7919),
+                        );
+                        let mut raw = osc.noise.tick(
+                            k[POSITIONS[index]],
+                            k[u + 3],
+                            k[u + 4],
+                            input.fm,
+                        );
+                        let drive = DRIVES[index];
+                        for v in &mut raw {
+                            *v = shape(*v, k[drive], k[drive + 1], k[curve_y(drive)]);
+                        }
+                        let gain = k[POSITIONS[index] + 4];
+                        let (r_pan, l_pan) = (k[POSITIONS[index] + 3] * FRAC_PI_2).sin_cos();
+                        sample = [
+                            raw[0] * l_pan * gain * input.ring,
+                            raw[1] * r_pan * gain * input.ring,
+                        ];
                         Tap {
                             sample: ((raw[0] + raw[1]) * 0.5).clamp(-1., 1.),
                             ..Tap::default()
@@ -1214,10 +1232,6 @@ impl Voice {
                         voice.add(&mut pair);
                     }
                 }
-                let warmth = k[WARMTH[index]];
-                if warmth > 0. {
-                    pair = pair.map(|v| crate::studio::distort(k, v, warmth, 0.));
-                }
             }
             let pair = pair.map(|v| v * balance[index]);
             if sub == 0 {
@@ -1236,7 +1250,7 @@ impl Voice {
                 }
             }
         }
-        if STUDIO && self.feed_mod.source.is_some() {
+        if STUDIO && !bypass.noise && self.feed_mod.source.is_some() {
             use crate::input::AuxSendSource::*;
             let aux_pair = match input_slice.design.aux_send {
                 White | Pink | Brown => [self.feed_noise.tick(&mut self.seed); 2],
@@ -1248,8 +1262,8 @@ impl Voice {
                 ring: 1.,
                 ..Default::default()
             };
-            let depth = if self.noise_network {
-                input.matrix(k, 3, &previous, library.bypass)
+            let depth = if self.noise_network && !bypass.osc_mod {
+                input.matrix(k, 3, &previous, off)
             } else {
                 0.
             };
@@ -1340,7 +1354,8 @@ impl Voice {
             };
             let body_place = settings.design.body_place;
             let pre_body_in = (buses[0][ch] + buses[1][ch] + buses[2][ch]) * 0.5;
-            if STUDIO && body_place == crate::studio::BodyPlace::PreFilters && k[BODY] > 0. {
+            let body_on = STUDIO && !settings.design.bypass.resonance && k[BODY] > 0.;
+            if body_on && body_place == crate::studio::BodyPlace::PreFilters {
                 let shaped = mem[ch].body.tick_expressive(
                     k,
                     pre_body_in,
@@ -1355,7 +1370,7 @@ impl Voice {
                 buses[0][ch] += delta;
             }
             let mut post = self.rack.process_sample(k, buses, ch, &mut mem[ch]);
-            if STUDIO {
+            if body_on {
                 post = match body_place {
                     crate::studio::BodyPlace::PostFilters => mem[ch].body.tick_expressive(
                         k,
@@ -1367,7 +1382,7 @@ impl Voice {
                         settings.amp_mode != crate::performance::AmpMode::Envelope,
                         settings.design.eco,
                     ),
-                    crate::studio::BodyPlace::Parallel if k[BODY] > 0. => {
+                    crate::studio::BodyPlace::Parallel => {
                         let wet = mem[ch].body.tick_expressive(
                             k,
                             pre_body_in,
@@ -1474,7 +1489,7 @@ mod tests {
         let mut voice = Voice::start(60, 0.8, 0, None, 1);
         let mut settings = Settings::default();
         let mut k = Patch::default().knobs;
-        k[crate::unison::row_key(0, 3)] = 0.6;
+        k[crate::unison::SpreadRow::AmpTiming.key()] = 0.6;
         for (rate, offset, attack) in [
             (96000., 0., 0.),
             (96000., 0.5, 0.),
@@ -1482,7 +1497,11 @@ mod tests {
             (88200., 0.5, 0.9),
             (192000., -0.3, 0.2),
         ] {
-            settings.design.offsets.set(0, 3, voice.card, offset);
+            settings.design.offsets.set_row(
+                crate::unison::SpreadRow::AmpTiming,
+                voice.card,
+                offset,
+            );
             k[ENV2] = attack;
             voice.prepare(k, Channel::default(), rate, 16, &settings);
             let mut effective = voice.values;
@@ -1586,14 +1605,7 @@ mod tests {
             assert_eq!(k[OSC_SYMMETRY[j]], 0.5);
             k[POSITIONS[j] + 4] = 1.;
             k[stack(j)] = 0.;
-            for kind in [
-                Kind::Basic,
-                Kind::Table,
-                Kind::Organ,
-                Kind::Fm,
-                Kind::Dsf,
-                Kind::Noise,
-            ] {
+            for kind in [Kind::Basic, Kind::Table, Kind::Dsf, Kind::Noise] {
                 settings.engines[j] = kind;
                 library.engines[j] = kind;
                 let mut osc = Oscillator::default();
@@ -1662,12 +1674,7 @@ mod tests {
         let mut settings = Settings::default();
         let mut k = Patch::default().knobs;
         let mut osc = Oscillator::default();
-        for kind in [
-            Kind::Sample,
-            Kind::Granular,
-            Kind::Resynthesis,
-            Kind::LiveCloud,
-        ] {
+        for kind in [Kind::Sample, Kind::Resynthesis, Kind::LiveCloud] {
             settings.engines[0] = kind;
             for semis in [-21., -9., 3.] {
                 for tracking in [0., 1.] {
@@ -1718,29 +1725,31 @@ mod tests {
     }
     #[test]
     fn unison_drift_blends_card_and_lane_before_tuning_and_panning() {
+        use crate::unison::SpreadRow;
         let mut settings = Settings::default();
         let mut p = Patch::default().knobs;
-        p[stack(1)] = 1. / 3.;
+        p[stack(1)] = voice_value(2);
         p[stack(1) + 1] = 0.;
         p[stack(1) + 2] = 0.;
         p[6] = 0.5;
         p[7] = 0.5;
         p[8] = 0.5;
         p[9] = 1.;
-        p[DRIFT_MIX + 1] = 0.25;
         let offsets = &mut settings.design.offsets;
         for row in 0..3 {
-            p[crate::unison::row_key(1, row)] = 1.;
-            offsets.set(1, row, 2, -1.);
-            offsets.set(1, row + 5, 0, 0.);
-            offsets.set(1, row + 5, 1, if row == 2 { -1. } else { 1. });
+            let note_row = SpreadRow::Osc { osc: 1, row, stack: false };
+            let stack_row = SpreadRow::Osc { osc: 1, row, stack: true };
+            p[note_row.key()] = 1.;
+            offsets.set_row(note_row, 2, -1.);
+            offsets.set_row(stack_row, 0, 0.);
+            offsets.set_row(stack_row, 1, if row == 2 { -1. } else { 1. });
         }
         let mut v = Voice::start(69, 1., 0, None, 1);
         v.card = 2;
         v.prepare(p, Channel::default(), 96000., 16, &settings);
         let b = v.oscillators[1];
         assert_eq!(b.count, 2);
-        for (lane, shift, gain) in [(0, -0.75, 0.55), (1, -0.5, 0.4)] {
+        for (lane, shift, gain) in [(0, -0.5, 0.7), (1, 0.0, 0.4)] {
             let l = b.lanes[lane];
             let expected = 440. * (0.32f32 * shift / 12.).exp2();
             assert!((96000. * l.step - expected).abs() < 0.001);
@@ -1760,7 +1769,6 @@ mod tests {
             reference.oscillators[0].lanes[0].step
         );
         p[VARIATION[1][0]] = 1.;
-        p[DRIFT_MIX + 1] = 1.;
         p[VARIATION[1][2]] = 0.;
         let mut moving = Voice::start(69, 1., 0, None, 1);
         moving.prepare(p, Channel::default(), 96000., 16, &settings);

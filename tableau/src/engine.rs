@@ -919,7 +919,7 @@ impl Engine {
             &self.voices,
             self.stereo.then_some(&self.right[..]),
             self.settings.design.amp_routing,
-            bypass,
+            self.settings.design.bypass.sources(bypass),
             knobs,
             dt,
         );
@@ -1187,8 +1187,9 @@ impl Engine {
                 voice.fast.clear();
             }
             if design.eco {
+                let max_voices = voice_value(4);
                 for j in 0..3 {
-                    target[EXTRA_VOICES + j] = 0.;
+                    target[stack(j)] = target[stack(j)].min(max_voices);
                 }
                 target[236] = target[236].min(0.28);
                 for j in 0..3 {

@@ -1,13 +1,16 @@
 //! Voiced approximations, with a shared LP → BP → HP control. Each corner
 //! owns its state in Core. Model coefficients can be shared by both channels.
 use super::{Coeff, Complex32, Core};
+use crate::studio::{
+    CORE_CEM3320, CORE_IR3109, CORE_OTA, CORE_SEM, CORE_SSM2040, CORE_TRANSISTOR,
+};
 
-pub(super) const SEM: usize = 16;
-const TRANSISTOR: usize = 17;
-const IR3109: usize = 18;
-const CEM3320: usize = 19;
-const SSM2040: usize = 20;
-pub(super) const OTA: usize = 21;
+pub(super) const SEM: usize = CORE_SEM;
+const TRANSISTOR: usize = CORE_TRANSISTOR;
+const IR3109: usize = CORE_IR3109;
+const CEM3320: usize = CORE_CEM3320;
+const SSM2040: usize = CORE_SSM2040;
+pub(super) const OTA: usize = CORE_OTA;
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum Classic {
@@ -24,6 +27,7 @@ pub(super) enum Classic {
         gain: f32,
         norm: f32,
         mode: f32,
+        bridge: f32,
     },
 }
 
@@ -36,16 +40,16 @@ fn limit(x: f32) -> f32 {
 }
 
 impl Classic {
-    pub(super) fn new(kind: usize, g: f32, res: f32, mode: f32) -> Self {
+    pub(super) fn new(kind: usize, g: f32, res: f32, mode: f32, bridge: f32) -> Self {
         // g is the prewarped cutoff, tan(pi * frequency / processing rate).
         match kind {
-            SEM => Self::Sem(Coeff::new(g, 1.46 - 1.33 * res, mode)),
-            OTA => Self::Ota(Coeff::new(g, 1.89 - 1.84 * res.sqrt(), mode)),
+            SEM => Self::Sem(Coeff::new(g, 1.46 - 1.33 * res, mode, bridge)),
+            OTA => Self::Ota(Coeff::new(g, 1.89 - 1.84 * res.sqrt(), mode, bridge)),
             // Two staggered pole pairs. Let the first carry most of the
             // resonance and soften its peak before the second.
             CEM3320 => Self::Curtis(
-                Coeff::new(0.96 * g, 0.92 - 0.86 * res, mode),
-                Coeff::new(1.06 * g, 1.84 - 0.56 * res, mode),
+                Coeff::new(0.96 * g, 0.92 - 0.86 * res, mode, bridge),
+                Coeff::new(1.06 * g, 1.84 - 0.56 * res, mode, bridge),
             ),
             TRANSISTOR | IR3109 | SSM2040 => {
                 // Four trapezoidal one-poles. The ladder loses low end as
@@ -66,6 +70,7 @@ impl Classic {
                     gain,
                     norm: (1. + feedback * direct).recip(),
                     mode,
+                    bridge,
                 }
             }
             _ => Self::Off,
@@ -102,6 +107,7 @@ impl Classic {
                 gain,
                 norm,
                 mode,
+                bridge,
                 ..
             } => std::array::from_fn(|i| {
                 // The return is affine in the input. Take out its current
@@ -128,8 +134,8 @@ impl Classic {
                 // Pole mixing: L^4, 4 L^2 (1-L)^2 and (1-L)^4.
                 let band = 4. * (b - 2. * c + d);
                 let high = x - 4. * (a + c) + 6. * b + d;
-                let m = mode * 2. - 1.;
-                band + m.abs() * ((if m < 0. { d } else { high }) - band)
+                let [w_lp, w_bp, w_hp] = crate::waves::shape_weights(mode, bridge);
+                w_lp * d + w_bp * band + w_hp * high
             }),
         }
     }
@@ -147,6 +153,7 @@ impl Classic {
                 third,
                 gain,
                 mode,
+                bridge,
                 ..
             } => {
                 let one = Complex32::new(1., 0.);
@@ -155,8 +162,8 @@ impl Classic {
                 let low = l * l * l * l;
                 let band = l * l * h * h * 4.;
                 let high = h * h * h * h;
-                let m = 2. * mode - 1.;
-                let output = band + ((if m < 0. { low } else { high }) - band) * m.abs();
+                let [w_lp, w_bp, w_hp] = crate::waves::shape_weights(mode, bridge);
+                let output = low * w_lp + band * w_bp + high * w_hp;
                 let returned = low + (l * l * l - low) * third;
                 output * gain / (one + returned * feedback)
             }
@@ -186,7 +193,6 @@ mod tests {
                 let [x, y] = core_axes(0);
                 k[x] = if mixed { 0.72 } else { 0. };
                 k[y] = if mixed { 0.37 } else { 0. };
-                k[TONE + 1] = if mixed { 0.67 } else { 1. };
                 k[WET] = if mixed { 0.81 } else { 1. };
                 for (n, key) in core_corners(0).into_iter().enumerate() {
                     k[key] = core_value(SEM + (kind - SEM + n) % 6);
@@ -226,7 +232,6 @@ mod tests {
     fn classic_sweeps_are_distinct_and_bounded_under_feedback() {
         let mut k = Patch::default().knobs;
         let mut memory = Memory::default();
-        k[TONE + 1] = 1.;
         k[TONE + 4] = 1.;
         k[RES] = 1.;
         k[TRACK] = 1.;

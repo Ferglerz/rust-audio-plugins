@@ -98,8 +98,8 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             layers(
                 p,
                 [
-                    (Organ, -12, 0, 0.29),
-                    (Fm, 0, -4, 0.19),
+                    (Table, -12, 0, 0.29),
+                    (Dsf, 0, -4, 0.19),
                     (Additive, 12, 2, 0.29),
                 ],
                 0.47,
@@ -143,7 +143,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Sine, 0, 0, 0.30),
                     (Table, 0, 4, 0.29),
-                    (Granular, 12, 0, 0.23),
+                    (Sample, 12, 0, 0.23),
                 ],
                 0.49,
                 0.16,
@@ -167,7 +167,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Dsf, -12, 0, 0.33),
                     (Triangle, 0, 5, 0.22),
-                    (Fm, 7, 0, 0.11),
+                    (Dsf, 7, 0, 0.11),
                 ],
                 0.44,
                 0.29,
@@ -187,7 +187,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 p,
                 [
                     (Additive, 0, 0, 0.55),
-                    (Organ, 0, -4, 0.23),
+                    (Table, 0, -4, 0.23),
                     (Sine, 19, 2, 0.063),
                 ],
                 0.64,
@@ -205,7 +205,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
         6 => {
             layers(
                 p,
-                [(Table, 0, 0, 0.40), (Fm, 12, 3, 0.12), (Table, 0, -6, 0.21)],
+                [(Table, 0, 0, 0.40), (Dsf, 12, 3, 0.12), (Table, 0, -6, 0.21)],
                 0.60,
                 0.20,
             );
@@ -223,7 +223,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
             layers(
                 p,
                 [
-                    (Organ, 0, -2, 0.35),
+                    (Table, 0, -2, 0.35),
                     (Sample, -12, 1, 0.34),
                     (Dsf, 0, 5, 0.13),
                 ],
@@ -247,7 +247,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
         8 => {
             layers(
                 p,
-                [(Fm, 0, -1, 0.30), (Sine, 0, 2, 0.25), (Organ, 12, -2, 0.13)],
+                [(Dsf, 0, -1, 0.30), (Sine, 0, 2, 0.25), (Table, 12, -2, 0.13)],
                 0.56,
                 0.22,
             );
@@ -287,7 +287,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 p,
                 [
                     (Triangle, 0, -1, 0.37),
-                    (Granular, 0, 1, 0.29),
+                    (Sample, 0, 1, 0.29),
                     (Additive, 12, 4, 0.21),
                 ],
                 0.62,
@@ -311,7 +311,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Table, 0, -3, 0.37),
                     (Triangle, 0, 4, 0.19),
-                    (Fm, -12, 0, 0.15),
+                    (Dsf, -12, 0, 0.15),
                 ],
                 0.45,
                 0.25,
@@ -352,7 +352,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
                 [
                     (Table, 0, 0, 0.35),
                     (Resynthesis, 12, 0, 0.19),
-                    (Organ, 0, -4, 0.20),
+                    (Table, 0, -4, 0.20),
                 ],
                 0.58,
                 0.15,
@@ -371,7 +371,7 @@ pub(super) fn voice(p: &mut Program, i: usize) {
         14 => {
             layers(
                 p,
-                [(Organ, 0, 0, 0.32), (Fm, 7, -3, 0.13), (Dsf, 12, 3, 0.11)],
+                [(Table, 0, 0, 0.32), (Dsf, 7, -3, 0.13), (Dsf, 12, 3, 0.11)],
                 0.59,
                 0.18,
             );

@@ -83,8 +83,9 @@ pub(super) fn build(p: &mut Program, index: usize) {
     // Narrow noise bands need more gain than the oscillator faders allow.
     // At half drive the clip curve gives 3x below the clipping point.
     if gain > 1.75 {
-        for drive in [FILTER, DRIVE2] {
-            p.live.knobs[drive..=drive + 1].fill(0.5);
+        for j in [0, 1] {
+            p.live.knobs[FILTER_TONES[j] + 2] = 0.5;
+            p.design.filter_post_drive[j] = true;
         }
         gain /= 3.;
     }

@@ -168,12 +168,10 @@ fn routing_at(chain: Chain, x: f32, y: f32) -> Option<(usize, usize)> {
     None
 }
 
-fn filter_name(j: usize, k: &[f32; N]) -> String {
+pub(super) fn filter_name(j: usize, k: &[f32; N]) -> String {
     let [a, b] = core_axes(j);
     let weights = core_weights(k[a], k[b]);
-    if k[FILTER_TONES[j] + 1] == 0. {
-        MODEL_NAMES[(k[FILTER_MODELS[j]] * 3.).round() as usize].to_owned()
-    } else if let Some(n) = weights.iter().position(|v| *v > 0.999) {
+    if let Some(n) = weights.iter().position(|v| *v > 0.999) {
         let id = core_corners(j)[n];
         readout(id, k[id])
     } else {
@@ -510,8 +508,9 @@ impl Surface {
             matches!(feed, AuxSendSource::Main | AuxSendSource::Both),
             matches!(feed, AuxSendSource::Aux | AuxSendSource::Both),
         ];
-        enabled[3] =
-            levels[3] > SILENT && (feed.is_noise() || (0..2).any(|i| feed_uses[i] && unmuted[i]));
+        enabled[3] = !design.bypass.noise
+            && levels[3] > SILENT
+            && (feed.is_noise() || (0..2).any(|i| feed_uses[i] && unmuted[i]));
         selected[3] = hovered_source == Some(3) || hovered_bus.is_some_and(|i| feed_uses[i]);
 
         let mut sends = SendTrace::new(
@@ -529,7 +528,7 @@ impl Surface {
             BodyExciteSource::Main => Some(0),
             BodyExciteSource::Aux => Some(1),
         };
-        let body_on = k[BODY] > SILENT;
+        let body_on = !design.bypass.resonance && k[BODY] > SILENT;
         let external =
             body_on && k[BODY_EXT_EXCITE] > SILENT && exciter.is_some_and(|i| unmuted[i]);
         let excite_focus =
@@ -579,8 +578,11 @@ impl Surface {
             if i == 3 {
                 let link = (r.0, r.1, 92., r.3);
                 node(d, link, &label, c, source_traced[i]);
+                let dimmed = d.dimmed;
+                d.dimmed |= design.bypass.noise;
                 self.knob_state(AUX)
                     .draw(d, |d| self.audio_bar(d, p, feed_level(), AUX, "", feed_ink));
+                d.dimmed = dimmed;
                 continue;
             }
             node_frame(d, r, c, source_traced[i]);
@@ -763,13 +765,14 @@ impl Surface {
 
     pub(super) fn noise(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let ink = LFO_COLORS[3];
-        let source = self.controls.view_design().input.aux_send;
+        let design = self.controls.view_design();
+        let source = design.input.aux_send;
         self.title(d, 286., 106., "Noise", 16., ink);
         choices::select(d, NOISE_SOURCE, source.label(), ink, false);
-        let preview = (286., 139., 249., 166.);
-        let (x, y, w, h) = preview;
+        button(d, NOISE_MATRIX, "Osc Modulation   ›", TEXT, false);
+        let (x, y, w, h) = NOISE_PREVIEW;
         if source.is_noise() {
-            // A stable preview of the same generator, independent of audio state.
+            // Stable gridless preview of the noise generator directly on PANEL.
             let mut noise = crate::input::FeedNoise::default();
             noise.prepare(source, f.rate.max(8000.) * 2.);
             let mut seed = 0x516ab89;
@@ -781,12 +784,12 @@ impl Surface {
                 let v = noise.tick(&mut seed);
                 (
                     x + 1. + i as f32 * (w - 2.) / 508.,
-                    mid - (h * 0.48) * (v * 1.5).clamp(-1., 1.),
+                    mid - (h * 0.45) * (v * 1.5).clamp(-1., 1.),
                 )
             });
-            plots::grid(d, preview, 8);
+            d.line(x, mid, x + w, mid, LINE, 1.);
             d.area(&wave, mid, tint(ink, 0.12));
-            d.poly(&wave, ink, 1.25);
+            d.poly(&wave, ink, 1.35);
         } else {
             for bus in 0..2 {
                 if source != AuxSendSource::Both
@@ -795,21 +798,21 @@ impl Surface {
                     continue;
                 }
                 let cy = y + if source == AuxSendSource::Both {
-                    26. + 77. * bus as f32
+                    36. + 92. * bus as f32
                 } else {
-                    64.
+                    82.
                 };
                 let c = SOURCE[MAIN_MOD + bus];
                 self.title(d, x, cy, ["Main In", "Aux In"][bus], 13., c);
                 d.text_right(x + w, cy, self.bus_status(f, bus), 12., TEXT);
                 for (channel, peak) in f.input_peaks[bus].into_iter().enumerate() {
-                    inputs::meter(d, x, cy + 12. + channel as f32 * 12., w, peak, c);
+                    inputs::meter(d, x, cy + 14. + channel as f32 * 14., w, peak, c);
                 }
             }
         }
-        d.line(552., 85., 552., 307., LINE, 1.);
-        self.audio_bar(d, p, NOISE_LEVEL, AUX, "Level", ink);
-        self.title(d, 573., 154., "Filter sends", 13., TEXT);
+        d.line(286., 374., 850., 374., LINE, 1.);
+        d.line(440., 392., 440., 616., LINE, 1.);
+        self.title(d, 458., 396., "Filter sends", 13., TEXT);
         for (j, key) in FILTER_SENDS.into_iter().enumerate() {
             self.audio_bar(
                 d,
@@ -820,53 +823,6 @@ impl Surface {
                 color(FILTER_KEYS[j]),
             );
         }
-        d.line(286., 327., 854., 327., LINE, 1.);
-        self.title(d, 286., 364., "Noise modulation", 14., TEXT);
-        button(d, NOISE_MATRIX, "Osc Modulation   ›", TEXT, false);
-        let active = self.active_adjustment();
-        let bypass = self.controls.view_library().bypass;
-        let dimmed = d.dimmed;
-        let engines = self.engines();
-        for (mode, name) in ["Phase", "FM", "Ring"].into_iter().enumerate() {
-            let left = noise_cell(matrix_key(mode, 0, 3)).0;
-            let y = noise_cell(matrix_key(mode, 0, 3)).1;
-            if mode > 0 {
-                d.line(286., y - 13., 854., y - 13., LINE, 1.);
-            }
-            self.title(d, 287., y + 27., name, 14., TEXT);
-            if mode == 0 {
-                for (a, b, caption) in [
-                    (left, left + 183., "To"),
-                    (left + 210., left + 454., "From"),
-                ] {
-                    let m = (a + b) / 2.;
-                    d.with_label_font(|d| d.text_centered(m, 401., caption, 12., MUTED));
-                    d.line(a + 4., 397., m - 25., 397., LINE, 1.);
-                    d.line(m + 25., 397., b - 4., 397., LINE, 1.);
-                }
-                d.line(left + 196., 386., left + 196., 626., LINE, 1.);
-            }
-            for (col, label) in ["A", "B", "C", "A", "B", "C", "Self"]
-                .into_iter()
-                .enumerate()
-            {
-                let (to, from) = if col < 3 { (col, 3) } else { (3, col - 3) };
-                let key = matrix_key(mode, to, from);
-                let r = noise_cell(key);
-                let cx = r.0 + r.2 * 0.5;
-                let index = to.min(from);
-                d.dimmed = dimmed || (index < 3 && bypass[index]);
-                if mode == 0 {
-                    d.with_label_font(|d| d.text_centered(cx, 427., label, 12., LFO_COLORS[index]));
-                }
-                if path_enabled(engines, key) {
-                    self.path_amount(d, p, f, active, key, r, LFO_COLORS[index]);
-                } else {
-                    d.text_centered(cx, mid_y(r) + 4., "—", 13., MUTED);
-                }
-            }
-            d.dimmed = dimmed;
-        }
     }
 
     pub(super) fn osc_modulation(&self, d: &mut Draw, p: &Patch, f: &Frame) {
@@ -875,7 +831,8 @@ impl Surface {
         let dimmed = d.dimmed;
         let top = OSC_DETAIL.1;
         let header_y = 348.;
-        let feed = self.controls.view_design().input.aux_send;
+        let design = self.controls.view_design();
+        let feed = design.input.aux_send;
         let names = [
             "A",
             "B",
@@ -886,7 +843,9 @@ impl Surface {
                 feed.short()
             },
         ];
-        let bypass = |i: usize| i < 3 && library.bypass[i];
+        let bypass = design.bypass.sources(library.bypass);
+        let mod_off = dimmed || design.bypass.osc_mod;
+        d.dimmed = mod_off;
         self.title(d, 287., top + 37., "Osc Modulation", 14., TEXT);
         d.line(286., 290., 857., 290., LINE, 1.);
         for (group, name) in ["Phase", "FM", "Ring"].into_iter().enumerate() {
@@ -897,19 +856,20 @@ impl Surface {
             });
             for (source, c) in LFO_COLORS.into_iter().enumerate() {
                 let r = network_cell(matrix_key(group, 0, source));
-                d.dimmed |= bypass(source);
+                d.dimmed |= bypass[source];
                 d.text_centered(r.0 + r.2 * 0.5, header_y, names[source], 11., c);
-                d.dimmed = dimmed;
+                d.dimmed = mod_off;
             }
         }
-        for (x, label) in [
-            (311., "To"),
-            (427., "Rate"),
-            (558., "Sync source"),
-            (692., "Sync"),
-            (794., "Fold"),
+        for (x, label, always_lit) in [
+            (311., "To", true),
+            (404., "Sync source", false),
+            (510., "Sync", false),
+            (619., "Drive", true),
+            (768., "Curve", true),
         ] {
-            d.with_label_font(|d| d.text_centered(x, 133., label, 12., TEXT));
+            d.dimmed = dimmed || (design.bypass.osc_mod && !always_lit);
+            d.with_label_font(|d| d.text_centered(x, 118., label, 12., TEXT));
         }
         d.with_label_font(|d| d.text_centered(325., header_y, "To", 12., TEXT));
         for (i, c) in LFO_COLORS.into_iter().enumerate() {
@@ -924,31 +884,25 @@ impl Surface {
                     1.,
                 );
             }
+            d.dimmed = mod_off || bypass[i];
             if i == 3 {
                 node(d, noise_link(), feed.short(), c, false);
                 continue;
             }
-            d.dimmed |= library.bypass[i];
             let label = format!("Osc {}", OSC_NAMES[i]);
             self.title(d, 289., y + 5., &label, 13., c);
-            let r = osc_rate(i);
-            self.title(d, 289., mid_y(r) + 4., &label, 13., c);
-            choices::select(
-                d,
-                r,
-                crate::assets::OscRate::LABELS[library.rates[i] as usize],
-                c,
-                false,
-            );
+            d.dimmed = dimmed || bypass[i];
+            let ry = osc_mod_row_y(i);
+            self.title(d, 289., ry + 29., &label, 13., c);
             d.dimmed = dimmed;
         }
         let active = self.active_adjustment();
         path_controls(|key, r| {
             let owner = match key {
-                175..=180 => (key - 175) % 3,
+                175..=177 => key - 175,
                 _ => key - SYNC_DEPTH,
             };
-            d.dimmed = dimmed || library.bypass[owner];
+            d.dimmed = mod_off || bypass[owner];
             let c = LFO_COLORS[owner];
             let (x, _, w, _) = r;
             if self.knob_state(key).blocked() {
@@ -972,7 +926,7 @@ impl Surface {
             }
             self.path_amount(d, p, f, active, key, r, c);
         });
-        d.dimmed = dimmed;
+        d.dimmed = mod_off;
         let engines = self.engines();
         for key in matrix_controls() {
             let r = network_cell(key);
@@ -984,11 +938,12 @@ impl Surface {
                 d.with_label_font(|d| d.text(r.0 + 14., mid_y(r) + 4., "Matrix mix", 12., TEXT));
                 self.path_amount(d, p, f, active, key, r, IRIS);
             } else if let Some((_, to, from)) = matrix_address(key) {
-                d.dimmed = dimmed || bypass(to) || bypass(from);
+                d.dimmed = mod_off || bypass[to] || bypass[from];
                 self.path_amount(d, p, f, active, key, r, LFO_COLORS[from]);
-                d.dimmed = dimmed;
+                d.dimmed = mod_off;
             }
         }
+        d.dimmed = dimmed;
     }
 
     fn path_amount(
@@ -1104,9 +1059,6 @@ mod tests {
         for (j, send) in FILTER_SENDS.into_iter().enumerate() {
             targets(&ui, noise_send(j), Hit::Value(Value::Knob(send + 3)));
         }
-        for key in NOISE_PM..NOISE_END {
-            targets(&ui, noise_cell(key), Hit::Value(Value::Knob(key)));
-        }
         ui.page = Page::Filters;
         knobs(Page::Filters, |key, r, _| {
             if [PATHS + 1, PATHS + 2].contains(&key) {
@@ -1130,7 +1082,7 @@ mod tests {
         for mode in 0..3 {
             for row in 0..4 {
                 if row < 3 {
-                    targets(&ui, osc_rate(row), Hit::OscRate(row));
+                    targets(&ui, osc_mod_drive(row), Hit::Value(Value::Knob(DRIVES[row])));
                 }
                 for col in 0..4 {
                     let key = matrix_key(mode, row, col);

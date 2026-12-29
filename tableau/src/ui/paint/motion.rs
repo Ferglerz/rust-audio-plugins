@@ -17,8 +17,19 @@ impl Surface {
             self.title(d, 32., 96., "Source envelopes", 17., TEXT);
             let design = self.controls.design.read();
             let routing = design.amp_routing;
+            let sections = design.bypass;
             envelope_link(d, ENV_PAGE_LINK, !design.split_envelopes);
             drop(design);
+            self.draw_inline_spread(
+                d,
+                p,
+                f,
+                crate::unison::SpreadRow::AmpTiming,
+                ENV_SPREAD_SLIDER,
+                ENV_SPREAD_GRID,
+                "Amp timing",
+                AQUA,
+            );
             choices::select(
                 d,
                 ENV_MODE,
@@ -27,7 +38,7 @@ impl Surface {
                 false,
             );
             let retrigger = self.controls.setup.read().retrigger;
-            let bypass = self.controls.library.read().bypass;
+            let bypass = sections.sources(self.controls.library.read().bypass);
             let dimmed = d.dimmed;
             for (row, src) in AMP_SOURCES.into_iter().enumerate() {
                 let c = SOURCE[src];
@@ -38,7 +49,7 @@ impl Surface {
                 }
                 self.title(d, r.0 + 9., r.1 + 21., SOURCES[src], 14., c);
                 for (i, label) in ["A", "B", "C", "Feed"].into_iter().enumerate() {
-                    d.dimmed |= i < 3 && bypass[i];
+                    d.dimmed |= bypass[i];
                     button(d, env_target(row, i), label, c, routing.targets[row].includes(i));
                     d.dimmed = dimmed;
                 }
