@@ -2,7 +2,7 @@ use super::*;
 use crate::effects::*;
 use std::f32::consts::TAU;
 
-const COLORS: [Ink; UNITS] = [
+pub(super) const COLORS: [Ink; UNITS] = [
     AQUA,
     IRIS,
     ROSE,

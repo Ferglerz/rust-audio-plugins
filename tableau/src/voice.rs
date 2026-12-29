@@ -189,6 +189,7 @@ struct Oscillator {
     varying: bool,
     last_tune: [f32; 3],
     last_pan: [f32; 3],
+    last_wave_key: [u32; 3],
     highest: f32,
     held_sample: Option<[f32; 2]>,
     pending_sync: Option<f32>,
@@ -196,6 +197,54 @@ struct Oscillator {
 }
 // The third specialization produces both channels from one oscillator pass.
 pub const BOTH: usize = 2;
+
+pub enum PrepareInput<'a> {
+    Full(&'a [f32; N], &'a [u16; N]),
+    Active(&'a [usize], &'a [f32]),
+}
+
+#[derive(Clone, Copy)]
+pub struct VoiceCache {
+    pub slow_bits: [u32; SOURCES.len()],
+    pub slow_deltas: [f32; crate::morph::SLOW_CACHE_LIMIT],
+    pub slow_gen: u64,
+    pub base_gen: u64,
+    pub base_settled: bool,
+    pub structural_gen: u64,
+    pub has_drift: bool,
+    pub lfo_hz_key: [[u32; 3]; 2],
+    pub lfo_hz_base: [f32; 2],
+    pub lfo_val_key: [[u32; 3]; 2],
+    pub lfo_val_cached: [f32; 2],
+    pub last_hz_key: [u32; 2],
+    pub last_out_knob: u32,
+    pub last_effective_bits: u32,
+    pub last_bend_bits: u32,
+    pub was_fast: bool,
+}
+
+impl Default for VoiceCache {
+    fn default() -> Self {
+        Self {
+            slow_bits: [u32::MAX; SOURCES.len()],
+            slow_deltas: [0.; crate::morph::SLOW_CACHE_LIMIT],
+            slow_gen: 0,
+            base_gen: 0,
+            base_settled: false,
+            structural_gen: 0,
+            has_drift: true,
+            lfo_hz_key: [[u32::MAX; 3]; 2],
+            lfo_hz_base: [0.; 2],
+            lfo_val_key: [[u32::MAX; 3]; 2],
+            lfo_val_cached: [0.; 2],
+            last_hz_key: [u32::MAX; 2],
+            last_out_knob: u32::MAX,
+            last_effective_bits: u32::MAX,
+            last_bend_bits: u32::MAX,
+            was_fast: false,
+        }
+    }
+}
 
 #[inline]
 fn channels<const SIDE: usize>() -> std::ops::Range<usize> {
@@ -263,12 +312,28 @@ impl Oscillator {
         // for the peak speed, including the existing phase warp.
         let speed = self.symmetry.peak_rate() * (1. + k[u + 4] * 0.95);
         if !tune_change && !pan_change {
-            self.wave = Wave::new(0, k[pos], self.highest * speed, rate * 0.5);
+            let wave_key = [
+                k[pos].to_bits(),
+                (self.highest * speed).to_bits(),
+                rate.to_bits(),
+            ];
+            if self.last_wave_key != wave_key {
+                self.last_wave_key = wave_key;
+                self.wave = Wave::new(0, k[pos], self.highest * speed, rate * 0.5);
+            }
             return;
         }
         self.last_tune = tune;
         self.last_pan = pan_set;
         let vol = k[pos + 4] / (count as f32).sqrt();
+        let uniform_pan = pan_change && (count == 1 || (k[u + 2] == 0. && !refresh));
+        let uniform_lr = if uniform_pan && vol != 0. {
+            let pan = (k[pos + 3] + response.poly[1]).clamp(0., 1.);
+            let (r, l) = (pan * FRAC_PI_2).sin_cos();
+            [l, r]
+        } else {
+            [0.; 2]
+        };
         let mut highest = 0f32;
         for (j, lane) in self.lanes[..count].iter_mut().enumerate() {
             let side = if count == 1 {
@@ -289,15 +354,26 @@ impl Oscillator {
                 lane.synced = lane.phase;
             }
             if pan_change {
-                let pan = (k[pos + 3] + pan_offset + 0.5 * side * k[u + 2]).clamp(0., 1.);
-                let (r, l) = (pan * FRAC_PI_2).sin_cos();
                 let gain = vol * (1. + level);
-                lane.gain = [l * gain, r * gain];
+                if gain == 0. {
+                    lane.gain = [0.; 2];
+                } else if uniform_pan {
+                    lane.gain = [uniform_lr[0] * gain, uniform_lr[1] * gain];
+                } else {
+                    let pan = (k[pos + 3] + pan_offset + 0.5 * side * k[u + 2]).clamp(0., 1.);
+                    let (r, l) = (pan * FRAC_PI_2).sin_cos();
+                    lane.gain = [l * gain, r * gain];
+                }
             }
         }
         if tune_change {
             self.highest = highest;
         }
+        self.last_wave_key = [
+            k[pos].to_bits(),
+            (self.highest * speed).to_bits(),
+            rate.to_bits(),
+        ];
         self.wave = Wave::new(0, k[pos], self.highest * speed, rate * 0.5);
     }
     // Independent oscillators can accumulate one lane at a time, keeping
@@ -482,6 +558,7 @@ impl Default for Voice {
             processor: Default::default(),
             timing: Default::default(),
             orbit: 0.,
+            orbit_glide: Default::default(),
             active: false,
             held: false,
             note: 0,
@@ -535,6 +612,7 @@ pub struct Voice {
     pub timing: crate::timing::State,
     pub gesture: GestureState,
     pub orbit: f32,
+    pub orbit_glide: crate::studio::OrbitGlide,
     pub extra: Extra,
     pub active: bool,
     pub held: bool,
@@ -636,6 +714,7 @@ impl Voice {
     pub fn gated(&self) -> bool {
         self.active && !matches!(self.envelopes[0].stage, Stage::Release)
     }
+    #[allow(dead_code)]
     pub fn sample_sources(
         &mut self,
         channel: Channel,
@@ -661,6 +740,62 @@ impl Voice {
         self.sources[GLIDE_VELOCITY] = self.gesture.glide_velocity;
         self.sources[MAIN_MOD..=AUX_MOD].copy_from_slice(&input_mod);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_sources_cached(
+        &mut self,
+        vc: &mut VoiceCache,
+        channel: Channel,
+        settings: &Settings,
+        cache: &crate::modulation::ModCache,
+        shared: &crate::morph::Shared,
+        right: bool,
+        input_mod: [f32; 2],
+        mask: u32,
+    ) {
+        for j in 0..2 {
+            if mask & (1u32 << j) == 0 {
+                continue;
+            }
+            let shape = self.values[RATE_1 + 1 + 2 * j];
+            let pb = self.lfo[j].to_bits();
+            let sb = shape.to_bits();
+            if pb == shared.last_phase[j].to_bits()
+                && (cache.lfos[j].lfo.custom || sb == shared.last_shape[j].to_bits())
+            {
+                self.sources[j] = shared.sources[j];
+            } else {
+                let key = [
+                    pb,
+                    if cache.lfos[j].lfo.custom { 0 } else { sb },
+                    cache.lfos[j].gen,
+                ];
+                if vc.lfo_val_key[j] == key {
+                    self.sources[j] = vc.lfo_val_cached[j];
+                } else {
+                    let v = cache.lfos[j].value(self.lfo[j], shape, right);
+                    vc.lfo_val_key[j] = key;
+                    vc.lfo_val_cached[j] = v;
+                    self.sources[j] = v;
+                }
+            }
+        }
+        self.sources[2] = self.envelopes[0].level;
+        self.sources[3] = self.velocity;
+        self.sources[4] = channel.wheel;
+        self.extra.write(&mut self.sources, settings.macros);
+        for (s, env) in AMP_SOURCES.into_iter().zip(self.envelopes) {
+            self.sources[s] = env.level;
+        }
+        self.sources[PRESSURE] = self.pressure.unwrap_or(channel.pressure);
+        self.sources[SLIDE] = self.slide.unwrap_or(channel.slide);
+        self.sources[KEY_SOURCE] = self.gesture.key_x;
+        self.sources[STRIKE_SOURCE] = self.gesture.dz;
+        self.sources[GLIDE_VELOCITY] = self.gesture.glide_velocity;
+        self.sources[MAIN_MOD..=AUX_MOD].copy_from_slice(&input_mod);
+    }
+
+    #[cfg(test)]
     pub fn prepare(
         &mut self,
         target: [f32; N],
@@ -669,62 +804,155 @@ impl Voice {
         stride: usize,
         settings: &Settings,
     ) {
+        let mut cache = crate::modulation::ModCache::default();
+        let mut vc = VoiceCache::default();
+        let routes = crate::morph::SoundRoutes::default();
+        let mixer = crate::morph::Mixer::default();
+        cache.sync(settings, &routes, &mixer, &target, None);
+        self.prepare_cached(
+            &mut vc,
+            PrepareInput::Full(&target, &[u16::MAX; N]),
+            channel,
+            rate_hz,
+            stride,
+            settings,
+            &mut cache,
+            None,
+            u32::MAX,
+            0,
+            true,
+            true,
+            [true; 3],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cached(
+        &mut self,
+        vc: &mut VoiceCache,
+        input: PrepareInput<'_>,
+        channel: Channel,
+        rate_hz: f32,
+        stride: usize,
+        settings: &Settings,
+        cache: &mut crate::modulation::ModCache,
+        shared_extra: Option<&Extra>,
+        mask: u32,
+        base_gen: u64,
+        has_structural_dest: bool,
+        has_adsr_dest: bool,
+        has_osc_dest: [bool; 3],
+    ) {
         let dt = stride as f32 / rate_hz;
         // Feedback routes use the previous control tick, so self-modulation
         // and crossed LFO assignments never require a recursive evaluation.
-
-        let smooth = if self.oscillators[0].count == 0 {
-            1.
-        } else {
-            (dt * 800.).min(1.)
-        };
-        for (v, t) in self.values.iter_mut().zip(&target) {
-            *v += (t - *v) * smooth;
+        let fresh = self.oscillators[0].count == 0;
+        let smooth = if fresh { 1. } else { (dt * 800.).min(1.) };
+        let mut any_knob_changed = fresh;
+        match input {
+            PrepareInput::Full(target, dest_slot) => {
+                let mut non_active_settled = true;
+                for (i, (v, &t)) in self.values.iter_mut().zip(target).enumerate() {
+                    let d = t - *v;
+                    if d != 0. {
+                        if fresh || d.abs() < 1e-7 {
+                            *v = t;
+                        } else {
+                            *v += d * smooth;
+                            if dest_slot[i] == u16::MAX {
+                                non_active_settled = false;
+                            }
+                        }
+                        any_knob_changed = true;
+                    }
+                }
+                if non_active_settled && base_gen != 0 {
+                    vc.base_settled = true;
+                    vc.base_gen = base_gen;
+                } else {
+                    vc.base_settled = false;
+                }
+            }
+            PrepareInput::Active(dests, vals) => {
+                for (&i, &t) in dests.iter().zip(vals) {
+                    let v = &mut self.values[i];
+                    let d = t - *v;
+                    if d != 0. {
+                        if d.abs() < 1e-7 {
+                            *v = t;
+                        } else {
+                            *v += d * smooth;
+                        }
+                        any_knob_changed = true;
+                    }
+                }
+            }
         }
-        let bypass = settings.design.bypass;
-        let matrix = !bypass.osc_mod && self.values[MATRIX_MIX] > 0.;
-        self.noise_network = matrix && !bypass.noise
-            && (self.values[NOISE_PM..NOISE_END] != [0.; 21] || self.fast.drives_noise());
-        self.network = self.noise_network
-            || matrix
-                && (self.values[NETWORK..MATRIX_MIX] != [0.; 27] || self.fast.drives_matrix());
-        let feed = (!bypass.noise && (self.values[AUX] > 0. || self.noise_network))
-            .then_some(settings.design.input.aux_send);
-        // A core blend only changes the filter recurrence. Independent
-        // oscillators can still run a full control interval at a time.
-        self.studio = self.network
-            || self.fast.filter
-            || self.fast.has_ext()
-            || feed.is_some()
-            || (!bypass.resonance && (self.values[BODY] > 0.
-                || settings.design.input.body_excite != crate::input::BodyExciteSource::Internal))
-            || settings.engines.iter().any(|e| e.live() || *e == crate::assets::Kind::Noise)
-            || settings.amp_mode != crate::performance::AmpMode::Envelope
-            || (!bypass.osc_mod && self.values[175..178] != [0.; 3])
-            || LOWER
-                .iter()
-                .chain(&UPPER)
-                .any(|keys| self.values[keys[0]] > 0.);
-        if self.feed_mod.source != feed {
-            // Never read samples from a previously selected input bus.
-            self.feed_mod = FeedModulation {
-                source: feed,
-                ..Default::default()
-            };
-            self.taps[3] = Tap::default();
-        }
-        if let Some(source) = feed {
-            self.feed_noise.prepare(source, rate_hz);
+        let fast_now = self.fast.running();
+        let structural_dirty = fresh
+            || vc.structural_gen != cache.structural_gen
+            || fast_now
+            || vc.was_fast
+            || (has_structural_dest && any_knob_changed);
+        vc.was_fast = fast_now;
+        let rate_changed = self.rate.to_bits() != rate_hz.to_bits();
+        if structural_dirty {
+            let bypass = settings.design.bypass;
+            let matrix = !bypass.osc_mod && self.values[MATRIX_MIX] > 0.;
+            self.noise_network = matrix
+                && !bypass.noise
+                && (self.values[NOISE_PM..NOISE_END] != [0.; 21] || self.fast.drives_noise());
+            self.network = self.noise_network
+                || matrix
+                    && (self.values[NETWORK..MATRIX_MIX] != [0.; 27] || self.fast.drives_matrix());
+            let feed = (!bypass.noise && (self.values[AUX] > 0. || self.noise_network))
+                .then_some(settings.design.input.aux_send);
+            // A core blend only changes the filter recurrence. Independent
+            // oscillators can still run a full control interval at a time.
+            self.studio = self.network
+                || self.fast.filter
+                || self.fast.has_ext()
+                || feed.is_some()
+                || (!bypass.resonance
+                    && (self.values[BODY] > 0.
+                        || settings.design.input.body_excite
+                            != crate::input::BodyExciteSource::Internal))
+                || settings
+                    .engines
+                    .iter()
+                    .any(|e| e.live() || *e == crate::assets::Kind::Noise)
+                || settings.amp_mode != crate::performance::AmpMode::Envelope
+                || (!bypass.osc_mod && self.values[175..178] != [0.; 3])
+                || LOWER
+                    .iter()
+                    .chain(&UPPER)
+                    .any(|keys| self.values[keys[0]] > 0.);
+            if self.feed_mod.source != feed {
+                // Never read samples from a previously selected input bus.
+                self.feed_mod = FeedModulation {
+                    source: feed,
+                    ..Default::default()
+                };
+                self.taps[3] = Tap::default();
+            }
+            if let Some(source) = feed {
+                self.feed_noise.prepare(source, rate_hz);
+            }
+            vc.has_drift = !(self.values[238..244] == [0.; 6]
+                && self.values[246..248] == [0.; 2]
+                && FILTER_SPREAD.iter().all(|&i| self.values[i] == 0.)
+                && VARIATION[1..]
+                    .iter()
+                    .all(|keys| keys[..6].iter().all(|&i| self.values[i] == 0.)));
+            vc.structural_gen = cache.structural_gen;
+        } else if rate_changed {
+            if let Some(source) = self.feed_mod.source {
+                self.feed_noise.prepare(source, rate_hz);
+            }
         }
         let mut color;
         let offset;
-        let k = if self.values[238..244] == [0.; 6]
-            && self.values[246..248] == [0.; 2]
-            && FILTER_SPREAD.iter().all(|&i| self.values[i] == 0.)
-            && VARIATION[1..]
-                .iter()
-                .all(|keys| keys[..6].iter().all(|&i| self.values[i] == 0.))
-        {
+        let k = if !vc.has_drift {
             offset = [crate::unison::Response::default(); 3];
             &self.values
         } else {
@@ -739,50 +967,66 @@ impl Voice {
             &color
         };
         for (i, key) in [RATE_1, RATE_2].into_iter().enumerate() {
-            let lfo = &settings.design.lfos[i];
-            lfo.advance(
-                &mut self.lfo[i],
-                dt * lfo.hz(k[key], settings.bpm, self.note),
-            );
-        }
-        self.extra.advance(dt, k, settings, self.note);
-        // Use the smoothed times after per-voice timing offsets. Sustain is
-        // read separately on every sample and doesn't affect these speeds.
-        for (i, a) in ADSR.into_iter().enumerate() {
-            let times = [k[a], k[a + 1], k[a + 3]];
-            if self.rate != rate_hz || self.envelope_times[i] != times {
-                self.envelope_times[i] = times;
-                self.speed[i] = times.map(|t| (seconds(t) * rate_hz).recip());
+            if mask & (1u32 << i) == 0 {
+                continue;
             }
+            let lfo = &settings.design.lfos[i];
+            if lfo.mode == 2 && self.lfo[i] >= 1. {
+                continue;
+            }
+            let rate_knob = k[key];
+            let hz_key = [
+                rate_knob.to_bits(),
+                settings.bpm.to_bits(),
+                lfo.division as u32,
+            ];
+            if vc.lfo_hz_key[i] != hz_key {
+                vc.lfo_hz_key[i] = hz_key;
+                vc.lfo_hz_base[i] = if lfo.division == 0 {
+                    rate(rate_knob)
+                } else {
+                    settings.bpm / 60. * 2f32.powi(4 - lfo.division.min(8) as i32)
+                };
+            }
+            let hz = cache.lfos[i].hz_with_base(vc.lfo_hz_base[i], self.note);
+            lfo.advance(&mut self.lfo[i], dt * hz);
         }
+        self.extra
+            .advance_cached(dt, k, settings, cache, shared_extra, mask, self.note);
         // Rate is time per octave. Retargeting starts from the in-flight pitch.
-        let interval = self.note as f32 - self.from;
-        let duration = glide_time(k[GLIDE])
-            * match settings.glide_mode {
-                crate::performance::GlideMode::Time => 1.,
-                crate::performance::GlideMode::Rate => interval.abs() / 12.,
-            };
-        self.progress = if duration <= dt {
-            1.
-        } else {
-            (self.progress + dt / duration).min(1.)
-        };
-        self.played = if self.progress >= 1. {
-            self.gesture.glide_velocity = 0.;
-            self.note as f32
-        } else {
-            // Measure pitch travel before bend and tuning. Stepped glides
-            // only produce velocity on ticks where the pitch actually jumps.
-            let pitch = self.from + settings.glide_curve.position(self.progress) * interval;
-            let (distance, time) = if settings.glide_curve == crate::performance::GlideCurve::Linear {
-                // Exact slope avoids quantising slow slides to the pitch's f32 precision.
-                (interval, duration)
+        if self.progress < 1. {
+            let interval = self.note as f32 - self.from;
+            let duration = glide_time(k[GLIDE])
+                * match settings.glide_mode {
+                    crate::performance::GlideMode::Time => 1.,
+                    crate::performance::GlideMode::Rate => interval.abs() / 12.,
+                };
+            self.progress = if duration <= dt {
+                1.
             } else {
-                (pitch - self.played, dt)
+                (self.progress + dt / duration).min(1.)
             };
-            self.gesture.glide_velocity = distance / (distance.abs() + 48. * time);
-            pitch
-        };
+            self.played = if self.progress >= 1. {
+                self.gesture.glide_velocity = 0.;
+                self.note as f32
+            } else {
+                // Measure pitch travel before bend and tuning. Stepped glides
+                // only produce velocity on ticks where the pitch actually jumps.
+                let pitch = self.from + settings.glide_curve.position(self.progress) * interval;
+                let (distance, time) =
+                    if settings.glide_curve == crate::performance::GlideCurve::Linear {
+                        // Exact slope avoids quantising slow slides to the pitch's f32 precision.
+                        (interval, duration)
+                    } else {
+                        (pitch - self.played, dt)
+                    };
+                self.gesture.glide_velocity = distance / (distance.abs() + 48. * time);
+                pitch
+            };
+        } else {
+            self.gesture.glide_velocity = 0.;
+            self.played = self.note as f32;
+        }
         let bend = channel.bend + self.tuning + (self.played - self.note as f32);
         self.effective = self.note as f32 + bend;
         let pressure = self.pressure.unwrap_or(channel.pressure);
@@ -790,12 +1034,8 @@ impl Voice {
         let dp = (pressure - self.gesture.prev_pressure).max(0.);
         self.gesture.prev_pressure = pressure;
         let spike = (dp / dt.max(1e-4) * 0.08).clamp(0., 1.);
-        let init_strike = if self.oscillators[0].count == 0 {
-            self.velocity
-        } else {
-            0.
-        };
-        let dz_decay = (-dt / 0.06).exp();
+        let init_strike = if fresh { self.velocity } else { 0. };
+        let dz_decay = cache.dz_decay(dt);
         self.gesture.dz = (self.gesture.dz * dz_decay).max(spike).max(init_strike);
         self.gesture.gate = if self.gated() { 1. } else { 0. };
         let rise_ms = 3.0f32;
@@ -807,39 +1047,75 @@ impl Voice {
         } else {
             persist_ms
         };
-        self.gesture.touch_amp += (pressure - self.gesture.touch_amp) * (dt / (dt + 0.001 * t_ms));
-        self.gesture.touch_amp = self.gesture.touch_amp.clamp(0., 1.);
+        if (pressure - self.gesture.touch_amp).abs() > 1e-7 {
+            self.gesture.touch_amp +=
+                (pressure - self.gesture.touch_amp) * (dt / (dt + 0.001 * t_ms));
+            self.gesture.touch_amp = self.gesture.touch_amp.clamp(0., 1.);
+        } else {
+            self.gesture.touch_amp = pressure.clamp(0., 1.);
+        }
         if !self.held && self.gesture.touch_amp <= 1e-4 && self.gesture.energy <= 1e-4 {
             self.gesture.tail_silent += dt;
         } else {
             self.gesture.tail_silent = 0.;
         }
+        for g in &mut self.generators {
+            g.refresh();
+        }
+        let eff_bits = self.effective.to_bits();
+        let bend_bits = bend.to_bits();
+        let pitch_changed = eff_bits != vc.last_effective_bits || bend_bits != vc.last_bend_bits;
+        let dsp_dirty =
+            any_knob_changed || vc.has_drift || structural_dirty || rate_changed || pitch_changed;
+        if !dsp_dirty {
+            return;
+        }
+        vc.last_effective_bits = eff_bits;
+        vc.last_bend_bits = bend_bits;
+        // Use the smoothed times after per-voice timing offsets. Sustain is
+        // read separately on every sample and doesn't affect these speeds.
+        if fresh || rate_changed || vc.has_drift || has_adsr_dest || structural_dirty {
+            for (i, a) in ADSR.into_iter().enumerate() {
+                let times = [k[a], k[a + 1], k[a + 3]];
+                if rate_changed || self.envelope_times[i] != times {
+                    self.envelope_times[i] = times;
+                    self.speed[i] = times.map(|t| (seconds(t) * rate_hz).recip());
+                }
+            }
+        }
         self.rate = rate_hz;
-        self.hz = (440. * ((self.effective - 69.) / 12.).exp2()).min(rate_hz * 0.22);
+        let hz_key = [eff_bits, rate_hz.to_bits()];
+        if vc.last_hz_key != hz_key {
+            vc.last_hz_key = hz_key;
+            self.hz = (440. * ((self.effective - 69.) / 12.).exp2()).min(rate_hz * 0.22);
+        }
         self.rack.post_drive = settings.design.filter_post_drive;
         self.rack.prepare(k, &self.values, self.effective, rate_hz);
         for (index, osc) in self.oscillators.iter_mut().enumerate() {
             let start = osc.count == 0;
-            osc.prepare(
-                index,
-                self.note as f32 - 69. + bend,
-                k,
-                rate_hz,
-                settings,
-                offset[index],
-            );
-            let phase = k[VARIATION[index][3]];
-            if start && phase > 0. {
-                for lane in &mut osc.lanes {
-                    lane.phase = (lane.phase + self.free_phase * phase).fract();
-                    lane.synced = lane.phase;
+            if start || structural_dirty || rate_changed || pitch_changed || vc.has_drift || has_osc_dest[index] {
+                osc.prepare(
+                    index,
+                    self.note as f32 - 69. + bend,
+                    k,
+                    rate_hz,
+                    settings,
+                    offset[index],
+                );
+                let phase = k[VARIATION[index][3]];
+                if start && phase > 0. {
+                    for lane in &mut osc.lanes {
+                        lane.phase = (lane.phase + self.free_phase * phase).fract();
+                        lane.synced = lane.phase;
+                    }
                 }
             }
         }
-        for g in &mut self.generators {
-            g.refresh()
+        let out_bits = k[OUT].to_bits();
+        if vc.last_out_knob != out_bits {
+            vc.last_out_knob = out_bits;
+            self.output = (db(k[OUT]) / 6.0206).exp2() * (k[OUT] * 50.).min(1.);
         }
-        self.output = (db(k[OUT]) / 6.0206).exp2() * (k[OUT] * 50.).min(1.);
     }
 
     // Independent oscillators can run lane by lane. Coupled oscillators
@@ -1011,11 +1287,13 @@ impl Voice {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn tick<const SIDE: usize>(
         &mut self,
         tables: &Tables,
         library: &crate::assets::Library,
         settings: &Settings,
+        cache: &crate::modulation::ModCache,
         mem: &mut [filters::Memory; 2],
         input_slice: &crate::input::InputSlice<'_>,
         frame: usize,
@@ -1027,9 +1305,13 @@ impl Voice {
             || library.snapshots.iter().any(Option::is_some)
             || library.engines != [crate::assets::Kind::Table; 3]
         {
-            self.render::<SIDE, true>(tables, library, settings, mem, input_slice, frame, sub, trace)
+            self.render::<SIDE, true>(
+                tables, library, settings, cache, mem, input_slice, frame, sub, trace,
+            )
         } else {
-            self.render::<SIDE, false>(tables, library, settings, mem, input_slice, frame, sub, trace)
+            self.render::<SIDE, false>(
+                tables, library, settings, cache, mem, input_slice, frame, sub, trace,
+            )
         }
     }
     // Network, sync and file sources must see every preceding oscillator
@@ -1289,6 +1571,7 @@ impl Voice {
         tables: &Tables,
         library: &crate::assets::Library,
         settings: &Settings,
+        cache: &crate::modulation::ModCache,
         mem: &mut [filters::Memory; 2],
         input_slice: &crate::input::InputSlice<'_>,
         frame: usize,
@@ -1324,6 +1607,7 @@ impl Voice {
         self.fast.apply(
             &mut self.values,
             settings,
+            cache,
             SIDE == 1,
             ext_main[ext_ch],
             ext_aux[ext_ch],
@@ -1704,11 +1988,13 @@ mod tests {
         let mut mem = Default::default();
         let input_bus = crate::input::InputBus::new(48000.);
         let slice = input_bus.slice();
+        let cache = crate::modulation::ModCache::default();
         for tick in 1..=32 {
             let out = voice.tick::<BOTH>(
                 crate::waves::tables(),
                 &library,
                 &settings,
+                &cache,
                 &mut mem,
                 &slice,
                 0,

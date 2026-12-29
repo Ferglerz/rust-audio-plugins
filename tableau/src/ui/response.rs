@@ -36,7 +36,7 @@ impl Editor {
         d.panel_fill((14., 62., 862., 592.), tint(BG, 0.51));
         d.panel((l, t, width, height), PANEL, LINE);
         let name = if scene {
-            format!("Morph {}", SLOTS[i])
+            format!("Gravity {}", SLOTS[i])
         } else {
             ui.destination_name(i).to_string()
         };

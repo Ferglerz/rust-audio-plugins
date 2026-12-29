@@ -251,7 +251,7 @@ pub fn lfo(phase: f32, shape: f32) -> f32 {
     let saw = 2. * (phase + 0.5).fract() - 1.;
     let x = shape * 3.;
     if x < 1. {
-        let sine = (TAU * phase).sin();
+        let sine = crate::studio::sin_turns(phase);
         sine + x * (tri - sine)
     } else if x < 2. {
         tri + (x - 1.) * (saw - tri)

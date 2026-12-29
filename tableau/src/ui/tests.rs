@@ -2427,7 +2427,7 @@ fn studio_records_edits_and_restores_controls() {
     drag(&mut ui, panel_button(0), 0);
     drag(&mut ui, ORBIT_GRAPH, 60);
     assert!(!ui.record_path);
-    assert!((16..=32).contains(&ui.controls.design.read().pad.count));
+    assert!((2..=crate::studio::ORBIT_POINTS as u8).contains(&ui.controls.design.read().pad.count));
     drag(&mut ui, UNDO, 0);
     assert_eq!(ui.controls.design.read().pad.count, 0);
     drag(&mut ui, REDO, 0);
@@ -2863,19 +2863,44 @@ fn source_labels_and_tuning_fields_keep_separate_edit_and_route_targets() {
     assert!((pitch(ui.sound().knobs[1]) - pitch(before.knobs[1]) - 1.).abs() < 1e-4);
     assert_eq!(ui.sound().knobs[3], before.knobs[3]);
     let bent = ui.sound();
+    // Option tap toggles Inspector and inspects hovered control without changing its value.
+    ui.hover = Some((px, py));
     ui.input(
         &mut ev,
-        &WindowEvent::MouseDoubleClick(MouseButton::Left),
+        &WindowEvent::KeyDown(Code::AltLeft, None),
+        px,
+        py,
+    );
+    ui.input(
+        &mut ev,
+        &WindowEvent::KeyUp(Code::AltLeft, None),
         px,
         py,
     );
     assert!(ui.inspector.open && ui.inspector.pinned);
     assert_eq!(ui.inspector.target, Value::Knob(1));
     assert_eq!(ui.sound(), bent);
+    // Second Option tap closes Inspector.
+    ui.input(
+        &mut ev,
+        &WindowEvent::KeyDown(Code::AltLeft, None),
+        px,
+        py,
+    );
+    ui.input(
+        &mut ev,
+        &WindowEvent::KeyUp(Code::AltLeft, None),
+        px,
+        py,
+    );
+    assert!(!ui.inspector.open);
     *BackendContext::new(&mut cx).modifiers() = Modifiers::SHIFT;
     let mut ev = EventContext::new_with_current(&mut cx, target);
     ui.input(&mut ev, &WindowEvent::MouseScroll(0., 1.), px, py);
     assert!((pitch(ui.sound().knobs[1]) - pitch(bent.knobs[1]) - 0.01).abs() < 1e-4);
+    *BackendContext::new(&mut cx).modifiers() = Modifiers::empty();
+    let mut ev = EventContext::new_with_current(&mut cx, target);
+    // Plain double-click resets parameter to default.
     ui.input(
         &mut ev,
         &WindowEvent::MouseDoubleClick(MouseButton::Left),
@@ -2883,9 +2908,6 @@ fn source_labels_and_tuning_fields_keep_separate_edit_and_route_targets() {
         py,
     );
     assert_eq!(ui.sound(), before);
-    *BackendContext::new(&mut cx).modifiers() = Modifiers::empty();
-    let mut ev = EventContext::new_with_current(&mut cx, target);
-    ui.inspector.show(false);
     let (x, y, _, _) = source(16);
     ui.input(
         &mut ev,
@@ -6658,4 +6680,200 @@ fn expression_modes_share_one_source_and_hide_inactive_controls() {
             assert_eq!(ui.hit_at(62., 90.), Some(Hit::Source(id)));
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Offscreen header FX proof"]
+fn effects_header_tab_visual_modulation() {
+    use crate::effects::{CHORUS, DELAY, EQ, FLANGER, J_CHORUS, PHASER, POWER, REVERB};
+    let mut gl = pleasant_ui::preview::OffscreenGl::new();
+    let out_dir = std::env::var_os("TABLEAU_FX_TAB_PROOF_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let tmp = out_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("tableau_fx_tab_test"));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let render_bytes = |gl: &mut pleasant_ui::preview::OffscreenGl,
+                        ui: &Surface,
+                        name: &str,
+                        light: bool|
+     -> Vec<u8> {
+        let path = tmp.join(format!("{name}.ppm"));
+        gl.render_ppm(SIZE.0 as u32, SIZE.1 as u32, &path, |canvas| {
+            ui.render(
+                canvas,
+                (0., 0., SIZE.0, SIZE.1),
+                light,
+                if light { "LIGHT" } else { "DARK" },
+            );
+        });
+        let raw = std::fs::read(&path).unwrap();
+        if out_dir.is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let body = SIZE.0 as usize * SIZE.1 as usize * 3;
+        raw[raw.len() - body..].to_vec()
+    };
+
+    let region_diff = |a: &[u8], b: &[u8], r: Rect| -> usize {
+        let stride = SIZE.0 as usize * 3;
+        let x0 = (r.0 + LEFT).max(0.) as usize;
+        let x1 = (r.0 + r.2 + LEFT).min(SIZE.0) as usize;
+        let y0 = r.1.max(0.) as usize;
+        let y1 = (r.1 + r.3).min(SIZE.1) as usize;
+        let mut diff = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * stride + x * 3;
+                if a[i..i + 3] != b[i..i + 3] {
+                    diff += 1;
+                }
+            }
+        }
+        diff
+    };
+
+    let clear_fx = |ui: &mut Surface| {
+        for u in 0..UNITS {
+            set_live(ui, effect(u) + POWER, 0.);
+            set_live(ui, effect(u) + 5, 0.);
+        }
+    };
+
+    let mut ui = view();
+    ui.page = Page::Oscillators(0);
+    clear_fx(&mut ui);
+    let dry_dark = render_bytes(&mut gl, &ui, "00_dry_dark", false);
+    let dry_light = render_bytes(&mut gl, &ui, "00_dry_light", true);
+
+    // EQ alone must leave the entire canvas untouched.
+    set_live(&mut ui, effect(EQ) + POWER, 1.);
+    set_live(&mut ui, effect(EQ) + 5, 1.);
+    let eq_dark = render_bytes(&mut gl, &ui, "01_eq_only_dark", false);
+    assert_eq!(region_diff(&dry_dark, &eq_dark, (-LEFT, 0., SIZE.0, SIZE.1)), 0);
+
+    let cases: &[(&str, &[(usize, f32, &[(usize, f32)])])] = &[
+        ("02_reverb", &[(REVERB, 0.85, &[(0, 0.8), (1, 0.85), (2, 0.35), (3, 0.9), (4, 0.35)])]),
+        ("03_delay", &[(DELAY, 0.85, &[(0, 0.6), (1, 0.78), (2, 0.0), (3, 0.2), (4, 0.7)])]),
+        ("04_delay_pong", &[(DELAY, 0.85, &[(0, 0.65), (1, 0.85), (2, 1.0), (3, 0.15), (4, 0.75)])]),
+        ("05_chorus", &[(CHORUS, 0.85, &[(0, 0.65), (1, 0.8), (2, 0.6), (3, 0.9), (4, 0.5)])]),
+        ("06_j_chorus", &[(J_CHORUS, 0.85, &[(0, 1.0), (1, 0.6), (2, 0.75), (3, 0.9), (4, 0.45)])]),
+        ("07_phaser", &[(PHASER, 0.85, &[(0, 0.65), (1, 0.85), (2, 0.5), (3, 0.8), (4, 0.8)])]),
+        ("08_flanger", &[(FLANGER, 0.85, &[(0, 0.65), (1, 0.8), (2, 0.55), (3, 0.65), (4, 0.75)])]),
+        (
+            "09_stacked",
+            &[
+                (REVERB, 0.7, &[(0, 0.75), (1, 0.8), (2, 0.4), (3, 0.85)]),
+                (DELAY, 0.7, &[(0, 0.55), (1, 0.75), (2, 0.9), (4, 0.65)]),
+                (CHORUS, 0.7, &[(0, 0.55), (1, 0.75), (3, 0.85)]),
+                (PHASER, 0.7, &[(0, 0.6), (1, 0.8), (2, 0.5), (4, 0.75)]),
+            ],
+        ),
+    ];
+
+    let full_header = (-LEFT, 0., SIZE.0, 58.);
+    let behind_modules = (-LEFT, 60., SIZE.0, SIZE.1 - 60.);
+
+    for &(label, setup) in cases {
+        clear_fx(&mut ui);
+        for &(unit, mix, params) in setup {
+            set_live(&mut ui, effect(unit) + POWER, 1.);
+            set_live(&mut ui, effect(unit) + 5, mix);
+            for &(idx, val) in params {
+                set_live(&mut ui, effect(unit) + idx, val);
+            }
+        }
+        let dark = render_bytes(&mut gl, &ui, &format!("{label}_dark"), false);
+        let light = render_bytes(&mut gl, &ui, &format!("{label}_light"), true);
+        assert!(
+            region_diff(&dry_dark, &dark, tab(3)) > 25,
+            "{label} dark did not visibly modulate Effects tab"
+        );
+        assert!(
+            region_diff(&dry_light, &light, tab(3)) > 25,
+            "{label} light did not visibly modulate Effects tab"
+        );
+        assert!(
+            region_diff(&dry_dark, &dark, full_header) > 200,
+            "{label} dark did not spread across header"
+        );
+        if matches!(label, "02_reverb" | "03_delay" | "04_delay_pong" | "05_chorus" | "06_j_chorus" | "07_phaser" | "09_stacked") {
+            assert!(
+                region_diff(&dry_dark, &dark, behind_modules) > 100,
+                "{label} dark did not spill into background behind modules"
+            );
+        }
+    }
+
+    // Live audio + Reverb & Delay patchy/pulsy synergy proof: compare quiet vs loud chord hit!
+    clear_fx(&mut ui);
+    set_live(&mut ui, effect(REVERB) + POWER, 1.);
+    set_live(&mut ui, effect(REVERB) + 5, 0.8);
+    set_live(&mut ui, effect(REVERB) + 0, 0.75);
+    set_live(&mut ui, effect(REVERB) + 1, 0.85);
+    set_live(&mut ui, effect(REVERB) + 3, 0.9);
+    set_live(&mut ui, effect(DELAY) + POWER, 1.);
+    set_live(&mut ui, effect(DELAY) + 5, 0.8);
+    set_live(&mut ui, effect(DELAY) + 0, 0.55);
+    set_live(&mut ui, effect(DELAY) + 1, 0.8);
+    set_live(&mut ui, effect(DELAY) + 2, 0.85);
+
+    let rev_del_idle_dark = render_bytes(&mut gl, &ui, "10_rev_del_idle_dark", false);
+    let rev_del_idle_light = render_bytes(&mut gl, &ui, "10_rev_del_idle_light", true);
+
+    let knobs = ui.sound().knobs;
+    {
+        let mut frame = ui.monitor.frame.write();
+        frame.voices = 5;
+        frame.note = 67.;
+        frame.peak = [0.85, 0.65];
+        frame.sources[2] = 0.92;
+        frame.lfo = [0.6, -0.4];
+        frame.phase = [0.22, 0.61];
+        frame.weights = [0.2, 0.5, 0.1, 0.2, 0.];
+        frame.orbit_xy = [0.68, 0.38];
+        frame.effects.tail = true;
+        frame.effects.levels[REVERB] = 0.78;
+        frame.effects.levels[DELAY] = 0.92;
+        frame.values = knobs;
+        frame.values[CUTOFF] = 0.88;
+        frame.values[RES] = 0.65;
+        frame.values[CUT2] = 0.82;
+    }
+    let rev_del_loud_dark = render_bytes(&mut gl, &ui, "11_rev_del_loud_dark", false);
+    let rev_del_loud_light = render_bytes(&mut gl, &ui, "11_rev_del_loud_light", true);
+    assert!(
+        region_diff(&rev_del_idle_dark, &rev_del_loud_dark, behind_modules) > 400,
+        "Live audio did not visibly pulse Reverb+Delay backdrop behind modules (dark)"
+    );
+    assert!(
+        region_diff(&rev_del_idle_light, &rev_del_loud_light, behind_modules) > 400,
+        "Live audio did not visibly pulse Reverb+Delay backdrop behind modules (light)"
+    );
+
+    // Stacked + live audio + Phaser + Chorus cross-influence proof
+    set_live(&mut ui, effect(PHASER) + POWER, 1.);
+    set_live(&mut ui, effect(PHASER) + 5, 0.7);
+    set_live(&mut ui, effect(PHASER) + 0, 0.65);
+    set_live(&mut ui, effect(PHASER) + 1, 0.8);
+    set_live(&mut ui, effect(CHORUS) + POWER, 1.);
+    set_live(&mut ui, effect(CHORUS) + 5, 0.7);
+    set_live(&mut ui, effect(CHORUS) + 3, 0.85);
+    let knobs = ui.sound().knobs;
+    {
+        let mut frame = ui.monitor.frame.write();
+        frame.values = knobs;
+        frame.values[CUTOFF] = 0.9;
+        frame.values[RES] = 0.7;
+        frame.effects.levels[PHASER] = 0.75;
+        frame.effects.levels[CHORUS] = 0.72;
+        frame.effects.phases[PHASER] = 0.34;
+        frame.effects.phases[CHORUS] = 0.18;
+    }
+    let _ = render_bytes(&mut gl, &ui, "12_stacked_loud_dark", false);
+    let _ = render_bytes(&mut gl, &ui, "12_stacked_loud_light", true);
 }

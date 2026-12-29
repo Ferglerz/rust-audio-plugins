@@ -113,6 +113,10 @@ pub struct State {
     len: usize,
 }
 impl State {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
     pub fn advance(&mut self, timing: &Timing, src: &Sources, dt: f32) {
         let mut n = 0;
         for &opt in &timing.0 {

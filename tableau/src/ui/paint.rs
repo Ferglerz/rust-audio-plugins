@@ -1,4 +1,5 @@
 mod filters;
+mod fx_tab;
 mod inputs;
 mod monitors;
 mod motion;
@@ -369,12 +370,16 @@ impl Surface {
         }
         d.poly(&[(195., 39.), (199., 43.), (203., 39.)], AQUA, 1.5);
         d.offset_x = 0.;
-        for (i, (_, name)) in TABS.into_iter().enumerate() {
+        for (i, (page, name)) in TABS.into_iter().enumerate() {
             let r = tab(i);
             let on = self.page.section_index() == Some(i);
             let mid = r.0 + r.2 * 0.5;
             if d.is_hovered(r) {
                 d.panel_fill(r, PANEL);
+            }
+            if page == Page::Effects {
+                self.effects_tab(d, r, f, name, on);
+                continue;
             }
             let font = d.font;
             d.font = self.bold.get();
@@ -1222,7 +1227,7 @@ impl Surface {
                 plots::range(d, center, 20., weights[i], current, TEXT);
             }
         }
-        self.orbit(d, p, &bank, amounts);
+        self.orbit(d, p, &bank, amounts, f);
         let fade = self.controls.fade.value();
         bar(d, FADE, "Cue fade", &time_label(fade_ms(fade)), fade, GOLD);
     }
@@ -1259,6 +1264,7 @@ impl Surface {
 
     fn orbit_options(&self, d: &mut Draw, p: &Patch) {
         let c = color(ORBIT);
+        let pad = self.controls.design.read().pad;
         let (x, y, w, h) = ORBIT_MENU;
         d.panel_fill((x - 3., y - 2., w + 6., h + 7.), tint(BG, 0.60));
         d.panel(ORBIT_MENU, PANEL, LINE);
@@ -1272,30 +1278,62 @@ impl Surface {
         {
             self.orbit_setting(d, p, key, label, c);
         }
+        self.state(Hit::OrbitButton(7)).draw(d, |d| {
+            button(d, panel_button(7), "Per voice", c, pad.per_voice);
+        });
+        self.state(Hit::OrbitButton(6)).draw(d, |d| {
+            button(d, panel_button(8), "Close loop", c, pad.closed);
+        });
     }
 
-    fn orbit(&self, d: &mut Draw, p: &Patch, bank: &Bank, amounts: crate::morph::Weights) {
+    fn orbit(
+        &self,
+        d: &mut Draw,
+        p: &Patch,
+        bank: &Bank,
+        amounts: crate::morph::Weights,
+        f: &Frame,
+    ) {
         let c = color(ORBIT);
+        let pad = self.controls.design.read().pad;
         self.title(d, 901., 353., "Orbit", 14., c);
         self.state(Hit::OrbitButton(0)).draw(d, |d| {
             let r = panel_button(0);
             button(d, r, "", ROSE, self.record_path);
-            d.circle(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5, 5., ROSE, true);
+            d.circle(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5, 4.5, ROSE, true);
         });
         self.state(Hit::OrbitButton(1)).draw(d, |d| {
             let r = panel_button(1);
             let x = r.0 + r.2 * 0.5;
             let y = r.1 + r.3 * 0.5;
-            let playing = !self.controls.design.read().pad.paused
-                && crate::studio::pick(p.knobs[199], 6) != 0;
+            let playing = !pad.paused && crate::studio::pick(p.knobs[199], 6) != 0;
             button(d, r, "", c, playing);
             let ink = if playing || d.is_hovered(r) { c } else { TEXT };
             if playing {
-                for dx in [-4., 1.] {
-                    d.rect(x + dx, y - 5., 3., 10., ink);
+                for dx in [-3.5, 1.] {
+                    d.rect(x + dx, y - 4.5, 2.5, 9., ink);
                 }
             } else {
-                d.fill_poly(&[(x - 3.5, y - 5.5), (x + 5.5, y), (x - 3.5, y + 5.5)], ink);
+                d.fill_poly(&[(x - 3., y - 5.), (x + 5., y), (x - 3., y + 5.)], ink);
+            }
+        });
+        self.state(Hit::OrbitButton(6)).draw(d, |d| {
+            let r = panel_button(6);
+            let cx = r.0 + r.2 * 0.5;
+            let cy = r.1 + r.3 * 0.5;
+            button(d, r, "", c, pad.closed);
+            let ink = if pad.closed || d.is_hovered(r) { c } else { TEXT };
+            if pad.closed {
+                d.circle(cx, cy, 5.2, ink, false);
+                d.circle(cx + 5.2, cy, 1.8, ink, true);
+            } else {
+                let pts: [_; 13] = std::array::from_fn(|i| {
+                    let a = 0.55 + (std::f32::consts::TAU - 1.1) * i as f32 / 12.;
+                    (cx + a.cos() * 5.2, cy + a.sin() * 5.2)
+                });
+                d.poly(&pts, ink, 1.4);
+                d.circle(pts[0].0, pts[0].1, 1.5, ink, true);
+                d.circle(pts[12].0, pts[12].1, 1.5, ink, true);
             }
         });
         self.state(Hit::OrbitButton(4)).draw(d, |d| {
@@ -1311,13 +1349,13 @@ impl Surface {
         button(d, r, "", c, self.orbit_expanded);
         for i in [-1., 1.] {
             for j in [-1., 1.] {
-                let x = r.0 + r.2 * 0.5 + i * if self.orbit_expanded { 2. } else { 7. };
-                let y = r.1 + r.3 * 0.5 + j * if self.orbit_expanded { 2. } else { 7. };
-                let len = if self.orbit_expanded { 5. } else { -5. };
+                let x = r.0 + r.2 * 0.5 + i * if self.orbit_expanded { 2. } else { 6. };
+                let y = r.1 + r.3 * 0.5 + j * if self.orbit_expanded { 2. } else { 6. };
+                let len = if self.orbit_expanded { 4.5 } else { -4.5 };
                 d.poly(
                     &[(x + i * len, y), (x, y), (x, y + j * len)],
                     if self.orbit_expanded { c } else { TEXT },
-                    1.6,
+                    1.5,
                 );
             }
         }
@@ -1329,22 +1367,28 @@ impl Surface {
             {
                 self.orbit_setting(d, p, key, label, c);
             }
+            self.state(Hit::OrbitButton(7)).draw(d, |d| {
+                button(d, WIDE_PER_VOICE, "Per voice", c, pad.per_voice);
+            });
+            self.state(Hit::OrbitButton(6)).draw(d, |d| {
+                button(d, WIDE_CLOSE_LOOP, "Close loop", c, pad.closed);
+            });
             self.state(Hit::OrbitButton(3))
                 .draw(d, |d| button(d, WIDE_RESET, "Reset", ROSE, false));
             return;
         }
         let r = panel_button(2);
         button(d, r, "", c, self.orbit_menu);
-        for dx in [-6., 0., 6.] {
+        for dx in [-5., 0., 5.] {
             d.circle(
                 r.0 + r.2 * 0.5 + dx,
                 r.1 + r.3 * 0.5,
-                1.6,
+                1.5,
                 if self.orbit_menu { c } else { TEXT },
                 true,
             );
         }
-        self.orbit_plot(d, p, bank, amounts, ORBIT_HIT, ORBIT_GRAPH);
+        self.orbit_plot(d, p, bank, amounts, f, ORBIT_HIT, ORBIT_GRAPH);
     }
 
     fn orbit_plot(
@@ -1353,6 +1397,7 @@ impl Surface {
         p: &Patch,
         bank: &Bank,
         amounts: crate::morph::Weights,
+        f: &Frame,
         bounds: Rect,
         graph: Rect,
     ) {
@@ -1369,32 +1414,42 @@ impl Surface {
         d.panel_fill(pad, BG);
         self.orbit_wave(d, pad);
         let show_axes = self.source().is_some() && graph == self.orbit_graph();
+        let gravity = self.controls.weights();
         self.state(Hit::OrbitPad).draw(d, |d| {
             let design = self.controls.design.read().pad;
             let (cx, cy) = screen([0.5, 0.5]);
             let nodes = design.nodes.map(screen);
-            let mut planets = nodes;
-            planets.sort_by(|a, b| {
-                (a.1 - cy)
-                    .atan2(a.0 - cx)
-                    .total_cmp(&(b.1 - cy).atan2(b.0 - cx))
-            });
-            for (i, &(x, y)) in planets.iter().enumerate() {
-                let (nx, ny) = planets[(i + 1) % SLOTS.len()];
-                d.line(x, y, nx, ny, tint(MUTED, 0.42), 1.);
-                d.line(x, y, cx, cy, tint(MUTED, 0.36), 1.);
-            }
+            d.scissor(pad.0, pad.1, pad.2, pad.3);
+            // Subtle rest-origin marker and radial 2D gravity wells around each planet.
+            d.line(cx - 7., cy, cx + 7., cy, tint(MUTED, 0.32), 1.);
+            d.line(cx, cy - 7., cx, cy + 7., tint(MUTED, 0.32), 1.);
             d.circle(cx, cy, 4., MUTED, false);
-            let path: Vec<_> = design
-                .path
-                .iter()
-                .take(design.count as usize)
-                .map(|v| screen(*v))
-                .collect();
-            if path.len() > 1 {
-                d.poly(&path, tint(c, 0.75), 1.6);
-                for &(x, y) in &path {
-                    d.circle(x, y, 1.6, c, true);
+            let field_r = crate::studio::GRAVITY_RADIUS * graph.2;
+            for (i, scene) in bank.slots.iter().enumerate() {
+                if scene.is_some() && !design.disabled[i] {
+                    let (x, y) = nodes[i];
+                    let g = gravity[i];
+                    let alpha = 0.09 + 0.16 * g + 0.12 * amounts[i];
+                    d.circle(x, y, field_r, tint(SCENE[i], alpha), false);
+                    if g > 0.01 {
+                        d.circle(x, y, field_r * (0.35 + 0.65 * g), tint(SCENE[i], 0.05 + 0.08 * g), true);
+                    }
+                }
+            }
+            let segs = design.segment_count();
+            if segs > 0 {
+                let mut curve = Vec::with_capacity(segs * 8 + 1);
+                for seg in 0..segs {
+                    for step in 0..8 {
+                        let u = step as f32 / 8.;
+                        curve.push(screen(design.eval_segment(seg, u)));
+                    }
+                }
+                curve.push(screen(design.eval_segment(segs - 1, 1.)));
+                d.poly(&curve, tint(c, 0.78), 1.6);
+                for v in design.path.iter().take(design.count as usize) {
+                    let (x, y) = screen(*v);
+                    d.circle(x, y, 1.8, c, true);
                 }
             }
             let axes = show_axes.then(|| [self.orbit_field(196), self.orbit_field(197)]);
@@ -1420,17 +1475,21 @@ impl Surface {
                 }
             }
             d.font = font;
-            let (x, y) = screen(design.point(amounts));
-            if self.orbit_tracking {
-                // Beyond the planet polygon the blend stops at its edge.
-                let (mx, my) = screen([p.knobs[196], p.knobs[197]]);
-                if (mx - x).hypot(my - y) > 8. {
-                    d.line(x, y, mx, my, tint(c, 0.42), 1.);
-                    d.circle(mx, my, 6., c, false);
+            if f.voices > 1 && (design.per_voice || p.knobs[201] > 0.) {
+                for &vxy in &f.orbit_dots[..f.voices] {
+                    let (vx, vy) = screen(vxy);
+                    d.circle(vx, vy, 3.2, tint(c, 0.65), true);
                 }
             }
+            let live_xy = if f.voices > 0 || f.moving {
+                f.orbit_xy
+            } else {
+                design.xy(&p.knobs, f.orbit, f.note as u8)
+            };
+            let (x, y) = screen(live_xy);
             d.circle(x, y, 7., tint(TEXT, 0.6), false);
             d.circle(x, y, 3.5, TEXT, true);
+            d.reset_scissor();
         });
         if show_axes {
             self.orbit_setting(d, p, 196, "X", c);
@@ -1517,6 +1576,7 @@ impl Surface {
         if self.orbit_menu && d.is_hovered(ORBIT_MENU) {
             d.hover = None;
         }
+        self.effects_backdrop(d, f);
         self.header(d, p, f, appearance);
         let motion = self.slide.and_then(|(from, start)| {
             let elapsed = start.elapsed().as_secs_f32();
@@ -1557,7 +1617,7 @@ impl Surface {
             let amounts = self.scene_weights(&bank, p, f);
             d.scissor(x, y, w, h);
             d.offset_x = w * (1. - fraction);
-            self.orbit_plot(d, p, &bank, amounts, WIDE_ORBIT, wide_graph());
+            self.orbit_plot(d, p, &bank, amounts, f, WIDE_ORBIT, wide_graph());
             d.offset_x = 0.;
             d.reset_scissor();
         }

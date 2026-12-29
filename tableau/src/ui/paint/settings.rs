@@ -330,7 +330,7 @@ impl Surface {
         let target = if b.target < 4 {
             format!("Macro {}", b.target + 1)
         } else {
-            format!("Morph {}", SLOTS[b.target - 4])
+            format!("Gravity {}", SLOTS[b.target - 4])
         };
         let label = if self
             .monitor

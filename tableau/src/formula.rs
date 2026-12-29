@@ -53,6 +53,12 @@ pub struct Formula {
     text: [u8; LIMIT],
     code: [Op; LIMIT],
     len: usize,
+    hash: u64,
+    source_mask: u32,
+    uses_phase: bool,
+    uses_draw: bool,
+    uses_ctx: bool,
+    constant: f32,
 }
 
 impl Default for Formula {
@@ -61,6 +67,12 @@ impl Default for Formula {
             text: [0; LIMIT],
             code: [Op::Phase; LIMIT],
             len: 0,
+            hash: 0xcbf29ce484222325,
+            source_mask: (1 << 9) | (1 << 10),
+            uses_phase: true,
+            uses_draw: true,
+            uses_ctx: false,
+            constant: 0.,
         }
     }
 }
@@ -83,6 +95,38 @@ impl Formula {
             .unwrap()
             .trim_end_matches('\0')
     }
+    #[inline]
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    pub fn op_len(&self) -> usize {
+        self.len
+    }
+    #[inline]
+    pub fn source_mask(&self) -> u32 {
+        self.source_mask
+    }
+    #[inline]
+    pub fn uses_phase(&self) -> bool {
+        self.uses_phase
+    }
+    #[inline]
+    pub fn uses_ctx(&self) -> bool {
+        self.uses_ctx
+    }
+    #[inline]
+    pub fn is_constant(&self) -> bool {
+        !self.uses_phase && !self.uses_draw && !self.uses_ctx && self.source_mask == 0
+    }
+    #[inline]
+    pub fn is_phase_only(&self) -> bool {
+        !self.uses_ctx && self.source_mask == 0
+    }
+    #[inline]
+    pub fn constant(&self) -> f32 {
+        self.constant
+    }
     pub fn compile(text: &str) -> Result<Self, &'static str> {
         let text = text.trim();
         if text.len() > LIMIT || !text.is_ascii() {
@@ -93,6 +137,12 @@ impl Formula {
             return Ok(out);
         }
         out.text[..text.len()].copy_from_slice(text.as_bytes());
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in text.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        out.hash = h;
         let mut parser = Parser {
             rest: text,
             out: &mut out,
@@ -101,17 +151,39 @@ impl Formula {
         if !parser.rest.trim().is_empty() {
             return Err("Expected an operator");
         }
+        out.source_mask = 0;
+        out.uses_phase = false;
+        out.uses_draw = false;
+        out.uses_ctx = false;
+        for &op in &out.code[..out.len] {
+            match op {
+                Op::Phase => out.uses_phase = true,
+                Op::Draw => out.uses_draw = true,
+                Op::Key | Op::Dz | Op::Gate | Op::Env => out.uses_ctx = true,
+                Op::Source(i) => out.source_mask |= 1u32 << i,
+                _ => {}
+            }
+        }
+        if out.is_constant() {
+            out.constant = out.evaluate_ops(0., 0., &[0.; crate::patch::SOURCES.len()], Context::default());
+        }
         Ok(out)
     }
     pub fn evaluate(&self, t: f32, draw: f32, src: &Sources) -> f32 {
         self.evaluate_with(t, draw, src, Context::default())
     }
+    #[inline]
     pub fn evaluate_with(&self, t: f32, draw: f32, src: &Sources, ctx: Context) -> f32 {
-        use std::f32::consts::{PI, TAU};
-        use Op::*;
         if self.len == 0 {
-            return 0.5 + 0.5 * (TAU * (t + src[9] * draw) + PI * src[10]).sin();
+            return 0.5 + 0.5 * crate::studio::sin_turns(t + src[9] * draw + 0.5 * src[10]);
         }
+        if self.is_constant() {
+            return self.constant;
+        }
+        self.evaluate_ops(t, draw, src, ctx)
+    }
+    fn evaluate_ops(&self, t: f32, draw: f32, src: &Sources, ctx: Context) -> f32 {
+        use Op::*;
         let mut stack = [0.; LIMIT];
         let mut n = 0;
         for op in &self.code[..self.len] {
@@ -129,8 +201,8 @@ impl Formula {
                     let a: f32 = stack[n];
                     match op {
                         Neg => -a,
-                        Sin => (TAU * a).sin(),
-                        Cos => (TAU * a).cos(),
+                        Sin => crate::studio::sin_turns(a),
+                        Cos => crate::studio::sin_turns(a + 0.25),
                         Abs => a.abs(),
                         Wrap => a - a.floor(),
                         Floor => a.floor(),

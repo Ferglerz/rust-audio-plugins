@@ -24,25 +24,34 @@ fn five_scenes_keep_independent_sounds_and_routes() {
 }
 
 #[test]
-fn orbit_and_scene_amounts_share_centre_spokes_edges_and_endpoints() {
-    let pad = crate::studio::Pad::default();
+fn orbit_gravity_field_is_unrestricted_smooth_and_scaled_by_gravity() {
+    let mut pad = crate::studio::Pad::default();
     assert_eq!(pad.weights_at([0.5; 2]), [0.; SLOTS.len()]);
     for (i, node) in pad.nodes.iter().enumerate() {
-        let next = (i + 1) % SLOTS.len();
-        for t in [0., 0.25, 0.5, 0.75, 1.] {
-            let mut expected = [0.; SLOTS.len()];
-            expected[i] = t;
-            for other in [0., 1. - t] {
-                expected[next] = other;
-                let pos = pad.point(expected);
-                let actual = pad.weights_at(pos);
-                for (a, e) in actual.into_iter().zip(expected) {
-                    assert!((a - e).abs() < 1e-5, "{actual:?} vs {expected:?}");
-                }
-            }
-        }
-        assert_eq!(pad.weights_at(*node)[i], 1.);
+        assert!((pad.weights_at(*node)[i] - 1.).abs() < 1e-5);
     }
+    // Gravity knobs scale each planet's weight and pull strength without discontinuity at center.
+    let g = [0.4, 0.2, 0., 0., 0.];
+    let at_center = pad.weights_at_with_gravity([0.5, 0.5], g);
+    for (a, e) in at_center.into_iter().zip(g) {
+        assert!((a - e).abs() < 1e-5);
+    }
+    // Midpoint between planet 0 and planet 1 pulls both simultaneously; raising Gravity 0 favors 0.
+    let mid = [
+        0.5 * (pad.nodes[0][0] + pad.nodes[1][0]),
+        0.5 * (pad.nodes[0][1] + pad.nodes[1][1]),
+    ];
+    let neutral = pad.weights_at(mid);
+    assert!(neutral[0] > 0.2 && (neutral[0] - neutral[1]).abs() < 1e-4);
+    let weighted = pad.weights_at_with_gravity(mid, g);
+    assert!(weighted[0] > weighted[1] && weighted[0] > neutral[0]);
+    // Unrestricted 2D space: clustering all 5 planets in one corner still blends all 5 smoothly.
+    pad.nodes = [[0.1, 0.1], [0.15, 0.12], [0.12, 0.16], [0.18, 0.14], [0.14, 0.18]];
+    let cluster = pad.weights_at([0.14, 0.14]);
+    assert!(cluster.iter().all(|&w| w > 0.7));
+    // Points outside the default pentagon / [0, 1] box evaluate smoothly without edge clamping.
+    let far = pad.weights_at([0.0, 0.0]);
+    assert!(far[0] > 0.5 && far[0] < 1.0);
 }
 
 #[test]
@@ -51,8 +60,9 @@ fn orbit_reaches_the_same_sound_and_depths_as_the_manual_blend() {
     let mut engine = Engine::new(48000.);
     let mut live = Patch::default();
     let pad = engine.settings.design.pad;
-    let expected = [0., 0., 0., 0.25, 0.5];
-    live.knobs[196..198].copy_from_slice(&pad.point(expected));
+    let pos = [0.68, 0.26];
+    let expected = pad.weights_at(pos);
+    live.knobs[196..198].copy_from_slice(&pos);
     engine.configure(
         &bank,
         live,
@@ -1725,9 +1735,11 @@ fn fast_clock_tracks_oversampled_time_and_restores_base() {
     let mut sources = [0.; SOURCES.len()];
     sources[9] = 0.5;
     let mut k = p.knobs;
-    fast.prepare(&p, (&sources).into(), &settings, &mut k, 96000.);
+    let mut cache = crate::modulation::ModCache::default();
+    cache.lfos[0].sync(&settings.design.lfos[0]);
+    fast.prepare(&p, (&sources).into(), &settings, None, &mut k, 96000.);
     for i in 0..600 {
-        fast.apply(&mut k, &settings, false, 0., 0.);
+        fast.apply(&mut k, &settings, &cache, false, 0., 0.);
         let expected = 0.5 + 0.2 * (i as f32 * std::f32::consts::TAU * 320. / 96000.).sin();
         assert!(
             (k[MATRIX_FM + 1] - expected).abs() < 1e-5,
@@ -1989,7 +2001,7 @@ fn fast_filter_routing_activates_automatically_when_routed() {
     let mut k = p.knobs;
     for depth in [0., 0.3, 0.] {
         p.depth[0][CUTOFF] = depth;
-        fast.prepare(&p, (&[0.; SOURCES.len()]).into(), &settings, &mut k, 96000.);
+        fast.prepare(&p, (&[0.; SOURCES.len()]).into(), &settings, None, &mut k, 96000.);
         assert_eq!(fast.filter, depth != 0.);
     }
 }
@@ -3995,4 +4007,397 @@ fn expression_modes_process_one_input_frame_and_direct_bypasses_smoothing() {
     frame = raw;
     processor.evaluate_gestures(&settings, &mut frame, ctx, 0.001);
     assert_eq!(frame, raw);
+}
+
+#[test]
+fn modulator_caches_match_reference_and_invalidate_when_dirty() {
+    use crate::{
+        formula::{Context, Formula},
+        modulation::{Extra, Lfo, ModCache, Settings},
+        studio::{ExpressionMode, Processor},
+    };
+
+    // 1. Formula constant + phase-only LUT caching and dirty rebuild
+    let mut settings = Settings::default();
+    settings.design.generators[0].mode = 5;
+    settings.design.generators[0].formula = Formula::compile("0.25 + 0.5 * 0.5").unwrap();
+    assert!(settings.design.generators[0].formula.is_constant());
+    assert!((settings.design.generators[0].formula.constant() - 0.5).abs() < 1e-6);
+
+    settings.design.generators[1].mode = 5;
+    settings.design.generators[1].formula =
+        Formula::compile("0.5 + 0.4 * sin(t * 2) * cos(d)").unwrap();
+    assert!(settings.design.generators[1].formula.is_phase_only());
+
+    let mut cache = ModCache::default();
+    let routes = SoundRoutes::default();
+    let mixer = Mixer::default();
+    let base = Patch::default().knobs;
+    cache.sync(&settings, &routes, &mixer, &base, None);
+    assert!(cache.generators[1].use_lut);
+    let zero = [0.; SOURCES.len()];
+    for i in 0..=64 {
+        let t = i as f32 / 64.;
+        let direct = settings.design.generators[1]
+            .formula
+            .evaluate(t, settings.design.generators[1].sample(t), &zero);
+        let cached = cache.generators[1].sample_lut(t);
+        assert!((direct - cached).abs() < 2e-3, "t={t}: {direct} vs {cached}");
+    }
+    // Mutating formula invalidates LUT immediately
+    settings.design.generators[1].formula = Formula::compile("1 - t").unwrap();
+    cache.sync(&settings, &routes, &mixer, &base, None);
+    assert!((cache.generators[1].sample_lut(0.25) - 0.75).abs() < 1e-4);
+
+    // 2. LfoCache custom LUT accuracy and invalidation on point edit
+    let mut lfo = Lfo::default();
+    let idx = lfo.insert(0.3, 0.8).unwrap();
+    settings.design.lfos[0] = lfo;
+    cache.sync(&settings, &routes, &mixer, &base, None);
+    for i in 0..=100 {
+        let t = i as f32 / 100.;
+        let direct = lfo.sample(t, 0.);
+        let cached = cache.lfos[0].sample(t, 0.);
+        assert!((direct - cached).abs() < 2e-3, "t={t}: {direct} vs {cached}");
+    }
+    let gen_before = cache.lfos[0].gen;
+    settings.design.lfos[0].move_point(idx, 0.3, -0.9);
+    cache.sync(&settings, &routes, &mixer, &base, None);
+    assert_ne!(cache.lfos[0].gen, gen_before);
+    assert!((cache.lfos[0].sample(0.3, 0.) - (-0.9)).abs() < 0.03);
+    assert!((cache.lfos[0].sample(0.25, 0.) - 1.0).abs() < 1e-5);
+
+    // 3. GestureCache + Processor::evaluate_gestures_cached bit-exact match + invalidation
+    let mut p_ref = Processor::default();
+    let mut p_cached = Processor::default();
+    settings.design.gestures[0].apply_recipe(0);
+    settings.design.gestures[1].apply_recipe(crate::studio::SLIDE_SWEEP);
+    settings.design.gestures[2].apply_recipe(crate::studio::VELOCITY_CURVE);
+    cache.sync(&settings, &routes, &mixer, &base, None);
+    let mut src_a = [0.; SOURCES.len()];
+    src_a[VELOCITY] = 0.75;
+    src_a[PRESSURE] = 0.4;
+    src_a[SLIDE] = 0.6;
+    let ctx = Context { key: 0.5, dz: 0.2, gate: 1., env: 0.3 };
+    for step in 0..80 {
+        if step == 40 {
+            src_a[PRESSURE] = 0.85;
+            settings.design.gestures[0].spec.curve = 0.3;
+            cache.sync(&settings, &routes, &mixer, &base, None);
+        }
+        let mut a = src_a;
+        let mut b = src_a;
+        p_ref.evaluate_gestures(&settings, &mut a, ctx, 0.0005);
+        p_cached.evaluate_gestures_cached(&settings, &cache, &mut b, ctx, 0.0005, u32::MAX);
+        for id in EXPRESSION_SOURCES {
+            assert!((a[id] - b[id]).abs() < 1e-6, "step {step} src {id}: {} vs {}", a[id], b[id]);
+        }
+    }
+
+    // 4. Extra::advance_cached settled hold + release + dirty curve rebuild
+    let mut e_ref = Extra::start(42);
+    let mut e_cached = Extra::start(42);
+    settings.design.curves.shapes[2].mode = 0; // Hold
+    settings.design.curves.rates[2] = 0.85;
+    cache.sync(&settings, &routes, &mixer, &base, None);
+    for tick in 0..300 {
+        if tick == 150 {
+            // Mutate curve while parked at hold -> must immediately reflect new hold level
+            settings.design.curves.shapes[2].move_point(3, 0.68, -0.5);
+            cache.sync(&settings, &routes, &mixer, &base, None);
+        }
+        if tick == 200 {
+            e_ref.release();
+            e_cached.release();
+        }
+        e_ref.advance(0.002, &base, &settings, 60);
+        e_cached.advance_cached(0.002, &base, &settings, &cache, None, u32::MAX, 60);
+        let mut out_r = [0.; SOURCES.len()];
+        let mut out_c = [0.; SOURCES.len()];
+        e_ref.write(&mut out_r, [0.; 4]);
+        e_cached.write(&mut out_c, [0.; 4]);
+        assert!(
+            (out_r[17] - out_c[17]).abs() < 3e-3,
+            "tick {tick}: {} vs {}",
+            out_r[17],
+            out_c[17]
+        );
+    }
+
+    // 5. Engine static route cache + active_dests fast path invalidates on CC, edit, and preview
+    let mut engine = Engine::new(48000.);
+    let mut bank = Bank::default();
+    let mut patch = Patch::default();
+    patch.depth = [[0.; N]; SOURCES.len()];
+    patch.knobs[CUTOFF] = 0.3;
+    patch.depth[VELOCITY][CUTOFF] = 0.25;
+    patch.depth[MOD_WHEEL][CUTOFF] = 0.3;
+    patch.depth[0][POS_A] = 0.2;
+    bank.save(0, &patch);
+    let lib = crate::assets::Library::default();
+    engine.configure(&bank, patch, FIRST, 0., [0.; SLOTS.len()], [Route::default(); CONNECTIONS]);
+    engine.note_on(0, 60, 0.8, None);
+    pleasant_test::assert_no_allocations_or_frees(|| {
+        engine.render(&lib, 0..1024, |_, _| {});
+        let before = engine.frame().values[CUTOFF];
+        assert!((before - 0.5).abs() < 1e-4, "before={before}");
+        engine.cc(0, 1, 1.0);
+        engine.render(&lib, 0..1024, |_, _| {});
+        let after = engine.frame().values[CUTOFF];
+        assert!((after - 0.8).abs() < 1e-4, "before={before} after={after}");
+    });
+    let _ = ExpressionMode::Direct;
+}
+
+#[test]
+#[ignore]
+fn bench_heavy_presets() {
+    use crate::program::{Program, SHIPPED};
+    use std::time::Instant;
+
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, preset) in SHIPPED.iter().enumerate() {
+        let p = Program::shipped(idx);
+        let routes: usize = p
+            .live
+            .depth
+            .iter()
+            .map(|r| r.iter().filter(|&&d| d != 0.).count())
+            .sum();
+        let scene_routes = p.routes.iter().filter(|r| r.active()).count();
+        let formulas = p.design.generators.iter().filter(|g| g.mode == 5).count()
+            + p.design
+                .gestures
+                .iter()
+                .filter(|g| g.mode == crate::studio::ExpressionMode::Formula)
+                .count();
+        let stereo = p.design.lfos.iter().any(|l| l.stereo != 0) as usize;
+        let audio_rate = (p.live.knobs[AUDIO] > 0.0001 || p.live.knobs[AUDIO + 1] > 0.0001) as usize;
+        let poly_ok = p.setup.mode == crate::performance::Mode::Poly;
+        let score = routes + scene_routes * 3 + formulas * 12 + stereo * 15 + audio_rate * 20;
+        if poly_ok {
+            scored.push((score, idx, format!("{} / {}", preset.bank, preset.name)));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Take top 16 heaviest modulation polyphonic presets + 4 diverse Modulator Lab presets
+    let mut picks: Vec<(usize, String)> = scored
+        .iter()
+        .take(16)
+        .map(|&(_, idx, ref label)| (idx, label.clone()))
+        .collect();
+    for (idx, preset) in SHIPPED.iter().enumerate() {
+        if preset.bank == "Modulator Lab"
+            && [
+                "Triple Contour Poly",
+                "Polyrhythm Envelopes",
+                "Four-Stage Morph",
+                "Audio-Rate Filter FM",
+                "Stepped Quantizer Pad",
+                "Spanning Choir",
+            ]
+            .contains(&preset.name)
+            && !picks.iter().any(|(i, _)| *i == idx)
+        {
+            picks.push((idx, format!("{} / {}", preset.bank, preset.name)));
+        }
+    }
+
+    let mut engine = Engine::new(48000.);
+    let notes: [u8; 12] = [48, 52, 55, 59, 60, 64, 67, 71, 72, 76, 79, 83];
+    let frames = 48000usize; // 1.0s at 48kHz
+    let iters = 3usize;
+
+    let mut total_ms = 0.0f64;
+    let mut rows = Vec::new();
+    for (idx, label) in &picks {
+        let p = Program::shipped(*idx);
+        let mut best_ms = f64::INFINITY;
+        let mut sum_sq = 0.0f64;
+        for _ in 0..iters {
+            engine.reset();
+            let mut perf = p.setup.performance();
+            perf.mode = crate::performance::Mode::Poly;
+            engine.set_performance(perf);
+            engine.settings.design = *p.design;
+            engine.settings.macros = p.macros;
+            engine.configure(
+                &p.bank,
+                *p.live,
+                p.cue,
+                0.,
+                p.morph,
+                std::array::from_fn(|i| p.routes[i]),
+            );
+            engine.select_structure(&p.library);
+            for (n_i, &note) in notes.iter().enumerate() {
+                engine.note_on(0, note, 0.75 + 0.02 * (n_i % 5) as f32, Some(n_i as i32));
+            }
+            let t0 = Instant::now();
+            let mut acc = 0.0f64;
+            engine.render(&p.library, 0..frames, |_, pair| {
+                acc += (pair[0] as f64) * (pair[0] as f64) + (pair[1] as f64) * (pair[1] as f64);
+            });
+            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+            if elapsed < best_ms {
+                best_ms = elapsed;
+            }
+            sum_sq = acc;
+        }
+        let rms = (sum_sq / (frames as f64 * 2.0)).sqrt();
+        total_ms += best_ms;
+        rows.push((*idx, label.clone(), best_ms, rms));
+    }
+    println!("\n=== Heavy Preset Benchmark (12 voices, 1.0s @ 48kHz, best of {iters}) ===");
+    for (idx, label, ms, rms) in &rows {
+        println!("[{idx:3}] {label:44} : {ms:7.2} ms  (rms={rms:.6})");
+    }
+    println!(
+        "TOTAL ({} presets): {:.2} ms | AVG: {:.2} ms/preset",
+        rows.len(),
+        total_ms,
+        total_ms / rows.len() as f64
+    );
+}
+
+#[test]
+fn orbit_per_voice_advances_independently_without_note_offset() {
+    let bank = Bank::default();
+    let mut engine = Engine::new(48000.);
+    let mut live = Patch::default();
+    live.knobs[199] = 0.2; // Loop
+    live.knobs[200] = 1.0; // 1/8
+    live.knobs[201] = 0.0; // zero Note offset
+    let pad = &mut engine.settings.design.pad;
+    pad.per_voice = true;
+    pad.count = 2;
+    pad.path[0] = [0.1, 0.2];
+    pad.path[1] = [0.9, 0.8];
+    engine.configure(
+        &bank,
+        live,
+        LIVE,
+        0.,
+        Default::default(),
+        [crate::morph::Route::default(); crate::morph::CONNECTIONS],
+    );
+    engine.note_on(0, 60, 0.8, None);
+    for _ in 0..4800 {
+        engine.tick();
+    }
+    engine.note_on(0, 64, 0.8, None);
+    for _ in 0..256 {
+        engine.tick();
+    }
+    let frame = engine.frame();
+    assert_eq!(frame.voices, 2);
+    let dist = (frame.orbit_dots[0][0] - frame.orbit_dots[1][0])
+        .hypot(frame.orbit_dots[0][1] - frame.orbit_dots[1][1]);
+    assert!(
+        dist > 0.15,
+        "per-voice orbit should separate staggered notes even with Note offset at 0: dots={:?}",
+        &frame.orbit_dots[..2]
+    );
+}
+
+#[test]
+fn orbit_cue_fade_interpolates_non_contiguous_jumps() {
+    let bank = Bank::default();
+    let mut engine = Engine::new(48000.);
+    let mut live = Patch::default();
+    live.knobs[196] = 0.15;
+    live.knobs[197] = 0.15;
+    // fade = 0.35 -> 4000 * 0.35^2 = 490 ms
+    let fade = 0.35;
+    engine.configure(
+        &bank,
+        live,
+        LIVE,
+        fade,
+        Default::default(),
+        [crate::morph::Route::default(); crate::morph::CONNECTIONS],
+    );
+    engine.note_on(0, 60, 0.8, None);
+    for _ in 0..128 {
+        engine.tick();
+    }
+    let start_xy = engine.frame().orbit_xy;
+    assert!((start_xy[0] - 0.15).abs() < 0.01);
+
+    // Jump to far corner (0.85, 0.85) -> distance ~0.99 -> should glide over ~fade_ms, not snap in 8ms.
+    live.knobs[196] = 0.85;
+    live.knobs[197] = 0.85;
+    engine.configure(
+        &bank,
+        live,
+        LIVE,
+        fade,
+        Default::default(),
+        [crate::morph::Route::default(); crate::morph::CONNECTIONS],
+    );
+    // After 40 ms (1920 samples) we should still be mid-flight between 0.15 and 0.85.
+    for _ in 0..1920 {
+        engine.tick();
+    }
+    let mid_xy = engine.frame().orbit_xy;
+    assert!(
+        mid_xy[0] > 0.18 && mid_xy[0] < 0.72,
+        "expected Cue fade glide in progress after 40ms, got {mid_xy:?}"
+    );
+    // After full fade duration (~600ms total), should have landed cleanly at target.
+    for _ in 0..32000 {
+        engine.tick();
+    }
+    let end_xy = engine.frame().orbit_xy;
+    assert!(
+        (end_xy[0] - 0.85).abs() < 0.01 && (end_xy[1] - 0.85).abs() < 0.01,
+        "expected landing at (0.85, 0.85), got {end_xy:?}"
+    );
+}
+
+#[test]
+fn orbit_bezier_record_simplifies_past_shapes_and_closes_loop() {
+    let mut pad = crate::studio::Pad::default();
+    // Draw a 140-sample smooth spiral -> exceeds ORBIT_POINTS (96), triggering progressive simplification.
+    for i in 0..140 {
+        let t = i as f32 / 139.;
+        let angle = t * std::f32::consts::TAU * 1.5;
+        let r = 0.12 + 0.30 * t;
+        pad.record_point([0.5 + r * angle.cos(), 0.5 + r * angle.sin()]);
+    }
+    assert!(pad.count as usize <= crate::studio::ORBIT_POINTS);
+    let before_finish = pad.count;
+    pad.finish_draw();
+    assert!(pad.count >= 4 && pad.count <= before_finish);
+    assert!(pad.bends[..pad.count as usize]
+        .iter()
+        .any(|b| b[0].hypot(b[1]) > 1e-4));
+
+    // Closing the loop adds a smooth connecting segment back to path[0].
+    let open_segs = pad.segment_count();
+    pad.set_closed(true);
+    assert_eq!(pad.segment_count(), open_segs + 1);
+    let last_end = pad.eval_segment(pad.segment_count() - 1, 1.0);
+    assert!((last_end[0] - pad.path[0][0]).hypot(last_end[1] - pad.path[0][1]) < 1e-5);
+}
+
+#[test]
+fn real_presets_all_exist_and_carry_real_tag() {
+    let real_bit = crate::program::tag_mask(&["Real"]);
+    assert_ne!(real_bit, 0);
+    let mut seen = HashSet::new();
+    for &name in crate::program::real::REAL_PRESETS {
+        assert!(seen.insert(name.to_lowercase()), "duplicate Real preset: {name}");
+        assert!(
+            crate::program::SHIPPED
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(name)),
+            "REAL_PRESETS entry not found in SHIPPED: {name}"
+        );
+        assert_ne!(
+            crate::program::shipped_tags(name) & real_bit,
+            0,
+            "{name} missing Real tag bit"
+        );
+    }
 }

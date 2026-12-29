@@ -268,7 +268,7 @@ impl Surface {
                 let r = self.route(s, i);
                 (
                     r.depth,
-                    format!("Morph {}", SLOTS[i]),
+                    format!("Gravity {}", SLOTS[i]),
                     design.scene_via[s][i],
                     r.bypass,
                 )

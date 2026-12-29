@@ -25,10 +25,11 @@ mod oberheim;
 mod pads;
 mod percussion;
 mod plucks;
+pub(crate) mod real;
 mod solo;
 mod struck;
 
-pub const TAGS: [&str; 15] = [
+pub const TAGS: [&str; 16] = [
     "Bass",
     "Lead",
     "Pad",
@@ -44,6 +45,7 @@ pub const TAGS: [&str; 15] = [
     "Deep",
     "Percussion",
     "Cosmic",
+    "Real",
 ];
 
 pub fn tag_mask(tags: &[&str]) -> u16 {
@@ -73,10 +75,14 @@ pub struct ShippedPreset {
 }
 
 pub fn shipped_tags(name: &str) -> u16 {
-    SHIPPED
+    let mut mask = SHIPPED
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
-        .map_or(0, |p| tag_mask(p.tags))
+        .map_or(0, |p| tag_mask(p.tags));
+    if real::is_real(name) {
+        mask |= tag_mask(&["Real"]);
+    }
+    mask
 }
 
 const fn preset(
@@ -1633,15 +1639,16 @@ impl Program {
             p.knobs.iter().all(|x| (0.0..=1.).contains(x))
                 && p.depth.iter().flatten().all(|x| x.abs() <= 1.)
         }
-        self.design.pad.count <= 32
+        self.design.pad.count as usize <= crate::studio::ORBIT_POINTS
             && self
                 .design
                 .pad
                 .path
                 .iter()
                 .chain(&self.design.pad.nodes)
+                .chain(&self.design.pad.bends)
                 .flatten()
-                .all(|v| (0. ..=1.).contains(v))
+                .all(|v| v.is_finite() && (-2. ..=3.).contains(v))
             && self.cue < FIRST + SLOTS.len()
             && self.routes.len() == CONNECTIONS
             && self.routes.iter().all(|r| r.depth.abs() <= 1.)

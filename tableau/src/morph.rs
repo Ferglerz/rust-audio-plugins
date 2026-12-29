@@ -131,6 +131,7 @@ impl Default for Mixer {
             via: Default::default(),
             active_sources: [0; SLOTS.len()],
             maps: Default::default(),
+            gen: 1,
         }
     }
 }
@@ -146,6 +147,7 @@ pub struct Mixer {
     pub active: bool,
     pub poly: bool,
     pub orbit: bool,
+    pub gen: u64,
 }
 
 impl Mixer {
@@ -161,6 +163,26 @@ impl Mixer {
         self.maps = Default::default();
         self.via = Default::default();
         self.responses = Default::default();
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    pub fn demand_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, &bits) in self.active_sources.iter().enumerate() {
+            let mut m = bits as u32;
+            mask |= m;
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let code = self.via[s][i];
+                if code & crate::modulation::MUTE == 0 {
+                    if let Some(v) = code.checked_sub(1).filter(|&v| (v as usize) < SOURCES.len()) {
+                        mask |= 1u32 << v;
+                    }
+                }
+            }
+        }
+        mask
     }
     #[cfg(test)]
     pub fn update(&mut self, bank: &Bank, manual: Weights, routes: [Route; CONNECTIONS]) {
@@ -181,6 +203,7 @@ impl Mixer {
         self.orbit = orbit;
         self.active = orbit;
         self.poly = orbit;
+        self.gen = self.gen.wrapping_add(1);
         for (i, slot) in bank.slots.iter().enumerate() {
             self.enabled[i] = slot.is_some();
             if slot.is_none() {
@@ -306,10 +329,15 @@ pub struct Shared {
     pub processor: crate::studio::Processor,
     pub timing: crate::timing::State,
     pub orbit: f32,
+    pub orbit_glide: crate::studio::OrbitGlide,
     pub note: u8,
     pub seed: u32,
     pub extra: Extra,
     pub phase: [f32; 2],
+    pub last_phase: [f32; 2],
+    pub last_shape: [f32; 2],
+    lfo_hz_key: [[u32; 3]; 2],
+    lfo_hz_base: [f32; 2],
     // Scene envelopes run on the control clock. Voices already advance their
     // own four envelopes at the oversampled rate.
     envelopes: [Envelope; 4],
@@ -329,7 +357,12 @@ impl Default for Shared {
             processor: Default::default(),
             timing: Default::default(),
             orbit: 0.,
+            orbit_glide: Default::default(),
             phase: [0.; 2],
+            last_phase: [f32::NAN; 2],
+            last_shape: [f32::NAN; 2],
+            lfo_hz_key: [[u32::MAX; 3]; 2],
+            lfo_hz_base: [0.; 2],
             envelopes: [Envelope::default(); 4],
             velocity: 0.,
             wheel: 0.,
@@ -350,7 +383,12 @@ impl Shared {
         self.processor = Default::default();
         self.timing = Default::default();
         self.orbit = 0.;
+        self.orbit_glide.reset();
         self.phase = [0.; 2];
+        self.last_phase = [f32::NAN; 2];
+        self.last_shape = [f32::NAN; 2];
+        self.lfo_hz_key = [[u32::MAX; 3]; 2];
+        self.lfo_hz_base = [0.; 2];
         self.envelopes = [Envelope::default(); 4];
         self.velocity = 0.;
         self.wheel = 0.;
@@ -379,12 +417,15 @@ impl Shared {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         cue: &Patch,
         routing: (&Mixer, &SoundRoutes),
+        cache: &crate::modulation::ModCache,
         gate: bool,
         dt: f32,
+        fade_s: f32,
         settings: &Settings,
         right: bool,
         input_mod: [f32; 2],
@@ -409,9 +450,11 @@ impl Shared {
         }
         self.gate = gate;
         let k = &self.drivers;
+        self.last_phase = self.phase;
+        self.last_shape = [k[RATE_1 + 1], k[RATE_2 + 1]];
         self.sources[..5].copy_from_slice(&[
-            settings.design.lfos[0].value(self.phase[0], k[RATE_1 + 1], right),
-            settings.design.lfos[1].value(self.phase[1], k[RATE_2 + 1], right),
+            cache.lfos[0].value(self.phase[0], k[RATE_1 + 1], right),
+            cache.lfos[1].value(self.phase[1], k[RATE_2 + 1], right),
             self.envelopes[0].level,
             self.velocity,
             self.wheel,
@@ -423,7 +466,8 @@ impl Shared {
         self.sources[KEY_SOURCE] = ((self.note as f32 - 21.) / 87.).clamp(0., 1.);
         self.sources[STRIKE_SOURCE] = if gate { self.velocity } else { 0. };
         self.sources[MAIN_MOD..=AUX_MOD].copy_from_slice(&input_mod);
-        self.processor.process(k, &mut self.sources, dt, right);
+        self.processor
+            .process_cached(k, &mut self.sources, dt, right, u32::MAX);
         let ctx = crate::formula::Context {
             key: self.sources[KEY_SOURCE],
             dz: self.sources[STRIKE_SOURCE],
@@ -431,21 +475,33 @@ impl Shared {
             env: self.envelopes[0].level,
         };
         self.processor
-            .generate_with(settings, &mut self.sources, ctx, dt, gate);
+            .generate_cached(settings, cache, &mut self.sources, ctx, dt, gate, None, u32::MAX);
         self.processor
-            .evaluate_gestures(settings, &mut self.sources, ctx, dt);
+            .evaluate_gestures_cached(settings, cache, &mut self.sources, ctx, dt, u32::MAX);
         self.timing
             .advance(&settings.design.timing, &self.sources, dt);
         let feed = self.timing.feed(&self.sources);
-        let mut amounts = mixer.manual;
-        self.orbit = settings.design.pad.advance(self.orbit, dt, k, settings.bpm);
+        let orbit_k = if self.orbit_glide.position().is_none() {
+            &cue.knobs
+        } else {
+            k
+        };
+        let mut weights = mixer.mix_feeds(mixer.manual, feed, None);
+        self.orbit = settings
+            .design
+            .pad
+            .advance(self.orbit, dt, orbit_k, settings.bpm);
         if mixer.orbit {
+            let raw_xy = settings.design.pad.xy(orbit_k, self.orbit, self.note);
+            let xy = self.orbit_glide.step(raw_xy, dt, fade_s);
             settings
                 .design
                 .pad
-                .apply(&mut amounts, mixer.enabled, k, self.orbit, self.note);
+                .apply_xy(&mut weights, mixer.enabled, xy);
+        } else {
+            self.orbit_glide.reset();
         }
-        self.weights = mixer.mix_feeds(amounts, feed, None);
+        self.weights = weights;
         self.uses_manual_mix = !mixer.active;
         if mixer.active {
             self.mix.mix(routes, mixer, cue, self.weights);
@@ -453,13 +509,26 @@ impl Shared {
         // A sound route such as Wheel -> LFO rate also drives the shared
         // LFO. Sample the scene sources once, then advance the next tick.
         self.drivers = routes.apply_shared(self.sound(cue), feed, &settings.design);
-        self.extra.advance(dt, &self.drivers, settings, self.note);
+        self.extra
+            .advance_cached(dt, &self.drivers, settings, cache, None, u32::MAX, self.note);
         for (i, phase) in self.phase.iter_mut().enumerate() {
             let lfo = &settings.design.lfos[i];
-            lfo.advance(
-                phase,
-                dt * lfo.hz(self.drivers[RATE_1 + 2 * i], settings.bpm, self.note),
-            );
+            let rate_knob = self.drivers[RATE_1 + 2 * i];
+            let hz_key = [
+                rate_knob.to_bits(),
+                settings.bpm.to_bits(),
+                lfo.division as u32,
+            ];
+            if self.lfo_hz_key[i] != hz_key {
+                self.lfo_hz_key[i] = hz_key;
+                self.lfo_hz_base[i] = if lfo.division == 0 {
+                    rate(rate_knob)
+                } else {
+                    settings.bpm / 60. * 2f32.powi(4 - lfo.division.min(8) as i32)
+                };
+            }
+            let hz = cache.lfos[i].hz_with_base(self.lfo_hz_base[i], self.note);
+            lfo.advance(phase, dt * hz);
         }
         let k = &self.drivers;
         for (i, envelope) in self.envelopes.iter_mut().enumerate() {
@@ -538,6 +607,44 @@ const SPARSE_LIMIT: usize = 1024;
 // At this many routes a contiguous clamp is cheaper, and it pays to
 // check whether voices can use the direct modulation loop.
 const INDEX_LIMIT: usize = 96;
+pub const SLOW_CACHE_LIMIT: usize = 64;
+
+fn is_structural_dest(i: usize) -> bool {
+    (NETWORK..=MATRIX_MIX).contains(&i)
+        || (NOISE_PM..NOISE_END).contains(&i)
+        || i == AUX
+        || i == BODY
+        || (175..178).contains(&i)
+        || (238..244).contains(&i)
+        || (246..248).contains(&i)
+        || FILTER_SPREAD.contains(&i)
+        || LOWER.iter().chain(&UPPER).any(|keys| keys[0] == i)
+        || VARIATION[1..].iter().any(|keys| keys[..6].contains(&i))
+}
+
+fn is_eco_dest(i: usize) -> bool {
+    i == 236
+        || (0..3).any(|j| i == stack(j) || i == grain(j) + 3)
+}
+
+fn is_adsr_dest(i: usize) -> bool {
+    ADSR.iter().any(|&a| i == a || i == a + 1 || i == a + 3)
+}
+
+fn is_osc_dest(osc: usize, i: usize) -> bool {
+    let pos = POSITIONS[osc];
+    let u = stack(osc);
+    i == pos
+        || i == pos + 1
+        || i == pos + 3
+        || i == pos + 4
+        || i == OSC_SYMMETRY[osc]
+        || i == OSC_TRACK[osc]
+        || (u..=u + 4).contains(&i)
+        || LOWER[osc].contains(&i)
+        || UPPER[osc].contains(&i)
+}
+
 pub struct SoundRoutes {
     changes: [usize; N],
     count: usize,
@@ -546,6 +653,27 @@ pub struct SoundRoutes {
     varying_len: usize,
     targets: [Box<[f32]>; SLOTS.len()],
     len: usize,
+    pub gen: u64,
+    pub active_dests: [usize; N],
+    pub active_dest_len: usize,
+    pub dest_slot: [u16; N],
+    fast_targets_buf: [usize; crate::audio_rate::TARGET_COUNT],
+    fast_target_len: usize,
+    pub has_structural_dest: bool,
+    pub has_eco_dest: bool,
+    pub has_audio_rate_dest: bool,
+    pub has_adsr_dest: bool,
+    pub has_osc_dest: [bool; 3],
+    pub slow_pairs: Box<[(usize, usize, u16)]>,
+    pub slow_len: usize,
+    pub slow_dest_slots: [u16; SLOW_CACHE_LIMIT],
+    pub slow_dest_len: usize,
+    pub slow_dep_mask: u32,
+    pub fast_pairs: Box<[(usize, usize, u16)]>,
+    pub fast_len: usize,
+    pub partition_gen: u64,
+    partition_route_gen: u64,
+    partition_design_gen: u64,
 }
 impl Default for SoundRoutes {
     fn default() -> Self {
@@ -557,13 +685,81 @@ impl Default for SoundRoutes {
             varying_len: 0,
             targets: std::array::from_fn(|_| vec![0.; N + SPARSE_LIMIT].into_boxed_slice()),
             len: 0,
+            gen: 1,
+            active_dests: [0; N],
+            active_dest_len: 0,
+            dest_slot: [u16::MAX; N],
+            fast_targets_buf: [0; crate::audio_rate::TARGET_COUNT],
+            fast_target_len: 0,
+            has_structural_dest: false,
+            has_eco_dest: false,
+            has_audio_rate_dest: false,
+            has_adsr_dest: false,
+            has_osc_dest: [false; 3],
+            slow_pairs: vec![(0, 0, 0); SPARSE_LIMIT].into_boxed_slice(),
+            slow_len: 0,
+            slow_dest_slots: [0; SLOW_CACHE_LIMIT],
+            slow_dest_len: 0,
+            slow_dep_mask: 0,
+            fast_pairs: vec![(0, 0, 0); SPARSE_LIMIT].into_boxed_slice(),
+            fast_len: 0,
+            partition_gen: 1,
+            partition_route_gen: u64::MAX,
+            partition_design_gen: u64::MAX,
         }
     }
 }
 impl SoundRoutes {
+    #[inline]
+    pub fn is_dense(&self) -> bool {
+        self.len == SPARSE_LIMIT
+    }
+    #[inline]
+    pub fn pairs(&self) -> &[(usize, usize)] {
+        &self.pairs[..self.len]
+    }
+    #[inline]
+    pub fn active_dests(&self) -> &[usize] {
+        &self.active_dests[..self.active_dest_len]
+    }
+    #[inline]
+    pub fn fast_targets(&self) -> &[usize] {
+        &self.fast_targets_buf[..self.fast_target_len]
+    }
+    #[inline]
+    pub fn touches_key(&self, key: usize) -> bool {
+        self.is_dense() || self.dest_slot[key] != u16::MAX
+    }
+
+    pub fn demand_mask(&self, design: &crate::modulation::Design) -> u32 {
+        if self.is_dense() {
+            return u32::MAX;
+        }
+        let mut mask = 0u32;
+        for &(s, i) in &self.pairs[..self.len] {
+            mask |= 1u32 << s;
+            let code = design.modifiers.get(s, i);
+            if code & crate::modulation::MUTE == 0 {
+                if let Some(v) = code.checked_sub(1).filter(|&v| (v as usize) < SOURCES.len()) {
+                    mask |= 1u32 << v;
+                }
+            }
+        }
+        mask
+    }
+
     pub fn collect(&mut self, mixer: &Mixer, from: &Patch, to: &Patch) {
+        self.gen = self.gen.wrapping_add(1);
         self.len = 0;
         self.varying_len = 0;
+        self.active_dest_len = 0;
+        self.dest_slot.fill(u16::MAX);
+        self.fast_target_len = 0;
+        self.has_structural_dest = false;
+        self.has_eco_dest = false;
+        self.has_audio_rate_dest = false;
+        self.has_adsr_dest = false;
+        self.has_osc_dest = [false; 3];
         // Every voice uses the same set of potentially changing controls.
         self.count = 0;
         if mixer.active {
@@ -576,9 +772,11 @@ impl SoundRoutes {
                 {
                     self.changes[self.count] = i;
                     self.count += 1;
+                    self.register_dest(i);
                 }
             }
         }
+        let mut fast_seen = [false; N];
         // Accumulate one row at a time in contiguous passes. This avoids
         // jumping between six large patches for every empty route.
         for s in 0..SOURCES.len() {
@@ -595,8 +793,15 @@ impl SoundRoutes {
                     include(&scene.depth[s]);
                 }
             }
+            let is_fast_src = matches!(s, 0 | 1 | MAIN_MOD | AUX_MOD);
             for (i, present) in used.into_iter().enumerate() {
                 if present {
+                    self.register_dest(i);
+                    if is_fast_src && !fast_seen[i] && crate::audio_rate::supports(i) {
+                        fast_seen[i] = true;
+                        self.fast_targets_buf[self.fast_target_len] = i;
+                        self.fast_target_len += 1;
+                    }
                     // An invariant route still contributes to every note,
                     // but its depth is already present in the seeded patch.
                     if from.depth[s][i] != to.depth[s][i]
@@ -628,6 +833,192 @@ impl SoundRoutes {
                     &self.varying[..self.varying_len],
                 );
             }
+        }
+    }
+
+    #[inline]
+    fn register_dest(&mut self, i: usize) {
+        if self.dest_slot[i] == u16::MAX {
+            let slot = self.active_dest_len as u16;
+            self.dest_slot[i] = slot;
+            self.active_dests[self.active_dest_len] = i;
+            self.active_dest_len += 1;
+            self.has_structural_dest |= is_structural_dest(i);
+            self.has_eco_dest |= is_eco_dest(i);
+            self.has_audio_rate_dest |=
+                matches!(i, AUDIO | AUDIO_EXT_MAIN | AUDIO_EXT_AUX) || i == AUDIO + 1;
+            self.has_adsr_dest |= is_adsr_dest(i);
+            for osc in 0..3 {
+                self.has_osc_dest[osc] |= is_osc_dest(osc, i);
+            }
+        }
+    }
+
+    pub fn sync_partition(
+        &mut self,
+        design: &crate::modulation::Design,
+        base_knobs: &[f32; N],
+        design_gen: u64,
+    ) {
+        if self.partition_route_gen == self.gen && self.partition_design_gen == design_gen {
+            return;
+        }
+        self.partition_route_gen = self.gen;
+        self.partition_design_gen = design_gen;
+        self.partition_gen = self.partition_gen.wrapping_add(1);
+        self.slow_len = 0;
+        self.slow_dest_len = 0;
+        self.slow_dep_mask = 0;
+        self.fast_len = 0;
+        if self.is_dense() {
+            return;
+        }
+        // Sources that stay constant across most control ticks.
+        let mut slow_sources: u32 = (1 << VELOCITY)
+            | (1 << MOD_WHEEL)
+            | (1 << PRESSURE)
+            | (1 << SLIDE)
+            | (1 << KEY_SOURCE)
+            | (1 << PITCH_WHEEL)
+            | (1 << CHORD_SIZE)
+            | (1 << CHORD_SPAN);
+        for j in 0..2 {
+            let op_key = MATH + j * 7;
+            if crate::studio::pick(base_knobs[op_key], crate::studio::OPS.len()) == 0
+                && !self.touches_key(op_key)
+            {
+                slow_sources |= 1u32 << (9 + j);
+            }
+            if design.generators[j].mode == 0 {
+                slow_sources |= 1u32 << (11 + j);
+            }
+        }
+        // Build quick lookup for varying depths.
+        let mut varying_flag = [false; SPARSE_LIMIT];
+        let mut v_idx = 0usize;
+        let varying = &self.varying[..self.varying_len];
+        let mut slot_to_slow = [u16::MAX; N];
+        for (p_idx, &(s, i)) in self.pairs[..self.len].iter().enumerate() {
+            let flat = s * N + i;
+            while v_idx < varying.len() && varying[v_idx] < flat {
+                v_idx += 1;
+            }
+            if v_idx < varying.len() && varying[v_idx] == flat {
+                varying_flag[p_idx] = true;
+            }
+        }
+        for (p_idx, &(s, i)) in self.pairs[..self.len].iter().enumerate() {
+            let slot = self.dest_slot[i];
+            let code = design.modifiers.get(s, i);
+            let via_src = if code & crate::modulation::MUTE == 0 {
+                code.checked_sub(1).filter(|&v| (v as usize) < SOURCES.len())
+            } else {
+                None
+            };
+            let is_slow = !varying_flag[p_idx]
+                && (slow_sources & (1u32 << s) != 0)
+                && via_src.is_none_or(|v| slow_sources & (1u32 << v) != 0)
+                && design.timing.get(crate::timing::id(s, i)).is_none();
+            if is_slow {
+                let slow_slot = if slot_to_slow[slot as usize] != u16::MAX {
+                    Some(slot_to_slow[slot as usize])
+                } else if self.slow_dest_len < SLOW_CACHE_LIMIT {
+                    let sl = self.slow_dest_len as u16;
+                    slot_to_slow[slot as usize] = sl;
+                    self.slow_dest_slots[self.slow_dest_len] = slot;
+                    self.slow_dest_len += 1;
+                    Some(sl)
+                } else {
+                    None
+                };
+                if let Some(sl) = slow_slot {
+                    self.slow_pairs[self.slow_len] = (s, i, sl);
+                    self.slow_len += 1;
+                    self.slow_dep_mask |= 1u32 << s;
+                    if let Some(v) = via_src {
+                        self.slow_dep_mask |= 1u32 << v;
+                    }
+                    continue;
+                }
+            }
+            self.fast_pairs[self.fast_len] = (s, i, slot);
+            self.fast_len += 1;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_active(
+        &self,
+        p: &Patch,
+        feed: crate::timing::Feed<'_>,
+        design: &crate::modulation::Design,
+        direct: bool,
+        slow_bits: &mut [u32; SOURCES.len()],
+        slow_deltas: &mut [f32; SLOW_CACHE_LIMIT],
+        slow_gen: &mut u64,
+        out: &mut [f32],
+    ) {
+        debug_assert!(out.len() >= self.active_dest_len);
+        for (dst, &i) in out[..self.active_dest_len].iter_mut().zip(&self.active_dests[..self.active_dest_len]) {
+            *dst = p.knobs[i];
+        }
+        if self.slow_len != 0 {
+            let mut m = self.slow_dep_mask;
+            let mut dirty = *slow_gen != self.partition_gen;
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let bits = feed.raw[s].to_bits();
+                if slow_bits[s] != bits {
+                    slow_bits[s] = bits;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                slow_deltas[..self.slow_dest_len].fill(0.);
+                if direct {
+                    for &(s, i, sl) in &self.slow_pairs[..self.slow_len] {
+                        let depth = p.depth[s][i];
+                        if depth != 0. {
+                            slow_deltas[sl as usize] += feed.raw[s] * depth;
+                        }
+                    }
+                } else {
+                    for &(s, i, sl) in &self.slow_pairs[..self.slow_len] {
+                        let depth = p.depth[s][i];
+                        if depth != 0. {
+                            slow_deltas[sl as usize] += design.contribution(s, i, feed, depth, 0.);
+                        }
+                    }
+                }
+                *slow_gen = self.partition_gen;
+            }
+            for (&delta, &slot) in slow_deltas[..self.slow_dest_len]
+                .iter()
+                .zip(&self.slow_dest_slots[..self.slow_dest_len])
+            {
+                out[slot as usize] += delta;
+            }
+        }
+        if direct {
+            for &(s, i, slot) in &self.fast_pairs[..self.fast_len] {
+                let depth = p.depth[s][i];
+                if depth != 0. {
+                    out[slot as usize] += feed.raw[s] * depth;
+                }
+            }
+        } else {
+            for &(s, i, slot) in &self.fast_pairs[..self.fast_len] {
+                let depth = p.depth[s][i];
+                if depth != 0. {
+                    let v = &mut out[slot as usize];
+                    *v += design.contribution(s, i, feed, depth, *v);
+                }
+            }
+        }
+        for v in &mut out[..self.active_dest_len] {
+            *v = v.clamp(0., 1.);
         }
     }
 

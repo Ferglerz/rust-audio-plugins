@@ -204,14 +204,144 @@ pub fn distort_choice(k: &[f32; N], x: f32, amount: f32, kind: usize) -> f32 {
 }
 
 use serde::{Deserialize, Serialize};
+
+pub const ORBIT_POINTS: usize = 96;
+pub const GRAVITY_RADIUS: f32 = 0.42;
+const ORBIT_JUMP_THRESHOLD: f32 = 0.035;
+
+fn default_orbit_points() -> [[f32; 2]; ORBIT_POINTS] {
+    [[0.; 2]; ORBIT_POINTS]
+}
+
+fn save_orbit_points<S: serde::Serializer>(
+    points: &[[f32; 2]; ORBIT_POINTS],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    points.as_slice().serialize(s)
+}
+
+fn load_orbit_points<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<[[f32; 2]; ORBIT_POINTS], D::Error> {
+    let v = Vec::<[f32; 2]>::deserialize(d)?;
+    if v.len() > ORBIT_POINTS {
+        return Err(serde::de::Error::custom("too many orbit points"));
+    }
+    let mut out = [[0.; 2]; ORBIT_POINTS];
+    out[..v.len()].copy_from_slice(&v);
+    Ok(out)
+}
+
+#[inline]
+fn gravity_falloff(dist: f32, radius: f32) -> f32 {
+    if dist >= radius || radius <= 1e-6 {
+        return 0.;
+    }
+    let u = dist / radius;
+    1. - u * u * (3. - 2. * u)
+}
+
+#[inline]
+fn clamp_bend(a: [f32; 2], b: [f32; 2], bend: [f32; 2]) -> [f32; 2] {
+    let chord = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let max_len = (0.75 * chord).max(0.08).min(0.6);
+    let len = bend[0].hypot(bend[1]);
+    if len > max_len && len > 1e-6 {
+        let s = max_len / len;
+        [bend[0] * s, bend[1] * s]
+    } else {
+        bend
+    }
+}
+
+#[inline]
+fn eval_quad(a: [f32; 2], b: [f32; 2], bend: [f32; 2], u: f32) -> [f32; 2] {
+    let c = [0.5 * (a[0] + b[0]) + bend[0], 0.5 * (a[1] + b[1]) + bend[1]];
+    let inv = 1. - u;
+    let w0 = inv * inv;
+    let w1 = 2. * inv * u;
+    let w2 = u * u;
+    [
+        w0 * a[0] + w1 * c[0] + w2 * b[0],
+        w0 * a[1] + w1 * c[1] + w2 * b[1],
+    ]
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct OrbitGlide {
+    current: [f32; 2],
+    prev_target: [f32; 2],
+    remaining: f32,
+    initialized: bool,
+}
+
+impl OrbitGlide {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn trigger(&mut self, duration_s: f32) {
+        if self.initialized && duration_s > 0. {
+            self.remaining = self.remaining.max(duration_s);
+        }
+    }
+
+    pub fn position(&self) -> Option<[f32; 2]> {
+        self.initialized.then_some(self.current)
+    }
+
+    pub fn is_gliding(&self) -> bool {
+        self.remaining > 0.
+    }
+
+    pub fn step(&mut self, target: [f32; 2], dt: f32, fade_s: f32) -> [f32; 2] {
+        if !self.initialized {
+            self.current = target;
+            self.prev_target = target;
+            self.remaining = 0.;
+            self.initialized = true;
+            return target;
+        }
+        let jump = (target[0] - self.prev_target[0]).hypot(target[1] - self.prev_target[1]);
+        self.prev_target = target;
+        if jump > ORBIT_JUMP_THRESHOLD && fade_s > 0.001 {
+            let duration = (fade_s * jump.clamp(0.15, 1.0)).max(dt);
+            self.remaining = self.remaining.max(duration);
+        }
+        if self.remaining > 0. {
+            let t = (dt / self.remaining).min(1.);
+            self.current[0] += t * (target[0] - self.current[0]);
+            self.current[1] += t * (target[1] - self.current[1]);
+            self.remaining = (self.remaining - dt).max(0.);
+        } else {
+            self.current = target;
+        }
+        self.current
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pad {
     pub nodes: [[f32; 2]; SLOTS.len()],
     pub disabled: [bool; SLOTS.len()],
-    pub path: [[f32; 2]; 32],
+    #[serde(
+        serialize_with = "save_orbit_points",
+        deserialize_with = "load_orbit_points"
+    )]
+    pub path: [[f32; 2]; ORBIT_POINTS],
+    #[serde(
+        default = "default_orbit_points",
+        serialize_with = "save_orbit_points",
+        deserialize_with = "load_orbit_points"
+    )]
+    pub bends: [[f32; 2]; ORBIT_POINTS],
     pub count: u8,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub per_voice: bool,
 }
 impl Default for Pad {
     fn default() -> Self {
@@ -225,104 +355,304 @@ impl Default for Pad {
                 [0.10056, 0.37021],
             ],
             disabled: [false; SLOTS.len()],
-            path: [[0.; 2]; 32],
+            path: [[0.; 2]; ORBIT_POINTS],
+            bends: [[0.; 2]; ORBIT_POINTS],
             count: 0,
             paused: false,
+            closed: false,
+            per_voice: false,
         }
     }
 }
 impl Pad {
-    pub fn advance(&self, phase: f32, dt: f32, k: &[f32; N], bpm: f32) -> f32 {
+    pub fn advance_with_speed(&self, phase: f32, dt: f32, speed: f32) -> f32 {
         if self.paused {
             phase
         } else {
-            (phase + dt * pad_speed(k[200], k[199], bpm)).fract()
+            (phase + dt * speed).fract()
         }
     }
+    pub fn advance(&self, phase: f32, dt: f32, k: &[f32; N], bpm: f32) -> f32 {
+        self.advance_with_speed(phase, dt, pad_speed(k[200], k[199], bpm))
+    }
+
+    pub fn segment_count(&self) -> usize {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n < 2 {
+            0
+        } else if self.closed {
+            n
+        } else {
+            n - 1
+        }
+    }
+
+    pub fn eval_segment(&self, seg: usize, u: f32) -> [f32; 2] {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n == 0 {
+            return [0.5, 0.5];
+        }
+        if n == 1 {
+            return self.path[0];
+        }
+        let a = self.path[seg % n];
+        let b = self.path[(seg + 1) % n];
+        eval_quad(a, b, self.bends[seg % n], u)
+    }
+
+    pub fn clear_path(&mut self) {
+        self.count = 0;
+        self.closed = false;
+        self.bends = [[0.; 2]; ORBIT_POINTS];
+    }
+
+    /// Record a new drawn point. As older strokes accumulate, progressively
+    /// simplify the prefix into smooth quadratic Bezier segments.
+    pub fn record_point(&mut self, v: [f32; 2]) {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n == 0 {
+            self.path[0] = v;
+            self.bends[0] = [0.; 2];
+            self.count = 1;
+            return;
+        }
+        let prev = self.path[n - 1];
+        if (v[0] - prev[0]).hypot(v[1] - prev[1]) < 0.008 {
+            return;
+        }
+        if n >= ORBIT_POINTS - 8 {
+            let prefix = (n * 2 / 3).max(4);
+            let target = (n * 2 / 3).max(8);
+            self.simplify_range(prefix, target, 0.08);
+        }
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n >= ORBIT_POINTS {
+            self.simplify_range(n, ORBIT_POINTS * 2 / 3, 1.0);
+        }
+        let n = (self.count as usize).min(ORBIT_POINTS - 1);
+        self.path[n] = v;
+        self.bends[n] = [0.; 2];
+        self.count = (n + 1) as u8;
+        if n >= 2 {
+            self.fit_smooth_bend(n - 2);
+            self.fit_smooth_bend(n - 1);
+        }
+    }
+
+    /// Smoothly simplify redundant collinear/low-error knots after drawing
+    /// completes while preserving curvature via quadratic Bezier bends.
+    pub fn finish_draw(&mut self) {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n >= 4 {
+            self.simplify_range(n, 4, 0.006);
+        }
+        if self.closed {
+            self.update_closing_bend();
+        }
+    }
+
+    pub fn set_closed(&mut self, closed: bool) {
+        self.closed = closed;
+        if closed {
+            self.update_closing_bend();
+        } else if self.count > 0 {
+            let last = (self.count as usize).min(ORBIT_POINTS) - 1;
+            self.bends[last] = [0.; 2];
+        }
+    }
+
+    pub fn update_closing_bend(&mut self) {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n < 2 {
+            return;
+        }
+        if n == 2 {
+            self.bends[1] = [0.; 2];
+            return;
+        }
+        let a = self.path[n - 1];
+        let b = self.path[0];
+        let prev = self.path[n - 2];
+        let next = self.path[1];
+        // Estimate smooth quadratic bend from outgoing tangent at end and incoming tangent at start.
+        let t0 = [a[0] - prev[0], a[1] - prev[1]];
+        let t1 = [next[0] - b[0], next[1] - b[1]];
+        let bend = [0.22 * (t0[0] - t1[0]), 0.22 * (t0[1] - t1[1])];
+        self.bends[n - 1] = clamp_bend(a, b, bend);
+    }
+
+    pub fn rebuild_bends(&mut self) {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        self.bends = [[0.; 2]; ORBIT_POINTS];
+        if n < 3 {
+            return;
+        }
+        for seg in 0..n - 1 {
+            self.fit_smooth_bend(seg);
+        }
+        if self.closed {
+            self.update_closing_bend();
+        }
+    }
+
+    fn fit_smooth_bend(&mut self, seg: usize) {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if seg + 1 >= n {
+            return;
+        }
+        let a = self.path[seg];
+        let b = self.path[seg + 1];
+        let prev = if seg > 0 { self.path[seg - 1] } else { a };
+        let next = if seg + 2 < n { self.path[seg + 2] } else { b };
+        // Catmull-Rom midpoint offset converted to quadratic Bezier bend.
+        let t0 = [0.5 * (b[0] - prev[0]), 0.5 * (b[1] - prev[1])];
+        let t1 = [0.5 * (next[0] - a[0]), 0.5 * (next[1] - a[1])];
+        let bend = [0.25 * (t0[0] - t1[0]), 0.25 * (t0[1] - t1[1])];
+        self.bends[seg] = clamp_bend(a, b, bend);
+    }
+
+    fn simplify_range(&mut self, mut limit: usize, min_count: usize, max_err: f32) {
+        let mut n = (self.count as usize).min(ORBIT_POINTS);
+        limit = limit.min(n);
+        while n > min_count && limit >= 3 {
+            let mut best_k = None;
+            let mut best_err = f32::INFINITY;
+            let mut best_bend = [0.; 2];
+            for k in 1..limit - 1 {
+                let a = self.path[k - 1];
+                let m = self.path[k];
+                let b = self.path[k + 1];
+                let b0 = self.bends[k - 1];
+                let b1 = self.bends[k];
+                // Midpoint of the two-segment chain including existing bends.
+                let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                let m_eff = [
+                    m[0] + 0.25 * (b0[0] + b1[0]),
+                    m[1] + 0.25 * (b0[1] + b1[1]),
+                ];
+                let cand_bend = clamp_bend(a, b, [2. * (m_eff[0] - mid[0]), 2. * (m_eff[1] - mid[1])]);
+                // Measure max deviation at quarter points against the two original segments.
+                let q1_old = eval_quad(a, m, b0, 0.5);
+                let q2_old = eval_quad(m, b, b1, 0.5);
+                let q1_new = eval_quad(a, b, cand_bend, 0.25);
+                let q2_new = eval_quad(a, b, cand_bend, 0.75);
+                let mid_new = eval_quad(a, b, cand_bend, 0.5);
+                let e0 = (q1_old[0] - q1_new[0]).hypot(q1_old[1] - q1_new[1]);
+                let e1 = (q2_old[0] - q2_new[0]).hypot(q2_old[1] - q2_new[1]);
+                let em = (m[0] - mid_new[0]).hypot(m[1] - mid_new[1]);
+                let err = e0.max(e1).max(em);
+                if err < best_err {
+                    best_err = err;
+                    best_k = Some(k);
+                    best_bend = cand_bend;
+                }
+            }
+            let Some(k) = best_k else {
+                break;
+            };
+            if best_err > max_err {
+                break;
+            }
+            self.bends[k - 1] = best_bend;
+            self.path.copy_within(k + 1..n, k);
+            self.bends.copy_within(k + 1..n, k);
+            n -= 1;
+            limit -= 1;
+        }
+        self.count = n as u8;
+    }
+
     pub fn pos(&self, k: &[f32; N], phase: f32) -> [f32; 2] {
         let m = pick(k[199], 6);
-        let n = (self.count as usize).min(32);
+        let n = (self.count as usize).min(ORBIT_POINTS);
         if m == 0 || n < 2 {
             return [k[196], k[197]];
         }
+        let segs = self.segment_count();
         let t = match m {
             2 => 1. - phase,
             3 => 1. - (2. * phase - 1.).abs(),
             4 => ((phase * n as f32).floor() * 0.618034).fract(),
             _ => phase,
         };
-        let p = t * (n - 1) as f32;
-        let i = (p as usize).min(n - 2);
-        std::array::from_fn(|j| {
-            (self.path[i][j]
-                + (p - i as f32) * (self.path[i + 1][j] - self.path[i][j])
-                + k[196 + j]
-                - 0.5)
-                .clamp(0., 1.)
-        })
+        let p = t * segs as f32;
+        let seg = (p as usize).min(segs - 1);
+        let u = (p - seg as f32).clamp(0., 1.);
+        let pt = self.eval_segment(seg, u);
+        // Unrestricted 2D space: allow X/Y offset to translate freely without clamping.
+        [pt[0] + k[196] - 0.5, pt[1] + k[197] - 0.5]
     }
+
+    pub fn xy(&self, k: &[f32; N], phase: f32, note: u8) -> [f32; 2] {
+        let offset = k[201] * (note as f32 / 12.);
+        let mut xy = self.pos(k, (phase + offset).fract());
+        if k[209] != 0. {
+            const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
+            xy[0] += sin_turns((phase * 31.416 + note as f32) * INV_TAU) * k[209] * 0.16;
+            xy[1] += sin_turns((phase * 43.982 + note as f32) * INV_TAU + 0.25) * k[209] * 0.16;
+        }
+        xy
+    }
+
     pub fn active(&self, p: &Patch) -> bool {
         let k = &p.knobs;
+        let moved_inward = self
+            .nodes
+            .iter()
+            .zip(self.disabled)
+            .any(|(node, off)| {
+                !off && (node[0] - 0.5).hypot(node[1] - 0.5) < GRAVITY_RADIUS - 1e-4
+            });
         k[196] != 0.5
             || k[197] != 0.5
             || k[209] != 0.
+            || moved_inward
             || (self.count >= 2 && pick(k[199], 6) != 0)
             || p.depth
                 .iter()
                 .any(|r| [196, 197, 199, 209].iter().any(|&i| r[i] != 0.))
     }
 
-    // Resolve the cursor in the triangle between centre and the planets
-    // either side of it. The two coefficients are also distances along
-    // the spokes. Project points outside the polygon onto its boundary.
+    /// Distance-based 2D gravity field: each planet pulls smoothly from anywhere
+    /// in 2D space without polygon clamping or two-ray restrictions.
+    #[cfg(test)]
     pub fn weights_at(&self, xy: [f32; 2]) -> crate::morph::Weights {
-        let [x, y] = xy.map(|v| v - 0.5);
-        let mut weights = [0.; SLOTS.len()];
-        if x == 0. && y == 0. {
-            return weights;
-        }
-        // Nodes can be rearranged. Pick the closest ray on each side.
-        let mut sides = [None; 2];
-        let mut best = [f32::NEG_INFINITY; 2];
-        for (i, node) in self.nodes.iter().enumerate() {
-            let [a, b] = node.map(|v| v - 0.5);
-            let det = a * y - b * x;
-            let dot = x * a + y * b;
-            if det.abs() < 1e-7 && dot > 0. {
-                weights[i] = (dot / (a * a + b * b)).min(1.);
-                return weights;
-            }
-            let side = usize::from(det < 0.);
-            let score = dot / det.abs();
-            if score > best[side] {
-                best[side] = score;
-                sides[side] = Some((i, a, b));
-            }
-        }
-        if let [Some((i, a, b)), Some((j, c, d))] = sides {
-            let det = a * d - b * c;
-            if det > 1e-7 {
-                let u = x * d - y * c;
-                let v = a * y - b * x;
-                let scale = det.max(u + v);
-                weights[i] = u / scale;
-                weights[j] = v / scale;
-            }
-        }
-        weights
+        self.weights_at_with_gravity(xy, [0.; SLOTS.len()])
     }
 
-    pub fn point(&self, weights: crate::morph::Weights) -> [f32; 2] {
-        let total = weights.iter().sum::<f32>().max(1.);
-        std::array::from_fn(|axis| {
-            0.5 + self
-                .nodes
-                .iter()
-                .zip(weights)
-                .map(|(node, w)| (node[axis] - 0.5) * w)
-                .sum::<f32>()
-                / total
+    pub fn weights_at_with_gravity(
+        &self,
+        xy: [f32; 2],
+        gravity: crate::morph::Weights,
+    ) -> crate::morph::Weights {
+        std::array::from_fn(|i| {
+            let g = gravity[i].clamp(0., 1.);
+            let d = (xy[0] - self.nodes[i][0]).hypot(xy[1] - self.nodes[i][1]);
+            let prox = gravity_falloff(d, GRAVITY_RADIUS);
+            let well = if prox > 0. && g > 0. {
+                prox.powf(1. / (1. + 2. * g))
+            } else {
+                prox
+            };
+            (g + (1. - g) * well).clamp(0., 1.)
         })
+    }
+
+    pub fn apply_xy(
+        &self,
+        weights: &mut crate::morph::Weights,
+        enabled: [bool; SLOTS.len()],
+        xy: [f32; 2],
+    ) {
+        let gravity = *weights;
+        let combined = self.weights_at_with_gravity(xy, gravity);
+        for (i, w) in weights.iter_mut().enumerate() {
+            if !enabled[i] {
+                *w = 0.;
+            } else if !self.disabled[i] {
+                *w = combined[i];
+            }
+        }
     }
 
     pub fn apply(
@@ -333,18 +663,8 @@ impl Pad {
         phase: f32,
         note: u8,
     ) {
-        let offset = k[201] * (note as f32 / 12.);
-        let mut xy = self.pos(k, (phase + offset).fract());
-        if k[209] != 0. {
-            xy[0] += (phase * 31.416 + note as f32).sin() * k[209] * 0.16;
-            xy[1] += (phase * 43.982 + note as f32).cos() * k[209] * 0.16;
-        }
-        let orbit = self.weights_at(xy);
-        for (i, w) in weights.iter_mut().enumerate() {
-            if enabled[i] && !self.disabled[i] {
-                *w = (*w + orbit[i]).min(1.);
-            }
-        }
+        let xy = self.xy(k, phase, note);
+        self.apply_xy(weights, enabled, xy);
     }
 }
 pub fn pad_speed(n: f32, mode: f32, bpm: f32) -> f32 {
@@ -355,17 +675,73 @@ pub fn pad_speed(n: f32, mode: f32, bpm: f32) -> f32 {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[inline(always)]
+fn mix_u64(mut h: u64, v: u32) -> u64 {
+    h ^= v as u64;
+    h.wrapping_mul(0x100000001b3)
+}
+
+#[derive(Clone, Copy)]
 pub struct Processor {
-    phases: [f32; 2],
+    pub phases: [f32; 2],
+    pub last_t: [f32; 2],
     gate: bool,
     value: [f32; 2],
     prev: [f32; 2],
     gesture_y: [f32; EXPRESSION_SOURCES.len()],
+    gen_speed_key: [u64; 2],
+    gen_speed_hz: [f32; 2],
+    gen_phase_key: [u32; 2],
+    gen_gen: [u32; 2],
+    gen_val: [f32; 2],
+    gesture_key: [u64; EXPRESSION_SOURCES.len()],
+    gesture_raw: [f32; EXPRESSION_SOURCES.len()],
+    gesture_settled: u8,
+    math_key: [u64; 2],
+    math_out: [f32; 2],
+    math_settled: u8,
+}
+impl Default for Processor {
+    fn default() -> Self {
+        Self {
+            phases: [0.; 2],
+            last_t: [f32::NAN; 2],
+            gate: false,
+            value: [0.; 2],
+            prev: [0.; 2],
+            gesture_y: [0.; EXPRESSION_SOURCES.len()],
+            gen_speed_key: [u64::MAX; 2],
+            gen_speed_hz: [0.; 2],
+            gen_phase_key: [u32::MAX; 2],
+            gen_gen: [u32::MAX; 2],
+            gen_val: [0.; 2],
+            gesture_key: [u64::MAX; EXPRESSION_SOURCES.len()],
+            gesture_raw: [0.; EXPRESSION_SOURCES.len()],
+            gesture_settled: 0,
+            math_key: [u64::MAX; 2],
+            math_out: [0.; 2],
+            math_settled: 0,
+        }
+    }
 }
 impl Processor {
+    #[allow(dead_code)]
     pub fn process(&mut self, k: &[f32; N], src: &mut crate::morph::Sources, dt: f32, right: bool) {
+        self.process_cached(k, src, dt, right, u32::MAX);
+    }
+
+    pub fn process_cached(
+        &mut self,
+        k: &[f32; N],
+        src: &mut crate::morph::Sources,
+        dt: f32,
+        right: bool,
+        mask: u32,
+    ) {
         for j in 0..2 {
+            if mask & (1u32 << (9 + j)) == 0 {
+                continue;
+            }
             let i = MATH + j * 7;
             let op = pick(k[i], OPS.len());
             if op == 0 {
@@ -373,6 +749,18 @@ impl Processor {
             }
             let a = src[pick(k[i + 1], SOURCES.len())];
             let b = src[pick(k[i + 2], SOURCES.len())];
+            let mut key = 0xcbf29ce484222325u64;
+            key = mix_u64(key, (op as u32) | ((right as u32) << 8));
+            key = mix_u64(key, a.to_bits());
+            key = mix_u64(key, b.to_bits());
+            key = mix_u64(key, k[i + 3].to_bits());
+            key = mix_u64(key, k[i + 4].to_bits());
+            key = mix_u64(key, k[i + 5].to_bits());
+            key = mix_u64(key, k[i + 6].to_bits());
+            if op != 10 && (self.math_settled & (1 << j) != 0) && self.math_key[j] == key {
+                src[9 + j] = self.math_out[j];
+                continue;
+            }
             let old = self.value[j];
             let mut x = match op {
                 1 => a + b,
@@ -405,19 +793,31 @@ impl Processor {
                 let steps = 1. + (k[i + 5] * 31.).round();
                 x = (x * steps).round() / steps;
             }
+            let target_x = x;
             let lag = k[i + 4].powi(2) * 2. + if op == 5 || op == 9 { 0.025 } else { 0. };
             if lag > 0. {
                 let delta = x - old;
-                x = old
-                    + if op == 5 {
+                x = if delta.abs() <= 1e-7 {
+                    x
+                } else {
+                    old + if op == 5 {
                         delta.clamp(-dt / lag, dt / lag)
                     } else {
                         delta * dt / (dt + lag)
-                    };
+                    }
+                };
             }
             self.value[j] = x;
-            src[9 + j] = (x * (1. + 3. * k[i + 3]) + if right { k[i + 6] } else { -k[i + 6] })
+            let out = (x * (1. + 3. * k[i + 3]) + if right { k[i + 6] } else { -k[i + 6] })
                 .clamp(-1., 1.);
+            src[9 + j] = out;
+            self.math_key[j] = key;
+            self.math_out[j] = out;
+            if op != 10 && (x - target_x).abs() <= 1e-7 {
+                self.math_settled |= 1 << j;
+            } else {
+                self.math_settled &= !(1 << j);
+            }
         }
     }
 }
@@ -1064,6 +1464,7 @@ impl GestureSpec {
             }, // Resonance Duck
         }
     }
+    #[cfg(test)]
     pub fn evaluate_raw(self, src: &crate::morph::Sources, ctx: crate::formula::Context) -> f32 {
         let base = match self.driver {
             0 => src[PRESSURE],
@@ -1191,6 +1592,7 @@ impl GestureGenerator {
             && (self.spec.driver as usize) < GESTURE_DRIVERS.len()
             && (self.spec.combine as usize) < GESTURE_COMBINES.len()
     }
+    #[cfg(test)]
     pub fn evaluate_raw(
         &self,
         phase: f32,
@@ -1205,6 +1607,7 @@ impl GestureGenerator {
     }
 }
 impl Processor {
+    #[cfg(test)]
     pub fn evaluate_gestures(
         &mut self,
         settings: &crate::modulation::Settings,
@@ -1236,6 +1639,97 @@ impl Processor {
             src[id] = output;
         }
     }
+
+    pub fn evaluate_gestures_cached(
+        &mut self,
+        settings: &crate::modulation::Settings,
+        cache: &crate::modulation::ModCache,
+        src: &mut crate::morph::Sources,
+        ctx: crate::formula::Context,
+        dt: f32,
+        mask: u32,
+    ) {
+        let mut evaluated = 0u8;
+        for (j, g) in settings.design.gestures.iter().enumerate() {
+            let src_id = EXPRESSION_SOURCES[j];
+            if mask & (1u32 << src_id) == 0 {
+                continue;
+            }
+            evaluated |= 1 << j;
+            if g.mode == ExpressionMode::Direct {
+                self.gesture_y[j] = src[src_id];
+                self.gesture_settled |= 1 << j;
+                continue;
+            }
+            let gc = &cache.gestures[j];
+            let target = if g.mode == ExpressionMode::Shaped {
+                let base = match g.spec.driver {
+                    0 => src[PRESSURE],
+                    1 => ctx.dz,
+                    2 => src[SLIDE],
+                    3 => ctx.key,
+                    4 => src[3],
+                    5 => src[2],
+                    6 => (src[0] + 1.) * 0.5,
+                    _ => ctx.env,
+                }
+                .clamp(0., 1.);
+                let mut key = 0xcbf29ce484222325u64;
+                key = mix_u64(key, base.to_bits());
+                key = mix_u64(key, ctx.key.to_bits());
+                key = mix_u64(key, src[SLIDE].to_bits());
+                if g.spec.combine == 2 {
+                    key = mix_u64(key, src[PRESSURE].to_bits());
+                }
+                key = mix_u64(key, gc.gen);
+                if self.gesture_key[j] == key {
+                    if self.gesture_settled & (1 << j) != 0 {
+                        continue;
+                    }
+                    self.gesture_raw[j]
+                } else {
+                    let v = gc.evaluate_shaped(base, ctx.key, src[SLIDE], src[PRESSURE]);
+                    self.gesture_key[j] = key;
+                    self.gesture_raw[j] = v;
+                    self.gesture_settled &= !(1 << j);
+                    v
+                }
+            } else {
+                // ExpressionMode::Formula
+                if g.formula.is_constant() {
+                    g.formula.constant()
+                } else if gc.use_lut {
+                    gc.sample_lut(self.phases[0])
+                } else {
+                    g.formula.evaluate_with(self.phases[0], 0., src, ctx)
+                }
+            };
+            let old = self.gesture_y[j];
+            let ms = if target < old {
+                crate::timing::TIMES[g.spec.persist as usize % crate::timing::TIMES.len()]
+            } else {
+                crate::timing::TIMES[g.spec.rise as usize % crate::timing::TIMES.len()]
+            };
+            let next = if ms == 0 || (target - old).abs() <= 1e-7 {
+                if g.mode == ExpressionMode::Shaped || g.formula.is_constant() {
+                    self.gesture_settled |= 1 << j;
+                } else {
+                    self.gesture_settled &= !(1 << j);
+                }
+                target
+            } else {
+                self.gesture_settled &= !(1 << j);
+                old + (target - old) * (dt / (dt + 0.001 * ms as f32))
+            };
+            self.gesture_y[j] = next.clamp(0., 1.);
+        }
+        // Every expression reads the same input frame, even across sources.
+        for (j, id) in EXPRESSION_SOURCES.into_iter().enumerate() {
+            if evaluated & (1 << j) != 0 {
+                src[id] = self.gesture_y[j];
+            }
+        }
+    }
     #[cfg(test)]
     pub fn generate(
         &mut self,
@@ -1257,6 +1751,7 @@ impl Processor {
             gate,
         );
     }
+    #[allow(dead_code)]
     pub fn generate_with(
         &mut self,
         settings: &crate::modulation::Settings,
@@ -1281,11 +1776,109 @@ impl Processor {
                 *phase = 0.;
             }
             let t = *phase;
+            self.last_t[j] = t;
             src[11 + j] = if g.mode == 5 {
                 g.formula.evaluate_with(t, g.sample(t), src, ctx)
             } else {
                 g.sample(t)
             };
+            *phase = match g.mode {
+                2 => (t + step).min(1.),
+                3 if gate => (t + step).min(0.75),
+                3 => (t + step).min(1.),
+                _ => (t + step).fract(),
+            };
+        }
+        self.gate = gate;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_cached(
+        &mut self,
+        settings: &crate::modulation::Settings,
+        cache: &crate::modulation::ModCache,
+        src: &mut crate::morph::Sources,
+        ctx: crate::formula::Context,
+        dt: f32,
+        gate: bool,
+        shared: Option<(&Self, &crate::morph::Sources)>,
+        mask: u32,
+    ) {
+        for (j, g) in settings.design.generators.iter().enumerate() {
+            if g.mode == 0 || (mask & (1u32 << (11 + j)) == 0) {
+                continue;
+            }
+            let speed = src[11 + j];
+            let speed_key = mix_u64(
+                mix_u64(speed.to_bits() as u64, settings.bpm.to_bits()),
+                g.sync as u32,
+            );
+            if self.gen_speed_key[j] != speed_key {
+                self.gen_speed_key[j] = speed_key;
+                self.gen_speed_hz[j] = if g.sync {
+                    pad_speed(speed, 0., settings.bpm)
+                } else {
+                    rate(speed)
+                };
+            }
+            let step = dt * self.gen_speed_hz[j];
+            let phase = &mut self.phases[j];
+            if gate && !self.gate {
+                *phase = 0.;
+            }
+            let t = *phase;
+            self.last_t[j] = t;
+            let gc = &cache.generators[j];
+            let val = if g.mode == 5 {
+                if g.formula.is_constant() {
+                    g.formula.constant()
+                } else if gc.use_lut {
+                    let tb = t.to_bits();
+                    if tb == self.gen_phase_key[j] && self.gen_gen[j] == gc.gen {
+                        self.gen_val[j]
+                    } else {
+                        let v = gc.sample_lut(t);
+                        self.gen_phase_key[j] = tb;
+                        self.gen_gen[j] = gc.gen;
+                        self.gen_val[j] = v;
+                        v
+                    }
+                } else {
+                    let mut reused = None;
+                    if !g.formula.uses_ctx() {
+                        if let Some((sh_proc, sh_src)) = shared {
+                            if t.to_bits() == sh_proc.last_t[j].to_bits() {
+                                let mut deps = g.formula.source_mask();
+                                let mut same = true;
+                                while deps != 0 {
+                                    let s = deps.trailing_zeros() as usize;
+                                    deps &= deps - 1;
+                                    if src[s].to_bits() != sh_src[s].to_bits() {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                if same {
+                                    reused = Some(sh_src[11 + j]);
+                                }
+                            }
+                        }
+                    }
+                    reused.unwrap_or_else(|| g.formula.evaluate_with(t, g.sample(t), src, ctx))
+                }
+            } else {
+                let tb = t.to_bits();
+                if tb == self.gen_phase_key[j] && self.gen_gen[j] == gc.gen {
+                    self.gen_val[j]
+                } else {
+                    let v = g.sample(t);
+                    self.gen_phase_key[j] = tb;
+                    self.gen_gen[j] = gc.gen;
+                    self.gen_val[j] = v;
+                    v
+                }
+            };
+            src[11 + j] = val;
             *phase = match g.mode {
                 2 => (t + step).min(1.),
                 3 if gate => (t + step).min(0.75),

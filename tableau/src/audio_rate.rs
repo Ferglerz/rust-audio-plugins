@@ -75,6 +75,7 @@ const TARGETS: [usize; FILTER_ROUTES + 44] = [
     DRIVE_C,
 ];
 
+pub const TARGET_COUNT: usize = FILTER_ROUTES + 44;
 pub fn supports(key: usize) -> bool {
     TARGETS.contains(&key)
 }
@@ -94,6 +95,8 @@ pub struct Fast {
     dt: f32,
     filters: [crate::timing::Filter; crate::timing::LIMIT],
     step: [f32; 2],
+    last_audio_knob: [u32; 2],
+    last_rate: u32,
     ext_depth: [f32; 2],
     len: usize,
     pub filter: bool,
@@ -106,6 +109,8 @@ impl Default for Fast {
             dt: 0.,
             filters: Default::default(),
             step: [0.; 2],
+            last_audio_knob: [u32::MAX; 2],
+            last_rate: u32::MAX,
             ext_depth: [0.; 2],
             len: 0,
             filter: false,
@@ -137,6 +142,8 @@ impl Fast {
         self.len = 0;
         self.filter = false;
         self.step = [0.; 2];
+        self.last_audio_knob = [u32::MAX; 2];
+        self.last_rate = u32::MAX;
         self.ext_depth = [0.; 2];
         self.phase = [0.; 2];
     }
@@ -145,6 +152,7 @@ impl Fast {
         patch: &Patch,
         sources: crate::timing::Feed<'_>,
         settings: &Settings,
+        sound_routes: Option<&crate::morph::SoundRoutes>,
         target: &mut [f32; N],
         rate: f32,
     ) {
@@ -152,15 +160,27 @@ impl Fast {
         self.filter = false;
         let design = &settings.design;
         self.dt = 1. / rate;
+        let rate_bits = rate.to_bits();
+        let rate_changed = self.last_rate != rate_bits;
+        self.last_rate = rate_bits;
         for j in 0..2 {
-            self.step[j] = audio_hz(target[AUDIO + j]).min(rate * 0.22) / rate;
+            let bits = target[AUDIO + j].to_bits();
+            if rate_changed || self.last_audio_knob[j] != bits {
+                self.last_audio_knob[j] = bits;
+                self.step[j] = audio_hz(target[AUDIO + j]).min(rate * 0.22) / rate;
+            }
             if self.step[j] == 0. {
                 self.phase[j] = 0.;
             }
         }
         self.ext_depth = [target[AUDIO_EXT_MAIN], target[AUDIO_EXT_AUX]];
         let src_ids = [0usize, 1, MAIN_MOD, AUX_MOD];
-        for &key in &TARGETS {
+        let sparse = sound_routes.filter(|r| !r.is_dense());
+        let candidates: &[usize] = match sparse {
+            Some(r) => r.fast_targets(),
+            None => &TARGETS,
+        };
+        for &key in candidates {
             let mut route = Assignment {
                 key,
                 ..Default::default()
@@ -190,15 +210,121 @@ impl Fast {
             // Rebuild the unmodulated baseline before clamping. Subtracting
             // from an already clipped target would bias full-depth sweeps.
             let mut base = patch.knobs[key];
-            for (s, row) in patch.depth.iter().enumerate() {
-                let replaced = (s < 2 && self.step[s] > 0.)
-                    || (s == MAIN_MOD && self.ext_depth[0] > 0.0001)
-                    || (s == AUX_MOD && self.ext_depth[1] > 0.0001);
-                if !replaced && row[key] != 0. {
-                    base += design.contribution(s, key, sources, row[key], base);
+            if let Some(r) = sparse {
+                for &(s, i) in r.pairs() {
+                    if i != key {
+                        continue;
+                    }
+                    let replaced = (s < 2 && self.step[s] > 0.)
+                        || (s == MAIN_MOD && self.ext_depth[0] > 0.0001)
+                        || (s == AUX_MOD && self.ext_depth[1] > 0.0001);
+                    let d = patch.depth[s][key];
+                    if !replaced && d != 0. {
+                        base += design.contribution(s, key, sources, d, base);
+                    }
+                }
+            } else {
+                for (s, row) in patch.depth.iter().enumerate() {
+                    let replaced = (s < 2 && self.step[s] > 0.)
+                        || (s == MAIN_MOD && self.ext_depth[0] > 0.0001)
+                        || (s == AUX_MOD && self.ext_depth[1] > 0.0001);
+                    if !replaced && row[key] != 0. {
+                        base += design.contribution(s, key, sources, row[key], base);
+                    }
                 }
             }
             target[key] = base.clamp(0., 1.);
+            self.filter |= TARGETS[..FILTER_ROUTES].contains(&key);
+            self.routes[self.len] = route;
+            self.len += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_active(
+        &mut self,
+        patch: &Patch,
+        sources: crate::timing::Feed<'_>,
+        settings: &Settings,
+        routes: &crate::morph::SoundRoutes,
+        active_targets: &mut [f32],
+        rate: f32,
+    ) {
+        self.len = 0;
+        self.filter = false;
+        let design = &settings.design;
+        self.dt = 1. / rate;
+        let rate_bits = rate.to_bits();
+        let rate_changed = self.last_rate != rate_bits;
+        self.last_rate = rate_bits;
+        let read_k = |k: usize, active: &[f32]| -> f32 {
+            let slot = routes.dest_slot[k];
+            if slot != u16::MAX {
+                active[slot as usize]
+            } else {
+                patch.knobs[k]
+            }
+        };
+        for j in 0..2 {
+            let v = read_k(AUDIO + j, active_targets);
+            let bits = v.to_bits();
+            if rate_changed || self.last_audio_knob[j] != bits {
+                self.last_audio_knob[j] = bits;
+                self.step[j] = audio_hz(v).min(rate * 0.22) / rate;
+            }
+            if self.step[j] == 0. {
+                self.phase[j] = 0.;
+            }
+        }
+        self.ext_depth = [
+            read_k(AUDIO_EXT_MAIN, active_targets),
+            read_k(AUDIO_EXT_AUX, active_targets),
+        ];
+        let src_ids = [0usize, 1, MAIN_MOD, AUX_MOD];
+        for &key in routes.fast_targets() {
+            let mut route = Assignment {
+                key,
+                ..Default::default()
+            };
+            for j in 0..2 {
+                if self.step[j] > 0. {
+                    route.gain[j] =
+                        patch.depth[j][key] * via(design.modifiers.get(j, key), sources.raw);
+                    route.map[j] = design.map(j, key);
+                    if let Some(i) = design.timing.get(crate::timing::id(j, key)) {
+                        route.timing[j] = i as u8 + 1;
+                    }
+                }
+            }
+            for j in 0..2 {
+                let s = src_ids[2 + j];
+                if self.ext_depth[j] > 0.0001 {
+                    route.gain[2 + j] = patch.depth[s][key]
+                        * self.ext_depth[j]
+                        * via(design.modifiers.get(s, key), sources.raw);
+                    route.map[2 + j] = design.map(s, key);
+                }
+            }
+            if route.gain == [0.; 4] {
+                continue;
+            }
+            let mut base = patch.knobs[key];
+            for &(s, i) in routes.pairs() {
+                if i != key {
+                    continue;
+                }
+                let replaced = (s < 2 && self.step[s] > 0.)
+                    || (s == MAIN_MOD && self.ext_depth[0] > 0.0001)
+                    || (s == AUX_MOD && self.ext_depth[1] > 0.0001);
+                let d = patch.depth[s][key];
+                if !replaced && d != 0. {
+                    base += design.contribution(s, key, sources, d, base);
+                }
+            }
+            let slot = routes.dest_slot[key];
+            if slot != u16::MAX {
+                active_targets[slot as usize] = base.clamp(0., 1.);
+            }
             self.filter |= TARGETS[..FILTER_ROUTES].contains(&key);
             self.routes[self.len] = route;
             self.len += 1;
@@ -209,6 +335,7 @@ impl Fast {
         &mut self,
         k: &mut [f32; N],
         settings: &Settings,
+        cache: &crate::modulation::ModCache,
         right: bool,
         ext_main: f32,
         ext_aux: f32,
@@ -219,7 +346,7 @@ impl Fast {
         let mut sample = [0.; 4];
         for (j, x) in sample[..2].iter_mut().enumerate() {
             if self.step[j] > 0. {
-                *x = settings.design.lfos[j].value(self.phase[j], k[RATE_1 + 1 + 2 * j], right);
+                *x = cache.lfos[j].value(self.phase[j], k[RATE_1 + 1 + 2 * j], right);
                 self.phase[j] = (self.phase[j] + self.step[j]).fract();
             }
         }

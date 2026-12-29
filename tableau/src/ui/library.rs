@@ -6,6 +6,7 @@ use crate::{
     program::{self, Edit, Program},
 };
 use nih_plug::prelude::FloatParam;
+use nih_plug_vizia::widgets::util::ModifiersExt;
 use pleasant_ui::param;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -632,8 +633,59 @@ impl Surface {
                 _ => return true,
             }
         }
+        if matches!(
+            e,
+            WindowEvent::MouseDown(..)
+                | WindowEvent::MouseUp(..)
+                | WindowEvent::MouseScroll(..)
+                | WindowEvent::CharInput(_)
+        ) || matches!(e, WindowEvent::KeyDown(code, _) if !matches!(code, Code::AltLeft | Code::AltRight))
+        {
+            self.alt_tap = false;
+        }
         match e {
-            WindowEvent::FocusOut => self.tab_down = false,
+            WindowEvent::FocusOut => {
+                self.tab_down = false;
+                self.alt_down = false;
+                self.alt_tap = false;
+            }
+            WindowEvent::KeyDown(Code::AltLeft | Code::AltRight, _) => {
+                let other_mods = cx.modifiers().command()
+                    || cx.modifiers().contains(Modifiers::CTRL)
+                    || cx.modifiers().shift();
+                if !self.alt_down
+                    && !other_mods
+                    && self.expression.is_none()
+                    && self.browser.naming.is_none()
+                    && !self.browser.searching
+                    && self.rename.is_none()
+                    && self.drag.is_none()
+                {
+                    self.alt_down = true;
+                    self.alt_tap = true;
+                }
+                return false;
+            }
+            WindowEvent::KeyUp(Code::AltLeft | Code::AltRight, _) => {
+                self.alt_down = false;
+                if std::mem::take(&mut self.alt_tap) {
+                    if self.inspector.open {
+                        self.inspector.show(false);
+                    } else {
+                        let hovered = self.hover.and_then(|(hx, hy)| self.raw_hit_at(hx, hy));
+                        if self.orbit_expanded
+                            || !hovered.is_some_and(|hit| self.inspect_parameter(hit))
+                        {
+                            if self.page == Page::Library {
+                                self.open_page(Page::Library);
+                            }
+                            self.inspector.show(true);
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
             WindowEvent::KeyUp(Code::Tab, _) => return std::mem::take(&mut self.tab_down),
             WindowEvent::KeyDown(Code::Tab, _) => {
                 if self.tab_down {

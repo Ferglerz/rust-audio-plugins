@@ -306,7 +306,7 @@ impl Surface {
         d.line(30., 588., 855., 588., LINE, 1.);
         let (s, i, scene) = routing::parts(self.matrix.selected());
         let label = if scene {
-            format!("{}  →  Morph {}", SOURCES[s], SLOTS[i])
+            format!("{}  →  Gravity {}", SOURCES[s], SLOTS[i])
         } else {
             format!("{}  →  {}", SOURCES[s], self.destination_name(i))
         };

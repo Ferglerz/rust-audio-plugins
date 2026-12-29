@@ -69,7 +69,7 @@ pub struct Controls {
     pub cue: IntParam,
     #[id = "t47_fade"]
     pub fade: FloatParam,
-    #[nested(array, group = "Morph")]
+    #[nested(array, group = "Gravity")]
     pub morph: [Morph; SLOTS.len()],
     #[nested(array, group = "Live")]
     pub live: Box<[Destination]>,
@@ -136,7 +136,7 @@ impl Default for Controls {
             fade: FloatParam::new("Cue fade", 0.16, UNIT)
                 .with_value_to_string(Arc::new(|v| time_label(fade_ms(v)))),
             morph: array::from_fn(|i| Morph {
-                amount: FloatParam::new(format!("Morph {}", SLOTS[i]), 0., UNIT)
+                amount: FloatParam::new(format!("Gravity {}", SLOTS[i]), 0., UNIT)
                     .with_value_to_string(percent()),
             }),
             connections: (0..CONNECTIONS).map(SceneRoute::new).collect(),
@@ -253,7 +253,7 @@ pub struct SceneRoute {
 impl SceneRoute {
     fn new(index: usize) -> Self {
         let (source, slot) = pair(index);
-        let name = format!("{} to Morph {}", SOURCES[source], slot + 1);
+        let name = format!("{} to Gravity {}", SOURCES[source], slot + 1);
         Self {
             depth: FloatParam::new(&name, 0., FloatRange::Linear { min: -1., max: 1. })
                 .with_value_to_string(Arc::new(|v| format!("{:+.1}%", v * 100.))),

@@ -363,7 +363,7 @@ impl Surface {
             Hit::LibraryOption(LibraryControl::Target) => (
                 (1..=4)
                     .map(|i| format!("Macro {i}"))
-                    .chain(SLOTS.map(|s| format!("Morph {s}")))
+                    .chain(SLOTS.map(|s| format!("Gravity {s}")))
                     .collect(),
                 b.target,
             ),

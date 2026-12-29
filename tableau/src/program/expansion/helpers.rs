@@ -304,11 +304,12 @@ pub fn set_orbit_path(
     p.live.knobs[201] = note_offset.clamp(0., 1.);
     p.live.knobs[209] = jitter.clamp(0., 1.);
     let pad = &mut p.design.pad;
-    let count = path.len().min(32);
+    let count = path.len().min(crate::studio::ORBIT_POINTS);
     pad.count = count as u8;
     for (dst, &[x, y]) in pad.path.iter_mut().zip(path.iter().take(count)) {
         *dst = [x.clamp(0., 1.), y.clamp(0., 1.)];
     }
+    pad.rebuild_bends();
 }
 
 pub fn clamp_patch(patch: &mut Patch) {

@@ -376,9 +376,9 @@ impl Availability {
             Hit::Cue(c) if c >= FIRST && matches!(ui.drag, Some(events::Drag::Route(_))) => {
                 self.value(Value::Morph(c - FIRST))
             }
-            Hit::OrbitPad | Hit::OrbitButton(0 | 1 | 3 | 4) if self.solo => SOLO,
-            Hit::OrbitButton(1) if self.design.pad.count < 2 => {
-                Blocked("Record an Orbit path to enable playback.")
+            Hit::OrbitPad | Hit::OrbitButton(0 | 1 | 3 | 4 | 6 | 7) if self.solo => SOLO,
+            Hit::OrbitButton(1 | 6) if self.design.pad.count < 2 => {
+                Blocked("Record an Orbit path to enable playback or loop closure.")
             }
             Hit::Generator(3) if self.design.generators[ui.generator()].mode == 0 => {
                 Blocked("Select a playback mode or draw a curve to enable the generator clock.")

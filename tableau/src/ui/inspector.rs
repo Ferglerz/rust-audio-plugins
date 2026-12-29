@@ -393,7 +393,7 @@ impl Surface {
                 let bank = self.controls.bank.read();
                 let name = bank.slots[i].as_ref().map_or("Empty", |v| v.name.as_str());
                 (
-                    format!("Morph {} · {name}", SLOTS[i]),
+                    format!("Gravity {} · {name}", SLOTS[i]),
                     self.controls
                         .scene_weights(&bank, &patch, f.orbit, f.note as u8)[i],
                     weight[i],
@@ -527,23 +527,24 @@ impl Surface {
             let [(depth, _), (via_rect, _), (map, _), (mute, _), (remove, _)] =
                 row(j, k, inspector.timing);
             let y = mute.1;
-            let (amount, code, silent, mode, signal, editable) = if scene {
+            let (amount, code, silent, mode, signal, via_gain, editable) = if scene {
                 let r = self.controls.connections[connection(s, i)].value();
-                let feed = if r.per_note {
+                let feed = if r.per_note && f.voices > 0 {
                     f.timing.feed(&f.sources)
                 } else {
                     f.shared_timing.feed(&f.shared)
                 };
                 let code = design.scene_via[s][i];
                 let mode = design.scene[s][i];
-                let v =
-                    r.offset(s, feed.at(s, N + i), mode, &design.responses) * via(code, feed.raw);
+                let vg = via(code, feed.raw);
+                let v = r.offset(s, feed.at(s, N + i), mode, &design.responses) * vg;
                 (
                     r.depth,
                     code,
                     r.bypass,
                     mode,
                     if solo.is_some() { 0. } else { v },
+                    vg,
                     true,
                 )
             } else {
@@ -554,14 +555,20 @@ impl Surface {
                 } else {
                     manual
                 };
-                let v =
-                    design.contribution(s, i, f.timing.feed(&f.sources), live, f.knobs[i]);
+                let feed = if f.voices > 0 {
+                    f.timing.feed(&f.sources)
+                } else {
+                    f.shared_timing.feed(&f.shared)
+                };
+                let vg = via(code, feed.raw);
+                let v = design.contribution(s, i, feed, live, f.knobs[i]);
                 (
                     if manual.abs() < 1e-5 { live } else { manual },
                     code,
                     code & MUTE != 0,
                     design.map(s, i),
                     v,
+                    vg,
                     manual.abs() >= 1e-5,
                 )
             };
@@ -634,19 +641,49 @@ impl Surface {
                 } else {
                     let (x, top, w, h) = depth;
                     let cy = top + h * 0.5;
-                    paint::slider_fill(d, (x, cy, w), 7., 0.5, 0.5 + amount * 0.5, c);
-                    if f.voices > 0 && !silent && !blocked {
-                        let marker = x + w * (0.5 + 0.5 * signal);
-                        d.line(marker, cy - 6., marker, cy + 6., TEXT, 1.7);
-                    }
-                    if d.is_hovered(depth) && editable {
-                        d.outline(depth, c);
-                    }
                     let src = (code & !MUTE)
                         .checked_sub(1)
                         .map(usize::from)
                         .filter(|&v| v < SOURCES.len());
                     let via_ink = src.map_or(TEXT, |v| SOURCE[v]);
+                    let live_source = matches!(
+                        s,
+                        0 | 1
+                            | 4
+                            | 7..=12
+                            | 15
+                            | 16
+                            | PITCH_WHEEL
+                            | CHORD_SIZE
+                            | CHORD_SPAN
+                            | GAIN_REDUCTION
+                            | MAIN_MOD
+                            | AUX_MOD
+                    );
+                    if src.is_some() && !silent && !blocked {
+                        // Show configured max depth dimmed and VIA-scaled effective depth bright.
+                        paint::slider_fill(
+                            d,
+                            (x, cy, w),
+                            7.,
+                            0.5,
+                            0.5 + amount * 0.5,
+                            tint(c, 0.28),
+                        );
+                        let effective = (amount * via_gain).clamp(-1., 1.);
+                        paint::slider_fill(d, (x, cy, w), 7., 0.5, 0.5 + effective * 0.5, c);
+                        let cap = x + w * (0.5 + 0.5 * effective);
+                        d.line(cap, cy - 5., cap, cy + 5., via_ink, 1.6);
+                    } else {
+                        paint::slider_fill(d, (x, cy, w), 7., 0.5, 0.5 + amount * 0.5, c);
+                    }
+                    if !silent && !blocked && (f.voices > 0 || live_source) {
+                        let marker = x + w * (0.5 + 0.5 * signal.clamp(-1., 1.));
+                        d.line(marker, cy - 6., marker, cy + 6., TEXT, 1.7);
+                    }
+                    if d.is_hovered(depth) && editable {
+                        d.outline(depth, c);
+                    }
                     let chip = |d: &mut Draw, r, ink, on| {
                         if d.is_hovered(r) {
                             d.panel_fill(r, tint(ink, 0.19));
@@ -655,6 +692,15 @@ impl Surface {
                         }
                     };
                     chip(d, via_rect, via_ink, src.is_some());
+                    if src.is_some() && !silent && !blocked {
+                        d.rect(
+                            via_rect.0 + 2.,
+                            via_rect.1 + via_rect.3 - 2.,
+                            (via_rect.2 - 4.) * via_gain.clamp(0., 1.),
+                            2.,
+                            via_ink,
+                        );
+                    }
                     d.with_label_font(|d| {
                         d.text_centered(
                             via_rect.0 + via_rect.2 * 0.5,

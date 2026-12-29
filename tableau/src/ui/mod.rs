@@ -250,6 +250,8 @@ struct Surface {
     orbit_slide: Option<(f32, std::time::Instant)>,
     group_menu: bool,
     tab_down: bool,
+    alt_down: bool,
+    alt_tap: bool,
     matrix: matrix::State,
     confirm_clear: bool,
     rename: Option<SceneRename>,
@@ -312,6 +314,8 @@ impl Surface {
             orbit_slide: None,
             group_menu: false,
             tab_down: false,
+            alt_down: false,
+            alt_tap: false,
             matrix: Default::default(),
             confirm_clear: false,
             rename: None,
@@ -426,7 +430,7 @@ impl Surface {
             );
         }
         let row = ORBIT_OPTIONS.iter().position(|&i| i == key).unwrap();
-        (900., 370. + 46. * row as f32, 230., 39.)
+        (900., 370. + 40. * row as f32, 230., 34.)
     }
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.raw_hit_at(x, y).filter(|&h| !self.state(h).blocked())
@@ -454,6 +458,12 @@ impl Surface {
                 return Some(Hit::OrbitPad);
             }
             if point_in_rect(x, y, ORBIT_HIT) {
+                if point_in_rect(x, y, WIDE_PER_VOICE) {
+                    return Some(Hit::OrbitButton(7));
+                }
+                if point_in_rect(x, y, WIDE_CLOSE_LOOP) {
+                    return Some(Hit::OrbitButton(6));
+                }
                 if point_in_rect(x, y, WIDE_RESET) {
                     return Some(Hit::OrbitButton(3));
                 }
@@ -471,6 +481,12 @@ impl Surface {
         if self.orbit_menu && point_in_rect(x, y, ORBIT_MENU) {
             if point_in_rect(x, y, panel_button(3)) {
                 return Some(Hit::OrbitButton(3));
+            }
+            if point_in_rect(x, y, panel_button(7)) {
+                return Some(Hit::OrbitButton(7));
+            }
+            if point_in_rect(x, y, panel_button(8)) {
+                return Some(Hit::OrbitButton(6));
             }
             return ORBIT_OPTIONS
                 .into_iter()
@@ -733,13 +749,15 @@ impl Surface {
         self.hover.and_then(|(x, y)| self.hit_at(x, y))
     }
     // Vizia normally moves keyboard focus before dispatching Tab. Intercept
-    // plain Tab in this single-surface editor so the next press comes back.
+    // plain Tab and Option/Alt taps in this single-surface editor even while
+    // focus still sits on the root entity.
     fn listen_for_tab(cx: &mut Context) {
         cx.add_listener(|ui: &mut Surface, cx, event| {
             event.map(|window: &WindowEvent, meta| {
                 if matches!(
                     window,
-                    WindowEvent::KeyDown(Code::Tab, _) | WindowEvent::KeyUp(Code::Tab, _)
+                    WindowEvent::KeyDown(Code::Tab | Code::AltLeft | Code::AltRight, _)
+                        | WindowEvent::KeyUp(Code::Tab | Code::AltLeft | Code::AltRight, _)
                 ) && (cx.is_focused() || cx.focused() == Entity::root())
                 {
                     let (x, y) = ui.hover.unwrap_or((-1., -1.));

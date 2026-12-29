@@ -755,7 +755,7 @@ pub fn hit_for_view(
     if over(ORBIT_HIT) {
         return Some(Hit::OrbitPad);
     }
-    for i in [0, 1, 2, 4, 5] {
+    for i in [0, 1, 6, 4, 5, 2] {
         if over(panel_button(i)) {
             return Some(Hit::OrbitButton(i));
         }
@@ -1731,7 +1731,7 @@ pub fn fav_rect(i: usize) -> Rect {
 pub fn filter_tag_chip(i: usize) -> Rect {
     let col = (i % 3) as f32;
     let row = (i / 3) as f32;
-    (FILTER_X + col * 82., 141. + row * 29., 76., 25.)
+    (FILTER_X + col * 82., 140. + row * 25., 76., 22.)
 }
 pub const TAG_DIALOG: Rect = (372., 184., 408., 318.);
 pub const TAG_CANCEL: Rect = (590., 450., 77., 32.);
@@ -1739,7 +1739,7 @@ pub const TAG_DONE: Rect = (675., 450., 85., 32.);
 pub fn tag_checkbox(i: usize) -> Rect {
     let col = (i % 3) as f32;
     let row = (i / 3) as f32;
-    (392. + col * 124., 261. + row * 34., 120., 28.)
+    (392. + col * 124., 256. + row * 31., 120., 26.)
 }
 pub fn load_part_chip(i: usize) -> Rect {
     let col = (i % 2) as f32;
@@ -1837,11 +1837,13 @@ pub fn wide_graph() -> Rect {
     let (x, y, w, h) = wide_pad();
     (x + 24., y + 24., w - 48., h - 48.)
 }
-pub const WIDE_RESET: Rect = (900., 557., 230., 36.);
+pub const WIDE_PER_VOICE: Rect = (900., 532., 112., 30.);
+pub const WIDE_CLOSE_LOOP: Rect = (1018., 532., 112., 30.);
+pub const WIDE_RESET: Rect = (900., 568., 230., 28.);
 pub const WIDE_ORBIT: Rect = (16. - LEFT, 64., 858. + LEFT, 588.);
 pub const ORBIT_GRAPH: Rect = (909., 376., 212., 212.);
 pub const ORBIT_HIT: Rect = (899., 366., 232., 232.);
-pub const ORBIT_MENU: Rect = (548., 302., 326., 152.);
+pub const ORBIT_MENU: Rect = (548., 280., 326., 196.);
 pub const ORBIT_OPTIONS: [usize; 4] = [199, 200, 209, 201];
 pub fn orbit_control(key: usize) -> Rect {
     if key == 196 || key == 197 {
@@ -1850,7 +1852,7 @@ pub fn orbit_control(key: usize) -> Rect {
     let i = ORBIT_OPTIONS.iter().position(|&v| v == key).unwrap();
     (
         562. + 154. * (i % 2) as f32,
-        355. + 46. * (i / 2) as f32,
+        333. + 46. * (i / 2) as f32,
         144.,
         39.,
     )
@@ -1918,12 +1920,15 @@ pub fn orbit_screen((x, y, w, h): Rect, v: [f32; 2]) -> (f32, f32) {
 }
 pub fn panel_button(i: usize) -> Rect {
     match i {
-        0 => (953., 334., 31., 27.),
-        1 => (989., 334., 31., 27.),
-        4 => (1025., 334., 31., 27.),
-        5 => (1061., 334., 31., 27.),
-        2 => (1097., 334., 34., 27.),
-        3 => (777., 313., 82., 28.),
+        0 => (949., 334., 27., 27.),
+        1 => (980., 334., 27., 27.),
+        6 => (1011., 334., 27., 27.),
+        4 => (1042., 334., 27., 27.),
+        5 => (1073., 334., 27., 27.),
+        2 => (1104., 334., 27., 27.),
+        3 => (777., 291., 82., 28.),
+        7 => (562., 428., 144., 34.),
+        8 => (716., 428., 144., 34.),
         _ => unreachable!(),
     }
 }
