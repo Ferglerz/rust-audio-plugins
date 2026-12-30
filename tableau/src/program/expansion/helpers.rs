@@ -514,10 +514,10 @@ fn apply_curated_features(p: &mut Program, name: &str) {
         "Hydro Droplet" | "Woodpecker Tap" | "Glitch Micro Bell" | "Resonant Bubble" => {
             Some(PeConfig {
                 enabled: true,
-                target: if matches!(name, "Glitch Micro Bell" | "Resonant Bubble") {
-                    PeTarget::Grains
-                } else {
+                target: if k[BODY] > 0. && name == "Woodpecker Tap" {
                     PeTarget::Resonator
+                } else {
+                    PeTarget::All
                 },
                 rate_hz: 4.4,
                 probability: 0.65,
@@ -530,11 +530,7 @@ fn apply_curated_features(p: &mut Program, name: &str) {
         }
         "Metallic Rain" | "Neural Swarm" => Some(PeConfig {
             enabled: true,
-            target: if name == "Metallic Rain" {
-                PeTarget::All
-            } else {
-                PeTarget::Grains
-            },
+            target: PeTarget::All,
             rate_hz: 4.2,
             probability: 0.66,
             regularity: 0.20,
@@ -545,7 +541,10 @@ fn apply_curated_features(p: &mut Program, name: &str) {
         }),
         _ => None,
     };
-    if let Some(cfg) = pe {
+    if let Some(mut cfg) = pe {
+        if cfg.target == PeTarget::Resonator && k[BODY] <= 0. {
+            cfg.target = PeTarget::All;
+        }
         p.design.prob_excite = cfg;
     }
 }

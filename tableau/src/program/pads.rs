@@ -88,7 +88,14 @@ pub(super) fn build(p: &mut Program, i: usize) {
         p.live.knobs[b + crate::effects::POWER] = 1.;
     }
     if matches!(i, 5 | 8) {
-        // Earth: The Old Reservoir & Drowned Orchard — gentle pressure-sensitive water ripples.
+        // Earth: The Old Reservoir & Drowned Orchard — subtle water-drop resonator + gentle prob_excite.
+        let k = &mut p.live.knobs;
+        k[BODY] = 0.14;
+        k[225] = 1. / 6.; // Glass / water drop overtones
+        k[226] = 0.45;
+        k[228] = 0.42;
+        k[229] = 0.35;
+        k[BODY_FREQ_DAMP] = 0.40;
         p.design.prob_excite = crate::prob_excite::Config {
             enabled: true,
             target: crate::prob_excite::Target::Resonator,

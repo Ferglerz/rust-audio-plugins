@@ -2333,6 +2333,20 @@ mod tests {
             let name = preset.name;
             let patch = Program::shipped(index);
             assert!(patch.valid(), "{name}");
+            if patch.design.prob_excite.enabled
+                && patch.design.prob_excite.target == crate::prob_excite::Target::Resonator
+            {
+                assert!(
+                    patch.live.knobs[BODY] > 0.,
+                    "{name}: prob_excite targets Resonator but BODY == 0"
+                );
+            }
+            if patch.design.body_topology != crate::studio::BodyTopology::Single {
+                assert!(
+                    patch.live.knobs[BODY] > 0.,
+                    "{name}: coupled body topology set but BODY == 0"
+                );
+            }
 
             if matches!(index, 7..=42 | 48..=52 | 54 | 73..=77) {
                 assert!(

@@ -75,17 +75,17 @@ const GAIN: [f32; COUNT] = [
 pub(super) fn build(p: &mut Program, index: usize) {
     let (family, i) = locate(index);
     (family.voice)(p, i);
-    // Coupled dual resonators on resonant acoustic hits & probabilistic droplets on foley percussion.
+    // Coupled dual resonators on mallets with active Body & probabilistic droplets on foley percussion.
     let name = entry(index).name;
     if p.live.knobs[BODY] > 0. {
         match name {
-            "Concert Marimba" | "Copper Timpani" | "Orchard Taiko" => {
+            "Concert Marimba" | "Boxwood Xylophone" | "Gourd Balafon" => {
                 p.design.body_topology = crate::studio::BodyTopology::Serial;
                 p.live.knobs[BODY_B_MATERIAL] = 0.; // Wood resonance chamber
                 p.live.knobs[BODY_B_TUNE] = 0.25; // -12 st
                 p.live.knobs[BODY_COUPLING] = 0.42;
             }
-            "Motor Vibes" | "Kettle Gong" | "Cloud Bowl" => {
+            "Bamboo Calung" | "Stone Chimes" => {
                 p.design.body_topology = crate::studio::BodyTopology::Parallel;
                 p.live.knobs[BODY_B_MATERIAL] = 1. / 6.; // Glass shimmer overtones
                 p.live.knobs[BODY_B_TUNE] = 0.75; // +12 st
@@ -95,6 +95,12 @@ pub(super) fn build(p: &mut Program, index: usize) {
         }
     }
     if matches!(name, "Rainstick" | "Leaking Tap") {
+        let k = &mut p.live.knobs;
+        k[BODY] = 0.18;
+        k[225] = if name == "Rainstick" { 0. } else { 1. / 6. }; // Wood vs Glass droplet
+        k[226] = 0.50;
+        k[228] = 0.32;
+        k[229] = 0.42;
         p.design.prob_excite = crate::prob_excite::Config {
             enabled: true,
             target: crate::prob_excite::Target::Resonator,
