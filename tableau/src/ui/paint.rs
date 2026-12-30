@@ -2601,6 +2601,7 @@ fn is_sympathy_key(key: usize) -> bool {
 
 fn is_sustainer_key(key: usize) -> bool {
     DRIVES.contains(&key)
+        || FILTER_TONES.iter().any(|&t| key == t + 2)
         || matches!(key, 27 | MIX | 227 | BODY_FEEDBACK)
         || (NETWORK..MATRIX_MIX).contains(&key)
         || (NOISE_FM..NOISE_END).contains(&key)

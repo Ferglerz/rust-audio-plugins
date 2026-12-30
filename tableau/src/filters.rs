@@ -272,6 +272,7 @@ pub struct Rack {
     states: [[[State; 2]; 2]; FILTERS],
     input_drive: [InputDrive; FILTERS],
     pub post_drive: [bool; FILTERS],
+    pub extra_drive: f32,
     pub split: bool,
     pub extra: bool,
     second_active: bool,
@@ -311,7 +312,7 @@ impl Rack {
         for j in 0..FILTERS {
             let tone = FILTER_TONES[j];
             let shape = crate::studio::pick(k[tone + 3], crate::studio::SHAPES.len());
-            self.input_drive[j].prepare(shape, k[tone + 2], rate);
+            self.input_drive[j].prepare(shape, (k[tone + 2] + self.extra_drive).min(1.), rate);
             if (j == 1 && !self.second_active) || (j == 2 && !self.third_active) {
                 continue;
             }
@@ -360,7 +361,8 @@ impl Rack {
     }
     #[inline]
     pub fn tick(&mut self, k: &[f32; N], buses: [[f32; 2]; FILTERS], ch: usize) -> f32 {
-        let pre = |x| shape(x, k[MIX], k[MIX + 1], k[curve_y(MIX)]);
+        let pre_drive = (k[MIX] + self.extra_drive * 0.5).min(1.);
+        let pre = |x| shape(x, pre_drive, k[MIX + 1], k[curve_y(MIX)]);
         let pair = self.filtered(
             pre(buses[0][ch]),
             if self.second_active {
@@ -419,7 +421,8 @@ impl Rack {
             }
             return;
         }
-        let pre = |x: &mut f32| *x = shape(*x, k[MIX], k[MIX + 1], k[curve_y(MIX)]);
+        let pre_drive = (k[MIX] + self.extra_drive * 0.5).min(1.);
+        let pre = |x: &mut f32| *x = shape(*x, pre_drive, k[MIX + 1], k[curve_y(MIX)]);
         a.iter_mut().for_each(pre);
         if self.second_active {
             b.iter_mut().for_each(pre);
@@ -1187,13 +1190,15 @@ impl Rack {
             } else {
                 1.
             };
+            let pre_drive = (k[MIX] + self.extra_drive * 0.5).min(1.);
+            let filt_drive = (k[t + 2] + self.extra_drive).min(1.);
             let mut input: [f32; LEN] = std::array::from_fn(|i| {
-                shape(bus[i] * side, k[MIX], k[MIX + 1], k[curve_y(MIX)]) + feed[i] * gain
+                shape(bus[i] * side, pre_drive, k[MIX + 1], k[curve_y(MIX)]) + feed[i] * gain
             });
             let post_drive = self.post_drive[j];
-            if !post_drive && k[t + 2] != 0. {
+            if !post_drive && filt_drive != 0. {
                 for x in &mut input {
-                    *x = self.input_drive[j].tick(k, *x, k[t + 2], ch);
+                    *x = self.input_drive[j].tick(k, *x, filt_drive, ch);
                 }
             }
             for i in 0..LEN {
@@ -1245,9 +1250,9 @@ impl Rack {
                     wet_sum[i] += weight * special[i];
                 }
             }
-            if post_drive && k[t + 2] != 0. {
+            if post_drive && filt_drive != 0. {
                 for x in &mut wet_sum {
-                    *x = self.input_drive[j].tick(k, *x, k[t + 2], ch);
+                    *x = self.input_drive[j].tick(k, *x, filt_drive, ch);
                 }
             }
             for i in 0..LEN {

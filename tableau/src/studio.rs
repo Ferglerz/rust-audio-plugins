@@ -1956,6 +1956,7 @@ pub struct Body {
     was_released: bool,
     sympathy_exc: f32,
     bow_boost: f32,
+    decay_boost: f32,
 }
 fn fill_body_modes(
     modes: &mut [Mode],
@@ -1964,6 +1965,7 @@ fn fill_body_modes(
     k: &[f32; N],
     rate: f32,
     released: bool,
+    decay_eff: f32,
 ) {
     if modes.is_empty() {
         return;
@@ -1971,7 +1973,7 @@ fn fill_body_modes(
     let stiffness = k[233];
     let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
     let rel_damp = k[BODY_REL_DAMP].clamp(0., 1.);
-    let base_time = 0.03 + 16. * k[228].powi(2);
+    let base_time = 0.03 + 16. * decay_eff.powi(2);
     let mut sum_sq = 0f32;
     for (i, mode) in modes.iter_mut().enumerate() {
         let n = i as f32 + 1.;
@@ -2017,12 +2019,13 @@ impl Body {
         let (count_a, count_b) = topology.split_budget(total);
         let rel_flag = if released { 1. } else { 0. };
         let topo_flag = topology as u8 as f32;
+        let decay_eff = (k[228] + self.decay_boost).clamp(0., 1.);
         // Strike, bow, feedback, coupling and mix change excitation, not mode coefficients.
         let inputs = [
             hz,
             rate,
             k[225],
-            k[228],
+            decay_eff,
             k[229],
             k[BODY_FREQ_DAMP],
             k[231],
@@ -2048,7 +2051,7 @@ impl Body {
         self.mode_inputs = inputs;
         let base_a = hz * (4. * (k[231] - 0.5)).exp2();
         let base_b = hz * (4. * (k[BODY_B_TUNE] - 0.5)).exp2();
-        fill_body_modes(&mut self.modes[..count_a], k[225], base_a, k, rate, released);
+        fill_body_modes(&mut self.modes[..count_a], k[225], base_a, k, rate, released, decay_eff);
         fill_body_modes(
             &mut self.modes[count_a..count_a + count_b],
             k[BODY_B_MATERIAL],
@@ -2056,6 +2059,7 @@ impl Body {
             k,
             rate,
             released,
+            decay_eff,
         );
     }
 
@@ -2067,9 +2071,9 @@ impl Body {
         }
     }
 
-    /// Inject bounded voice-coupled Sympathy bridge excitation and Sustainer bow boost.
+    /// Inject bounded voice-coupled Sympathy excitation/decay and Sustainer bow boost.
     #[inline]
-    pub fn set_voice_coupling(&mut self, sympathy_exc: f32, bow_boost: f32) {
+    pub fn set_voice_coupling(&mut self, sympathy_exc: f32, bow_boost: f32, decay_boost: f32) {
         self.sympathy_exc = if sympathy_exc.is_finite() {
             sympathy_exc.clamp(-0.6, 0.6)
         } else {
@@ -2077,6 +2081,11 @@ impl Body {
         };
         self.bow_boost = if bow_boost.is_finite() {
             bow_boost.clamp(0., 0.45)
+        } else {
+            0.
+        };
+        self.decay_boost = if decay_boost.is_finite() {
+            decay_boost.clamp(0., 0.15)
         } else {
             0.
         };
@@ -2117,11 +2126,12 @@ impl Body {
 
         let rel_flag = if released { 1. } else { 0. };
         let topo_flag = topology as u8 as f32;
+        let decay_eff = (k[228] + self.decay_boost).clamp(0., 1.);
         let inputs = [
             hz,
             rate,
             k[225],
-            k[228],
+            decay_eff,
             k[229],
             k[BODY_FREQ_DAMP],
             k[231],
@@ -2155,7 +2165,7 @@ impl Body {
         let b = 0.045 * stiffness * stiffness;
         let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
         let rel_damp = k[BODY_REL_DAMP].clamp(0., 1.);
-        let decay_scale = (4. * (k[228] - 0.5)).exp2();
+        let decay_scale = (4. * (decay_eff - 0.5)).exp2();
         let tilt = (k[232] - 0.5) * 0.8;
         let mut sum_sq = 0f32;
         for (i, mode) in self.modes[..count_a].iter_mut().enumerate() {
@@ -2196,6 +2206,7 @@ impl Body {
                 k,
                 rate,
                 released,
+                decay_eff,
             );
         }
     }
@@ -2283,6 +2294,7 @@ impl Body {
         let symp = self.sympathy_exc;
         self.sympathy_exc = 0.;
         self.bow_boost = 0.;
+        self.decay_boost = 0.;
         let bow_drive = if bow > 0.0001 {
             let vel = (self.last_y - self.prev_y).clamp(-4., 4.);
             let bow_vel = 0.25 + 0.9 * bow;

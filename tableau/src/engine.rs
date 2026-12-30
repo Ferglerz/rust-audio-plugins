@@ -1071,7 +1071,8 @@ impl Engine {
         let gate = self.voices.iter().any(Voice::gated);
         self.prepare_shared(gate, dt);
         let direct = self.mod_cache.direct_routes;
-        self.coupling = self.effects.voice_coupling(self.chord_consonance());
+        let consonance = self.chord_consonance();
+        self.coupling = self.effects.voice_coupling(consonance);
         let newest = self
             .voices
             .iter()
@@ -1087,7 +1088,7 @@ impl Engine {
         // A single stereo insert chain follows the newest sounding voice,
         // including its scene weights. Shared sources take over during tails.
         self.prepare_effects();
-        self.coupling = self.effects.voice_coupling(self.chord_consonance());
+        self.coupling = self.effects.voice_coupling(consonance);
     }
 
     fn chord_consonance(&self) -> f32 {

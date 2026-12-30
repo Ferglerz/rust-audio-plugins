@@ -1033,7 +1033,7 @@ impl Voice {
                 [crate::unison::Response::default(); 3]
             };
             if coupling_active {
-                use crate::effects::{HALO_BIT, SUSTAINER_BIT, SYMPATHY_BIT, VINTAGE_BIT};
+                use crate::effects::{HALO_BIT, VINTAGE_BIT};
                 if coupling.active_mask & VINTAGE_BIT != 0 {
                     let base_seed =
                         self.seed.wrapping_add(if is_right { 0x517c_c1b7 } else { 0x9e37_79b9 });
@@ -1079,15 +1079,6 @@ impl Voice {
                         color[u + 1] = (color[u + 1] + detune_nudge).clamp(0., 1.);
                         color[u + 2] = (color[u + 2] + spread_nudge).clamp(0., 1.);
                     }
-                }
-                if coupling.active_mask & SYMPATHY_BIT != 0 && color[BODY] > 0. {
-                    let decay_nudge = 0.08 * coupling.sympathy_wet * coupling.sympathy_consonance;
-                    color[228] = (color[228] + decay_nudge).clamp(0., 1.);
-                }
-                if coupling.active_mask & SUSTAINER_BIT != 0 {
-                    let drive_nudge = coupling.sustainer_drive.min(0.35);
-                    color[27] = (color[27] + drive_nudge).clamp(0., 1.);
-                    color[MIX] = (color[MIX] + drive_nudge * 0.5).clamp(0., 1.);
                 }
             }
             &color
@@ -1220,6 +1211,11 @@ impl Voice {
             self.hz = (440. * ((self.effective - 69.) / 12.).exp2()).min(rate_hz * 0.22);
         }
         self.rack.post_drive = settings.design.filter_post_drive;
+        self.rack.extra_drive = if coupling.active_mask & crate::effects::SUSTAINER_BIT != 0 {
+            coupling.sustainer_drive.min(0.35)
+        } else {
+            0.
+        };
         self.rack.prepare(k, &self.values, self.effective, rate_hz);
         for (index, osc) in self.oscillators.iter_mut().enumerate() {
             let start = osc.count == 0;
@@ -1814,9 +1810,11 @@ impl Voice {
                 let symp_exc = self.coupling.sympathy_excite[ch]
                     * self.coupling.sympathy_couple
                     * (0.35 + 0.65 * self.coupling.sympathy_consonance);
+                let decay_boost =
+                    0.08 * self.coupling.sympathy_wet * self.coupling.sympathy_consonance;
                 mem[ch]
                     .body
-                    .set_voice_coupling(symp_exc, self.coupling.sustainer_bow);
+                    .set_voice_coupling(symp_exc, self.coupling.sustainer_bow, decay_boost);
             }
             let body_source = library
                 .has_body()
