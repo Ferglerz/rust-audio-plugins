@@ -11,6 +11,9 @@ impl AutomixerView {
     }
 
     pub(super) fn bypass_at(&self, point: (f32, f32)) -> Option<BypassButton> {
+        if self.setup_contains(point) {
+            return None;
+        }
         self.bypass_buttons
             .get()
             .into_iter()
@@ -44,9 +47,6 @@ impl AutomixerView {
         }
         self.page = next;
         self.menu = None;
-        if let Some((slot, _)) = self.page_strips().first() {
-            self.selected = self.network.slots[slot].mic.load(Ordering::Acquire);
-        }
     }
 
     pub(super) fn end_drag(&mut self, cx: &mut EventContext) {
@@ -92,36 +92,64 @@ impl AutomixerView {
     }
 
     pub(super) fn midi_at(&self, point: (f32, f32)) -> Option<usize> {
+        if self.setup_contains(point) {
+            return None;
+        }
         self.page_strips().iter().find_map(|(slot, rect)| {
-            inside(point, StripLayout::new(rect, false).midi)
+            inside(point, StripLayout::new(rect).midi)
                 .then(|| self.network.slots[slot].mic.load(Ordering::Acquire))
         })
     }
 
     pub(super) fn menu_index_at(&self, point: (f32, f32)) -> Option<(MenuKind, i32)> {
-        let menu = self.menu.as_ref()?;
-        let body = self.menu_body()?;
+        let OpenMenu::Midi { mic, scroll } = self.menu? else {
+            return None;
+        };
+        let body = self.midi_menu_body()?;
         for row in 0..CHANNELS {
             if inside(point, Self::menu_row(body, 0, row)) {
-                return Some((MenuKind::Channel(menu.mic), row));
+                return Some((MenuKind::Channel(mic), row));
             }
             if inside(point, Self::menu_row(body, 1, row)) {
-                return Some((MenuKind::Cc(menu.mic), menu.scroll + row));
+                return Some((MenuKind::Cc(mic), scroll + row));
             }
         }
         None
     }
 
-    pub(super) fn open_menu(&mut self, mic: usize) {
+    pub(super) fn group_menu_choice_at(&self, point: (f32, f32)) -> Option<(usize, MicGroup)> {
+        let OpenMenu::Group { mic } = self.menu? else {
+            return None;
+        };
+        let body = self.group_menu_body()?;
+        GROUP_CHOICES
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, group)| inside(point, Self::group_menu_row(body, i)).then_some((mic, group)))
+    }
+
+    pub(super) fn open_midi_menu(&mut self, mic: usize) {
+        if matches!(self.menu, Some(OpenMenu::Midi { mic: open, .. }) if open == mic) {
+            self.menu = None;
+            return;
+        }
         let current = self.network.params.mics[mic].midi_cc.value();
-        self.menu = Some(OpenMenu {
+        self.menu = Some(OpenMenu::Midi {
             mic,
             scroll: (current - CC_VISIBLE / 2).clamp(0, CC_COUNT - CC_VISIBLE),
         });
     }
 
+    pub(super) fn open_group_menu(&mut self, mic: usize) {
+        if matches!(self.menu, Some(OpenMenu::Group { mic: open }) if open == mic) {
+            self.menu = None;
+        } else {
+            self.menu = Some(OpenMenu::Group { mic });
+        }
+    }
+
     pub(super) fn scroll_menu(&mut self, dy: f32) {
-        if let Some(menu) = &mut self.menu {
+        if let Some(OpenMenu::Midi { scroll, .. }) = &mut self.menu {
             let step = if dy > 0.0 {
                 -1
             } else if dy < 0.0 {
@@ -129,7 +157,7 @@ impl AutomixerView {
             } else {
                 0
             };
-            menu.scroll = (menu.scroll + step).clamp(0, CC_COUNT - CC_VISIBLE);
+            *scroll = (*scroll + step).clamp(0, CC_COUNT - CC_VISIBLE);
         }
     }
 
@@ -146,48 +174,54 @@ impl AutomixerView {
         }
     }
 
+    pub(super) fn choose_group(&mut self, cx: &mut EventContext, mic: usize, group: MicGroup) {
+        let normalized = match group {
+            MicGroup::Voice => 0.0,
+            MicGroup::Other => 0.5,
+            MicGroup::Drums => 1.0,
+        };
+        param::set_normalized_once(
+            cx,
+            self.linked_ptr(self.network.params.mics[mic].group.as_ptr()),
+            normalized,
+        );
+        self.menu = None;
+    }
+
     pub(super) fn group_at(&self, point: (f32, f32)) -> Option<usize> {
+        if self.setup_contains(point) {
+            return None;
+        }
         self.page_strips().iter().find_map(|(slot, rect)| {
-            let layout = StripLayout::new(rect, Some(slot) == self.local_slot);
-            inside(point, layout.group)
+            inside(point, StripLayout::new(rect).group)
                 .then(|| self.network.slots[slot].mic.load(Ordering::Acquire))
         })
     }
 
     pub(super) fn speech_at(&self, point: (f32, f32)) -> bool {
-        self.page_strips().iter().any(|(slot, rect)| {
-            let layout = StripLayout::new(rect, Some(slot) == self.local_slot);
-            inside(point, layout.speech)
-        })
+        if self.setup_contains(point) {
+            return false;
+        }
+        self.page_strips()
+            .iter()
+            .any(|(_, rect)| inside(point, StripLayout::new(rect).speech))
     }
 
-    pub(super) fn finish_group(&mut self, cx: &mut EventContext, point: (f32, f32)) {
-        let Some(mic) = self.group_press.take() else {
-            return;
-        };
-        if self.group_at(point) != Some(mic) {
-            return;
+    fn begin_control_press(&mut self, cx: &mut EventContext, id: Control, r: Rect, point: (f32, f32)) {
+        let value_rect = Self::value_rect(id, r);
+        if inside(point, value_rect) {
+            self.press = Some(ValuePress::new(id, value_rect, point));
+        } else {
+            let initial = self.normalized(id);
+            param::begin(cx, self.control_ptr(id));
+            self.drag = Some((id, point, initial));
         }
-        let next = match self.network.params.mics[mic].group.value() {
-            MicGroup::Voice => 0.5,
-            MicGroup::Other => 1.0,
-            MicGroup::Drums => 0.0,
-        };
-        param::set_normalized_once(
-            cx,
-            self.linked_ptr(self.network.params.mics[mic].group.as_ptr()),
-            next,
-        );
+        cx.capture();
     }
 
     pub(super) fn handle_event(&mut self, cx: &mut EventContext, event: &mut Event) {
-        let visible = self.page_strips();
-        if !visible
-            .iter()
-            .any(|(slot, _)| self.network.slots[slot].mic.load(Ordering::Acquire) == self.selected)
-        {
-            if let Some((slot, _)) = visible.first() {
-                self.selected = self.network.slots[slot].mic.load(Ordering::Acquire);
+        if let Some(mic) = self.menu.map(|menu| menu.mic()) {
+            if self.strip_rect_for_mic(mic).is_none() {
                 self.menu = None;
             }
         }
@@ -240,27 +274,36 @@ impl AutomixerView {
                 cx.needs_redraw();
                 return;
             }
-            if point.1 >= SETUP_TRAY.1
-                && point.1 < SETUP_TRAY.1 + SETUP_TRAY.3 + 2.0
-                && !self.tray_ready()
-                && matches!(
-                    window,
-                    WindowEvent::MouseDown(_)
-                        | WindowEvent::MouseScroll(_, _)
-                        | WindowEvent::MouseDoubleClick(_)
-                )
-            {
-                return;
-            }
             match window {
                 WindowEvent::MouseDown(MouseButton::Left) => {
                     if self.menu.is_some() {
-                        if let Some((kind, index)) = self.menu_index_at(point) {
+                        if let Some((mic, group)) = self.group_menu_choice_at(point) {
+                            self.choose_group(cx, mic, group);
+                        } else if let Some((kind, index)) = self.menu_index_at(point) {
                             self.choose_menu(cx, kind, index);
-                        } else if !self.menu_body().is_some_and(|body| inside(point, body)) {
+                        } else if !self.active_menu_body().is_some_and(|body| inside(point, body)) {
+                            let prev = self.menu;
                             self.menu = None;
+                            if let Some(mic) = self.group_at(point) {
+                                if !matches!(prev, Some(OpenMenu::Group { mic: m }) if m == mic) {
+                                    self.open_group_menu(mic);
+                                }
+                            } else if let Some(mic) = self.midi_at(point) {
+                                if !matches!(prev, Some(OpenMenu::Midi { mic: m, .. }) if m == mic) {
+                                    self.open_midi_menu(mic);
+                                }
+                            }
+                        }
+                    } else if self.setup_open
+                        && inside(point, Self::setup_close_rect(self.spectral_setup))
+                    {
+                        self.setup_open = false;
+                    } else if self.setup_contains(point) {
+                        if let Some((id, r)) = self.control_at(point) {
+                            self.begin_control_press(cx, id, r, point);
                         }
                     } else if inside(point, LINK_GROUP) {
+                        self.setup_open = false;
                         self.end_drag(cx);
                         self.edit = Some(ValueEdit::new(
                             Target::LinkGroup,
@@ -282,60 +325,61 @@ impl AutomixerView {
                         self.menu = None;
                         self.toggle_bool(cx, &self.network.params.spectral_bypass);
                     } else if inside(point, Self::module_cog(SPECTRAL_MODULE)) {
+                        self.menu = None;
                         self.setup_open = !self.setup_open || !self.spectral_setup;
                         self.spectral_setup = true;
-                        self.tray_started = Instant::now();
                     } else if inside(point, Self::module_cog(GAIN_MODULE)) {
+                        self.menu = None;
                         self.setup_open = !self.setup_open || self.spectral_setup;
                         self.spectral_setup = false;
-                        self.tray_started = Instant::now();
+                    } else if self.setup_open
+                        && !inside(
+                            point,
+                            if self.spectral_setup {
+                                SPECTRAL_MODULE
+                            } else {
+                                GAIN_MODULE
+                            },
+                        )
+                    {
+                        // Dismiss anchored setup popover when clicking outside its module.
+                        self.setup_open = false;
                     } else if self.toggle_bypass_at(point) {
                     } else if self.page_count_now() > 1 && inside(point, PAGE_PREV) {
                         self.change_page(false);
                     } else if self.page_count_now() > 1 && inside(point, PAGE_NEXT) {
                         self.change_page(true);
                     } else if let Some(mic) = self.midi_at(point) {
-                        self.selected = mic;
-                        self.open_menu(mic);
+                        self.open_midi_menu(mic);
                     } else if let Some(mic) = self.group_at(point) {
-                        self.selected = mic;
-                        self.group_press = Some(mic);
-                    } else {
-                        if let Some((slot, _)) =
-                            self.page_strips().iter().find(|(_, r)| inside(point, *r))
-                        {
-                            self.selected = self.network.slots[slot].mic.load(Ordering::Acquire);
-                        }
-                        if let Some((id, r)) = self.control_at(point) {
-                            let value_rect = Self::value_rect(id, r);
-                            if inside(point, value_rect) {
-                                self.press = Some(ValuePress::new(id, value_rect, point));
-                            } else {
-                                let initial = self.normalized(id);
-                                param::begin(cx, self.control_ptr(id));
-                                self.drag = Some((id, point, initial));
-                            }
-                            cx.capture();
-                        }
+                        self.open_group_menu(mic);
+                    } else if let Some((id, r)) = self.control_at(point) {
+                        self.begin_control_press(cx, id, r, point);
                     }
                 }
                 WindowEvent::MouseDoubleClick(MouseButton::Left) => {
-                    self.group_press = None;
                     self.menu = None;
                     self.end_drag(cx);
-                    if let Some((slot, r)) = self.page_strips().iter().find(|(slot, r)| {
-                        let layout = StripLayout::new(*r, Some(*slot) == self.local_slot);
-                        inside(point, layout.name)
-                    }) {
-                        let mic = self.network.slots[slot].mic.load(Ordering::Acquire);
-                        let name = self.network.params.mics[mic]
-                            .name
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        let layout = StripLayout::new(r, Some(slot) == self.local_slot);
-                        self.edit = Some(ValueEdit::new(Target::Name(mic), layout.name, name));
-                    } else if let Some((id, _)) = self.control_at(point) {
+                    if !self.setup_contains(point) {
+                        if let Some((slot, r)) = self
+                            .page_strips()
+                            .iter()
+                            .find(|(_, r)| inside(point, StripLayout::new(*r).name))
+                        {
+                            let mic = self.network.slots[slot].mic.load(Ordering::Acquire);
+                            let name = self.network.params.mics[mic]
+                                .name
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let layout = StripLayout::new(r);
+                            self.edit = Some(ValueEdit::new(Target::Name(mic), layout.name, name));
+                            nih_plug_vizia::consume_window_event(cx, window, meta);
+                            cx.needs_redraw();
+                            return;
+                        }
+                    }
+                    if let Some((id, _)) = self.control_at(point) {
                         self.prepare_edit(id, self.parameter(id).default());
                         param::set_normalized_once(
                             cx,
@@ -357,8 +401,12 @@ impl AutomixerView {
                         param::set_normalized(cx, self.control_ptr(id), value);
                     }
                 }
-                WindowEvent::MouseScroll(_, dy) if self.menu.is_some() => self.scroll_menu(*dy),
-                WindowEvent::MouseScroll(_, dy) if self.drag.is_none() => {
+                WindowEvent::MouseScroll(_, dy)
+                    if matches!(self.menu, Some(OpenMenu::Midi { .. })) =>
+                {
+                    self.scroll_menu(*dy);
+                }
+                WindowEvent::MouseScroll(_, dy) if self.drag.is_none() && self.menu.is_none() => {
                     if let Some((id, _)) = self.control_at(point) {
                         let value = self.parameter(id).step(
                             self.normalized(id),
@@ -370,14 +418,12 @@ impl AutomixerView {
                     }
                 }
                 WindowEvent::MouseUp(MouseButton::Left) => {
-                    self.finish_group(cx, point);
                     self.end_drag(cx);
                 }
                 WindowEvent::FocusOut
                 | WindowEvent::KeyDown(Code::Escape, _)
                 | WindowEvent::MouseDown(MouseButton::Right) => {
                     self.menu = None;
-                    self.group_press = None;
                     self.setup_open = false;
                     self.end_drag(cx);
                     self.pull_motion.set(PullMotion::default());
@@ -386,7 +432,6 @@ impl AutomixerView {
                 WindowEvent::MouseLeave => {
                     self.hover = None;
                     self.menu = None;
-                    self.group_press = None;
                     self.pull_motion.set(PullMotion::default());
                 }
                 _ => return,

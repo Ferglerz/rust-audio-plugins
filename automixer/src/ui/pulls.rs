@@ -164,10 +164,12 @@ impl AutomixerView {
     ) -> Option<String> {
         let target = d
             .hover
-            .filter(|_| self.menu.is_none() && self.press.is_none())
+            .filter(|&point| {
+                self.menu.is_none() && self.press.is_none() && !self.setup_contains(point)
+            })
             .and_then(|point| {
                 strips.iter().find_map(|(slot, rect)| {
-                    let graph = StripLayout::new(rect, false).spectrum();
+                    let graph = StripLayout::new(rect).spectrum();
                     inside(point, graph).then_some((slot, graph))
                 })
             });
@@ -202,7 +204,7 @@ impl AutomixerView {
             ..Default::default()
         };
         let mut hint = String::new();
-        d.scissor(32.0, target_graph.1, SIZE.0 - 64.0, target_graph.3);
+        d.scissor(MARGIN, target_graph.1, SIZE.0 - MARGIN * 2.0, target_graph.3);
         for (i, (source, index)) in ranked_sources(&snapshot)
             .into_iter()
             .filter_map(|source| {
@@ -251,7 +253,7 @@ impl AutomixerView {
                 trail.advance(pulse, dt);
                 trail.draw(
                     d,
-                    StripLayout::new(rect, false).spectrum(),
+                    StripLayout::new(rect).spectrum(),
                     cut_point(target_graph, source.band, snapshot.cut[source.band]),
                     source.db,
                     source.band,

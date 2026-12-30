@@ -53,12 +53,20 @@ enum Control {
     Weight(usize),
 }
 
-const SETUP: [Control; 5] = [
-    Control::Voices,
+const GAIN_SETUP: [Control; 5] = [
     Control::Threshold,
+    Control::Assist,
+    Control::Voices,
     Control::Hold,
     Control::Fade,
-    Control::Assist,
+];
+
+const SPECTRAL_SETUP: [Control; 5] = [
+    Control::Low,
+    Control::High,
+    Control::Attack,
+    Control::Release,
+    Control::Smooth,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,9 +75,18 @@ enum MenuKind {
     Cc(usize),
 }
 
-struct OpenMenu {
-    mic: usize,
-    scroll: i32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMenu {
+    Midi { mic: usize, scroll: i32 },
+    Group { mic: usize },
+}
+
+impl OpenMenu {
+    fn mic(self) -> usize {
+        match self {
+            Self::Midi { mic, .. } | Self::Group { mic } => mic,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -129,17 +146,14 @@ struct AutomixerView {
     fonts: UiFonts,
     hover: Option<(f32, f32)>,
     page: usize,
-    selected: usize,
     // A click targets the strip that was drawn, even if the registry has since changed.
     bypass_buttons: Cell<[Option<BypassButton>; PER_PAGE]>,
     drag: Option<(Control, (f32, f32), f32)>,
     press: Option<ValuePress<Control>>,
     edit: Option<ValueEdit<Target>>,
     menu: Option<OpenMenu>,
-    group_press: Option<usize>,
     setup_open: bool,
     spectral_setup: bool,
-    tray_started: Instant,
     pull_motion: Cell<PullMotion>,
 }
 
@@ -153,7 +167,6 @@ impl AutomixerView {
             .unwrap_or(0)
             / PER_PAGE;
         Self {
-            selected: params.mic_index().unwrap_or(0),
             params,
             network,
             local_slot,
@@ -165,10 +178,8 @@ impl AutomixerView {
             press: None,
             edit: None,
             menu: None,
-            group_press: None,
             setup_open: false,
             spectral_setup: false,
-            tray_started: Instant::now(),
             pull_motion: Cell::default(),
         }
     }
@@ -255,20 +266,10 @@ impl AutomixerView {
 
     fn setup(&self) -> &[Control] {
         if self.spectral_setup {
-            &[
-                Control::Low,
-                Control::High,
-                Control::Attack,
-                Control::Release,
-                Control::Smooth,
-            ]
+            &SPECTRAL_SETUP
         } else {
-            &SETUP
+            &GAIN_SETUP
         }
-    }
-
-    fn tray_ready(&self) -> bool {
-        self.tray_started.elapsed().as_secs_f32() >= pleasant_ui::page_slide::DURATION
     }
 }
 
@@ -303,6 +304,7 @@ fn network_fingerprint(network: &Network) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     };
     mix(network.conflict_mask());
+    mix(network.params.spectral_audition.load(Relaxed) as u64);
     for slot in &network.slots {
         let owner = slot.owner.load(Relaxed);
         if owner == 0 {
@@ -381,10 +383,9 @@ pub fn create(params: Arc<AutomixerParams>) -> Option<Box<dyn Editor>> {
         params.editor_state.clone(),
         ViziaTheming::Custom,
         move |cx, _| {
-            let membership = params
-                .membership
-                .load_full()
-                .expect("editor has a membership");
+            let Some(membership) = params.membership.load_full() else {
+                return;
+            };
             let watch = param::ParameterWatch::new(params.clone());
             let last_fingerprint = network_fingerprint(&membership.network);
             let last_light = prefs().light();
@@ -427,16 +428,16 @@ mod layout_tests {
         let mut editor = AutomixerView::new(params, network, None);
         let (slot, rect) = editor.visible()[7];
         let mic = editor.network.slots[slot].mic.load(Ordering::Acquire);
-        let layout = StripLayout::new(rect, false);
+        let layout = StripLayout::new(rect);
         assert_eq!(
             editor.midi_at((layout.midi.0 + 2.0, layout.midi.1 + 2.0)),
             Some(mic)
         );
         assert!(layout.meters.1 + layout.meters.3 < layout.midi.1);
-        editor.open_menu(mic);
-        let body = editor.menu_body().unwrap();
+        editor.open_midi_menu(mic);
+        let body = editor.midi_menu_body().unwrap();
         assert!(body.0 >= 0.0 && body.0 + body.2 <= SIZE.0);
-        assert!(body.1 >= 0.0 && body.1 + body.3 < 922.0);
+        assert!(body.1 >= 0.0 && body.1 + body.3 < TOOLTIP_RECT.1);
         let channel = AutomixerView::menu_row(body, 0, 16);
         assert!(
             matches!(editor.menu_index_at((channel.0 + 2.0, channel.1 + 2.0)), Some((MenuKind::Channel(target), 16)) if target == mic)
@@ -448,6 +449,33 @@ mod layout_tests {
         assert!(
             matches!(editor.menu_index_at((cc.0 + 2.0, cc.1 + 2.0)), Some((MenuKind::Cc(target), 119)) if target == mic)
         );
+        drop(registrations);
+    }
+
+    #[test]
+    fn channel_type_dropdown_opens_in_bounds_and_maps_all_three_choices() {
+        let network = Arc::new(Network::default());
+        let registrations: Vec<_> = (0..8).map(|_| network.register()).collect();
+        let params = Arc::new(AutomixerParams::new(network.params.clone(), None, 0));
+        let mut editor = AutomixerView::new(params, network, None);
+        let (slot, rect) = editor.visible()[0];
+        let mic = editor.network.slots[slot].mic.load(Ordering::Acquire);
+        let layout = StripLayout::new(rect);
+        assert_eq!(
+            editor.group_at((layout.group.0 + 4.0, layout.group.1 + 4.0)),
+            Some(mic)
+        );
+        editor.open_group_menu(mic);
+        let body = editor.group_menu_body().unwrap();
+        assert!(body.0 >= MARGIN && body.0 + body.2 <= SIZE.0 - MARGIN);
+        assert!(body.1 >= 0.0 && body.1 + body.3 <= TOOLTIP_RECT.1);
+        for (i, expected) in GROUP_CHOICES.into_iter().enumerate() {
+            let row = AutomixerView::group_menu_row(body, i);
+            assert_eq!(
+                editor.group_menu_choice_at((row.0 + 4.0, row.1 + 4.0)),
+                Some((mic, expected))
+            );
+        }
         drop(registrations);
     }
 
@@ -465,27 +493,56 @@ mod layout_tests {
     }
 
     #[test]
-    fn setup_reveals_detector_controls() {
+    fn setup_reveals_detector_controls_anchored_near_module_gear() {
         let mut editor = view();
         editor.setup_open = true;
+        editor.spectral_setup = false;
         let ids: Vec<_> = editor.controls().into_iter().map(|(id, _)| id).collect();
-        for id in [
-            Control::Voices,
-            Control::Threshold,
-            Control::Hold,
-            Control::Fade,
-            Control::Assist,
-        ] {
+        for id in GAIN_SETUP {
             assert!(ids.contains(&id));
         }
+        let gain_pop = AutomixerView::setup_popover_rect(false);
+        let gain_cog = AutomixerView::module_cog(GAIN_MODULE);
+        assert_eq!(gain_pop.0, GAIN_MODULE.0);
+        assert_eq!(gain_pop.2, GAIN_MODULE.2);
+        assert!((gain_pop.1 - (GAIN_MODULE.1 + GAIN_MODULE.3)).abs() <= 8.0);
+        assert!(gain_pop.1 - (gain_cog.1 + gain_cog.3) < 120.0);
+
+        let spec_pop = AutomixerView::setup_popover_rect(true);
+        assert_eq!(spec_pop.0, SPECTRAL_MODULE.0);
+        assert_eq!(spec_pop.2, SPECTRAL_MODULE.2);
+        assert!(spec_pop.1 + spec_pop.3 < TOOLTIP_RECT.1);
     }
 
     #[test]
-    fn setup_preserves_meter_geometry_and_page_change_selects_visible_track() {
-        let strip = (32.0, STRIPS_TOP, 125.0, STRIP_BOTTOM - STRIPS_TOP);
+    fn setup_popover_blocks_strip_controls_underneath() {
+        let network = Arc::new(Network::default());
+        let registrations: Vec<_> = (0..4).map(|_| network.register()).collect();
+        let params = Arc::new(AutomixerParams::new(network.params.clone(), None, 0));
+        let mut editor = AutomixerView::new(params, network, None);
+        let (_, strip) = editor.visible()[0];
+        let layout = StripLayout::new(strip);
+        let eq_pt = (layout.eq_blend.0 + 8.0, layout.eq_blend.1 + 8.0);
+        assert!(matches!(
+            editor.placed_control_at(eq_pt),
+            Some((Control::SpectralBlend(_), _))
+        ));
+        editor.setup_open = true;
+        editor.spectral_setup = false;
+        assert!(editor.setup_contains(eq_pt));
+        assert!(!matches!(
+            editor.placed_control_at(eq_pt),
+            Some((Control::SpectralBlend(_), _))
+        ));
+        drop(registrations);
+    }
+
+    #[test]
+    fn setup_preserves_meter_geometry_and_page_change_advances_page() {
+        let strip = (MARGIN, STRIPS_TOP, STRIP_W, STRIP_BOTTOM - STRIPS_TOP);
         assert_eq!(
-            StripLayout::new(strip, true).meters,
-            StripLayout::new(strip, false).meters
+            StripLayout::new(strip).meters,
+            StripLayout::new(strip).meter_rect(true)
         );
         let network = Arc::new(Network::default());
         let instances: Vec<_> = (0..9).map(|_| crate::Automixer::new(&network)).collect();
@@ -499,7 +556,8 @@ mod layout_tests {
         assert_eq!(editor.visible()[0].1, before);
         editor.setup_open = false;
         editor.change_page(true);
-        assert_eq!(editor.selected, 8);
+        assert_eq!(editor.page, 1);
+        assert_eq!(editor.visible().len(), 1);
     }
 
     #[test]
@@ -537,7 +595,7 @@ mod layout_tests {
         assert!(ids.contains(&Control::Low) && ids.contains(&Control::High));
         assert!(ids.contains(&Control::Strength));
         let (_, rect) = editor.visible()[0];
-        let layout = StripLayout::new(rect, true);
+        let layout = StripLayout::new(rect);
         assert!(layout.meters.3 >= 80.0);
         assert!(layout.eq_blend.1 + layout.eq_blend.3 <= layout.spectrum().1);
         assert!(layout.spectrum().1 + layout.spectrum().3 <= layout.meters.1);

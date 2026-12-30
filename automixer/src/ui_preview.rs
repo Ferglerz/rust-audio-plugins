@@ -19,18 +19,19 @@ fn render_spectral_pull_preview() {
 fn render_previews(pulls_only: bool) {
     let mut gl = OffscreenGl::new();
     let canvas = gl.canvas_mut();
-    for (mode_name, spectral, setup, _track) in [
-        ("gain", false, false, false),
-        ("gain-midi", false, false, false),
-        ("gain-setup", false, true, false),
-        ("spectral", true, false, false),
-        ("spectral-audition", true, false, false),
-        ("spectral-pull-steady", true, false, false),
-        ("spectral-pull-transient", true, false, false),
-        ("spectral-page2", true, false, false),
-        ("spectral-stale", true, false, false),
-        ("spectral-setup", true, true, false),
-        ("spectral-track", true, false, true),
+    for (mode_name, spectral, setup) in [
+        ("gain", false, false),
+        ("gain-link-hover", false, false),
+        ("gain-group-menu", false, false),
+        ("gain-midi", false, false),
+        ("gain-setup", false, true),
+        ("spectral", true, false),
+        ("spectral-audition", true, false),
+        ("spectral-pull-steady", true, false),
+        ("spectral-pull-transient", true, false),
+        ("spectral-page2", true, false),
+        ("spectral-stale", true, false),
+        ("spectral-setup", true, true),
     ] {
         if mode_name.starts_with("spectral-pull") != pulls_only {
             continue;
@@ -38,6 +39,8 @@ fn render_previews(pulls_only: bool) {
         let mut network = Network::default();
         Arc::get_mut(&mut network.params).unwrap().spectral_bypass =
             BoolParam::new("Bypass spectral", !spectral).non_automatable();
+        Arc::get_mut(&mut network.params).unwrap().mics[6].group =
+            EnumParam::new("Group", MicGroup::Other);
         Arc::get_mut(&mut network.params).unwrap().mics[7].group =
             EnumParam::new("Group", MicGroup::Drums);
         {
@@ -151,21 +154,27 @@ fn render_previews(pulls_only: bool) {
             network,
             instances[0].registration.index,
         );
-        let (font, _) = view.fonts.load(canvas);
-        view.selected = 0;
+        let (font, label_font) = view.fonts.load(canvas);
         if mode_name == "spectral-page2" {
             view.page = 1;
         }
         if show_pull {
-            let graph = StripLayout::new(view.page_strips().first().unwrap().1, true).spectrum();
+            let graph = StripLayout::new(view.page_strips().first().unwrap().1).spectrum();
             view.hover = Some((graph.0 + graph.2 * 0.5, graph.1 + graph.3 * 0.5));
         }
         view.setup_open = setup;
         view.spectral_setup = spectral;
-        if mode_name == "gain-midi" {
-            view.open_menu(7);
+        if mode_name == "gain-link-hover" {
+            view.hover = Some((LINK_GROUP.0 + LINK_GROUP.2 * 0.5, LINK_GROUP.1 + LINK_GROUP.3 * 0.5));
+        } else if mode_name == "gain-group-menu" {
+            view.open_group_menu(0);
+            if let Some(body) = view.group_menu_body() {
+                let row = AutomixerView::group_menu_row(body, 2);
+                view.hover = Some((row.0 + 10.0, row.1 + 10.0));
+            }
+        } else if mode_name == "gain-midi" {
+            view.open_midi_menu(7);
         }
-        view.tray_started = Instant::now() - Duration::from_secs(1);
         for (light, name, scale) in [
             (false, "dark", 1.0),
             (true, "light", if show_pull { 0.75 } else { 1.5 }),
@@ -204,6 +213,7 @@ fn render_previews(pulls_only: bool) {
                 font,
             )
             .unwrap();
+            draw.label_font = label_font;
             if show_pull {
                 view.pull_motion.set(PullMotion::default());
                 let now = Instant::now();
@@ -216,6 +226,7 @@ fn render_previews(pulls_only: bool) {
                     font,
                 )
                 .unwrap();
+                draw.label_font = label_font;
                 view.paint_at(&mut draw, now + Duration::from_millis(95));
             } else {
                 view.paint(&mut draw);
@@ -241,8 +252,9 @@ fn render_previews(pulls_only: bool) {
         if mode_name == "spectral-page2" {
             continue;
         }
+        view.setup_open = false;
         let strip = view.visible()[2].1;
-        let bypass = StripLayout::new(strip, false).bypass;
+        let bypass = StripLayout::new(strip).bypass;
         let point = (bypass.0 + bypass.2 * 0.5, bypass.1 + bypass.3 * 0.5);
         assert!(view.toggle_bypass_at(point));
         assert!(instances[2].params.strip_bypassed());
