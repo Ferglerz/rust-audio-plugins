@@ -16,6 +16,10 @@ pub(super) const COLORS: [Ink; UNITS] = [
     ROSE,
     rgb(122, 204, 255),
     rgb(138, 232, 198),
+    rgb(112, 224, 245),
+    rgb(242, 184, 102),
+    rgb(186, 152, 255),
+    rgb(255, 208, 96),
 ];
 
 #[derive(Clone, Copy)]
@@ -428,6 +432,10 @@ const TRACKS: [[tracks::Track; 6]; UNITS] = {
         [Level, Level, Depth, Depth, Level, Mix],
         [Level, Rate, Depth, Stereo, Level, Mix],
         [Time, CutLow, Stereo, Stereo, CutHigh, Mix],
+        [Depth, Stereo, Depth, SpectralTilt, Stereo, Mix],
+        [Depth, Depth, Level, Rate, CutHigh, Mix],
+        [Depth, Depth, CutHigh, Feedback, Stereo, Mix],
+        [Level, Depth, Decay, Level, CutHigh, Mix],
     ]
 };
 
@@ -535,6 +543,65 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::Inp
                 d.poly(&pts, tint(c, if sign < 0. { 1. } else { 0.58 }), 1.6);
                 d.circle(cx + sign * offset, mid, 2.2, c, true);
             }
+        }
+        PAD_HALO => {
+            let bw = k[0];
+            let spread = k[1];
+            let diff = k[2];
+            let phase = f.effects.coupling.halo_phase;
+            for side in [0, 1] {
+                let ink = if side == 0 { AQUA } else { IRIS };
+                let pts: [_; 36] = std::array::from_fn(|i| {
+                    let t = i as f32 / 35.;
+                    let px = x + 4. + (w - 8.) * t;
+                    let env = (std::f32::consts::PI * t).sin();
+                    let shimmer = (TAU * (t * (1.5 + 2.5 * bw) + phase + side as f32 * 0.35)).sin();
+                    let py = mid - env * shimmer * (h * 0.34) * (0.25 + 0.75 * diff);
+                    (px, py)
+                });
+                d.poly(&pts, tint(ink, 0.45 + 0.45 * spread), 1.5);
+            }
+        }
+        VINTAGE => {
+            let drift = k[0];
+            let warm = k[2];
+            let age = k[4];
+            let shift = f.effects.coupling.vintage_drift * 5. * (0.3 + 0.7 * drift);
+            let pts: [_; 36] = std::array::from_fn(|i| {
+                let t = i as f32 / 35.;
+                let px = x + 4. + (w - 8.) * t;
+                let s = ((t * 2. - 1.) * (1.4 + 2.2 * warm)).tanh();
+                let hf = (1. - 0.55 * age) * (TAU * t * 3. + shift * 0.3).sin() * 0.08;
+                (px, mid - (s + hf) * (h * 0.34))
+            });
+            d.poly(&pts, tint(c, 0.85), 1.6);
+            d.circle(x + w * 0.5 + shift, mid, 2.4, c, true);
+        }
+        SYMPATHY => {
+            let couple = k[0];
+            let pulse = f.effects.coupling.sympathy_pulse;
+            let cx = x + w * 0.5;
+            for ring in 0..4 {
+                let frac = (ring as f32 + 1.) / 4.;
+                let r = (h * 0.44) * frac * (0.7 + 0.3 * couple) + pulse * 3.;
+                d.circle(cx, mid, r.min(h * 0.46), tint(c, 0.82 - frac * 0.45), false);
+            }
+            d.circle(cx, mid, 2.4 + pulse * 1.6, c, true);
+        }
+        SUSTAINER => {
+            let drive = k[0];
+            let harm = k[1];
+            let bloom = f.effects.coupling.sustainer_bloom;
+            let pts: [_; 36] = std::array::from_fn(|i| {
+                let t = i as f32 / 35.;
+                let px = x + 4. + (w - 8.) * t;
+                let grow = (t * (1.2 + 2. * drive)).min(1.);
+                let over = 1. + harm * 0.45 * (TAU * t * 4.).sin();
+                let py = mid - grow * over * (h * 0.32) * (0.4 + 0.6 * bloom.max(0.25));
+                (px, py)
+            });
+            d.poly(&pts, tint(c, 0.9), 1.6);
+            d.circle(pts[35].0, pts[35].1, 2.3 + bloom * 1.5, c, true);
         }
         CHORUS => {
             for side in [1., 0.] {

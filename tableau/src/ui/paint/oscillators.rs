@@ -319,6 +319,9 @@ impl Surface {
             d.line(cx, cy - 6., cx, cy + 6., TEXT, 1.);
         }
         if !editing {
+            if !self.knob_state(key).blocked() {
+                draw_track_coupling(d, f, key, r.0 + 3., cy, (r.2 - 6.).max(8.), n);
+            }
             route_dots(d, p, key, r, name, 12., d.text_width(&label, 12.));
             let live = f.values[key];
             if (n - live).abs() > 0.002 {
@@ -392,6 +395,9 @@ impl Surface {
             }
         }
         if self.source().is_none() {
+            if !self.knob_state(key).blocked() {
+                draw_knob_coupling(d, f, key, cx, cy, radius, n);
+            }
             route_dots(d, p, key, r, "", 11.5, 0.);
             if (manual - f.values[key]).abs() > 0.002 {
                 plots::range(d, center, radius + 4., manual, f.values[key], TEXT);

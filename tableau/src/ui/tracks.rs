@@ -846,6 +846,9 @@ impl Surface {
             d.line(left + span * 0.5, cy - 5.5, left + span * 0.5, cy + 5.5, MUTED, 1.0);
         } else {
             draw(d, style, (left, cy, span), start, end, ink);
+            if !self.knob_state(key).blocked() {
+                super::paint::draw_track_coupling(d, f, key, left, cy, span, n);
+            }
             let live = f.values[key];
             if (live - n).abs() > 0.002 {
                 let lx = left + span * live.clamp(0., 1.);
@@ -914,6 +917,9 @@ impl Surface {
             d.line(left + span * 0.5, cy - 5., left + span * 0.5, cy + 5., MUTED, 1.0);
         } else {
             draw(d, style, (left, cy, span), start, end, ink);
+            if !self.knob_state(key).blocked() {
+                super::paint::draw_track_coupling(d, f, key, left, cy, span, n);
+            }
             let live = f.values[key];
             if (live - n).abs() > 0.002 {
                 let lx = left + span * live.clamp(0., 1.);

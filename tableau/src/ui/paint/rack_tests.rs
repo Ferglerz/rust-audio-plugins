@@ -188,7 +188,8 @@ fn audio_selectors_open_their_own_menus_after_scrolling() {
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
-    ui.rack_first = UNITS - RACK_VISIBLE;
+    let order = ui.controls.view_design().order;
+    ui.rack_first = order.slot(SC_COMP).min(UNITS - RACK_VISIBLE);
     let first = ui.rack_first;
     let mut select = |ui: &mut Surface, r, index| {
         let before = ui.controls.view_design().input;
@@ -198,7 +199,6 @@ fn audio_selectors_open_their_own_menus_after_scrolling() {
         tap(ui, &mut ev, item);
         assert!(ui.menu.is_none());
     };
-    let order = ui.controls.view_design().order;
     select(&mut ui, rack_mode_chip(order.slot(SC_COMP) - first), 2);
     select(&mut ui, rack_mode_chip(order.slot(SPECTRAL) - first), 1);
     select(&mut ui, rack_source(order.slot(SPECTRAL) - first), 1);
@@ -217,10 +217,10 @@ fn detector_listen_is_momentary_and_never_edits_the_patch() {
     let mut cx = Context::default();
     let target = Element::new(&mut cx).entity();
     let mut ev = EventContext::new_with_current(&mut cx, target);
-    ui.rack_first = UNITS - RACK_VISIBLE;
+    let slot = ui.controls.view_design().order.slot(SC_COMP);
+    ui.rack_first = slot.min(UNITS - RACK_VISIBLE);
     let monitor = ui.monitor.clone();
     let before = ui.controls.view_design().input;
-    let slot = ui.controls.view_design().order.slot(SC_COMP);
     let (x, y) = center(rack_listen(slot - ui.rack_first));
     for end in [
         WindowEvent::MouseUp(MouseButton::Left),

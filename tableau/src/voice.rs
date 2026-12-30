@@ -385,12 +385,13 @@ impl Oscillator {
         tables: &Tables,
         library: &crate::assets::Library,
         mix: &mut [[f32; LEN]; 2],
+        extra_drive: f32,
     ) {
         let (tables, bank) = library.table(tables, osc);
         let wave = self.wave.in_bank(bank, tables);
         let spectral = k[stack(osc) + 3];
         let warp = k[stack(osc) + 4];
-        let drive = k[DRIVES[osc]];
+        let drive = (k[DRIVES[osc]] + extra_drive).min(1.);
         let curve = k[DRIVES[osc] + 1];
         for lane in &mut self.lanes[..self.count] {
             let mut phase = lane.phase;
@@ -443,6 +444,7 @@ impl Oscillator {
         ),
         mix: &mut [f32; 2],
         input: ModInput,
+        extra_drive: f32,
     ) -> Tap {
         let ModInput { master, tapped, .. } = input;
         let (table, bank) = if STUDIO {
@@ -488,7 +490,14 @@ impl Oscillator {
                 y
             })
         };
-        let shape_lane = |y| shape(y, k[DRIVES[osc]], k[DRIVES[osc] + 1], k[CURVE_Y + osc]);
+        let shape_lane = |y| {
+            shape(
+                y,
+                (k[DRIVES[osc]] + extra_drive).min(1.),
+                k[DRIVES[osc] + 1],
+                k[CURVE_Y + osc],
+            )
+        };
 
         let sync = input.sync;
         // Keep the original oscillator loop for independent voices.
@@ -605,6 +614,10 @@ impl Default for Voice {
             pending_strike: 0.,
             excite_gain: 1.,
             excite_target: 1.,
+            vintage_walk: 0.,
+            vintage_seed: 0,
+            coupling_applied: false,
+            coupling: Default::default(),
             extra: Extra::default(),
             gesture: GestureState::default(),
         }
@@ -663,6 +676,10 @@ pub struct Voice {
     pub pending_strike: f32,
     pub excite_gain: f32,
     pub excite_target: f32,
+    vintage_walk: f32,
+    vintage_seed: u32,
+    coupling_applied: bool,
+    coupling: crate::effects::VoiceCoupling,
     pub rack: filters::Rack,
 }
 
@@ -857,6 +874,8 @@ impl Voice {
             true,
             true,
             [true; 3],
+            &crate::effects::VoiceCoupling::default(),
+            false,
         );
     }
 
@@ -876,6 +895,8 @@ impl Voice {
         has_structural_dest: bool,
         has_adsr_dest: bool,
         has_osc_dest: [bool; 3],
+        coupling: &crate::effects::VoiceCoupling,
+        is_right: bool,
     ) {
         let dt = stride as f32 / rate_hz;
         // Feedback routes use the previous control tick, so self-modulation
@@ -984,20 +1005,91 @@ impl Voice {
                 self.feed_noise.prepare(source, rate_hz);
             }
         }
+        let coupling_active = coupling.active_mask != 0;
+        let coupling_dirty = coupling_active || self.coupling_applied;
+        self.coupling = *coupling;
+        self.coupling_applied = coupling_active;
+
         let mut color;
         let offset;
-        let k = if !vc.has_drift {
+        let mut vintage_pitch_st = 0f32;
+        let mut vintage_phase_loose = 0f32;
+        let mut halo_detune_st = 0f32;
+        let mut halo_phase_spread = 0f32;
+        let k = if !vc.has_drift && !coupling_active {
             offset = [crate::unison::Response::default(); 3];
             &self.values
         } else {
             color = self.values;
-            offset = self.drift.apply(
-                &mut color,
-                &settings.design.offsets,
-                self.card,
-                self.age,
-                dt,
-            );
+            offset = if vc.has_drift {
+                self.drift.apply(
+                    &mut color,
+                    &settings.design.offsets,
+                    self.card,
+                    self.age,
+                    dt,
+                )
+            } else {
+                [crate::unison::Response::default(); 3]
+            };
+            if coupling_active {
+                use crate::effects::{HALO_BIT, SUSTAINER_BIT, SYMPATHY_BIT, VINTAGE_BIT};
+                if coupling.active_mask & VINTAGE_BIT != 0 {
+                    let base_seed =
+                        self.seed.wrapping_add(if is_right { 0x517c_c1b7 } else { 0x9e37_79b9 });
+                    let hash_signed = |salt: u32| -> f32 {
+                        let m = crate::studio::mix_seed(base_seed, salt);
+                        (m >> 8) as f32 / 8_388_608. - 1.
+                    };
+                    if self.vintage_seed == 0 {
+                        self.vintage_seed = crate::studio::mix_seed(base_seed, 17);
+                    }
+                    let step = (crate::studio::random(&mut self.vintage_seed) * 2. - 1.)
+                        * (dt * 1.8).min(0.15);
+                    self.vintage_walk = (self.vintage_walk * (1. - (dt * 0.45).min(0.1)) + step)
+                        .clamp(-1., 1.);
+                    let w = coupling.vintage_wet;
+                    let tol = coupling.vintage_tolerance * w;
+                    vintage_pitch_st =
+                        (coupling.vintage_drift * w * 0.22 * self.vintage_walk
+                            + tol * 0.14 * hash_signed(1))
+                        .clamp(-0.45, 0.45);
+                    let cut_off = tol * 0.055 * hash_signed(2);
+                    let res_off = tol * 0.07 * hash_signed(3);
+                    for (cut, res) in [(CUTOFF, RES), (CUT2, RES2), (CUT3, RES3)] {
+                        color[cut] = (color[cut] + cut_off).clamp(0., 1.);
+                        color[res] = (color[res] + res_off).clamp(0., 1.);
+                    }
+                    let env_off = coupling.vintage_env_var * w * 0.07 * hash_signed(4);
+                    for a in ADSR {
+                        color[a + 1] = (color[a + 1] + env_off).clamp(0., 1.);
+                    }
+                    vintage_phase_loose =
+                        (coupling.vintage_phase_loose * w * (0.5 + 0.5 * hash_signed(5)))
+                            .clamp(0., 1.);
+                }
+                if coupling.active_mask & HALO_BIT != 0 {
+                    let w = coupling.halo_wet;
+                    halo_detune_st = (coupling.halo_detune_cents * w * 0.01).clamp(0., 0.28);
+                    halo_phase_spread = (coupling.halo_phase_spread * w).clamp(0., 0.5);
+                    let detune_nudge = 0.08 * w * (coupling.halo_detune_cents / 24.);
+                    let spread_nudge = 0.18 * w * (coupling.halo_phase_spread / 0.5);
+                    for j in 0..3 {
+                        let u = stack(j);
+                        color[u + 1] = (color[u + 1] + detune_nudge).clamp(0., 1.);
+                        color[u + 2] = (color[u + 2] + spread_nudge).clamp(0., 1.);
+                    }
+                }
+                if coupling.active_mask & SYMPATHY_BIT != 0 && color[BODY] > 0. {
+                    let decay_nudge = 0.08 * coupling.sympathy_wet * coupling.sympathy_consonance;
+                    color[228] = (color[228] + decay_nudge).clamp(0., 1.);
+                }
+                if coupling.active_mask & SUSTAINER_BIT != 0 {
+                    let drive_nudge = coupling.sustainer_drive.min(0.35);
+                    color[27] = (color[27] + drive_nudge).clamp(0., 1.);
+                    color[MIX] = (color[MIX] + drive_nudge * 0.5).clamp(0., 1.);
+                }
+            }
             &color
         };
         for (i, key) in [RATE_1, RATE_2].into_iter().enumerate() {
@@ -1061,7 +1153,7 @@ impl Voice {
             self.gesture.glide_velocity = 0.;
             self.played = self.note as f32;
         }
-        let bend = channel.bend + self.tuning + (self.played - self.note as f32);
+        let bend = channel.bend + self.tuning + (self.played - self.note as f32) + vintage_pitch_st;
         self.effective = self.note as f32 + bend;
         let pressure = self.pressure.unwrap_or(channel.pressure);
         self.gesture.key_x = ((self.effective - 21.) / 87.).clamp(0., 1.);
@@ -1099,8 +1191,12 @@ impl Voice {
         let eff_bits = self.effective.to_bits();
         let bend_bits = bend.to_bits();
         let pitch_changed = eff_bits != vc.last_effective_bits || bend_bits != vc.last_bend_bits;
-        let dsp_dirty =
-            any_knob_changed || vc.has_drift || structural_dirty || rate_changed || pitch_changed;
+        let dsp_dirty = any_knob_changed
+            || vc.has_drift
+            || structural_dirty
+            || rate_changed
+            || pitch_changed
+            || coupling_dirty;
         if !dsp_dirty {
             return;
         }
@@ -1108,7 +1204,7 @@ impl Voice {
         vc.last_bend_bits = bend_bits;
         // Use the smoothed times after per-voice timing offsets. Sustain is
         // read separately on every sample and doesn't affect these speeds.
-        if fresh || rate_changed || vc.has_drift || has_adsr_dest || structural_dirty {
+        if fresh || rate_changed || vc.has_drift || has_adsr_dest || structural_dirty || coupling_dirty {
             for (i, a) in ADSR.into_iter().enumerate() {
                 let times = [k[a], k[a + 1], k[a + 3]];
                 if rate_changed || self.envelope_times[i] != times {
@@ -1127,19 +1223,34 @@ impl Voice {
         self.rack.prepare(k, &self.values, self.effective, rate_hz);
         for (index, osc) in self.oscillators.iter_mut().enumerate() {
             let start = osc.count == 0;
-            if start || structural_dirty || rate_changed || pitch_changed || vc.has_drift || has_osc_dest[index] {
+            if start
+                || structural_dirty
+                || rate_changed
+                || pitch_changed
+                || vc.has_drift
+                || has_osc_dest[index]
+                || coupling_dirty
+            {
+                let halo_osc_st = match index {
+                    0 => -0.5 * halo_detune_st,
+                    2 => 0.5 * halo_detune_st,
+                    _ => 0.,
+                } * if is_right { -1. } else { 1. };
                 osc.prepare(
                     index,
-                    self.note as f32 - 69. + bend,
+                    self.note as f32 - 69. + bend + halo_osc_st,
                     k,
                     rate_hz,
                     settings,
                     offset[index],
                 );
-                let phase = k[VARIATION[index][3]];
-                if start && phase > 0. {
-                    for lane in &mut osc.lanes {
-                        lane.phase = (lane.phase + self.free_phase * phase).fract();
+                let phase = (k[VARIATION[index][3]] + vintage_phase_loose).clamp(0., 1.);
+                if start && (phase > 0. || halo_phase_spread > 0.) {
+                    let count = osc.lanes.len().max(1) as f32;
+                    let side_shift = if is_right { 0.5 * halo_phase_spread } else { 0. };
+                    for (li, lane) in osc.lanes.iter_mut().enumerate() {
+                        let halo_shift = side_shift + (li as f32 / count) * halo_phase_spread;
+                        lane.phase = (lane.phase + self.free_phase * phase + halo_shift).fract();
                         lane.synced = lane.phase;
                     }
                 }
@@ -1250,7 +1361,14 @@ impl Voice {
                 let mut mix = [[0.; LEN]; 2];
                 let file = !library.engines[j].cyclic();
                 if SIDE == BOTH || !file {
-                    osc.accumulate::<SIDE, LEN>(j, k, tables, library, &mut mix);
+                    osc.accumulate::<SIDE, LEN>(
+                        j,
+                        k,
+                        tables,
+                        library,
+                        &mut mix,
+                        self.coupling.sustainer_drive * 0.65,
+                    );
                 } else {
                     let drive = DRIVES[j];
                     let gain = osc.lanes[0].gain[SIDE];
@@ -1404,6 +1522,10 @@ impl Voice {
             if STUDIO && self.network && !bypass.osc_mod {
                 input.matrix(k, index, &previous, off);
             }
+            if self.coupling.sustainer_fm > 0. && !bypass.osc_mod && !library.bypass[source] {
+                input.fm += previous[source].sample * self.coupling.sustainer_fm;
+                input.tapped = true;
+            }
             // The filter buses and feedback edges run at 2×. Hold a 1×
             // source for two ticks or average two 4× samples after shaping.
             let rate = library.rates[index];
@@ -1509,6 +1631,7 @@ impl Voice {
                             (tables, library, self.cue, &self.weights),
                             &mut sample,
                             input,
+                            self.coupling.sustainer_drive * 0.65,
                         )
                     };
                     input.master.wrapped = false;
@@ -1679,9 +1802,22 @@ impl Voice {
             };
             let body_place = settings.design.body_place;
             let body_topology = settings.design.body_topology;
-            let pressure = self.sources[PRESSURE];
+            let symp_couple = self.coupling.sympathy_couple * self.coupling.sympathy_consonance;
+            let pressure = (self.sources[PRESSURE] + symp_couple * 0.35).clamp(0., 1.);
             let pre_body_in = (buses[0][ch] + buses[1][ch] + buses[2][ch]) * 0.5;
             let body_on = STUDIO && !settings.design.bypass.resonance && k[BODY] > 0.;
+            if body_on
+                && self.coupling.active_mask
+                    & (crate::effects::SYMPATHY_BIT | crate::effects::SUSTAINER_BIT)
+                    != 0
+            {
+                let symp_exc = self.coupling.sympathy_excite[ch]
+                    * self.coupling.sympathy_couple
+                    * (0.35 + 0.65 * self.coupling.sympathy_consonance);
+                mem[ch]
+                    .body
+                    .set_voice_coupling(symp_exc, self.coupling.sustainer_bow);
+            }
             let body_source = library
                 .has_body()
                 .then_some((library, self.cue, &self.weights));
@@ -1968,7 +2104,7 @@ mod tests {
                     let mut fast = osc;
                     let mut accumulated = [[0.; BLOCK]; 2];
                     if kind == Kind::Table {
-                        fast.accumulate::<0, BLOCK>(j, &k, tables, &library, &mut accumulated);
+                        fast.accumulate::<0, BLOCK>(j, &k, tables, &library, &mut accumulated, 0.);
                     }
                     let rendered: [f32; BLOCK] = std::array::from_fn(|_| {
                         let mut mix = [0.; 2];
@@ -1978,6 +2114,7 @@ mod tests {
                             (tables, &library, LIVE, weights),
                             &mut mix,
                             ModInput::default(),
+                            0.,
                         );
                         mix[0]
                     });

@@ -471,7 +471,7 @@ fn active_routes_reveal_destinations_and_inspector_returns_from_scene_inputs() {
     tap(&mut ui, &mut ev, (155., 145. + 45. * n as f32, 140., 34.));
     assert_eq!(ui.page, Page::Oscillators(0));
     assert_eq!(ui.highlight.unwrap().0, FRAME_POSITION);
-    assert_eq!(N, 536);
+    assert_eq!(N, 564);
     for (i, name) in NAMES.iter().enumerate() {
         if retired(i) {
             assert!(ui.locate(i).is_none());

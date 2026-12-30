@@ -1149,6 +1149,9 @@ impl Surface {
                     } else {
                         labeled_dial(d, &layout, label, &display, origin, n, c);
                     }
+                    if !state.blocked() {
+                        draw_knob_coupling(d, f, key, layout.cx, layout.cy, layout.radius, n);
+                    }
                 }
                 // Keep assignment colours and live modulation legible on grey controls.
                 d.dimmed = dimmed;
@@ -2527,6 +2530,23 @@ impl Surface {
                 }
                 d.line(mx, base_y, mx, base_y - damped_h, tint(c, 0.65), 3.2);
                 d.circle(mx, base_y - damped_h, 3.0, c, true);
+                let symp_pulse = f.effects.coupling.sympathy_pulse;
+                if f.effects.coupling.sympathy_amount > 0.01 && i < 8 {
+                    let r_halo = 4.5 + symp_pulse * 5.5;
+                    let a = (0.14 + 0.22 * symp_pulse) * f.effects.coupling.sympathy_amount;
+                    d.circle(mx, base_y - damped_h, r_halo, tint(c, a.min(0.36)), false);
+                }
+            }
+            if f.effects.coupling.sustainer_amount > 0.01 && f.effects.coupling.sustainer_bloom > 0.02 {
+                let bloom = f.effects.coupling.sustainer_bloom * f.effects.coupling.sustainer_amount;
+                d.line(
+                    x + pad,
+                    base_y - 1.5,
+                    x + w - pad,
+                    base_y - 1.5,
+                    tint(GOLD, (0.16 + 0.22 * bloom).min(0.38)),
+                    1.6,
+                );
             }
             let c_b = rgb(120, 210, 255);
             for i in 0..modes_b {
@@ -2554,5 +2574,146 @@ impl Surface {
             d.line(287., y, 853., y, LINE, 1.);
             d.with_label_font(|d| d.text(287., y + 15., title, 11.5, MUTED));
         }
+    }
+}
+
+fn is_halo_key(key: usize) -> bool {
+    POSITIONS.contains(&key)
+        || (0..3).any(|j| {
+            let u = stack(j);
+            key == u + 1 || key == u + 2 || key == VARIATION[j][1] || key == VARIATION[j][3]
+        })
+}
+
+fn is_vintage_key(key: usize) -> bool {
+    matches!(
+        key,
+        1 | 6 | 43 | CUTOFF | CUT2 | CUT3 | RES | RES2 | RES3
+    ) || ADSR.iter().any(|&a| key == a + 1)
+}
+
+fn is_sympathy_key(key: usize) -> bool {
+    matches!(
+        key,
+        BODY | 229 | BODY_FREQ_DAMP | BODY_REL_DAMP | BODY_COUPLING | BODY_COUPLING_PRESS
+    )
+}
+
+fn is_sustainer_key(key: usize) -> bool {
+    DRIVES.contains(&key)
+        || matches!(key, 27 | MIX | 227 | BODY_FEEDBACK)
+        || (NETWORK..MATRIX_MIX).contains(&key)
+        || (NOISE_FM..NOISE_END).contains(&key)
+}
+
+/// Subtle visual coupling overlay on circular dials (alpha 0.12..0.38, strokes <= 1.6 px).
+pub(super) fn draw_knob_coupling(
+    d: &mut Draw,
+    f: &Frame,
+    key: usize,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    value: f32,
+) {
+    let c = f.effects.coupling;
+    let center = (cx, cy);
+    if c.halo_amount > 0.01 && is_halo_key(key) {
+        let amt = c.halo_amount;
+        let breath = 0.5 + 0.5 * (c.halo_phase * std::f32::consts::TAU).sin();
+        let spread = 0.04 + 0.06 * amt * (0.6 + 0.4 * breath);
+        let a = (0.14 + 0.18 * amt * (0.7 + 0.3 * breath)).clamp(0.12, 0.36);
+        plots::range(d, center, radius + 3.0, (value - spread).max(0.), value, tint(AQUA, a));
+        plots::range(d, center, radius + 3.0, value, (value + spread).min(1.), tint(IRIS, a));
+    }
+    if c.vintage_amount > 0.01 && is_vintage_key(key) {
+        let amt = c.vintage_amount;
+        let a = (0.16 + 0.18 * amt).clamp(0.12, 0.36);
+        let tol = 0.035 + 0.03 * amt;
+        let drift_v = (value + c.vintage_drift * 0.04 * amt).clamp(0., 1.);
+        plots::range(
+            d,
+            center,
+            radius + 2.8,
+            (value - tol).max(0.),
+            (value - tol * 0.7).max(0.),
+            tint(APRICOT, a * 0.85),
+        );
+        plots::range(
+            d,
+            center,
+            radius + 2.8,
+            (value + tol * 0.7).min(1.),
+            (value + tol).min(1.),
+            tint(APRICOT, a * 0.85),
+        );
+        plots::range(
+            d,
+            center,
+            radius + 2.2,
+            value.min(drift_v),
+            value.max(drift_v),
+            tint(GOLD, a),
+        );
+    }
+    if c.sympathy_amount > 0.01 && is_sympathy_key(key) {
+        let amt = c.sympathy_amount;
+        let pulse = c.sympathy_pulse;
+        let a = (0.13 + 0.22 * pulse * amt).clamp(0.12, 0.36);
+        d.circle(cx, cy, radius + 2.8 + 2.8 * pulse, tint(color(BODY), a), false);
+    }
+    if c.sustainer_amount > 0.01 && is_sustainer_key(key) {
+        let amt = c.sustainer_amount;
+        let bloom = c.sustainer_bloom;
+        let a = (0.14 + 0.22 * bloom * amt).clamp(0.12, 0.38);
+        let reach = (0.04 + 0.12 * bloom) * amt;
+        plots::range(d, center, radius + 3.2, value, (value + reach).min(1.), tint(GOLD, a));
+    }
+}
+
+/// Subtle visual coupling overlay on linear track/slider controls (alpha 0.12..0.38, strokes <= 1.6 px).
+pub(super) fn draw_track_coupling(
+    d: &mut Draw,
+    f: &Frame,
+    key: usize,
+    left: f32,
+    cy: f32,
+    span: f32,
+    value: f32,
+) {
+    let c = f.effects.coupling;
+    let vx = left + span * value.clamp(0., 1.);
+    if c.halo_amount > 0.01 && is_halo_key(key) {
+        let amt = c.halo_amount;
+        let breath = 0.5 + 0.5 * (c.halo_phase * std::f32::consts::TAU).sin();
+        let half = (3. + 6. * amt * (0.6 + 0.4 * breath)).min(span * 0.22);
+        let a = (0.16 + 0.18 * amt).clamp(0.12, 0.36);
+        d.line((vx - half).max(left), cy - 3.5, vx, cy - 3.5, tint(AQUA, a), 1.4);
+        d.line(vx, cy + 3.5, (vx + half).min(left + span), cy + 3.5, tint(IRIS, a), 1.4);
+    }
+    if c.vintage_amount > 0.01 && is_vintage_key(key) {
+        let amt = c.vintage_amount;
+        let a = (0.16 + 0.18 * amt).clamp(0.12, 0.36);
+        let tol = (span * (0.03 + 0.03 * amt)).min(10.);
+        for sign in [-1., 1.] {
+            let tx = (vx + sign * tol).clamp(left, left + span);
+            d.line(tx, cy - 4., tx, cy + 4., tint(APRICOT, a * 0.8), 1.1);
+        }
+        let dx = (vx + c.vintage_drift * tol * 1.1).clamp(left, left + span);
+        d.line(dx, cy - 4.5, dx, cy + 4.5, tint(GOLD, a), 1.4);
+    }
+    if c.sympathy_amount > 0.01 && is_sympathy_key(key) {
+        let amt = c.sympathy_amount;
+        let pulse = c.sympathy_pulse;
+        let a = (0.14 + 0.20 * pulse * amt).clamp(0.12, 0.34);
+        let r = 3.2 + 2.6 * pulse;
+        d.circle(vx, cy, r, tint(color(BODY), a), false);
+    }
+    if c.sustainer_amount > 0.01 && is_sustainer_key(key) {
+        let amt = c.sustainer_amount;
+        let bloom = c.sustainer_bloom;
+        let a = (0.16 + 0.20 * bloom * amt).clamp(0.12, 0.36);
+        let end = (vx + span * (0.04 + 0.12 * bloom) * amt).min(left + span);
+        d.line(vx, cy, end, cy, tint(GOLD, a), 1.6);
     }
 }

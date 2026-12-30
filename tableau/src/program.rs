@@ -1570,8 +1570,23 @@ impl Program {
                 k[effect(REVERB) + 5] = 0.38;
                 // Place SC Comp before Reverb
                 self.design.order = crate::effects::Order::from([
-                    0, crate::effects::J_CHORUS, 1, 2, 3, SC_COMP, REVERB, 5, 6,
-                    VOCODER, SPECTRAL, crate::effects::SHAPER, crate::effects::STEREOIZER,
+                    0,
+                    crate::effects::J_CHORUS,
+                    1,
+                    2,
+                    3,
+                    SC_COMP,
+                    REVERB,
+                    5,
+                    6,
+                    VOCODER,
+                    SPECTRAL,
+                    crate::effects::SHAPER,
+                    crate::effects::STEREOIZER,
+                    crate::effects::PAD_HALO,
+                    crate::effects::VINTAGE,
+                    crate::effects::SYMPATHY,
+                    crate::effects::SUSTAINER,
                 ]);
             }
             1 => {

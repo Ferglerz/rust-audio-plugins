@@ -367,6 +367,7 @@ impl Surface {
         self.draw_delay_backdrop(d, f, &amb, fx_cx, fx_cy);
         self.draw_shaper_backdrop(d, f, &amb, fx_cx, fx_cy);
         self.draw_dynamics_backdrop(d, f, &amb, fx_cx, fx_cy);
+        self.draw_voice_fx_backdrop(d, f, &amb, fx_cx, fx_cy);
 
         d.c.restore();
         d.reset_scissor();
@@ -1462,6 +1463,52 @@ impl Surface {
                 ((mid - span * 0.9, cy + 5.0), (mid + span * 0.7, cy + 5.0)),
             ];
             d.stroke_segments(&segs, tint(ink, ca), 1.0);
+        }
+    }
+
+    /// Ambient backdrop layers for Pad Halo, Vintage, Sympathy, and Sustainer.
+    fn draw_voice_fx_backdrop(
+        &self,
+        d: &mut Draw,
+        f: &Frame,
+        amb: &Ambience,
+        fx_cx: f32,
+        fx_cy: f32,
+    ) {
+        let c = f.effects.coupling;
+        if amb.wet[PAD_HALO] > ACTIVE_EPS {
+            let w = amb.wet[PAD_HALO];
+            let a = amb.alpha((0.08 + 0.10 * amb.pulse[PAD_HALO]) * w, 0.20);
+            let drift = (c.halo_phase * TAU).sin() * 28.;
+            soft_ellipse(d, fx_cx - 120. + drift, fx_cy + 140., 210., 130., tint(AQUA, a));
+            soft_ellipse(d, fx_cx + 120. - drift, fx_cy + 150., 210., 130., tint(IRIS, a));
+        }
+        if amb.wet[VINTAGE] > ACTIVE_EPS {
+            let w = amb.wet[VINTAGE];
+            let a = amb.alpha((0.07 + 0.08 * amb.pulse[VINTAGE]) * w, 0.18);
+            let col = amb.harmonize(rack::COLORS[VINTAGE], 0.4);
+            soft_ellipse(
+                d,
+                fx_cx + c.vintage_drift * 36.,
+                fx_cy + 210.,
+                280.,
+                170.,
+                tint(col, a),
+            );
+        }
+        if amb.wet[SYMPATHY] > ACTIVE_EPS {
+            let w = amb.wet[SYMPATHY];
+            let a = amb.alpha((0.07 + 0.14 * c.sympathy_pulse) * w, 0.22);
+            let col = amb.harmonize(rack::COLORS[SYMPATHY], 0.8);
+            let r = 130. + 90. * c.sympathy_pulse;
+            soft_ellipse(d, fx_cx, fx_cy + 185., r * 1.4, r, tint(col, a));
+        }
+        if amb.wet[SUSTAINER] > ACTIVE_EPS {
+            let w = amb.wet[SUSTAINER];
+            let a = amb.alpha((0.07 + 0.16 * c.sustainer_bloom) * w, 0.24);
+            let col = amb.harmonize(rack::COLORS[SUSTAINER], 1.2);
+            let r = 120. + 110. * c.sustainer_bloom;
+            soft_ellipse(d, fx_cx, fx_cy + 170., r * 1.3, r * 0.9, tint(col, a));
         }
     }
 

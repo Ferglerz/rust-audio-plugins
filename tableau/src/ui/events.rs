@@ -2572,6 +2572,42 @@ impl Surface {
                     _ => "Roll off high frequencies on the decorrelated side signal to soften comb brightness.",
                 }.into();
             }
+            if let Some((crate::effects::PAD_HALO, column @ 0..=4)) = crate::effects::parameter(i) {
+                return match column {
+                    0 => "Broaden harmonic phase diffusion on the bus and micro-detune spread across voice oscillators.",
+                    1 => "Spread diffuser spacing and oscillator detune width for lush PadSynth-like shimmer.",
+                    2 => "Increase allpass phase diffusion density and per-voice L/R phase decorrelation.",
+                    3 => "Tilt the diffused halo warmer (left) or airier (right) without changing dry balance.",
+                    _ => "Widen stereo phase independence across both the bus diffuser and voice unison spread.",
+                }.into();
+            }
+            if let Some((crate::effects::VINTAGE, column @ 0..=4)) = crate::effects::parameter(i) {
+                return match column {
+                    0 => "Add slow per-voice thermal pitch drift and subtle bus wow motion.",
+                    1 => "Introduce per-voice analog component variance across pitch, filter cutoff, resonance and decay.",
+                    2 => "Add console and tape harmonic warmth with gentle asymmetric saturation.",
+                    3 => "Increase tape flutter modulation and per-voice oscillator phase looseness.",
+                    _ => "Soften high-frequency air and widen per-voice envelope decay tolerance.",
+                }.into();
+            }
+            if let Some((crate::effects::SYMPATHY, column @ 0..=4)) = crate::effects::parameter(i) {
+                return match column {
+                    0 => "Couple summed voice energy back into active voices’ resonators, weighted by held-chord consonance.",
+                    1 => "Pull the soundboard resonance toward harmonic ratios for richer overtone bloom.",
+                    2 => "Damp high frequencies in the sympathetic soundboard and bridge network.",
+                    3 => "Extend soundboard feedback sustain and sympathetic resonator coupling depth.",
+                    _ => "Spread the sympathetic soundboard image across stereo.",
+                }.into();
+            }
+            if let Some((crate::effects::SUSTAINER, column @ 0..=4)) = crate::effects::parameter(i) {
+                return match column {
+                    0 => "Drive AGC feedback into oscillator drive, filter drive and bus sustain without runaway.",
+                    1 => "Emphasize singing upper overtones and cross-oscillator FM bloom.",
+                    2 => "Control how smoothly and deeply feedback blooms into resonator bow pressure and sustain.",
+                    3 => "Set the AGC tracking threshold that regulates sustained feedback headroom.",
+                    _ => "Shape the brightness of the sustained harmonic feedback path.",
+                }.into();
+            }
             if crate::studio::choices(i).is_some() {
                 return format!(
                     "{}    Choose a value or drop a source to modulate it.",

@@ -230,6 +230,7 @@ pub struct Engine {
     tables: &'static Tables,
     decimator: Decimator<2>,
     effects: crate::effects::Rack,
+    coupling: crate::effects::VoiceCoupling,
     memory: Vec<[crate::filters::Memory; 2]>,
     voices: Box<[Voice]>,
     voice_caches: Box<[VoiceCache]>,
@@ -286,6 +287,7 @@ impl Engine {
             cc_values: [None; 128],
             tables: waves::tables(),
             effects: crate::effects::Rack::new(rate),
+            coupling: Default::default(),
             decimator: Decimator::new(OVERSAMPLE, rate as f64, LATENCY),
             memory: (0..POLYPHONY).map(|_| Default::default()).collect(),
             voices: vec![Voice::default(); POLYPHONY].into_boxed_slice(),
@@ -342,6 +344,7 @@ impl Engine {
     pub fn reset(&mut self) {
         self.decimator.reset();
         self.effects.reset();
+        self.coupling = Default::default();
         self.input.reset();
         self.input_prepared = false;
         self.audio_gate_voice = false;
@@ -1068,6 +1071,7 @@ impl Engine {
         let gate = self.voices.iter().any(Voice::gated);
         self.prepare_shared(gate, dt);
         let direct = self.mod_cache.direct_routes;
+        self.coupling = self.effects.voice_coupling(self.chord_consonance());
         let newest = self
             .voices
             .iter()
@@ -1083,6 +1087,50 @@ impl Engine {
         // A single stereo insert chain follows the newest sounding voice,
         // including its scene weights. Shared sources take over during tails.
         self.prepare_effects();
+        self.coupling = self.effects.voice_coupling(self.chord_consonance());
+    }
+
+    fn chord_consonance(&self) -> f32 {
+        if !self.effects.sympathy_running() {
+            return 0.;
+        }
+        let mut notes = [0u8; POLYPHONY];
+        let mut count = 0usize;
+        for v in self.voices.iter() {
+            if v.active && v.gated() {
+                notes[count] = v.note;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0.;
+        }
+        if count == 1 {
+            return 0.45;
+        }
+        let mut sum = 0f32;
+        let mut pairs = 0u32;
+        for a in 0..count {
+            for b in (a + 1)..count {
+                let semi = notes[a].abs_diff(notes[b]) % 12;
+                let w = match semi {
+                    0 => 1.0,
+                    7 => 0.92,
+                    5 => 0.80,
+                    3 | 4 => 0.68,
+                    8 | 9 => 0.56,
+                    2 | 10 => 0.25,
+                    _ => 0.12,
+                };
+                sum += w;
+                pairs += 1;
+            }
+        }
+        if pairs == 0 {
+            0.45
+        } else {
+            (sum / pairs as f32).clamp(0., 1.)
+        }
     }
 
     fn prepare_effects(&mut self) {
@@ -1435,6 +1483,8 @@ impl Engine {
                     self.sound_routes.has_structural_dest,
                     self.sound_routes.has_adsr_dest,
                     self.sound_routes.has_osc_dest,
+                    &self.coupling,
+                    right,
                 );
             } else {
                 // Fast routes need the same unmodulated mix as control routes.
@@ -1495,6 +1545,8 @@ impl Engine {
                     true,
                     true,
                     [true; 3],
+                    &self.coupling,
+                    right,
                 );
             }
         };

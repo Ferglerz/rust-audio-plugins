@@ -1954,6 +1954,8 @@ pub struct Body {
     prev_dz: f32,
     restrike: f32,
     was_released: bool,
+    sympathy_exc: f32,
+    bow_boost: f32,
 }
 fn fill_body_modes(
     modes: &mut [Mode],
@@ -2063,6 +2065,21 @@ impl Body {
         if strength > 0. {
             self.restrike = self.restrike.max(strength.clamp(0., 1.));
         }
+    }
+
+    /// Inject bounded voice-coupled Sympathy bridge excitation and Sustainer bow boost.
+    #[inline]
+    pub fn set_voice_coupling(&mut self, sympathy_exc: f32, bow_boost: f32) {
+        self.sympathy_exc = if sympathy_exc.is_finite() {
+            sympathy_exc.clamp(-0.6, 0.6)
+        } else {
+            0.
+        };
+        self.bow_boost = if bow_boost.is_finite() {
+            bow_boost.clamp(0., 0.45)
+        } else {
+            0.
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2262,7 +2279,10 @@ impl Body {
             * 0.06
             * (1. - self.age / (0.001 + k[237] * 0.04)).max(0.);
         self.mallet_lp += attack_coeff * ((hit + strike_noise) - self.mallet_lp);
-        let bow = k[227];
+        let bow = (k[227] + self.bow_boost).clamp(0., 1.);
+        let symp = self.sympathy_exc;
+        self.sympathy_exc = 0.;
+        self.bow_boost = 0.;
         let bow_drive = if bow > 0.0001 {
             let vel = (self.last_y - self.prev_y).clamp(-4., 4.);
             let bow_vel = 0.25 + 0.9 * bow;
@@ -2284,6 +2304,7 @@ impl Body {
         let x = (self.mallet_lp
             + 0.04 * input
             + 0.25 * k[BODY_EXT_EXCITE] * ext_exciter
+            + 0.18 * symp
             + bow_drive
             + fb_drive)
             .tanh();

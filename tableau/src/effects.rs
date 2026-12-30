@@ -9,10 +9,15 @@ use std::f32::consts::{PI, TAU};
 mod j_chorus;
 mod spectral_bloom;
 mod stereoizer;
+mod voice_fx;
 pub(crate) use j_chorus::sweep as j_sweep;
 use j_chorus::JChorus;
 use spectral_bloom::SpectralBloom;
 use stereoizer::Stereoizer;
+pub use voice_fx::{
+    FxCouplingDisplay, VoiceCoupling, HALO_BIT, SUSTAINER_BIT, SYMPATHY_BIT, VINTAGE_BIT,
+};
+use voice_fx::{PadHalo, Sustainer, Sympathy, Vintage};
 
 pub const BANDS: usize = 24;
 pub const TITLES: [&str; UNITS] = [
@@ -29,6 +34,10 @@ pub const TITLES: [&str; UNITS] = [
     "Waveshaper",
     "J Chorus",
     "Stereoizer",
+    "Pad Halo",
+    "Vintage",
+    "Sympathy",
+    "Sustainer",
 ];
 pub const LABELS: [[&str; 6]; UNITS] = [
     ["Rate", "Depth", "Tap delay", "Stereo", "Feedback", "Mix"],
@@ -51,6 +60,10 @@ pub const LABELS: [[&str; 6]; UNITS] = [
     ["Pre gain", "Bias", "Asymmetry", "Crush", "Output", "Mix"],
     ["Mode", "Rate", "Depth", "Width", "Noise", "Mix"],
     ["Delay", "High pass", "Spread", "Width", "Tone", "Mix"],
+    ["Bandwidth", "Spread", "Diffusion", "Tilt", "Stereo", "Mix"],
+    ["Drift", "Tolerance", "Warmth", "Flutter", "Age", "Mix"],
+    ["Couple", "Harmonic", "Damp", "Feedback", "Width", "Mix"],
+    ["Drive", "Harmonic", "Bloom", "Threshold", "Tone", "Mix"],
 ];
 pub const CHORUS: usize = 0;
 pub const PHASER: usize = 1;
@@ -65,6 +78,10 @@ pub const SPECTRAL: usize = 9;
 pub const SHAPER: usize = 10;
 pub const J_CHORUS: usize = 11;
 pub const STEREOIZER: usize = 12;
+pub const PAD_HALO: usize = 13;
+pub const VINTAGE: usize = 14;
+pub const SYMPATHY: usize = 15;
+pub const SUSTAINER: usize = 16;
 pub const J_MODE: usize = effect(J_CHORUS);
 pub const J_MODES: [&str; 3] = ["I", "II", "I+II"];
 pub const POWER: usize = 6;
@@ -76,7 +93,7 @@ impl Default for Order {
     fn default() -> Self {
         Self([
             CHORUS, J_CHORUS, PHASER, FLANGER, DELAY, REVERB, EQ, COMP, SC_COMP, VOCODER, SPECTRAL,
-            SHAPER, STEREOIZER,
+            SHAPER, STEREOIZER, PAD_HALO, VINTAGE, SYMPATHY, SUSTAINER,
         ])
     }
 }
@@ -152,6 +169,7 @@ pub(crate) fn scale(unit: usize, index: usize, x: f32) -> f32 {
         (SPECTRAL, 1) => 2. * x - 1.,
         (SPECTRAL, 2) => 1. * 150f32.powf(x),
         (SPECTRAL, 3) => 10. * 120f32.powf(x),
+        (PAD_HALO, 3) => 2. * x - 1.,
         _ => x,
     }
 }
@@ -198,7 +216,7 @@ pub fn readout(key: usize, x: f32) -> String {
         (COMP | SC_COMP, 1) => format!("{v:.1}:1"),
         (VOCODER, 0) => format!("{v:+.1} st"),
         (SHAPER, 0 | 4) => format!("{v:.2}×"),
-        (SHAPER, 1) | (SPECTRAL, 1) => format!("{:+.0}%", v * 100.),
+        (SHAPER, 1) | (SPECTRAL, 1) | (PAD_HALO, 3) => format!("{:+.0}%", v * 100.),
         _ => format!("{:.0}%", 100. * v),
     }
 }
@@ -903,6 +921,7 @@ pub struct Display {
     pub vocoder_bands: [f32; BANDS],
     pub vocoder_frozen: [f32; BANDS],
     pub spectral_bands: [f32; BANDS],
+    pub coupling: FxCouplingDisplay,
     pub tail: bool,
 }
 impl Default for Display {
@@ -918,6 +937,7 @@ impl Default for Display {
             vocoder_bands: [0.; BANDS],
             vocoder_frozen: [0.; BANDS],
             spectral_bands: [0.; BANDS],
+            coupling: FxCouplingDisplay::default(),
             tail: false,
         }
     }
@@ -927,6 +947,10 @@ pub struct Rack {
     chorus: ModDelay,
     j_chorus: JChorus,
     stereoizer: Stereoizer,
+    pad_halo: PadHalo,
+    vintage: Vintage,
+    sympathy: Sympathy,
+    sustainer: Sustainer,
     phaser: Phaser,
     flanger: ModDelay,
     delay: Echo,
@@ -960,6 +984,10 @@ impl Rack {
             chorus: ModDelay::new(sr),
             j_chorus: JChorus::new(sr),
             stereoizer: Stereoizer::new(sr),
+            pad_halo: PadHalo::new(sr),
+            vintage: Vintage::new(sr),
+            sympathy: Sympathy::new(sr),
+            sustainer: Sustainer::new(sr),
             phaser: Phaser::default(),
             flanger: ModDelay::new(sr),
             delay: Echo::new(sr),
@@ -997,7 +1025,91 @@ impl Rack {
         }
     }
 
+    pub fn sympathy_running(&self) -> bool {
+        self.running[SYMPATHY]
+    }
+
+    pub fn voice_coupling(&self, consonance: f32) -> VoiceCoupling {
+        let mut active_mask = 0u8;
+        if self.running[PAD_HALO] {
+            active_mask |= HALO_BIT;
+        }
+        if self.running[VINTAGE] {
+            active_mask |= VINTAGE_BIT;
+        }
+        if self.running[SYMPATHY] {
+            active_mask |= SYMPATHY_BIT;
+        }
+        if self.running[SUSTAINER] {
+            active_mask |= SUSTAINER_BIT;
+        }
+        if active_mask == 0 {
+            return VoiceCoupling::default();
+        }
+        let mut c = VoiceCoupling {
+            active_mask,
+            ..Default::default()
+        };
+        if active_mask & HALO_BIT != 0 {
+            let p = self.params[PAD_HALO];
+            let wet = p[5].clamp(0., 1.);
+            c.halo_wet = wet;
+            c.halo_phase_spread = (p[4] * p[2] * 0.5).clamp(0., 0.5);
+            c.halo_detune_cents = (p[0] * (0.4 + 0.6 * p[1]) * 22.).clamp(0., 24.);
+            c.halo_tilt = p[3].clamp(-1., 1.);
+        }
+        if active_mask & VINTAGE_BIT != 0 {
+            let p = self.params[VINTAGE];
+            c.vintage_wet = p[5].clamp(0., 1.);
+            c.vintage_drift = p[0].clamp(0., 1.);
+            c.vintage_tolerance = p[1].clamp(0., 1.);
+            c.vintage_env_var = (0.4 * p[1] + 0.6 * p[4]).clamp(0., 1.);
+            c.vintage_phase_loose = (0.5 * p[0] + 0.5 * p[3]).clamp(0., 1.);
+        }
+        if active_mask & SYMPATHY_BIT != 0 {
+            let p = self.params[SYMPATHY];
+            c.sympathy_wet = p[5].clamp(0., 1.);
+            c.sympathy_consonance = consonance.clamp(0., 1.);
+            c.sympathy_couple = (p[0] * (0.5 + 0.5 * p[3]) * p[5]).clamp(0., 1.);
+            c.sympathy_excite = self.sympathy.bus_excite();
+        }
+        if active_mask & SUSTAINER_BIT != 0 {
+            let p = self.params[SUSTAINER];
+            let wet = p[5].clamp(0., 1.);
+            let bloom = self.sustainer.bloom();
+            let ot = self.sustainer.overtone();
+            c.sustainer_wet = wet;
+            c.sustainer_env = self.sustainer.env().clamp(0., 1.);
+            c.sustainer_overtone = ot;
+            // Strictly bounded AGC nudges so closed-loop feedback never runs away.
+            c.sustainer_fm = (bloom * p[1] * wet * 0.25).clamp(0., 0.25);
+            c.sustainer_drive = (bloom * p[0] * wet * 0.35).clamp(0., 0.35);
+            c.sustainer_bow = (bloom * (0.4 + 0.6 * p[2]) * wet * 0.45).clamp(0., 0.45);
+        }
+        c
+    }
+
     pub fn display(&self) -> Display {
+        let halo_amount = if self.running[PAD_HALO] {
+            self.params[PAD_HALO][5].clamp(0., 1.)
+        } else {
+            0.
+        };
+        let vintage_amount = if self.running[VINTAGE] {
+            self.params[VINTAGE][5].clamp(0., 1.)
+        } else {
+            0.
+        };
+        let sympathy_amount = if self.running[SYMPATHY] {
+            self.params[SYMPATHY][5].clamp(0., 1.)
+        } else {
+            0.
+        };
+        let sustainer_amount = if self.running[SUSTAINER] {
+            self.params[SUSTAINER][5].clamp(0., 1.)
+        } else {
+            0.
+        };
         Display {
             phases: [self.chorus.phase, self.phaser.phase, self.flanger.phase],
             j_phase: self.j_chorus.phase(self.params[J_CHORUS][0] as usize),
@@ -1006,6 +1118,28 @@ impl Rack {
             vocoder_bands: self.vocoder.display_bands,
             vocoder_frozen: self.vocoder.display_frozen,
             spectral_bands: self.spectral.display_bands,
+            coupling: FxCouplingDisplay {
+                halo_amount,
+                halo_phase: self.pad_halo.phase(),
+                vintage_amount,
+                vintage_drift: if vintage_amount > 0. {
+                    self.vintage.drift_signal()
+                } else {
+                    0.
+                },
+                sympathy_amount,
+                sympathy_pulse: if sympathy_amount > 0. {
+                    self.sympathy.pulse()
+                } else {
+                    0.
+                },
+                sustainer_amount,
+                sustainer_bloom: if sustainer_amount > 0. {
+                    self.sustainer.bloom()
+                } else {
+                    0.
+                },
+            },
             tail: self.active(),
             ..self.meters
         }
@@ -1014,6 +1148,10 @@ impl Rack {
         match u {
             J_CHORUS => self.j_chorus.reset(),
             STEREOIZER => self.stereoizer.reset(),
+            PAD_HALO => self.pad_halo.reset(),
+            VINTAGE => self.vintage.reset(),
+            SYMPATHY => self.sympathy.reset(),
+            SUSTAINER => self.sustainer.reset(),
             CHORUS => {
                 self.chorus.line.reset();
                 self.chorus.phase = 0.;
@@ -1163,6 +1301,9 @@ impl Rack {
             * if self.running[DELAY] {
                 2.1
             } else if self.running[REVERB]
+                || self.running[PAD_HALO]
+                || self.running[SYMPATHY]
+                || self.running[SUSTAINER]
                 || (self.running[SPECTRAL] && self.input.spectral_mode == SpectralMode::Bloom)
             {
                 0.35
@@ -1221,6 +1362,10 @@ impl Rack {
                 CHORUS => self.chorus.tick(x, p, self.sr, true),
                 J_CHORUS => self.j_chorus.tick(x, p),
                 STEREOIZER => self.stereoizer.tick(x, p),
+                PAD_HALO => self.pad_halo.tick(x, p, self.sr),
+                VINTAGE => self.vintage.tick(x, p, self.sr),
+                SYMPATHY => self.sympathy.tick(x, p, self.sr),
+                SUSTAINER => self.sustainer.tick(x, p, self.sr),
                 PHASER => self.phaser.tick(x, p, self.sr),
                 FLANGER => self.flanger.tick(x, p, self.sr, false),
                 DELAY => self.delay.tick(x, p),

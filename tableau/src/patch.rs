@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::array;
 
 pub const FX: usize = 90;
-pub const UNITS: usize = 13;
+pub const UNITS: usize = 17;
 pub const STRIDE: usize = 7;
 pub const GLIDE: usize = FX + 7 * STRIDE;
 pub const INPUT_BASE: usize = GLIDE + 1;
@@ -362,7 +362,7 @@ pub fn voice_value(count: usize) -> f32 {
     (count.clamp(1, 16) - 1) as f32 / 15.
 }
 
-pub const GROUPS: [(usize, &str); 49] = [
+pub const GROUPS: [(usize, &str); 53] = [
     (0, "Osc A"),
     (14, "A · Sampler"),
     (28, "A · Additive / scan"),
@@ -407,13 +407,17 @@ pub const GROUPS: [(usize, &str); 49] = [
     (428, "Waveshaper"),
     (435, "J Chorus"),
     (442, "Stereoizer"),
-    (449, "A · Wave / tracking"),
-    (452, "B · Wave / tracking"),
-    (455, "C · Wave / tracking"),
-    (458, "Osc symmetry"),
-    (461, "Noise modulation"),
+    (449, "Pad Halo"),
+    (456, "Vintage"),
+    (463, "Sympathy"),
+    (470, "Sustainer"),
+    (477, "A · Wave / tracking"),
+    (480, "B · Wave / tracking"),
+    (483, "C · Wave / tracking"),
+    (486, "Osc symmetry"),
+    (489, "Noise modulation"),
 ];
-pub const DESTINATIONS: [usize; 481] = [
+pub const DESTINATIONS: [usize; 509] = [
     // Osc A
     0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
     // A · Sampler
@@ -494,6 +498,10 @@ pub const DESTINATIONS: [usize; 481] = [
     472, 473, 474, 475, 476, 477, 478, // Waveshaper
     479, 480, 481, 482, 483, 484, 485, // J Chorus
     486, 487, 488, 489, 490, 491, 492, // Stereoizer
+    493, 494, 495, 496, 497, 498, 499, // Pad Halo
+    500, 501, 502, 503, 504, 505, 506, // Vintage
+    507, 508, 509, 510, 511, 512, 513, // Sympathy
+    514, 515, 516, 517, 518, 519, 520, // Sustainer
     WAVE_X[0], WAVE_Y[0], OSC_TRACK[0], WAVE_X[1], WAVE_Y[1], OSC_TRACK[1], WAVE_X[2], WAVE_Y[2],
     OSC_TRACK[2], // Oscillator wave blends and keyboard tracking
     OSC_SYMMETRY[0], OSC_SYMMETRY[1], OSC_SYMMETRY[2], // Oscillator symmetry
@@ -1005,6 +1013,34 @@ pub const NAMES: [&str; N] = [
     "Stereoizer tone",
     "Stereoizer mix",
     "Stereoizer power",
+    "Pad Halo bandwidth",
+    "Pad Halo spread",
+    "Pad Halo diffusion",
+    "Pad Halo tilt",
+    "Pad Halo stereo",
+    "Pad Halo mix",
+    "Pad Halo power",
+    "Vintage drift",
+    "Vintage tolerance",
+    "Vintage warmth",
+    "Vintage flutter",
+    "Vintage age",
+    "Vintage mix",
+    "Vintage power",
+    "Sympathy couple",
+    "Sympathy harmonic",
+    "Sympathy damp",
+    "Sympathy feedback",
+    "Sympathy width",
+    "Sympathy mix",
+    "Sympathy power",
+    "Sustainer drive",
+    "Sustainer harmonic",
+    "Sustainer bloom",
+    "Sustainer threshold",
+    "Sustainer tone",
+    "Sustainer mix",
+    "Sustainer power",
     "A wave X",
     "A wave Y",
     "A key tracking",
@@ -1681,6 +1717,10 @@ impl Default for Patch {
                 0.,   // Power
                 0., 0.5, 0.5, 1., 0., 0.45, 0., // J Chorus
                 0.42, 0.35, 0.5, 0.5, 0.75, 0.5, 0., // Stereoizer
+                0.45, 0.55, 0.65, 0.5, 0.8, 0.45, 0., // Pad Halo
+                0.45, 0.45, 0.4, 0.25, 0.35, 0.5, 0., // Vintage
+                0.55, 0.5, 0.35, 0.45, 0.8, 0.42, 0., // Sympathy
+                0.5, 0.45, 0.55, 0.35, 0.65, 0.45, 0., // Sustainer
                 0., 0., 1., // A wave X/Y and keyboard tracking
                 0., 0., 1., // B
                 0., 0., 1., // C
