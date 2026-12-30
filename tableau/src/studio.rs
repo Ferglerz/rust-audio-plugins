@@ -856,6 +856,89 @@ pub fn random(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
     (*seed >> 8) as f32 / 16777216.
 }
+/// Deterministic seed mixer so simultaneous voices and oscillators emit uncorrelated patterns.
+#[inline]
+pub fn mix_seed(base: u32, salt: u32) -> u32 {
+    let mut z = base.wrapping_add(salt.wrapping_mul(0x9e37_79b9));
+    z = (z ^ (z >> 16)).wrapping_mul(0x85eb_ca6b);
+    z = (z ^ (z >> 13)).wrapping_mul(0xc2b2_ae35);
+    let out = z ^ (z >> 16);
+    if out == 0 {
+        0x9e37_79b9
+    } else {
+        out
+    }
+}
+/// Filtered stereo feedback return: one-pole lowpass + DC blocker + soft limiter.
+#[derive(Clone, Copy, Default)]
+pub struct FeedbackFilter {
+    lp: [f32; 2],
+    hp: [f32; 2],
+    prev: [f32; 2],
+}
+impl FeedbackFilter {
+    #[allow(dead_code)]
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    #[inline]
+    pub fn tick(&mut self, input: [f32; 2], cutoff: f32, rate: f32) -> [f32; 2] {
+        let fc = 250. * 48.0f32.powf(cutoff.clamp(0., 1.));
+        let lp_a = (1. - (-TAU * fc / rate.max(1.)).exp()).clamp(0.01, 0.99);
+        let hp_r = (-TAU * 20. / rate.max(1.)).exp().clamp(0.9, 0.9999);
+        let mut out = [0.; 2];
+        for ch in 0..2 {
+            self.lp[ch] += lp_a * (input[ch] - self.lp[ch]);
+            let y = self.lp[ch] - self.prev[ch] + hp_r * self.hp[ch];
+            self.prev[ch] = self.lp[ch];
+            self.hp[ch] = y;
+            out[ch] = y.tanh();
+        }
+        out
+    }
+}
+/// Pre-allocated stereo delay line with filtered feedback return path.
+pub struct FeedbackDelay {
+    buf: Vec<[f32; 2]>,
+    pos: usize,
+    filter: FeedbackFilter,
+}
+impl FeedbackDelay {
+    #[allow(dead_code)]
+    pub fn new(rate: f32) -> Self {
+        let len = ((rate * 0.085).round() as usize).clamp(64, 16_384);
+        Self {
+            buf: vec![[0.; 2]; len],
+            pos: 0,
+            filter: FeedbackFilter::default(),
+        }
+    }
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.buf.fill([0.; 2]);
+        self.pos = 0;
+        self.filter.reset();
+    }
+    #[inline]
+    pub fn tick(&mut self, input: [f32; 2], amount: f32, cutoff: f32, rate: f32) -> [f32; 2] {
+        let amt = amount.clamp(0., 0.92);
+        if amt <= 0. || self.buf.is_empty() {
+            return input;
+        }
+        let delayed = self.buf[self.pos];
+        let mixed = [
+            (input[0] + delayed[0] * amt).clamp(-2., 2.),
+            (input[1] + delayed[1] * amt).clamp(-2., 2.),
+        ];
+        self.buf[self.pos] = self.filter.tick(mixed, cutoff, rate);
+        self.pos += 1;
+        if self.pos == self.buf.len() {
+            self.pos = 0;
+        }
+        mixed
+    }
+}
 #[derive(Default, Clone, Copy)]
 struct Grain {
     pos: f32,
@@ -863,6 +946,7 @@ struct Grain {
     phase: f32,
     speed: f32,
     pan: f32,
+    frozen: bool,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Cloud {
@@ -871,13 +955,80 @@ pub struct Cloud {
     next: f32,
     cursor: f32,
     slot: usize,
+    /// Probability (0..1) of discrete harmonic octave scatter (-1, +1, or +2 octaves).
+    pub octave_scatter: f32,
+    /// Optional explicit grain spawn timing jitter (0..1), independent of position scatter.
+    /// `None` preserves the baseline `0.15 * k[4]` jitter for Granular and LiveCloud.
+    pub timing_scatter: Option<f32>,
+    /// Grain feedback return amount (0..0.92).
+    pub feedback: f32,
+    /// Normalized cutoff (0..1) for the feedback return lowpass filter (~250 Hz..12 kHz).
+    pub feedback_cutoff: f32,
+    fb_filter: FeedbackFilter,
+    fb_tap: [f32; 2],
 }
 impl Cloud {
+    pub fn seed(&mut self, seed: u32) {
+        self.seed = if seed == 0 { 0x9e37_79b9 } else { seed };
+    }
+    #[allow(dead_code)]
+    pub fn current_seed(&self) -> u32 {
+        self.seed
+    }
+    #[allow(dead_code)]
+    pub fn set_live_options(
+        &mut self,
+        octave_scatter: f32,
+        timing_scatter: f32,
+        feedback: f32,
+        feedback_cutoff: f32,
+    ) {
+        self.octave_scatter = octave_scatter.clamp(0., 1.);
+        self.timing_scatter = Some(timing_scatter.clamp(0., 1.));
+        self.feedback = feedback.clamp(0., 0.92);
+        self.feedback_cutoff = feedback_cutoff.clamp(0., 1.);
+    }
     pub fn seek(&mut self, position: f32) {
+        let seed = self.seed;
+        let octave_scatter = self.octave_scatter;
+        let timing_scatter = self.timing_scatter;
+        let feedback = self.feedback;
+        let feedback_cutoff = self.feedback_cutoff;
         *self = Self {
             cursor: position,
+            seed,
+            octave_scatter,
+            timing_scatter,
+            feedback,
+            feedback_cutoff,
             ..Self::default()
-        }
+        };
+    }
+    #[inline]
+    fn sample_pitch_semitones(&mut self, k: &[f32]) -> f32 {
+        let octave_st = if self.octave_scatter > 0. && random(&mut self.seed) < self.octave_scatter {
+            let pick = random(&mut self.seed);
+            if pick < 0.35 {
+                -12.
+            } else if pick < 0.85 {
+                12.
+            } else {
+                24.
+            }
+        } else {
+            0.
+        };
+        48. * (k[10] - 0.5) + k[5] * 24. * (random(&mut self.seed) - 0.5) + octave_st
+    }
+    #[inline]
+    fn next_interval(&mut self, duration: f32, rate: f32, density: f32, pos_scatter: f32) -> f32 {
+        let base = duration * rate / density;
+        let amount = match self.timing_scatter {
+            Some(t) => t * 0.65,
+            None => 0.15 * pos_scatter,
+        };
+        let jitter = amount * (2. * random(&mut self.seed) - 1.);
+        (base * (1. + jitter)).max(1.)
     }
     #[inline]
     pub fn tick<const SIDE: usize>(
@@ -893,7 +1044,7 @@ impl Cloud {
         let density = 1. + 10. * k[3];
         if self.next <= 0. {
             let pos = (k[1] + self.cursor + (random(&mut self.seed) - 0.5) * k[4]).rem_euclid(1.);
-            let pitch = 48. * (k[10] - 0.5) + k[5] * 24. * (random(&mut self.seed) - 0.5);
+            let pitch = self.sample_pitch_semitones(k);
             let step = clip.rate as f32 / rate
                 * ratio
                 * (pitch / 12.).exp2()
@@ -905,13 +1056,14 @@ impl Cloud {
             self.grains[self.slot] = Grain {
                 pos: pos * n as f32,
                 step,
+                // Envelope speed is strictly pitch-independent.
                 phase: 0.,
                 speed: 1. / (duration * rate),
                 pan: (2. * random(&mut self.seed) - 1.) * k[6],
+                frozen: false,
             };
             self.slot = (self.slot + 1) % 12;
-            self.next +=
-                duration * rate / density * (1. + 0.15 * k[4] * (2. * random(&mut self.seed) - 1.));
+            self.next += self.next_interval(duration, rate, density, k[4]);
         }
         self.next -= 1.;
         self.cursor = (self.cursor + (1. - k[9]) * clip.rate as f32 / (rate * n as f32)).fract();
@@ -946,7 +1098,7 @@ impl Cloud {
         }
         out.map(|x| x / (32768. * density.sqrt()))
     }
-    /// Live granular synthesis reading directly from the 2s stereo RingBuffer.
+    /// Live granular synthesis reading from the 2s stereo RingBuffer.
     /// `k` is `&k[grain(j)..]` (Cloud, Position, Size, Density, Scatter, Detune,
     /// Width, Reverse, Window, Freeze, Grain pitch).
     #[inline]
@@ -958,32 +1110,69 @@ impl Cloud {
         ratio: f32,
         eco: bool,
     ) -> [f32; 2] {
-        let len = ring.len().max(2) as f32;
+        self.tick_live_with_feedback::<SIDE>(k, ring, rate, ratio, eco, None)
+    }
+    /// Live granular synthesis with optional external filtered delay return path.
+    /// When `k[9] >= 0.5` and a snapshot is frozen, grains read from the latched
+    /// snapshot while continuing to advance at full pitch speed.
+    #[inline]
+    pub fn tick_live_with_feedback<const SIDE: usize>(
+        &mut self,
+        k: &[f32],
+        ring: &crate::input::RingBuffer,
+        rate: f32,
+        ratio: f32,
+        eco: bool,
+        fb_delay: Option<&mut FeedbackDelay>,
+    ) -> [f32; 2] {
+        let live_len = ring.valid().max(4) as f32;
+        let snap_len = if ring.is_snapshot_frozen() {
+            ring.snapshot_valid().max(4) as f32
+        } else {
+            live_len
+        };
+        let freeze_knob = k[9].clamp(0., 1.);
+        let snapshot_mode = freeze_knob >= 0.5;
+        let active_len = if snapshot_mode { snap_len } else { live_len };
+        let max_delay = (active_len - 2.).max(2.01);
+        let drift_scale = if freeze_knob < 0.5 {
+            1. - freeze_knob * 2.
+        } else {
+            1.
+        };
         let duration = 0.012 + k[2].powi(2) * 0.48;
         let density = 1. + (if eco { 3. } else { 10. }) * k[3];
         let max_grains = if eco { 4 } else { 12 };
         if self.next <= 0. {
             let lookback = (k[1] * 0.9 + (random(&mut self.seed) - 0.5) * k[4] * 0.4)
                 .clamp(0.002, 0.98)
-                * len;
-            let pitch = 48. * (k[10] - 0.5) + k[5] * 24. * (random(&mut self.seed) - 0.5);
-            let step = ratio
-                * (pitch / 12.).exp2()
-                * if random(&mut self.seed) < k[7] {
-                    -1.
-                } else {
-                    1.
-                };
+                * active_len;
+            let pitch = self.sample_pitch_semitones(k);
+            let dir = if random(&mut self.seed) < k[7] {
+                -1.
+            } else {
+                1.
+            };
+            let play_rate = ratio * (pitch / 12.).exp2() * dir;
+            // In snapshot mode the buffer head is stationary, so the grain advances
+            // at full pitch speed through the frozen audio. In live mode it drifts
+            // relative to the advancing write head.
+            let step = if snapshot_mode {
+                -play_rate
+            } else {
+                1. - play_rate
+            };
             self.grains[self.slot] = Grain {
-                pos: lookback,
-                step: 1. - step, // drift relative to advancing write head
+                pos: lookback.clamp(2., max_delay),
+                step,
+                // Envelope speed is strictly pitch-independent.
                 phase: 0.,
                 speed: 1. / (duration * rate),
                 pan: (2. * random(&mut self.seed) - 1.) * k[6],
+                frozen: snapshot_mode,
             };
             self.slot = (self.slot + 1) % max_grains;
-            self.next +=
-                duration * rate / density * (1. + 0.15 * k[4] * (2. * random(&mut self.seed) - 1.));
+            self.next += self.next_interval(duration, rate, density, k[4]);
         }
         self.next -= 1.;
         let mut out = [0.; 2];
@@ -993,19 +1182,53 @@ impl Cloud {
             }
             let win = (PI * g.phase).sin();
             let gain = win * (1. - k[8] + k[8] * win);
-            let [left, right] = ring.read_back(g.pos);
+            let [left, right] = if g.frozen {
+                ring.read_snapshot(g.pos)
+            } else {
+                ring.read_back(g.pos)
+            };
             if SIDE != 1 {
                 out[0] += left * gain * (1. - g.pan);
             }
             if SIDE != 0 {
                 out[1] += right * gain * (1. + g.pan);
             }
-            // Freeze slows write-head drift so grains dwell on the same slice
-            let next_pos = g.pos + g.step * (1. - k[9]);
-            g.pos = next_pos.clamp(2., len - 2.);
+            let step = if g.frozen {
+                g.step
+            } else {
+                g.step * drift_scale
+            };
+            let g_max = if g.frozen {
+                (snap_len - 2.).max(2.01)
+            } else {
+                (live_len - 2.).max(2.01)
+            };
+            let next_pos = g.pos + step;
+            // Wrap inside the active valid window instead of clamping so pitched grains
+            // keep playing cleanly for their full pitch-independent duration.
+            g.pos = if !next_pos.is_finite() {
+                2.
+            } else if next_pos >= 2. && next_pos < g_max {
+                next_pos
+            } else {
+                2. + (next_pos - 2.).rem_euclid((g_max - 2.).max(1e-3))
+            };
             g.phase += g.speed;
         }
-        out.map(|x| x / density.sqrt())
+        let norm = 1. / density.sqrt();
+        let wet = [out[0] * norm, out[1] * norm];
+        if let Some(delay) = fb_delay {
+            delay.tick(wet, self.feedback, self.feedback_cutoff, rate)
+        } else if self.feedback > 0. {
+            let mixed = [
+                (wet[0] + self.fb_tap[0] * self.feedback).clamp(-2., 2.),
+                (wet[1] + self.fb_tap[1] * self.feedback).clamp(-2., 2.),
+            ];
+            self.fb_tap = self.fb_filter.tick(mixed, self.feedback_cutoff, rate);
+            mixed
+        } else {
+            wet
+        }
     }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

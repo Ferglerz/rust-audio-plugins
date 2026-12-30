@@ -660,12 +660,17 @@ pub struct Voice {
 
 impl Voice {
     pub fn start(note: u8, velocity: f32, channel: u8, id: Option<i32>, age: u64) -> Self {
+        let mut generators = [crate::generators::Generator::default(); 3];
+        for (index, g) in generators.iter_mut().enumerate() {
+            g.seed(age as u32, index);
+        }
         Self {
             active: true,
             played: note as f32,
             effective: note as f32,
             seed: age as u32,
             extra: Extra::start(age as u32),
+            generators,
             held: true,
             note,
             velocity,

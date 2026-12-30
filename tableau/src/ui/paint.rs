@@ -1819,6 +1819,7 @@ impl Surface {
         self.orbit_plot(d, p, bank, amounts, f, ORBIT_HIT, ORBIT_GRAPH);
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn orbit_galaxy_backdrop(
         &self,
         d: &mut Draw,
@@ -1827,10 +1828,14 @@ impl Surface {
         amounts: crate::morph::Weights,
         f: &Frame,
         fraction: f32,
+        window: Rect,
+        pointer: Option<(f32, f32)>,
     ) {
         let c = color(ORBIT);
         let bounds = WIDE_ORBIT;
-        let show_axes = self.source().is_some() && wide_graph() == self.orbit_graph();
+        let expanded_visible = fraction > 1e-4;
+        let show_axes =
+            expanded_visible && self.source().is_some() && wide_graph() == self.orbit_graph();
         let gravity = self.controls.weights();
         let design = self.controls.design.read().pad;
         let live_xy = if f.voices > 0 || f.moving {
@@ -1840,39 +1845,45 @@ impl Surface {
         };
         let preset_name = self.controls.setup.read().name.clone();
         let (preset_tags, _) = self.browser.meta_for(&preset_name);
-        self.ensure_galaxy_neighbors();
-        let locked = self.drag.is_some() || self.orbit_tracking;
         let orbit_state = self.state(Hit::OrbitPad);
-        let interactive_hover = if orbit_state.blocked() { None } else { d.hover };
-        let hovered_neighbor = if self.source().is_none() && !self.record_path {
-            interactive_hover.and_then(|(hx, hy)| {
-                point_in_rect(hx, hy, bounds)
-                    .then(|| self.galaxy.borrow().hit_neighbor(bounds, hx, hy))
-                    .flatten()
-            })
+        let (hovered_neighbor, hovered_planet) = if expanded_visible {
+            self.ensure_galaxy_neighbors();
+            let interactive_hover = if orbit_state.blocked() { None } else { d.hover };
+            let hovered_neighbor = if self.source().is_none() && !self.record_path {
+                interactive_hover.and_then(|(hx, hy)| {
+                    point_in_rect(hx, hy, bounds)
+                        .then(|| self.galaxy.borrow().hit_neighbor(bounds, hx, hy))
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let hovered_planet = if hovered_neighbor.is_none() {
+                interactive_hover.and_then(|(hx, hy)| {
+                    point_in_rect(hx, hy, bounds)
+                        .then(|| {
+                            self.galaxy.borrow().near_planet_3d(
+                                bounds, &design, bank, &gravity, &amounts, hx, hy,
+                            )
+                        })
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            (hovered_neighbor, hovered_planet)
         } else {
-            None
+            (None, None)
         };
-        let hovered_planet = if hovered_neighbor.is_none() {
-            interactive_hover.and_then(|(hx, hy)| {
-                point_in_rect(hx, hy, bounds)
-                    .then(|| {
-                        self.galaxy.borrow().near_planet_3d(
-                            bounds, &design, bank, &gravity, &amounts, hx, hy,
-                        )
-                    })
-                    .flatten()
-            })
-        } else {
-            None
-        };
+        let locked = self.orbit_expanded
+            && (self.orbit_tracking || matches!(self.drag, Some(Drag::GalaxyCamera { .. })));
         let axes_rects = show_axes.then(|| [self.orbit_field(196), self.orbit_field(197)]);
         let scope = self.scope.borrow();
         let mut galaxy_state = self.galaxy.borrow_mut();
-        galaxy_state.update_parallax(bounds, interactive_hover, locked);
+        galaxy_state.update_parallax(window, pointer, locked);
         let mut invader = self.invader.borrow_mut();
         let render_input = galaxy::GalaxyRenderInput {
-            canvas: FULL_CANVAS,
+            canvas: window,
             bounds,
             galaxy_alpha: fraction.clamp(0., 1.),
             solar_alpha: orbit_state.alpha(),
@@ -2076,7 +2087,14 @@ impl Surface {
         }
         self.knobs(d, p, f, current);
     }
-    pub(super) fn paint(&self, d: &mut Draw, p: &Patch, f: &Frame, appearance: &str) {
+    pub(super) fn paint(
+        &self,
+        d: &mut Draw,
+        p: &Patch,
+        f: &Frame,
+        appearance: &str,
+        window: Rect,
+    ) {
         let pointer = d.hover;
         if self.menu.is_some()
             || self.group_menu
@@ -2094,20 +2112,15 @@ impl Surface {
             let elapsed = start.elapsed().as_secs_f32();
             (elapsed < pleasant_ui::page_slide::DURATION).then_some((from, elapsed))
         });
-        let fading = self.scope.borrow_mut().update(&self.monitor, f);
-        self.animating
-            .set(motion.is_some() || fading || self.rename.is_some());
+        let _fading = self.scope.borrow_mut().update(&self.monitor, f);
+        // The full-window galaxy background animates continuously (glacial elastic parallax,
+        // twinkling starfield, and drifting nebulae).
+        self.animating.set(true);
         let fraction = self.orbit_fraction();
-        if fraction != self.orbit_expanded as u8 as f32 {
-            self.animating.set(true);
-        }
-        if fraction > 0. {
-            self.animating.set(true);
+        {
             let bank = self.controls.bank.read();
             let amounts = self.scene_weights(&bank, p, f);
-            self.orbit_galaxy_backdrop(d, p, &bank, amounts, f, fraction);
-        } else {
-            self.effects_backdrop(d, f);
+            self.orbit_galaxy_backdrop(d, p, &bank, amounts, f, fraction, window, pointer);
         }
         self.header(d, p, f, appearance);
         if fraction < 1. {

@@ -888,6 +888,12 @@ impl Surface {
             return;
         };
         d.ox += LEFT * d.s;
+        let window_rect = (
+            (bounds.0 - d.ox) / d.s,
+            (bounds.1 - d.oy) / d.s,
+            bounds.2 / d.s,
+            bounds.3 / d.s,
+        );
         d.hover = self.hover;
         let mut frame = *self.monitor.frame.read();
         // Audio can run with the editor closed, then stop before the editor
@@ -916,7 +922,9 @@ impl Surface {
                 d.hover = None;
             }
         }
-        d.with_readable_style(label, |d| self.paint(d, &patch, &frame, appearance));
+        d.with_readable_style(label, |d| {
+            self.paint(d, &patch, &frame, appearance, window_rect)
+        });
         self.paint_state.take();
     }
 }

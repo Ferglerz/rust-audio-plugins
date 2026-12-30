@@ -23,6 +23,17 @@ const MAX_NEIGHBORS: usize = 24;
 const TRAIL_CAP: usize = 22;
 const WARP_DURATION: f32 = 0.68;
 
+// Glacial, high-momentum, wide-elasticity parallax tuning constants.
+const PARALLAX_ANCHOR_TAU: f32 = 0.62;
+const PARALLAX_OMEGA_BASE: f32 = 0.72;
+const PARALLAX_OMEGA_MOMENTUM: f32 = 0.14;
+const PARALLAX_ZETA_BASE: f32 = 0.22;
+const PARALLAX_ZETA_MIN: f32 = 0.11;
+const PARALLAX_MOMENTUM_DECAY_TAU: f32 = 4.6;
+const PARALLAX_MOUSE_VEL_TAU: f32 = 0.14;
+const PARALLAX_MAX_POS: f32 = 2.6;
+const PARALLAX_MAX_VEL: f32 = 3.4;
+
 // -----------------------------------------------------------------------------
 // 3D Perspective Camera
 // -----------------------------------------------------------------------------
@@ -140,15 +151,24 @@ impl Camera3D {
 
     fn with_parallax(&self, px: f32, py: f32, warp_progress: f32, warp_dir: [f32; 3]) -> Self {
         let mut cam = *self;
-        cam.yaw += px * 0.035;
-        cam.pitch = (cam.pitch + py * 0.022).clamp(MIN_PITCH * 0.85, MAX_PITCH * 1.05);
+        // Combine lateral/vertical camera translation (true depth-dependent parallax) with a
+        // subtle counter-tilt so far stars anchor deep space while closer nebulae, dust lanes,
+        // and foreground bokeh sweep dramatically across them.
+        let (sy, cy) = self.yaw.sin_cos();
+        let pan_right = px * 0.78;
+        let pan_up = -py * 0.48;
+        cam.pan[0] += pan_right * cy;
+        cam.pan[1] += pan_up;
+        cam.pan[2] -= pan_right * sy;
+        cam.yaw += px * 0.022;
+        cam.pitch = (cam.pitch - py * 0.011).clamp(MIN_PITCH * 0.85, MAX_PITCH * 1.05);
         if warp_progress > 0. && warp_progress < 1. {
             // Smooth forward hyperjump pulse that peaks near t=0.25 and eases to rest.
             let ease_out = (1. - warp_progress).powi(3);
             cam.pan = [
-                warp_dir[0] * ease_out * 1.15,
-                warp_dir[1] * ease_out * 0.65,
-                warp_dir[2] * ease_out * 1.25,
+                cam.pan[0] + warp_dir[0] * ease_out * 1.15,
+                cam.pan[1] + warp_dir[1] * ease_out * 0.65,
+                cam.pan[2] + warp_dir[2] * ease_out * 1.25,
             ];
             let zoom_bump = (warp_progress * PI).sin() * 0.22;
             cam.zoom = (cam.zoom + zoom_bump).clamp(MIN_ZOOM, MAX_ZOOM + 0.25);
@@ -204,6 +224,13 @@ pub(crate) struct GalaxyState {
     last_trail_time: Option<Instant>,
     warp: Option<WarpAnim>,
     parallax: [f32; 2],
+    parallax_vel: [f32; 2],
+    parallax_anchor: [f32; 2],
+    parallax_last_target: [f32; 2],
+    parallax_mouse_vel: [f32; 2],
+    parallax_momentum: f32,
+    parallax_had_hover: bool,
+    last_parallax_time: Option<Instant>,
 }
 
 impl Default for GalaxyState {
@@ -217,6 +244,13 @@ impl Default for GalaxyState {
             last_trail_time: None,
             warp: None,
             parallax: [0.; 2],
+            parallax_vel: [0.; 2],
+            parallax_anchor: [0.; 2],
+            parallax_last_target: [0.; 2],
+            parallax_mouse_vel: [0.; 2],
+            parallax_momentum: 0.,
+            parallax_had_hover: false,
+            last_parallax_time: None,
         }
     }
 }
@@ -286,17 +320,132 @@ impl GalaxyState {
     }
 
     pub(crate) fn update_parallax(&mut self, bounds: Rect, hover: Option<(f32, f32)>, locked: bool) {
-        let target = if locked {
-            [0., 0.]
+        let now = Instant::now();
+        let dt = self
+            .last_parallax_time
+            .replace(now)
+            .map_or(0., |prev| now.duration_since(prev).as_secs_f32().clamp(0., 0.1));
+        let (target, pointer_active) = if locked {
+            ([0., 0.], false)
         } else if let Some((hx, hy)) = hover {
-            let nx = ((hx - (bounds.0 + bounds.2 * 0.5)) / (bounds.2 * 0.5)).clamp(-1., 1.);
-            let ny = ((hy - (bounds.1 + bounds.3 * 0.5)) / (bounds.3 * 0.5)).clamp(-1., 1.);
-            [nx, ny]
+            let half_w = (bounds.2 * 0.5).max(1.);
+            let half_h = (bounds.3 * 0.5).max(1.);
+            let nx = ((hx - (bounds.0 + half_w)) / half_w).clamp(-1., 1.);
+            let ny = ((hy - (bounds.1 + half_h)) / half_h).clamp(-1., 1.);
+            ([nx, ny], true)
         } else {
-            [0., 0.]
+            ([0., 0.], false)
         };
-        self.parallax[0] += (target[0] - self.parallax[0]) * 0.14;
-        self.parallax[1] += (target[1] - self.parallax[1]) * 0.14;
+        self.step_parallax(target, pointer_active, dt);
+    }
+
+    pub(crate) fn step_parallax(&mut self, target: [f32; 2], pointer_active: bool, dt: f32) {
+        if dt <= 1e-6 {
+            self.parallax_last_target = target;
+            self.parallax_had_hover = pointer_active;
+            return;
+        }
+
+        if pointer_active && self.parallax_had_hover {
+            let dx = target[0] - self.parallax_last_target[0];
+            let dy = target[1] - self.parallax_last_target[1];
+            let step_len = dx.hypot(dy);
+            if step_len > 1e-4 {
+                let inv_dt = 1. / dt.max(1. / 240.);
+                let mut ivx = dx * inv_dt;
+                let mut ivy = dy * inv_dt;
+                let inst_speed = ivx.hypot(ivy);
+                if inst_speed > 8. {
+                    let s = 8. / inst_speed;
+                    ivx *= s;
+                    ivy *= s;
+                }
+                let clamped_speed = inst_speed.min(8.);
+                let prev_speed = self.parallax_mouse_vel[0].hypot(self.parallax_mouse_vel[1]);
+                let turn_factor = if prev_speed > 0.06 && clamped_speed > 0.06 {
+                    let dot = (ivx * self.parallax_mouse_vel[0] + ivy * self.parallax_mouse_vel[1])
+                        / (clamped_speed * prev_speed);
+                    ((1. - dot.clamp(-1., 1.)) * 0.5).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let cam_speed = self.parallax_vel[0].hypot(self.parallax_vel[1]);
+                let cam_oppose = if cam_speed > 0.03 && clamped_speed > 0.06 {
+                    let dot = (ivx * self.parallax_vel[0] + ivy * self.parallax_vel[1])
+                        / (clamped_speed * cam_speed);
+                    (-dot.clamp(-1., 1.)).clamp(0., 1.)
+                } else {
+                    0.
+                };
+
+                let dir_change = (turn_factor * 0.85 + cam_oppose * 0.95).clamp(0., 1.5);
+                if dir_change > 0.05 {
+                    // Build up elastic momentum charge on direction changes.
+                    let charge = (dir_change * step_len * 2.2).min(0.55);
+                    self.parallax_momentum = (self.parallax_momentum + charge).min(1.);
+
+                    // Carry-through inertia: changing mouse direction kicks the heavy galaxy
+                    // further along its prior drift before the elastic tether swings it back
+                    // widely in the new direction.
+                    let (carry_x, carry_y) = if cam_speed > 0.06 {
+                        (self.parallax_vel[0] / cam_speed, self.parallax_vel[1] / cam_speed)
+                    } else if prev_speed > 0.06 {
+                        (
+                            self.parallax_mouse_vel[0] / prev_speed,
+                            self.parallax_mouse_vel[1] / prev_speed,
+                        )
+                    } else {
+                        (0., 0.)
+                    };
+                    let kick = (dir_change * step_len * (0.95 + 0.85 * self.parallax_momentum))
+                        .min(0.85);
+                    self.parallax_vel[0] += carry_x * kick;
+                    self.parallax_vel[1] += carry_y * kick;
+                }
+
+                let vel_alpha = 1. - (-dt / PARALLAX_MOUSE_VEL_TAU).exp();
+                self.parallax_mouse_vel[0] += (ivx - self.parallax_mouse_vel[0]) * vel_alpha;
+                self.parallax_mouse_vel[1] += (ivy - self.parallax_mouse_vel[1]) * vel_alpha;
+            } else {
+                let decay = (-dt / PARALLAX_MOUSE_VEL_TAU).exp();
+                self.parallax_mouse_vel[0] *= decay;
+                self.parallax_mouse_vel[1] *= decay;
+            }
+        } else {
+            let decay = (-dt / PARALLAX_MOUSE_VEL_TAU).exp();
+            self.parallax_mouse_vel[0] *= decay;
+            self.parallax_mouse_vel[1] *= decay;
+        }
+        self.parallax_last_target = target;
+        self.parallax_had_hover = pointer_active;
+
+        let substeps = (dt / (1. / 120.)).ceil().clamp(1., 16.) as usize;
+        let h = dt / substeps as f32;
+        let anchor_alpha = 1. - (-h / PARALLAX_ANCHOR_TAU).exp();
+        let mom_decay = (-h / PARALLAX_MOMENTUM_DECAY_TAU).exp();
+        for _ in 0..substeps {
+            self.parallax_anchor[0] += (target[0] - self.parallax_anchor[0]) * anchor_alpha;
+            self.parallax_anchor[1] += (target[1] - self.parallax_anchor[1]) * anchor_alpha;
+
+            let omega = PARALLAX_OMEGA_BASE + PARALLAX_OMEGA_MOMENTUM * self.parallax_momentum;
+            let zeta = (PARALLAX_ZETA_BASE - 0.11 * self.parallax_momentum).max(PARALLAX_ZETA_MIN);
+            let k = omega * omega;
+            let c = 2. * zeta * omega;
+
+            for axis in 0..2 {
+                let disp = self.parallax_anchor[axis] - self.parallax[axis];
+                let acc = k * disp - c * self.parallax_vel[axis];
+                self.parallax_vel[axis] = (self.parallax_vel[axis] + acc * h)
+                    .clamp(-PARALLAX_MAX_VEL, PARALLAX_MAX_VEL);
+                self.parallax[axis] += self.parallax_vel[axis] * h;
+                if self.parallax[axis].abs() > PARALLAX_MAX_POS {
+                    self.parallax[axis] =
+                        self.parallax[axis].clamp(-PARALLAX_MAX_POS, PARALLAX_MAX_POS);
+                    self.parallax_vel[axis] *= 0.85;
+                }
+            }
+            self.parallax_momentum *= mom_decay;
+        }
     }
 
     pub(crate) fn push_trail(&mut self, xy: [f32; 2]) {
@@ -1002,15 +1151,15 @@ pub(crate) fn draw_expanded_galaxy(
     };
 
     d.scissor(canvas.0, canvas.1, canvas.2, canvas.3);
-    d.alpha_mul = prev_alpha * input.galaxy_alpha;
+    d.alpha_mul = prev_alpha;
 
-    // 1. Deep Cosmic Backdrop & Soft Full-Canvas Vignette (borderless, full UI space)
+    // 1. Deep Cosmic Backdrop & Soft Full-Window Vignette (always visible across full window)
     draw_cosmic_backdrop(d, canvas, light, active_scene_tint, audio_energy);
 
-    // 2. Distant Galaxies & Far Starfield spanning the full UI canvas
+    // 2. Distant Galaxies & Far Starfield spanning the full plugin window
     draw_deep_sky(
         d,
-        bounds,
+        canvas,
         canvas,
         &sky_cam,
         light,
@@ -1022,7 +1171,7 @@ pub(crate) fn draw_expanded_galaxy(
     // 3. Volumetric Interstellar Gases (Multi-layered Emission Nebulae + Dark Molecular Dust Lanes!)
     draw_interstellar_gases(
         d,
-        bounds,
+        canvas,
         &sky_cam,
         light,
         input.time,
@@ -1036,6 +1185,26 @@ pub(crate) fn draw_expanded_galaxy(
     d.alpha_mul = prev_alpha;
     effects_layer(d);
     d.scissor(canvas.0, canvas.1, canvas.2, canvas.3);
+
+    if input.galaxy_alpha <= 1e-4 {
+        // Near-plane bokeh dust & edge wisps still drift behind the editor for multi-layer depth.
+        draw_foreground_dust(
+            d,
+            canvas,
+            canvas,
+            &sky_cam,
+            light,
+            input.time,
+            active_scene_tint,
+        );
+        if let Some((t, _, accent)) = warp_info {
+            draw_warp_effect(d, canvas, canvas, t, accent, light);
+        }
+        d.alpha_mul = prev_alpha;
+        d.reset_scissor();
+        return;
+    }
+
     d.alpha_mul = prev_alpha * input.galaxy_alpha * input.solar_alpha;
 
     // 4. Midground Starfield & Nearby Presets behind our Solar System
@@ -1173,16 +1342,18 @@ pub(crate) fn draw_expanded_galaxy(
         }
     }
 
-    // 13. Subtle Foreground Nebula Mist & Floating Bokeh Stardust
+    // 13. Subtle Foreground Nebula Mist & Floating Bokeh Stardust (full-window depth layer)
+    d.alpha_mul = prev_alpha;
     draw_foreground_dust(
         d,
-        bounds,
+        canvas,
         canvas,
         &sky_cam,
         light,
         input.time,
         active_scene_tint,
     );
+    d.alpha_mul = prev_alpha * input.galaxy_alpha * input.solar_alpha;
 
     // 14. Star-Chart Typography: Active Scene Labels & Nearby Preset Labels (Collision-Free)
     draw_galaxy_labels(
@@ -1363,12 +1534,12 @@ fn draw_deep_sky(
 
         // Concentrate ~60% of stars densely inside the sweeping diagonal Milky Way gas ridge!
         let in_band = i % 10 < 6;
-        let z = -(3.8 + u3 * 18.0);
+        let z = -(2.6 + u3 * 19.2);
         let depth_span = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
-        let x = (u1 - 0.44) * 10.6 * depth_span;
+        let x = (u1 - 0.50) * 14.2 * depth_span;
         // Diagonal galactic band running from lower-left (-x, -y) to upper-right (+x, +y).
-        let band_slope = 0.24 * x + 0.28 * depth_span;
-        let spread = if in_band { 1.45 } else { 5.2 } * depth_span;
+        let band_slope = 0.24 * x + 0.22 * depth_span;
+        let spread = if in_band { 1.65 } else { 6.0 } * depth_span;
         let y = horizon_y(z) + band_slope + (u2 - 0.5) * spread;
 
         let Some(p) = cam.project_world(bounds, [x, y, z]) else {
@@ -1548,13 +1719,15 @@ fn draw_interstellar_gases(
             tint(col, a * 0.12),
         );
     }
-    // Subtle outer corner ambient cosmic mist so the dark framing corners and glass Scenes backing still feel richly dimensional.
+    // Subtle outer corner ambient cosmic mist so all 4 full-window corners stay richly dimensional
+    // even during wide elastic parallax swings.
     for &(pos, rw, rh, ang, col, op) in &[
-        (at(-7.8, 3.2, -10.5), 4.6, 2.4, -0.20, col_indigo, 0.22),
-        (at(7.6, -2.8, -10.2), 4.4, 2.2, 0.26, col_teal, 0.18),
+        (at(-9.6, 3.0, -10.5), 5.0, 2.5, -0.20, col_indigo, 0.24),
+        (at(-9.8, -2.2, -9.8), 4.6, 2.2, -0.28, col_rose, 0.20),
+        (at(7.6, -2.8, -10.2), 4.6, 2.3, 0.26, col_teal, 0.20),
         (at(10.2, 1.8, -10.4), 5.2, 2.6, -0.24, col_violet, 0.26),
-        (at(10.8, -0.8, -9.2), 4.2, 2.0, -0.16, col_cyan, 0.24),
-        (at(9.4, 2.8, -8.8), 3.8, 1.7, -0.30, col_rose, 0.22),
+        (at(10.8, -0.8, -9.2), 4.4, 2.1, -0.16, col_cyan, 0.24),
+        (at(9.4, 2.8, -8.8), 4.0, 1.8, -0.30, col_rose, 0.22),
     ] {
         if let Some(p) = cam.project_world(bounds, pos) {
             let rx = (rw * p.scale).clamp(40., 460.);
@@ -2741,9 +2914,10 @@ fn draw_foreground_dust(
     }
     // Delicate translucent foreground edge wisps to pull the viewer inside the nebula.
     let edge_wisps = [
-        ([-3.2, -1.2, 1.4], 1.8, 0.75, -0.32, scene_tint, 0.085),
-        ([3.4, 1.3, 1.2], 1.7, 0.68, 0.28, SKY, 0.075),
-        ([4.8, -0.4, 1.1], 1.6, 0.72, -0.22, GOLD, 0.065),
+        ([-3.8, -1.3, 1.3], 2.0, 0.80, -0.32, scene_tint, 0.085),
+        ([3.8, 1.4, 1.15], 1.9, 0.72, 0.28, SKY, 0.075),
+        ([5.2, -0.5, 1.05], 1.8, 0.76, -0.22, GOLD, 0.065),
+        ([-4.6, 1.5, 1.10], 1.7, 0.70, -0.18, SKY, 0.065),
     ];
     for &(pos, rw, rh, ang, col, op) in &edge_wisps {
         if let Some(p) = cam.project_world(bounds, pos) {
@@ -2754,12 +2928,12 @@ fn draw_foreground_dust(
         }
     }
 
-    // 24 subtle floating foreground cosmic dust bokeh motes for instant 3D depth-of-field.
-    for i in 0..24u64 {
+    // 28 subtle floating foreground cosmic dust bokeh motes for instant 3D depth-of-field.
+    for i in 0..28u64 {
         let s = i.wrapping_mul(0x94d0_49bb_1331_11eb).wrapping_add(19);
-        let base_x = (hash_unit(s, 1) - 0.42) * 9.4;
-        let base_y = (hash_unit(s, 2) - 0.5) * 4.6;
-        let z = 0.95 + hash_unit(s, 3) * 1.45;
+        let base_x = (hash_unit(s, 1) - 0.50) * 12.0;
+        let base_y = (hash_unit(s, 2) - 0.50) * 6.0;
+        let z = 0.85 + hash_unit(s, 3) * 1.55;
         let drift_x = (time * (0.14 + hash_unit(s, 4) * 0.12) + i as f32).sin() * 0.18;
         let drift_y = (time * (0.11 + hash_unit(s, 5) * 0.10) + i as f32 * 1.7).cos() * 0.14;
         let Some(p) = cam.project_world(bounds, [base_x + drift_x, base_y + drift_y, z]) else {
@@ -3165,5 +3339,99 @@ mod tests {
             cam.zoom_by(-10.);
         }
         assert!(cam.zoom >= MIN_ZOOM - 1e-5);
+    }
+
+    #[test]
+    fn glacial_parallax_lags_builds_momentum_on_reversals_and_overshoots_widely() {
+        let dt = 1. / 60.;
+        let mut g = GalaxyState::default();
+        // Enter at center then move to right edge (+1.0).
+        g.step_parallax([0., 0.], true, dt);
+        for _ in 0..30 {
+            // First 0.5s: response should still be glacially slow (far behind +1.0).
+            g.step_parallax([1., 0.], true, dt);
+        }
+        assert!(
+            g.parallax[0] > 0.01 && g.parallax[0] < 0.35,
+            "expected glacial initial lag at 0.5s, got {}",
+            g.parallax[0]
+        );
+        // Continue holding +1.0 until elastic overshoot peaks.
+        let mut peak_step = g.parallax[0];
+        for _ in 0..300 {
+            g.step_parallax([1., 0.], true, dt);
+            peak_step = peak_step.max(g.parallax[0]);
+        }
+        assert!(
+            peak_step > 1.25,
+            "expected wide elastic overshoot past +1.0, got peak {peak_step}"
+        );
+
+        // Now test rapid direction reversals building momentum and wider elasticity.
+        let mut g_rev = GalaxyState::default();
+        g_rev.step_parallax([-0.8, 0.], true, dt);
+        for step in 0..40 {
+            let t = step as f32 / 39.;
+            g_rev.step_parallax([-0.8 + 1.6 * t, 0.], true, dt);
+        }
+        let mom_before = g_rev.parallax_momentum;
+        let pos_at_turn = g_rev.parallax[0];
+        // Reverse sharply back to -0.8.
+        let mut max_right_lag = pos_at_turn;
+        let mut max_left_swing = 0.0f32;
+        for step in 0..36 {
+            let t = step as f32 / 35.;
+            g_rev.step_parallax([0.8 - 1.6 * t, 0.], true, dt);
+            max_right_lag = max_right_lag.max(g_rev.parallax[0]);
+        }
+        assert!(
+            g_rev.parallax_momentum > mom_before + 0.15,
+            "direction reversal should build momentum: before={mom_before}, after={}",
+            g_rev.parallax_momentum
+        );
+        // Lag-behind: camera continues drifting right even after mouse reverses left.
+        assert!(
+            max_right_lag > pos_at_turn + 0.05,
+            "expected lag-behind carry-through right after reversal: start={pos_at_turn}, peak={max_right_lag}"
+        );
+        // Then swings widely past -0.8 on the rebound.
+        for _ in 0..360 {
+            g_rev.step_parallax([-0.8, 0.], true, dt);
+            max_left_swing = max_left_swing.min(g_rev.parallax[0]);
+        }
+        assert!(
+            max_left_swing < -1.15,
+            "expected wide elastic rebound past -0.8, got {max_left_swing}"
+        );
+        // Eventually settles cleanly toward -0.8 with finite state.
+        for _ in 0..1800 {
+            g_rev.step_parallax([-0.8, 0.], true, dt);
+        }
+        assert!(
+            (g_rev.parallax[0] - (-0.8)).abs() < 0.05 && g_rev.parallax_vel[0].abs() < 0.05,
+            "expected stable settle at -0.8, got pos={} vel={}",
+            g_rev.parallax[0],
+            g_rev.parallax_vel[0]
+        );
+    }
+
+    #[test]
+    fn parallax_separates_near_and_far_depth_layers() {
+        let base = Camera3D::default();
+        let shifted = base.with_parallax(1.0, 0.0, 0., [0.; 3]);
+        let far_a = base.project_world(WIDE_ORBIT, [0., horizon_y(-20.), -20.]).unwrap();
+        let far_b = shifted.project_world(WIDE_ORBIT, [0., horizon_y(-20.), -20.]).unwrap();
+        let mid_a = base.project_world(WIDE_ORBIT, [0., horizon_y(-8.), -8.]).unwrap();
+        let mid_b = shifted.project_world(WIDE_ORBIT, [0., horizon_y(-8.), -8.]).unwrap();
+        let near_a = base.project_world(WIDE_ORBIT, [0., 0., 1.2]).unwrap();
+        let near_b = shifted.project_world(WIDE_ORBIT, [0., 0., 1.2]).unwrap();
+
+        let d_far = (far_b.sx - far_a.sx).abs();
+        let d_mid = (mid_b.sx - mid_a.sx).abs();
+        let d_near = (near_b.sx - near_a.sx).abs();
+        assert!(
+            d_near > d_mid * 2.5 && d_mid > d_far * 2.0,
+            "expected strong depth parallax separation: far={d_far:.1}, mid={d_mid:.1}, near={d_near:.1}"
+        );
     }
 }

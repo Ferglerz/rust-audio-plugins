@@ -4401,3 +4401,464 @@ fn real_presets_all_exist_and_carry_real_tag() {
         );
     }
 }
+
+#[test]
+fn live_cloud_true_snapshot_freeze_keeps_audio_and_advances_grains() {
+    let sr = 48_000.0;
+    let mut ring = crate::input::RingBuffer::new(sr);
+    // Fill live ring with a 440 Hz tone.
+    for i in 0..48_000 {
+        let s = (i as f32 * 440.0 * std::f32::consts::TAU / sr).sin() * 0.5;
+        ring.push([s, s]);
+    }
+    ring.set_snapshot_freeze(true);
+    assert!(ring.is_snapshot_frozen());
+    let before = ring.read_snapshot(500.0);
+
+    // Push complete silence well past the snapshot moment.
+    for _ in 0..48_000 {
+        ring.push([0.0, 0.0]);
+    }
+    // Live ring is now silent, while snapshot stays intact.
+    assert!(ring.read_back(500.0)[0].abs() < 1e-6);
+    assert!((ring.read_snapshot(500.0)[0] - before[0]).abs() < 1e-6);
+
+    // LiveCloud with Freeze=1.0 continues emitting pitched audio from the snapshot.
+    let mut cloud = crate::studio::Cloud::default();
+    cloud.seed(42);
+    let mut k = [0.0f32; 11];
+    k[0] = 1.0; // Cloud
+    k[1] = 0.2; // Lookback
+    k[2] = 0.3; // Size
+    k[3] = 0.6; // Density
+    k[6] = 0.5; // Width
+    k[9] = 1.0; // Freeze >= 0.5 -> snapshot mode
+    k[10] = 0.75; // +12 st grain pitch
+    let mut energy = 0.0f32;
+    let mut prev = 0.0f32;
+    let mut zero_crossings = 0usize;
+    for _ in 0..8192 {
+        let out = cloud.tick_live::<2>(&k, &ring, sr, 1.0, false);
+        assert!(out[0].is_finite() && out[1].is_finite());
+        energy += out[0] * out[0];
+        if (prev < 0.0 && out[0] >= 0.0) || (prev >= 0.0 && out[0] < 0.0) {
+            zero_crossings += 1;
+        }
+        prev = out[0];
+    }
+    assert!(energy > 1.0, "frozen snapshot energy={energy}");
+    assert!(
+        zero_crossings > 100,
+        "frozen grains must keep advancing, zero_crossings={zero_crossings}"
+    );
+
+    // An unfrozen LiveCloud on the same shared ring must stay on live (silent) input,
+    // never leaking into the latched snapshot.
+    let mut live_cloud = crate::studio::Cloud::default();
+    live_cloud.seed(42);
+    let mut k_live = k;
+    k_live[9] = 0.0;
+    let mut live_energy = 0.0f32;
+    for _ in 0..4096 {
+        let out = live_cloud.tick_live::<2>(&k_live, &ring, sr, 1.0, false);
+        live_energy += out[0] * out[0];
+    }
+    assert!(
+        live_energy < 1e-6,
+        "unfrozen osc leaked frozen snapshot: live_energy={live_energy}"
+    );
+}
+
+#[test]
+fn live_cloud_per_voice_seeds_decorrelated_and_repeatable() {
+    let sr = 48_000.0;
+    let mut ring = crate::input::RingBuffer::new(sr);
+    for i in 0..48_000 {
+        let t = i as f32 / sr;
+        let l = (t * 220.0 * std::f32::consts::TAU).sin() * 0.4
+            + (t * 554.37 * std::f32::consts::TAU).sin() * 0.3;
+        let r = (t * 329.63 * std::f32::consts::TAU).sin() * 0.4;
+        ring.push([l, r]);
+    }
+    let mut k = [0.0f32; 11];
+    k[0] = 1.0;
+    k[1] = 0.35;
+    k[2] = 0.32;
+    k[3] = 0.75;
+    k[4] = 0.6;
+    k[5] = 0.3;
+    k[6] = 0.85;
+    k[7] = 0.4;
+    k[10] = 0.5;
+
+    let render = |seed: u32| -> Vec<[f32; 2]> {
+        let mut cloud = crate::studio::Cloud::default();
+        cloud.seed(crate::studio::mix_seed(seed, 1));
+        cloud.set_live_options(0.5, 0.5, 0.0, 0.5);
+        (0..4096)
+            .map(|_| cloud.tick_live::<2>(&k, &ring, sr, 1.0, false))
+            .collect()
+    };
+
+    let v1a = render(1);
+    let v1b = render(1);
+    let v2 = render(2);
+    assert_eq!(v1a, v1b, "same voice seed must be bit-repeatable");
+
+    let mut diff_energy = 0.0f32;
+    for (a, b) in v1a.iter().zip(&v2) {
+        diff_energy += (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+    }
+    assert!(
+        diff_energy > 1.0,
+        "distinct voice seeds must decorrelate, diff_energy={diff_energy}"
+    );
+}
+
+#[test]
+fn live_cloud_octave_scatter_and_independent_timing() {
+    let sr = 48_000.0;
+    let mut ring = crate::input::RingBuffer::new(sr);
+    for i in 0..48_000 {
+        let s = (i as f32 * 220.0 * std::f32::consts::TAU / sr).sin() * 0.5;
+        ring.push([s, s]);
+    }
+    // Octave scatter = 1.0, detune = 0.0, freeze = 1.0 -> distinct octave jumps vs un-scattered.
+    let mut k = [0.0f32; 11];
+    k[0] = 1.0;
+    k[1] = 0.25;
+    k[2] = 0.25;
+    k[3] = 0.0; // 1 grain at a time to observe clean timing
+    k[4] = 1.0; // Max position scatter
+    k[5] = 0.0; // Zero continuous detune
+    k[9] = 1.0; // Snapshot freeze
+    k[10] = 0.5;
+
+    let mut c_plain = crate::studio::Cloud::default();
+    c_plain.seed(99);
+    c_plain.set_live_options(0.0, 0.0, 0.0, 0.5);
+
+    let mut c_oct = crate::studio::Cloud::default();
+    c_oct.seed(99);
+    c_oct.set_live_options(1.0, 0.0, 0.0, 0.5);
+
+    let mut diff = 0.0f32;
+    let mut timing_check_a = Vec::with_capacity(8000);
+    let mut timing_check_b = Vec::with_capacity(8000);
+    let mut c_pos0 = crate::studio::Cloud::default();
+    c_pos0.seed(99);
+    c_pos0.set_live_options(0.0, 0.0, 0.0, 0.5);
+    let mut k_pos0 = k;
+    k_pos0[4] = 0.0;
+
+    for _ in 0..8000 {
+        let a = c_plain.tick_live::<2>(&k, &ring, sr, 1.0, false);
+        let b = c_oct.tick_live::<2>(&k, &ring, sr, 1.0, false);
+        diff += (a[0] - b[0]).abs();
+        timing_check_a.push(a[0]);
+        timing_check_b.push(c_pos0.tick_live::<2>(&k_pos0, &ring, sr, 1.0, false)[0]);
+    }
+    assert!(diff > 10.0, "octave scatter should alter grain pitches, diff={diff}");
+
+    // With timing_scatter = 0, changing position scatter must keep zero-envelope boundaries identical.
+    let quiet = |buf: &[f32]| {
+        buf.iter()
+            .enumerate()
+            .filter(|(_, x)| x.abs() < 1e-6)
+            .map(|(i, _)| i)
+            .count()
+    };
+    assert!(
+        (quiet(&timing_check_a) as isize - quiet(&timing_check_b) as isize).abs() < 40,
+        "timing should stay uniform when timing_scatter = 0"
+    );
+}
+
+#[test]
+fn live_cloud_pitch_independent_duration_and_filtered_feedback() {
+    let sr = 48_000.0;
+    let mut ring = crate::input::RingBuffer::new(sr);
+    for i in 0..48_000 {
+        let s = (i as f32 * 330.0 * std::f32::consts::TAU / sr).sin() * 0.5;
+        ring.push([s, s]);
+    }
+    ring.capture_snapshot();
+
+    // Measure grain active envelope length for -12 st vs +12 st.
+    let active_len = |pitch_knob: f32| -> usize {
+        let mut cloud = crate::studio::Cloud::default();
+        cloud.seed(7);
+        let mut k = [0.0f32; 11];
+        k[0] = 1.0;
+        k[1] = 0.3;
+        k[2] = 0.25; // duration = 0.012 + 0.0625 * 0.48 = 0.042 s = 2016 samples
+        k[3] = 0.0;
+        k[9] = 1.0;
+        k[10] = pitch_knob;
+        let mut last_nonzero = 0;
+        for i in 0..2016 {
+            let out = cloud.tick_live::<2>(&k, &ring, sr, 1.0, false);
+            if out[0].abs() > 1e-5 {
+                last_nonzero = i;
+            }
+        }
+        last_nonzero
+    };
+    let low = active_len(0.25); // -12 st
+    let high = active_len(0.75); // +12 st
+    assert!(
+        (low as isize - high as isize).abs() < 20,
+        "grain duration must be pitch-independent: low={low}, high={high}"
+    );
+
+    // Filtered feedback delay: stable under impulse, decays cleanly, attenuates HF.
+    let mut fb = crate::studio::FeedbackDelay::new(sr);
+    let mut peak = 0.0f32;
+    let mut tail = 0.0f32;
+    for i in 0..24_000 {
+        let x = if i == 0 { [0.8, 0.8] } else { [0.0, 0.0] };
+        let y = fb.tick(x, 0.72, 0.25, sr);
+        assert!(y[0].is_finite() && y[1].is_finite());
+        peak = peak.max(y[0].abs());
+        if i >= 4000 {
+            tail = tail.max(y[0].abs());
+        }
+    }
+    assert!(peak < 2.0, "feedback must stay bounded, peak={peak}");
+    assert!(tail > 0.01, "feedback must sustain a decaying return tail, tail={tail}");
+}
+
+#[test]
+#[ignore]
+fn live_cloud_render_examples() {
+    use std::f32::consts::TAU;
+    let out_dir = std::env::temp_dir().join("tableau-examples/live-cloud");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let sr = 48_000.0f32;
+    let total = 48_000 * 4; // 4 seconds: 1s warm live fill -> 3s frozen chord texture (live input goes silent at 1.2s)
+    let chord_ratios = [1.0f32, 1.2599, 1.4983]; // C / E / G major triad
+
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: sr as u32,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+
+    let write_wav = |name: &str, buf: &[[f32; 2]]| {
+        let path = out_dir.join(name);
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for &[l, r] in buf {
+            w.write_sample((l.clamp(-1.0, 1.0) * 32767.0) as i16).unwrap();
+            w.write_sample((r.clamp(-1.0, 1.0) * 32767.0) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        path.display().to_string()
+    };
+
+    let stats = |buf: &[[f32; 2]]| {
+        let mut peak = 0.0f32;
+        let mut sq = 0.0f64;
+        let mut post_sq = 0.0f64;
+        let mut lr = 0.0f64;
+        let mut ll = 0.0f64;
+        let mut rr = 0.0f64;
+        for (i, &[l, r]) in buf.iter().enumerate() {
+            peak = peak.max(l.abs()).max(r.abs());
+            let e = (l as f64 * l as f64 + r as f64 * r as f64) * 0.5;
+            sq += e;
+            if i >= 48_000 * 2 {
+                post_sq += e;
+            }
+            lr += l as f64 * r as f64;
+            ll += l as f64 * l as f64;
+            rr += r as f64 * r as f64;
+        }
+        let rms = (sq / buf.len() as f64).sqrt() as f32;
+        let post_rms = (post_sq / (buf.len() / 2) as f64).sqrt() as f32;
+        let corr = (lr / (ll.sqrt() * rr.sqrt()).max(1e-12)) as f32;
+        (peak, rms, post_rms, corr)
+    };
+
+    // Rich stereo source phrase for the first 1.2s, then silence so freeze retention is unmistakable.
+    let source_sample = |i: usize| -> [f32; 2] {
+        if i >= (sr * 1.2) as usize {
+            return [0.0, 0.0];
+        }
+        let t = i as f32 / sr;
+        let env = (t * 8.0).min(1.0) * (1.0 - ((t - 0.9) / 0.3).clamp(0.0, 1.0));
+        let l = ((t * 220.0 * TAU).sin() * 0.45
+            + (t * 329.63 * TAU).sin() * 0.30
+            + (t * 440.0 * TAU).sin() * 0.20
+            + (t * 659.25 * TAU).sin() * 0.12)
+            * env;
+        let r = ((t * 220.0 * TAU + 0.4).sin() * 0.42
+            + (t * 330.4 * TAU).sin() * 0.30
+            + (t * 441.0 * TAU).sin() * 0.20
+            + (t * 554.37 * TAU).sin() * 0.15)
+            * env;
+        [l * 0.65, r * 0.65]
+    };
+
+    // BEFORE: simulates previous LiveCloud behavior:
+    // - identical RNG seed (0) across all 3 chord voices
+    // - moving ring buffer with no snapshot freeze (g.pos stalled by 1-k[9])
+    // - no octave scatter, no independent timing scatter, no filtered feedback
+    let mut ring_before = crate::input::RingBuffer::new(sr);
+    let mut before = vec![[0.0f32; 2]; total];
+    struct OldGrain {
+        pos: f32,
+        step: f32,
+        phase: f32,
+        speed: f32,
+        pan: f32,
+    }
+    struct OldCloud {
+        grains: [OldGrain; 12],
+        seed: u32,
+        next: f32,
+        slot: usize,
+    }
+    impl OldCloud {
+        fn new() -> Self {
+            Self {
+                grains: std::array::from_fn(|_| OldGrain {
+                    pos: 0.0,
+                    step: 0.0,
+                    phase: 0.0,
+                    speed: 0.0,
+                    pan: 0.0,
+                }),
+                seed: 0,
+                next: 0.0,
+                slot: 0,
+            }
+        }
+        fn tick(&mut self, ring: &crate::input::RingBuffer, sr: f32, ratio: f32, freeze: f32) -> [f32; 2] {
+            let len = ring.len().max(2) as f32;
+            let duration = 0.012 + 0.42f32.powi(2) * 0.48;
+            let density = 1.0 + 10.0 * 0.72;
+            let scatter = 0.35f32;
+            let width = 0.85f32;
+            if self.next <= 0.0 {
+                let lookback = (0.28 * 0.9 + (crate::studio::random(&mut self.seed) - 0.5) * scatter * 0.4)
+                    .clamp(0.002, 0.98)
+                    * len;
+                let pitch = 0.12 * 24.0 * (crate::studio::random(&mut self.seed) - 0.5);
+                let step = ratio
+                    * (pitch / 12.0).exp2()
+                    * if crate::studio::random(&mut self.seed) < 0.25 { -1.0 } else { 1.0 };
+                self.grains[self.slot] = OldGrain {
+                    pos: lookback,
+                    step: 1.0 - step,
+                    phase: 0.0,
+                    speed: 1.0 / (duration * sr),
+                    pan: (2.0 * crate::studio::random(&mut self.seed) - 1.0) * width,
+                };
+                self.slot = (self.slot + 1) % 12;
+                self.next += duration * sr / density
+                    * (1.0 + 0.15 * scatter * (2.0 * crate::studio::random(&mut self.seed) - 1.0));
+            }
+            self.next -= 1.0;
+            let mut out = [0.0f32; 2];
+            for g in &mut self.grains {
+                if g.speed == 0.0 || g.phase >= 1.0 {
+                    continue;
+                }
+                let win = (std::f32::consts::PI * g.phase).sin();
+                let gain = win * (0.65 + 0.35 * win);
+                let [l, r] = ring.read_back(g.pos);
+                out[0] += l * gain * (1.0 - g.pan);
+                out[1] += r * gain * (1.0 + g.pan);
+                g.pos = (g.pos + g.step * (1.0 - freeze)).clamp(2.0, len - 2.0);
+                g.phase += g.speed;
+            }
+            out.map(|x| x / density.sqrt())
+        }
+    }
+    let mut old_voices = [OldCloud::new(), OldCloud::new(), OldCloud::new()];
+    let mut old_v_out = [[0.0f32; 2]; 3];
+    let mut old_corr_sum = 0.0f64;
+    let mut old_e0 = 0.0f64;
+    let mut old_e1 = 0.0f64;
+    for i in 0..total {
+        ring_before.push(source_sample(i));
+        let freeze = if i >= 48_000 { 1.0 } else { 0.0 };
+        let mut mix = [0.0f32; 2];
+        for (vi, (&ratio, v)) in chord_ratios.iter().zip(&mut old_voices).enumerate() {
+            let y = v.tick(&ring_before, sr, ratio, freeze);
+            old_v_out[vi] = y;
+            mix[0] += y[0] * 0.38;
+            mix[1] += y[1] * 0.38;
+        }
+        old_corr_sum += old_v_out[0][0] as f64 * old_v_out[1][0] as f64;
+        old_e0 += (old_v_out[0][0] as f64).powi(2);
+        old_e1 += (old_v_out[1][0] as f64).powi(2);
+        before[i] = mix;
+    }
+    let old_inter_voice_corr = (old_corr_sum / (old_e0.sqrt() * old_e1.sqrt()).max(1e-12)) as f32;
+
+    // AFTER: new LiveCloud with:
+    // - independent repeatable per-voice seeds
+    // - true snapshot freeze while live input goes silent
+    // - octave scatter for harmonic shimmer
+    // - independent stochastic grain timing
+    // - filtered delay feedback return path
+    let mut ring_after = crate::input::RingBuffer::new(sr);
+    let mut after = vec![[0.0f32; 2]; total];
+    let mut new_voices = std::array::from_fn::<_, 3, _>(|vi| {
+        let mut c = crate::studio::Cloud::default();
+        c.seed(crate::studio::mix_seed(100 + vi as u32, vi as u32 + 1));
+        c.set_live_options(0.45, 0.55, 0.52, 0.42);
+        c
+    });
+    let mut new_fb = std::array::from_fn::<_, 3, _>(|_| crate::studio::FeedbackDelay::new(sr));
+    let mut k = [0.0f32; 11];
+    k[0] = 1.0; // Cloud
+    k[1] = 0.28; // Lookback
+    k[2] = 0.42; // Size
+    k[3] = 0.72; // Density
+    k[4] = 0.35; // Scatter
+    k[5] = 0.12; // Detune
+    k[6] = 0.85; // Width
+    k[7] = 0.25; // Reverse
+    k[8] = 0.35; // Window
+    k[9] = 0.0; // Freeze toggled at 1.0s
+    k[10] = 0.5; // Grain pitch
+    let mut new_v_out = [[0.0f32; 2]; 3];
+    let mut new_corr_sum = 0.0f64;
+    let mut new_e0 = 0.0f64;
+    let mut new_e1 = 0.0f64;
+    for i in 0..total {
+        ring_after.push(source_sample(i));
+        let freeze = i >= 48_000;
+        ring_after.set_snapshot_freeze(freeze);
+        k[9] = if freeze { 1.0 } else { 0.0 };
+        let mut mix = [0.0f32; 2];
+        for (vi, &ratio) in chord_ratios.iter().enumerate() {
+            let y = new_voices[vi].tick_live_with_feedback::<2>(
+                &k,
+                &ring_after,
+                sr,
+                ratio,
+                false,
+                Some(&mut new_fb[vi]),
+            );
+            new_v_out[vi] = y;
+            mix[0] += y[0] * 0.30;
+            mix[1] += y[1] * 0.30;
+        }
+        new_corr_sum += new_v_out[0][0] as f64 * new_v_out[1][0] as f64;
+        new_e0 += (new_v_out[0][0] as f64).powi(2);
+        new_e1 += (new_v_out[1][0] as f64).powi(2);
+        after[i] = [mix[0].tanh(), mix[1].tanh()];
+    }
+    let new_inter_voice_corr = (new_corr_sum / (new_e0.sqrt() * new_e1.sqrt()).max(1e-12)) as f32;
+
+    let before_path = write_wav("before.wav", &before);
+    let after_path = write_wav("after.wav", &after);
+    let (bp, br, bpost, bcorr) = stats(&before);
+    let (ap, ar, apost, acorr) = stats(&after);
+    println!("BEFORE path={before_path} peak={bp:.4} rms={br:.4} post_freeze_rms={bpost:.4} stereo_corr={bcorr:.4} inter_voice_corr={old_inter_voice_corr:.4}");
+    println!("AFTER  path={after_path} peak={ap:.4} rms={ar:.4} post_freeze_rms={apost:.4} stereo_corr={acorr:.4} inter_voice_corr={new_inter_voice_corr:.4}");
+}

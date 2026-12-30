@@ -1607,6 +1607,22 @@ impl Engine {
         // in one pass to avoid bouncing between two oscillator loops.
         let block = &mut buses[..out.len()];
         let mut traces = [[0.; 3]; CONTROL];
+        // Latch or release true snapshot freeze per live input bus while live capture continues.
+        let mut want_freeze = [false; 2];
+        for j in 0..3 {
+            if library.engines[j] == crate::assets::Kind::LiveCloud {
+                let bus = usize::from(library.input_bus[j] != 0);
+                if knobs_now[grain(j) + 9] >= 0.5
+                    || self.voices.iter().any(|v| v.active && v.values[grain(j) + 9] >= 0.5)
+                    || self.right.iter().any(|v| v.active && v.values[grain(j) + 9] >= 0.5)
+                {
+                    want_freeze[bus] = true;
+                }
+            }
+        }
+        for bus in 0..2 {
+            self.input.rings[bus].set_snapshot_freeze(want_freeze[bus]);
+        }
         if self.stereo {
             self.render_side::<0>(library, block, &mut active, &mut traces);
             self.render_side::<1>(library, block, &mut active, &mut traces);
