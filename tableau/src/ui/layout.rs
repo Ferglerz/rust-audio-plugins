@@ -174,6 +174,7 @@ pub enum Hit {
     AmpMode,
     TouchPersist,
     ExpressiveSetup,
+    ProbExcite(ProbExciteControl),
     BodyPlace,
     GestureMode,
     GestureRecipe,
@@ -1379,6 +1380,13 @@ pub fn hit_for_view(
                 (EXPRESSIVE_SETUP, Hit::ExpressiveSetup),
                 (SCALE, Hit::Scale(true)),
                 (EQUAL, Hit::Scale(false)),
+                (PROB_EXCITE_ON, Hit::ProbExcite(ProbExciteControl::Enabled)),
+                (PROB_EXCITE_TARGET, Hit::ProbExcite(ProbExciteControl::Target)),
+                (PROB_EXCITE_RATE, Hit::ProbExcite(ProbExciteControl::Rate)),
+                (PROB_EXCITE_PROB, Hit::ProbExcite(ProbExciteControl::Probability)),
+                (PROB_EXCITE_REG, Hit::ProbExcite(ProbExciteControl::Regularity)),
+                (PROB_EXCITE_DRIVE, Hit::ProbExcite(ProbExciteControl::Drive)),
+                (PROB_EXCITE_QUANT, Hit::ProbExcite(ProbExciteControl::Quantize)),
             ] {
                 if over(r) {
                     return Some(h);
@@ -1922,6 +1930,13 @@ pub const ZONE: Rect = (654., 282., 114., 26.);
 pub const RANGE: Rect = (774., 282., 80., 26.);
 pub const SCALE: Rect = (712., 519., 74., 24.);
 pub const EQUAL: Rect = (792., 519., 62., 24.);
+pub const PROB_EXCITE_ON: Rect = (624., 564., 56., 24.);
+pub const PROB_EXCITE_TARGET: Rect = (686., 564., 82., 24.);
+pub const PROB_EXCITE_RATE: Rect = (774., 564., 80., 24.);
+pub const PROB_EXCITE_PROB: Rect = (552., 594., 71., 24.);
+pub const PROB_EXCITE_REG: Rect = (629., 594., 71., 24.);
+pub const PROB_EXCITE_DRIVE: Rect = (706., 594., 71., 24.);
+pub const PROB_EXCITE_QUANT: Rect = (783., 594., 71., 24.);
 pub const SAVE_DIRECT: Rect = (324., 78., 78., 30.);
 pub const SAVE: Rect = (410., 78., 94., 30.);
 pub const PRESET_NAME: Rect = (118., 78., 284., 30.);
@@ -2142,7 +2157,6 @@ pub const WIDE_PER_VOICE: Rect = (900., 526., 112., 30.);
 pub const WIDE_CLOSE_LOOP: Rect = (1018., 526., 112., 30.);
 pub const WIDE_RESET: Rect = (900., 562., 230., 30.);
 pub const WIDE_ORBIT: Rect = (16. - LEFT, 64., 858. + LEFT, 588.);
-pub const FULL_CANVAS: Rect = (-LEFT, 0., SIZE.0, SIZE.1);
 pub const ORBIT_GRAPH: Rect = (909., 376., 212., 212.);
 pub const ORBIT_HIT: Rect = (899., 366., 232., 232.);
 pub const ORBIT_MENU: Rect = (548., 280., 326., 192.);
@@ -2233,6 +2247,16 @@ pub fn panel_button(i: usize) -> Rect {
         8 => (716., 426., 144., 34.),
         _ => unreachable!(),
     }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbExciteControl {
+    Enabled,
+    Target,
+    Rate,
+    Probability,
+    Regularity,
+    Drive,
+    Quantize,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryControl {

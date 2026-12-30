@@ -900,5 +900,52 @@ impl Surface {
         }
         inline_action(d, SCALE, "Load .scl", IRIS, setup.scale.is_some());
         inline_action(d, EQUAL, "12-TET", IRIS, setup.scale.is_none());
+
+        // 4. Probabilistic Excitation (compact toggle + target + rate + behavior row)
+        d.line(552., 554., 854., 554., tint(LINE, 0.58), 1.);
+        let pe = self.controls.design.read().prob_excite.sanitized();
+        self.title(d, 552., 580., "Excite", 14., TEXT);
+        inline_action(
+            d,
+            PROB_EXCITE_ON,
+            if pe.enabled { "On" } else { "Off" },
+            AQUA,
+            pe.enabled,
+        );
+        inline_action(d, PROB_EXCITE_TARGET, pe.target.label(), SKY, pe.enabled);
+        let rate_label = if pe.rate_hz >= 10. {
+            format!("{:.0} Hz", pe.rate_hz)
+        } else {
+            format!("{:.1} Hz", pe.rate_hz)
+        };
+        inline_action(d, PROB_EXCITE_RATE, &rate_label, SKY, pe.enabled);
+        inline_action(
+            d,
+            PROB_EXCITE_PROB,
+            &format!("Prob {:.0}%", pe.probability * 100.),
+            IRIS,
+            pe.enabled,
+        );
+        inline_action(
+            d,
+            PROB_EXCITE_REG,
+            &format!("Reg {:.0}%", pe.regularity * 100.),
+            IRIS,
+            pe.enabled,
+        );
+        inline_action(
+            d,
+            PROB_EXCITE_DRIVE,
+            &format!("Prs {:.0}%", pe.pressure_drive * 100.),
+            IRIS,
+            pe.enabled,
+        );
+        inline_action(
+            d,
+            PROB_EXCITE_QUANT,
+            &format!("Grid {:.0}%", pe.slide_quantize * 100.),
+            IRIS,
+            pe.enabled,
+        );
     }
 }

@@ -237,6 +237,7 @@ pub struct Engine {
     performance: Performance,
     keys: Held,
     chord: crate::chord::Chord,
+    pub prob_excite: crate::prob_excite::ProbExcite,
     age: u64,
     phase_clock: f32,
     clock: usize,
@@ -293,6 +294,7 @@ impl Engine {
             performance: Setup::default().performance(),
             keys: Held::default(),
             chord: Default::default(),
+            prob_excite: Default::default(),
             age: 0,
             phase_clock: 0.,
             clock: 0,
@@ -352,6 +354,7 @@ impl Engine {
         self.channels.fill(Channel::default());
         self.keys = Held::default();
         self.chord.reset();
+        self.prob_excite.reset();
         self.cue = None;
         self.shared.clear();
         self.right_shared.clear();
@@ -1021,6 +1024,46 @@ impl Engine {
             shared.sources[CHORD_SIZE] = size;
             shared.sources[CHORD_SPAN] = span;
             shared.sources[GAIN_REDUCTION] = gr;
+        }
+        if self.settings.design.prob_excite.enabled {
+            let mut cands = [crate::prob_excite::Candidate::default(); POLYPHONY];
+            let mut count = 0usize;
+            for (i, v) in self.voices.iter().enumerate() {
+                if v.active && v.gated() {
+                    let ch = self
+                        .performance
+                        .voice_channel(&self.channels, v.channel, v.member);
+                    cands[count] = crate::prob_excite::Candidate {
+                        voice_index: i,
+                        note: v.note,
+                        velocity: v.note_velocity(),
+                        pressure: v.pressure.unwrap_or(ch.pressure),
+                        slide: v.slide.unwrap_or(ch.slide),
+                    };
+                    count += 1;
+                }
+            }
+            if let Some(ex) = self.prob_excite.advance(
+                &self.settings.design.prob_excite,
+                &cands[..count],
+                size,
+                span,
+                self.settings.bpm,
+                dt,
+            ) {
+                if let Some(v) = self.voices.get_mut(ex.voice_index) {
+                    if v.active && v.gated() {
+                        v.excite(ex.target, ex.strength);
+                    }
+                }
+                if self.stereo {
+                    if let Some(v) = self.right.get_mut(ex.voice_index) {
+                        if v.active && v.gated() {
+                            v.excite(ex.target, ex.strength);
+                        }
+                    }
+                }
+            }
         }
         let gate = self.voices.iter().any(Voice::gated);
         self.prepare_shared(gate, dt);

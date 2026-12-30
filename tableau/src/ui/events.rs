@@ -756,6 +756,49 @@ impl Surface {
                 self.bank_edited(cx);
                 self.history.commit();
             }
+            Hit::ProbExcite(ctrl) => {
+                use crate::prob_excite::Target;
+                let step = |cur: f32, stops: &[f32]| -> f32 {
+                    stops
+                        .iter()
+                        .copied()
+                        .find(|&s| s > cur + 1e-3)
+                        .unwrap_or(stops[0])
+                };
+                self.history.staged =
+                    Some(Box::new(crate::program::Program::capture(&self.controls)));
+                {
+                    let mut d = self.controls.design.write();
+                    let pe = &mut d.prob_excite;
+                    match ctrl {
+                        ProbExciteControl::Enabled => pe.enabled = !pe.enabled,
+                        ProbExciteControl::Target => {
+                            let idx = Target::ALL
+                                .iter()
+                                .position(|&t| t == pe.target)
+                                .unwrap_or(0);
+                            pe.target = Target::ALL[(idx + 1) % Target::ALL.len()];
+                        }
+                        ProbExciteControl::Rate => {
+                            pe.rate_hz = step(pe.rate_hz, &[1.5, 3.5, 6.0, 10.0, 16.0]);
+                        }
+                        ProbExciteControl::Probability => {
+                            pe.probability = step(pe.probability, &[0.25, 0.50, 0.65, 0.80, 1.0]);
+                        }
+                        ProbExciteControl::Regularity => {
+                            pe.regularity = step(pe.regularity, &[0.0, 0.25, 0.50, 0.75, 1.0]);
+                        }
+                        ProbExciteControl::Drive => {
+                            pe.pressure_drive = step(pe.pressure_drive, &[0.0, 0.40, 0.75, 1.0]);
+                        }
+                        ProbExciteControl::Quantize => {
+                            pe.slide_quantize = step(pe.slide_quantize, &[0.0, 0.35, 0.70, 1.0]);
+                        }
+                    }
+                }
+                self.bank_edited(cx);
+                self.history.commit();
+            }
             Hit::Generator(i) => {
                 if let Some(idx) = self.page_gesture() {
                     if i == 4 {
@@ -2787,6 +2830,13 @@ impl Surface {
             Some(Hit::AmpMode)=>"Envelope uses ADSR × velocity. Touch (Z) swells continuously from Pressure. Blend combines strike transient and Touch sustain.",
             Some(Hit::TouchPersist)=>"Decay persistence time in ms when releasing Pressure in Touch or Blend amp mode.",
             Some(Hit::ExpressiveSetup)=>"One-click setup: Blend amp, MPE lower zone, Bow Swell on Pressure routed Per note to Gravity 2.",
+            Some(Hit::ProbExcite(ProbExciteControl::Enabled))=>"Toggle probabilistic re-excitation across held and sustained voices.",
+            Some(Hit::ProbExcite(ProbExciteControl::Target))=>"Cycle re-excitation target: All, Envelopes, Resonator strike, or Grain bursts.",
+            Some(Hit::ProbExcite(ProbExciteControl::Rate))=>"Cycle base re-excitation rate in Hz before Pressure and chord scaling.",
+            Some(Hit::ProbExcite(ProbExciteControl::Probability))=>"Cycle chance that each scheduled interval emits a re-excitation.",
+            Some(Hit::ProbExcite(ProbExciteControl::Regularity))=>"Cycle timing regularity from rain-like stochastic (0%) to steady clock (100%).",
+            Some(Hit::ProbExcite(ProbExciteControl::Drive))=>"Cycle how strongly held-note Pressure accelerates rate and lifts probability.",
+            Some(Hit::ProbExcite(ProbExciteControl::Quantize))=>"Cycle maximum BPM rhythmic grid quantization controlled by Slide.",
             Some(Hit::BodyPlace)=>"Place resonator after filters (default), before filters, or in parallel with the filter rack.",
             Some(Hit::GestureMode)=>"Direct passes the input unchanged. Shaped and Formula process it for every route from this source.",
             Some(Hit::GestureRecipe)=>"Load a shaping preset for all routes from this source.",

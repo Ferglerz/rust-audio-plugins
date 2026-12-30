@@ -285,6 +285,8 @@ pub struct Design {
     pub scene_via: SceneAssignments,
     pub order: crate::effects::Order,
     pub scene: SceneAssignments,
+    #[serde(default)]
+    pub prob_excite: crate::prob_excite::Config,
 }
 // Serde and Default only implement arrays up to 32 elements.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]

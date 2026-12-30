@@ -601,6 +601,9 @@ impl Default for Voice {
             rate: 96000.,
             output: 0.,
             rack: filters::Rack::default(),
+            pending_strike: 0.,
+            excite_gain: 1.,
+            excite_target: 1.,
             extra: Extra::default(),
             gesture: GestureState::default(),
         }
@@ -655,6 +658,9 @@ pub struct Voice {
     hz: f32,
     rate: f32,
     output: f32,
+    pub pending_strike: f32,
+    pub excite_gain: f32,
+    pub excite_target: f32,
     pub rack: filters::Rack,
 }
 
@@ -713,11 +719,32 @@ impl Voice {
         }
         self.extra.release();
     }
+    /// Apply a probabilistic re-excitation to this held voice.
+    pub fn excite(&mut self, target: crate::prob_excite::Target, strength: f32) {
+        let strength = strength.clamp(0.05, 1.);
+        if target.includes_envelopes() {
+            for env in &mut self.envelopes {
+                env.retrigger_soft(strength);
+            }
+            self.excite_target = (0.35 + 0.65 * strength).clamp(0.25, 1.);
+        }
+        if target.includes_resonator() {
+            self.pending_strike = self.pending_strike.max(strength);
+        }
+        if target.includes_grains() {
+            for g in &mut self.generators {
+                g.trigger_burst();
+            }
+        }
+    }
     pub fn fresh(&self) -> bool {
         self.oscillators[0].count == 0
     }
     pub fn gated(&self) -> bool {
         self.active && !matches!(self.envelopes[0].stage, Stage::Release)
+    }
+    pub fn note_velocity(&self) -> f32 {
+        self.velocity
     }
     #[allow(dead_code)]
     pub fn sample_sources(
@@ -1175,7 +1202,7 @@ impl Voice {
                 envelopes,
                 settings.design.amp_routing,
                 gate,
-                self.velocity,
+                self.velocity * self.excite_gain,
                 0.,
             );
             *level = gain;
@@ -1599,11 +1626,12 @@ impl Voice {
                 return [0.; 2];
             }
         };
+        self.excite_gain += 0.004 * (self.excite_target - self.excite_gain);
         let (gain, balance) = source_gains(
             self.envelopes,
             settings.design.amp_routing,
             self.amp_gate,
-            velocity,
+            velocity * self.excite_gain,
             touch,
         );
         let ext_main = input_slice.main_2x[frame][sub];
@@ -1629,6 +1657,8 @@ impl Voice {
             balance,
         );
         let released = !self.gated();
+        let pending_strike = self.pending_strike;
+        self.pending_strike = 0.;
         let k = &self.values;
         if STUDIO && self.fast.filter {
             self.rack.prepare_fast(k);
@@ -1637,6 +1667,9 @@ impl Voice {
         // used by this copy, including its own filter integrators and shapers.
         let mut mix = [0.; 2];
         let mut process = |ch: usize| {
+            if pending_strike > 0. {
+                mem[ch].body.strike(pending_strike);
+            }
             let ext_exciter = match input_slice.design.body_excite {
                 crate::input::BodyExciteSource::Internal => 0.,
                 crate::input::BodyExciteSource::Main => ext_main[ch],
@@ -1749,6 +1782,11 @@ impl Envelope {
             self.stage = Stage::Release;
             self.release_start = self.level;
         }
+    }
+
+    pub fn retrigger_soft(&mut self, _strength: f32) {
+        // Keep current level continuous so re-excitation swells cleanly without a 1-sample step click.
+        self.stage = Stage::Attack;
     }
 
     pub fn advance(&mut self, speed: [f32; 3], sustain: f32) -> bool {

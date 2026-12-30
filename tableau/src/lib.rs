@@ -13,6 +13,7 @@ mod params;
 mod patch;
 mod performance;
 mod playback;
+mod prob_excite;
 mod program;
 mod spectral_pad;
 mod spectrum;
