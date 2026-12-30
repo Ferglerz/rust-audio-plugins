@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 mod j_chorus;
+mod spectral_bloom;
 mod stereoizer;
 pub(crate) use j_chorus::sweep as j_sweep;
 use j_chorus::JChorus;
+use spectral_bloom::SpectralBloom;
 use stereoizer::Stereoizer;
 
 pub const BANDS: usize = 24;
@@ -777,6 +779,8 @@ struct SpectralCarver {
     ext_bank: BandBank,
     ext_env: [[f32; BANDS]; 2],
     syn_env: [[f32; BANDS]; 2],
+    bloom: SpectralBloom,
+    last_mode: SpectralMode,
     display_bands: [f32; BANDS],
 }
 impl SpectralCarver {
@@ -786,6 +790,8 @@ impl SpectralCarver {
             ext_bank: BandBank::new(sr),
             ext_env: [[0.; BANDS]; 2],
             syn_env: [[0.; BANDS]; 2],
+            bloom: SpectralBloom::new(sr),
+            last_mode: SpectralMode::Carve,
             display_bands: [0.; BANDS],
         }
     }
@@ -794,6 +800,7 @@ impl SpectralCarver {
         self.ext_bank.reset();
         self.ext_env = [[0.; BANDS]; 2];
         self.syn_env = [[0.; BANDS]; 2];
+        self.bloom.reset();
         self.display_bands = [0.; BANDS];
     }
     fn tick(
@@ -806,6 +813,17 @@ impl SpectralCarver {
         input: &InputDesign,
         eco: bool,
     ) -> Pair {
+        if input.spectral_mode != self.last_mode {
+            if input.spectral_mode == SpectralMode::Bloom || self.last_mode == SpectralMode::Bloom {
+                self.bloom.reset();
+            }
+            self.last_mode = input.spectral_mode;
+        }
+        if input.spectral_mode == SpectralMode::Bloom {
+            let out = self.bloom.tick(x, main_in, aux_in, p, input);
+            self.display_bands = self.bloom.display_bands;
+            return out;
+        }
         self.synth_bank.configure(sr, eco);
         self.ext_bank.configure(sr, eco);
         let ext = if input.spectral_source == 0 {
@@ -856,6 +874,7 @@ impl SpectralCarver {
                         let cross = (e * (1. + se) * weight).clamp(0., 2.5);
                         1. + amount * (cross - 1.)
                     }
+                    SpectralMode::Bloom => unreachable!(),
                 };
                 sum += s_bands[ch][b] * gain;
                 if ch == 0 {
@@ -1143,7 +1162,9 @@ impl Rack {
         self.hold = (sr
             * if self.running[DELAY] {
                 2.1
-            } else if self.running[REVERB] {
+            } else if self.running[REVERB]
+                || (self.running[SPECTRAL] && self.input.spectral_mode == SpectralMode::Bloom)
+            {
                 0.35
             } else {
                 0.12
@@ -1430,6 +1451,226 @@ mod tests {
             });
             assert!(diff > 0.5, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn spectral_bloom_isolates_shared_energy_and_sustains_stereo_tail() {
+        let mut k = enabled(SPECTRAL);
+        let s = effect(SPECTRAL);
+        k[s] = 1.0; // Amount
+        k[s + 2] = 0.2; // Attack
+        k[s + 3] = 0.8; // Release
+        k[s + 4] = 0.15; // Smooth
+        k[s + 5] = 1.0; // Mix
+        let id = InputDesign {
+            spectral_mode: SpectralMode::Bloom,
+            spectral_source: 0,
+            ..Default::default()
+        };
+
+        let run_case = |aux_hz: f32| {
+            let mut rack = Rack::new(SR);
+            rack.prepare(&k, Order::default(), &id, false);
+            let burst_len = 24000;
+            for i in 0..burst_len {
+                let main = (i as f32 * TAU * 440. / SR).sin() * 0.5;
+                let aux = (i as f32 * TAU * aux_hz / SR).sin() * 0.6;
+                let _ = rack.tick([main; 2], [0.; 2], [aux; 2]);
+            }
+            let mut tail_rms = 0.0f32;
+            let mut stereo_diff = 0.0f32;
+            let tail_len = 48000;
+            for _ in 0..tail_len {
+                let y = rack.tick([0.; 2], [0.; 2], [0.; 2]);
+                assert!(y[0].is_finite() && y[1].is_finite());
+                tail_rms += 0.5 * (y[0] * y[0] + y[1] * y[1]);
+                stereo_diff += (y[0] - y[1]).abs();
+            }
+            ((tail_rms / tail_len as f32).sqrt(), stereo_diff / tail_len as f32)
+        };
+
+        let (shared_rms, shared_stereo_diff) = run_case(440.0);
+        let (disjoint_rms, _) = run_case(1730.0);
+
+        assert!(shared_rms > 0.01, "expected audible hovering tail, got {shared_rms}");
+        assert!(
+            shared_rms > disjoint_rms * 5.0,
+            "expected shared energy isolation: shared={shared_rms}, disjoint={disjoint_rms}"
+        );
+        assert!(
+            shared_stereo_diff > 0.005,
+            "expected independent stereo phase cloud, got {shared_stereo_diff}"
+        );
+
+        // Non-finite inputs must be sanitized and never poison the bloom memory bins.
+        let mut nan_rack = Rack::new(SR);
+        nan_rack.prepare(&k, Order::default(), &id, false);
+        let y0 = nan_rack.tick([0.2; 2], [0.; 2], [f32::NAN; 2]);
+        assert!(y0[0].is_finite() && y0[1].is_finite());
+        let _ = nan_rack.tick([f32::NAN; 2], [0.; 2], [f32::INFINITY; 2]);
+        let mut nan_tail_peak = 0.0f32;
+        for _ in 0..4096 {
+            let y = nan_rack.tick([0.; 2], [0.; 2], [0.; 2]);
+            assert!(y[0].is_finite() && y[1].is_finite());
+            nan_tail_peak = nan_tail_peak.max(y[0].abs()).max(y[1].abs());
+        }
+        assert!(nan_tail_peak < 1e-4, "NaN input poisoned bloom tail: {nan_tail_peak}");
+    }
+
+    #[test]
+    #[ignore]
+    fn render_spectral_bloom_examples() {
+        use std::fs;
+        use std::path::Path;
+        let out_dir = std::env::temp_dir().join("tableau-examples/spectral-bloom");
+
+        let saw_wave = |phase: f32, harmonics: usize| -> f32 {
+            let mut sum = 0.0;
+            for h in 1..=harmonics {
+                sum += (phase * h as f32).sin() / h as f32;
+            }
+            sum * 0.55
+        };
+
+        let synth_chord = |t: f32, dur: f32| -> [f32; 2] {
+            if t >= dur {
+                return [0.0, 0.0];
+            }
+            let freqs = [110.0f32, 164.81, 196.0, 261.63, 493.88];
+            let atk = (t / 0.12).min(1.0);
+            let rel = ((dur - t) / 0.25).clamp(0.0, 1.0);
+            let env = atk * atk * rel * rel;
+            let (mut l, mut r) = (0.0, 0.0);
+            for (i, &f) in freqs.iter().enumerate() {
+                let detune = 1.0 + (i as f32 - 2.0) * 0.0022;
+                let s_l = saw_wave(TAU * f * detune * t, 10);
+                let s_r = saw_wave(TAU * f * (2.0 - detune) * t, 10);
+                let pan = i as f32 / (freqs.len() - 1) as f32;
+                l += s_l * (1.0 - pan * 0.45);
+                r += s_r * (0.55 + pan * 0.45);
+            }
+            let g = 0.18 * env;
+            [l * g, r * g]
+        };
+
+        let synth_formant_burst = |t: f32, start: f32, dur: f32| -> [f32; 2] {
+            if t < start || t >= start + dur {
+                return [0.0, 0.0];
+            }
+            let u = t - start;
+            let atk = (u / 0.08).min(1.0);
+            let rel = ((dur - u) / 0.18).clamp(0.0, 1.0);
+            let env = atk * rel;
+            let sweep = (u / dur).clamp(0.0, 1.0);
+            let f1 = 420.0 + 380.0 * (sweep * PI).sin();
+            let f2 = 980.0 + 620.0 * sweep;
+            let f3 = 2350.0 - 250.0 * sweep;
+            let f0 = 220.0;
+            let mut v = 0.0;
+            for h in 1..=16 {
+                let fh = f0 * h as f32;
+                let r1 = (-((fh - f1) / 140.0).powi(2)).exp();
+                let r2 = (-((fh - f2) / 210.0).powi(2)).exp() * 0.8;
+                let r3 = (-((fh - f3) / 320.0).powi(2)).exp() * 0.45;
+                v += (TAU * fh * t).sin() * (r1 + r2 + r3) / (1.0 + 0.08 * h as f32);
+            }
+            let s = v * 0.42 * env;
+            [s, s]
+        };
+
+        let render = |mode: SpectralMode, total_secs: f32, chord_dur: f32| -> Vec<[f32; 2]> {
+            let n = (total_secs * SR) as usize;
+            let mut k = Patch::default().knobs;
+            let s = effect(SPECTRAL);
+            k[s + POWER] = 1.0;
+            k[s] = 0.85;
+            k[s + 1] = 0.55;
+            k[s + 2] = 0.32;
+            k[s + 3] = 0.88;
+            k[s + 4] = 0.25;
+            k[s + 5] = 1.0;
+            let id = InputDesign {
+                spectral_mode: mode,
+                spectral_source: 0,
+                ..Default::default()
+            };
+            let mut rack = Rack::new(SR);
+            rack.prepare(&k, Order::default(), &id, false);
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f32 / SR;
+                let main = synth_chord(t, chord_dur);
+                let aux = synth_formant_burst(t, 0.45, 0.95);
+                out.push(rack.tick(main, [0.0, 0.0], aux));
+            }
+            out
+        };
+
+        let write_wav = |path: &Path, samples: &[[f32; 2]]| {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: SR as u32,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(path, spec).expect("create wav");
+            for &[l, r] in samples {
+                writer
+                    .write_sample((l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                    .expect("write L");
+                writer
+                    .write_sample((r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                    .expect("write R");
+            }
+            writer.finalize().expect("finalize wav");
+        };
+
+        let report = |label: &str, samples: &[[f32; 2]], chord_dur: f32| {
+            let mut peak = 0.0f32;
+            let (mut full_e, mut act_e, mut t1_e, mut t2_e, mut sdiff) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
+            let (mut act_n, mut t1_n, mut t2_n) = (0usize, 0, 0);
+            for (i, &[l, r]) in samples.iter().enumerate() {
+                let t = i as f32 / SR;
+                peak = peak.max(l.abs()).max(r.abs());
+                let e = 0.5 * (l as f64 * l as f64 + r as f64 * r as f64);
+                full_e += e;
+                if t < chord_dur {
+                    act_e += e;
+                    act_n += 1;
+                } else if t < 4.0 {
+                    t1_e += e;
+                    t1_n += 1;
+                    sdiff += (l - r).abs() as f64;
+                } else {
+                    t2_e += e;
+                    t2_n += 1;
+                }
+            }
+            let rms = |e: f64, n: usize| (e / n.max(1) as f64).sqrt();
+            let db = |v: f64| 20.0 * v.max(1e-7).log10();
+            println!(
+                "{label}: peak={:.3} ({:.1} dB) full_rms={:.4} ({:.1} dB) active_rms={:.4} ({:.1} dB) tail_2_4={:.5} ({:.1} dB) tail_4_6={:.5} ({:.1} dB) stereo_diff_tail={:.5}",
+                peak,
+                db(peak as f64),
+                rms(full_e, samples.len()),
+                db(rms(full_e, samples.len())),
+                rms(act_e, act_n),
+                db(rms(act_e, act_n)),
+                rms(t1_e, t1_n),
+                db(rms(t1_e, t1_n)),
+                rms(t2_e, t2_n),
+                db(rms(t2_e, t2_n)),
+                sdiff / t1_n.max(1) as f64,
+            );
+        };
+
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+        let before = render(SpectralMode::Cross, 6.0, 2.0);
+        let after = render(SpectralMode::Bloom, 6.0, 2.0);
+        write_wav(&out_dir.join("before.wav"), &before);
+        write_wav(&out_dir.join("after.wav"), &after);
+        report("before (Cross)", &before, 2.0);
+        report("after  (Bloom)", &after, 2.0);
     }
 
     #[test]
