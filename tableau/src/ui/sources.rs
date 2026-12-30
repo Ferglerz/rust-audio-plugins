@@ -272,6 +272,42 @@ impl Surface {
             }
 
             Bake => drawing.cycles[f] = Spectrum::bake(&drawing.cycles[f], drawing.transform),
+            Pad => {
+                use crate::spectral_pad::{harmonics_from_spectrum, PadConfig, PadSource};
+                let cfg = PadConfig::default();
+                let result = if self.assets.mode != TableTool::Wave {
+                    let spectrum = Spectrum::read(&drawing.cycles[f]);
+                    let harmonics = harmonics_from_spectrum(&spectrum);
+                    crate::spectral_pad::generate_clip(
+                        format!("{} Pad", drawing.name),
+                        PadSource::Harmonics(&harmonics),
+                        &cfg,
+                    )
+                } else {
+                    crate::spectral_pad::generate_clip(
+                        format!("{} Pad", drawing.name),
+                        PadSource::Cycle(&drawing.cycles[f]),
+                        &cfg,
+                    )
+                };
+                match result {
+                    Ok(clip) => {
+                        if self.controls.solo().is_none() {
+                            self.edit_live(cx);
+                        }
+                        {
+                            let mut lib = self.controls.library.write();
+                            lib.clips[osc] = Some(Arc::new(clip));
+                            lib.engines[osc] = Kind::Sample;
+                        }
+                        Value::Knob(PLAYBACK + osc).once(self, cx, 1.0);
+                        self.assets.inspect = None;
+                        self.bank_edited(cx);
+                    }
+                    Err(e) => self.assets.error = Some(e),
+                }
+                return;
+            }
             _ => return,
         }
         self.assets.error = self.publish_table(osc, drawing).err();
@@ -1032,6 +1068,7 @@ impl Surface {
                     Tween => "Tween",
                     Transform => &choice,
                     Bake => "Bake",
+                    Pad => "Pad",
                 };
                 self.state(Hit::Wavetable(tool)).draw(d, |d| {
                     match tool {

@@ -339,6 +339,10 @@ impl TryFrom<RawClip> for Clip {
     }
 }
 impl Clip {
+    pub fn from_pcm(name: String, rate: u32, pcm: Vec<[i16; 2]>) -> Result<Self, &'static str> {
+        Self::try_from(RawClip { name, rate, pcm })
+    }
+
     pub fn strike() -> Self {
         let rate = 48000;
         let pcm = (0..48000)
@@ -527,6 +531,55 @@ impl Library {
     }
     pub fn clip_at(&self, j: usize, cue: usize) -> Option<&Clip> {
         self.snapshot(cue).map_or(&self.clips, |s| &s.clips)[j].as_deref()
+    }
+    pub fn generate_spectral_pad(
+        &mut self,
+        osc: usize,
+        name: impl Into<String>,
+        source: crate::spectral_pad::PadSource<'_>,
+        config: &crate::spectral_pad::PadConfig,
+    ) -> Result<(), &'static str> {
+        let clip = crate::spectral_pad::generate_clip(name, source, config)?;
+        self.clips[osc] = Some(Arc::new(clip));
+        self.engines[osc] = Kind::Sample;
+        Ok(())
+    }
+    pub fn spectral_pad_from_osc(
+        &mut self,
+        osc: usize,
+        config: &crate::spectral_pad::PadConfig,
+    ) -> Result<(), &'static str> {
+        use crate::spectral_pad::{generate_clip, PadSource};
+        let clip = if self.engines[osc].file() {
+            let src = self.clips[osc]
+                .as_deref()
+                .ok_or("No recording loaded for spectral pad")?;
+            generate_clip(
+                format!("{} Pad", src.name),
+                PadSource::Recording {
+                    pcm: &src.pcm,
+                    rate: src.rate,
+                },
+                config,
+            )?
+        } else if let Some(custom) = self.tables[osc].as_deref() {
+            let cycle = custom
+                .drawing
+                .cycles
+                .first()
+                .ok_or("Wavetable has no frames")?;
+            generate_clip(
+                format!("{} Pad", custom.drawing.name),
+                PadSource::Cycle(cycle),
+                config,
+            )?
+        } else {
+            let cycle = waves::tables().cycle(osc, 0);
+            generate_clip("Spectral Pad", PadSource::Cycle(cycle), config)?
+        };
+        self.clips[osc] = Some(Arc::new(clip));
+        self.engines[osc] = Kind::Sample;
+        Ok(())
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
