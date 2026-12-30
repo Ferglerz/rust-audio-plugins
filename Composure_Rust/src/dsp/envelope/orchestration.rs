@@ -69,9 +69,10 @@ mod input_rate_tests {
                 engine.sync_coefficients(&params, 48_000.0);
                 engine.global_smoothed_gain_db = -3.0;
                 engine.global_smoothed_gain_db_before_strength = -3.0;
+                engine.prev_detector_db = 0.0;
             }
-            let expected = metered.process_envelope_following(0.0, -60.0, 1.0, 0.0);
-            let actual = unmetered.process_envelope_following(0.0, -60.0, 1.0, 0.0);
+            let expected = metered.process_envelope_following(0.0, -10.0, 1.0, 0.0);
+            let actual = unmetered.process_envelope_following(0.0, -10.0, 1.0, 0.0);
             assert_eq!(actual, expected);
             assert_eq!(
                 unmetered.global_smoothed_gain_db_before_strength,
@@ -80,9 +81,13 @@ mod input_rate_tests {
             assert_ne!(metered.input_rate_activity, 0.0);
             assert_ne!(metered.input_dependence_activity, 0.0);
             assert_ne!(metered.gr_dependence_activity, 0.0);
+            assert!(metered.release_stage_activity > 0.0);
             assert_eq!(unmetered.input_rate_activity, 0.0);
             assert_eq!(unmetered.input_dependence_activity, 0.0);
             assert_eq!(unmetered.gr_dependence_activity, 0.0);
+            assert_eq!(unmetered.attack_stage_activity, 0.0);
+            assert_eq!(unmetered.hold_stage_activity, 0.0);
+            assert_eq!(unmetered.release_stage_activity, 0.0);
         }
     }
 
@@ -116,11 +121,11 @@ mod input_rate_tests {
             engine.sync_coefficients(&params, 48000.0);
             engine.global_smoothed_gain_db = -3.0;
             engine.global_smoothed_gain_db_before_strength = -3.0;
-            engine.process_envelope_following(0.0, -60.0, 1.0, 0.0);
+            engine.process_envelope_following(0.0, -10.0, 1.0, 0.0);
             assert_eq!(engine.input_dependence_activity != 0.0, input != 0.0);
             assert_eq!(engine.gr_dependence_activity != 0.0, gr != 0.0);
             assert!(engine.global_smoothed_gain_db > -3.0);
-            engine.process_envelope_following(-12.0, -60.0, 1.0, 0.0);
+            engine.process_envelope_following(-12.0, -10.0, 1.0, 0.0);
             assert_eq!(engine.input_dependence_activity, 0.0);
             assert_eq!(engine.gr_dependence_activity, 0.0);
         }
@@ -152,12 +157,76 @@ mod input_rate_tests {
             );
         }
     }
+
+    #[test]
+    fn stage_activity_tracks_attack_hold_release_and_idle_transitions() {
+        let mut engine = EnvelopeEngine::new();
+        let params = EnvelopeParams {
+            attack: 2000.0,
+            hold_ms: 4.0,
+            release_ms: 200.0,
+            ..EnvelopeParams::default()
+        };
+        engine.sync_coefficients(&params, 1000.0);
+
+        // Idle before any gain reduction.
+        engine.process_envelope_following(0.0, -20.0, 1.0, 4.0);
+        assert_eq!(engine.attack_stage_activity, 0.0);
+        assert_eq!(engine.hold_stage_activity, 0.0);
+        assert_eq!(engine.release_stage_activity, 0.0);
+
+        // Attack stage: target jumps to -6 dB.
+        engine.process_envelope_following(-6.0, -10.0, 1.0, 4.0);
+        assert!(engine.attack_stage_activity > 0.9);
+        assert_eq!(engine.hold_stage_activity, 0.0);
+        assert_eq!(engine.release_stage_activity, 0.0);
+
+        // Settle at peak GR so attack completes.
+        for _ in 0..80 {
+            engine.process_envelope_following(-6.0, -10.0, 1.0, 4.0);
+        }
+        assert_eq!(engine.attack_stage_activity, 0.0);
+        assert_eq!(engine.hold_stage_activity, 0.0);
+        assert_eq!(engine.release_stage_activity, 0.0);
+
+        // Input drops to 0 dB target: hold timer runs for 4 samples.
+        for _ in 0..4 {
+            engine.process_envelope_following(0.0, -40.0, 1.0, 4.0);
+            assert_eq!(engine.attack_stage_activity, 0.0);
+            assert!(engine.hold_stage_activity > 0.9);
+            assert_eq!(engine.release_stage_activity, 0.0);
+        }
+
+        // Next sample exits hold into release.
+        engine.process_envelope_following(0.0, -40.0, 1.0, 4.0);
+        assert_eq!(engine.attack_stage_activity, 0.0);
+        assert_eq!(engine.hold_stage_activity, 0.0);
+        assert!(engine.release_stage_activity > 0.9);
+
+        // Release settles back to idle.
+        for _ in 0..400 {
+            engine.process_envelope_following(0.0, -40.0, 1.0, 4.0);
+        }
+        assert_eq!(engine.attack_stage_activity, 0.0);
+        assert_eq!(engine.hold_stage_activity, 0.0);
+        assert_eq!(engine.release_stage_activity, 0.0);
+
+        // Reset clears all stage activities.
+        engine.process_envelope_following(-6.0, -10.0, 1.0, 4.0);
+        assert!(engine.attack_stage_activity > 0.0);
+        engine.reset();
+        assert_eq!(engine.attack_stage_activity, 0.0);
+        assert_eq!(engine.hold_stage_activity, 0.0);
+        assert_eq!(engine.release_stage_activity, 0.0);
+    }
 }
 
 use super::EnvelopeParams;
 
 const MIN_SPEED_RATIO: f64 = 0.03125;
 const MAX_SPEED_RATIO: f64 = 8.0;
+const STAGE_ACTIVE_EPS_DB: f64 = 0.01;
+const STAGE_ACTIVE_FULL_DB: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy)]
 struct ReleaseRuntimeCache {
@@ -184,6 +253,9 @@ pub struct EnvelopeEngine {
     pub input_dependence_activity: f64,
     pub gr_dependence_activity: f64,
     pub release_speed_activity: f64,
+    pub attack_stage_activity: f64,
+    pub hold_stage_activity: f64,
+    pub release_stage_activity: f64,
     attack: AttackCoeffs,
     hold: HoldState,
     release: ReleaseCoeffs,
@@ -209,6 +281,9 @@ impl Default for EnvelopeEngine {
             input_dependence_activity: 0.0,
             gr_dependence_activity: 0.0,
             release_speed_activity: 0.0,
+            attack_stage_activity: 0.0,
+            hold_stage_activity: 0.0,
+            release_stage_activity: 0.0,
             attack: default_attack,
             hold: HoldState::default(),
             release: default_release,
@@ -312,8 +387,20 @@ impl EnvelopeEngine {
         self.input_dependence_activity = 0.0;
         self.gr_dependence_activity = 0.0;
         self.release_speed_activity = 0.0;
+        self.attack_stage_activity = 0.0;
+        self.hold_stage_activity = 0.0;
+        self.release_stage_activity = 0.0;
+
+        let hold_active = self.hold.is_holding();
+        let error_db = (target_gr_db - self.global_smoothed_gain_db).abs();
+        if self.activity_metering && hold_active && target_gr_db.abs() > STAGE_ACTIVE_EPS_DB {
+            self.hold_stage_activity = (target_gr_db.abs() / STAGE_ACTIVE_FULL_DB).clamp(0.0, 1.0);
+        }
 
         if is_attack {
+            if self.activity_metering && error_db > STAGE_ACTIVE_EPS_DB {
+                self.attack_stage_activity = (error_db / STAGE_ACTIVE_FULL_DB).clamp(0.0, 1.0);
+            }
             let attack_coef = self.attack_coeff_for_sample(target_gr_db);
             smooth_envelope_pair(
                 attack_coef,
@@ -323,6 +410,9 @@ impl EnvelopeEngine {
                 target_gr_db_before_strength,
             );
         } else {
+            if self.activity_metering && !hold_active && error_db > STAGE_ACTIVE_EPS_DB {
+                self.release_stage_activity = (error_db / STAGE_ACTIVE_FULL_DB).clamp(0.0, 1.0);
+            }
             let (fixed, input_effect, gr_effect, base_rel_coef) = self.release.release_response(
                 &self.params,
                 self.global_smoothed_gain_db,
@@ -411,6 +501,9 @@ impl EnvelopeEngine {
         self.input_dependence_activity = 0.0;
         self.gr_dependence_activity = 0.0;
         self.release_speed_activity = 0.0;
+        self.attack_stage_activity = 0.0;
+        self.hold_stage_activity = 0.0;
+        self.release_stage_activity = 0.0;
     }
 
     pub fn flush_denormals(&mut self) {

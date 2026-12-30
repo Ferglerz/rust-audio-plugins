@@ -376,9 +376,9 @@ pub(in crate::ui) fn draw_program_knob_cues(
                 let bar_a = (a * 0.85).max(if focused { 0.65 } else { 0.30 });
                 d.line(x - 5.0, cy, x + 5.0, cy, Color { a: bar_a, ..bar_col }, 2.0);
             }
-            // Left (-): faster ABOVE input threshold; Right (+): faster BELOW input threshold.
-            draw_gradient_vertical_arrow(&mut d, xl, cy - 2.0, cy - 19.0, left_col, left_alpha);
-            draw_gradient_vertical_arrow(&mut d, xr, cy + 2.0, cy + 19.0, right_col, right_alpha);
+            // Left (-): faster BELOW input threshold; Right (+): faster ABOVE input threshold.
+            draw_gradient_vertical_arrow(&mut d, xl, cy + 2.0, cy + 19.0, left_col, left_alpha);
+            draw_gradient_vertical_arrow(&mut d, xr, cy - 2.0, cy - 19.0, right_col, right_alpha);
         }
         ProgramFocus::GainThresh => {
             let cut_col = if inactive { MUTED } else { meter_tint(-1.0) };

@@ -334,8 +334,18 @@ mod tests {
 
         let original_light = appearance::store().light();
 
-        // 1. Dark: active Program Dependence (+67% Input Thresh, +60% Gain Thresh, +2.0x Slew) + live modulation
+        // 1. Dark: active Program Dependence (+67% Input Thresh, +60% Gain Thresh, +2.0x Slew) + live stage & release modulation
         let active_params = Arc::new(ComposureParams {
+            hold_ms: FloatParam::new(
+                "Hold",
+                65.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 1000.0,
+                },
+            )
+            .with_unit(" ms")
+            .with_step_size(1.0),
             input_dependence: FloatParam::new(
                 "Input Threshold",
                 67.0,
@@ -380,6 +390,15 @@ mod tests {
         active_display
             .release_speed_activity
             .store(0.75, Ordering::Relaxed);
+        active_display
+            .attack_stage_activity
+            .store(0.45, Ordering::Relaxed);
+        active_display
+            .hold_stage_activity
+            .store(0.90, Ordering::Relaxed);
+        active_display
+            .release_stage_activity
+            .store(0.75, Ordering::Relaxed);
         active_display.set_program_focus(display::ProgramFocus::InputThresh);
 
         let input_knob_cursor = (
@@ -396,6 +415,16 @@ mod tests {
 
         // 2. Dark: inverted Program Dependence (-45% Input Thresh, -50% Gain Thresh, -2.5x Slew)
         let inv_params = Arc::new(ComposureParams {
+            hold_ms: FloatParam::new(
+                "Hold",
+                40.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 1000.0,
+                },
+            )
+            .with_unit(" ms")
+            .with_step_size(1.0),
             input_dependence: FloatParam::new(
                 "Input Threshold",
                 -45.0,
@@ -434,6 +463,9 @@ mod tests {
         inv_display
             .release_speed_activity
             .store(-0.85, Ordering::Relaxed);
+        inv_display
+            .release_stage_activity
+            .store(0.95, Ordering::Relaxed);
         inv_display.set_program_focus(display::ProgramFocus::GainThresh);
         let gain_knob_cursor = (
             layout::ENV_X + 136.0 + 54.0,
@@ -447,7 +479,16 @@ mod tests {
             gain_knob_cursor,
         );
 
-        // 3. Light: default idle state (hovering Input Thresh at 0% to show ghost threshold preview)
+        // 3. Light: active state showing flipped Input Thresh, INPUT knee zone & live stage glow
+        render_scene(
+            "composure-light-active",
+            true,
+            active_params,
+            active_display,
+            input_knob_cursor,
+        );
+
+        // 4. Light: default idle state (confirming stage glow fades cleanly to invisible when idle)
         let idle_display = Arc::new(UiDisplay::default());
         idle_display.set_program_focus(display::ProgramFocus::InputThresh);
         render_scene(

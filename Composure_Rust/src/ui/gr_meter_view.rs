@@ -25,6 +25,7 @@ pub struct GrMeterView<L, R, P> {
     knee_drag_from_top: bool,
     hovered_knee: bool,
     last_drag_y: f32,
+    input_drag_knee_db: f32,
     meter_captured: bool,
     focused_source: Option<ProgramFocus>,
 }
@@ -56,6 +57,7 @@ impl GrMeterView<(), (), ()> {
             knee_drag_from_top: false,
             hovered_knee: false,
             last_drag_y: 0.0,
+            input_drag_knee_db: 0.0,
             meter_captured: false,
             focused_source: None,
         }
@@ -98,13 +100,11 @@ where
                 continue;
             }
             if (y - ty).abs() <= 8.0 * scale {
-                return Some((line, cx.modifiers().command() && Self::is_gr_line(line)));
+                return Some((line, cx.modifiers().command()));
             }
-            if Self::is_gr_line(line) {
-                let (top, height) = knee_zone(track, ty, knee, scale);
-                if y >= top && y <= top + height {
-                    return Some((line, true));
-                }
+            let (top, height) = knee_zone(track, ty, knee, knee_max_db(line), scale);
+            if y >= top && y <= top + height {
+                return Some((line, true));
             }
         }
         None
@@ -133,13 +133,6 @@ where
         }
     }
 
-    fn is_gr_line(line: ThresholdLine) -> bool {
-        matches!(
-            line,
-            ThresholdLine::GrBlendReduction | ThresholdLine::GrBlendAddition
-        )
-    }
-
     fn begin_threshold_drag(
         &mut self,
         cx: &mut EventContext,
@@ -149,16 +142,22 @@ where
     ) {
         self.dragging_threshold = Some(line);
         self.dragging_knee = knee_mode;
+        let params = self.params.get(cx);
+        if line == ThresholdLine::InputLevel && !knee_mode {
+            self.input_drag_knee_db = (params.input_level_threshold_db.value()
+                - params.input_level_threshold_2_db.value())
+            .abs()
+            .min(INPUT_KNEE_MAX_DB);
+        }
         if knee_mode {
             let bounds = self.meter_bounds(cx);
             let scale = cx.scale_factor();
-            let params = self.params.get(cx);
             let range = self.range_db.get(cx).max(1.0);
             if let Some(&(index, _, db, _)) = meter_thresholds(&params)
                 .iter()
                 .find(|(_, candidate, _, _)| *candidate == line)
             {
-                let track = { pleasant_track(bounds, scale, index) };
+                let track = pleasant_track(bounds, scale, index);
                 self.knee_drag_from_top = mouse_y < threshold_y(line, track, db, range);
             }
         }
@@ -183,8 +182,12 @@ where
 
     fn apply_knee_drag(&self, cx: &mut EventContext, line: ThresholdLine, dy: f32) {
         let bounds = self.meter_bounds(cx);
-        let range = self.range_db.get(cx).max(1.0);
-        let knee_span = (range * 2.0).max(1.0);
+        let knee_span = if line == ThresholdLine::InputLevel {
+            INPUT_KNEE_MAX_DB * 2.0
+        } else {
+            let range = self.range_db.get(cx).max(1.0);
+            (range * 2.0).max(1.0)
+        };
         let delta_db = knee_drag_delta_db(dy, bounds.h, knee_span, self.knee_drag_from_top);
         self.handles.apply_knee_drag(cx, line, delta_db);
     }
@@ -193,7 +196,7 @@ where
         let bounds = self.meter_bounds(cx);
         let range = self.range_db.get(cx).max(1.0);
         self.handles
-            .apply_threshold_drag(cx, line, mouse_y, bounds, range);
+            .apply_threshold_drag(cx, line, mouse_y, bounds, range, self.input_drag_knee_db);
     }
 }
 
@@ -233,11 +236,7 @@ where
                 let range = self.range_db.get(cx).max(1.0);
                 let params = self.params.get(cx);
                 if let Some(line) = self.dragging_threshold {
-                    let knee_now = { self.dragging_knee };
-                    if knee_now != self.dragging_knee && Self::is_gr_line(line) {
-                        self.end_threshold_drag(cx);
-                        self.begin_threshold_drag(cx, line, knee_now, cursor_y);
-                    } else if self.dragging_knee {
+                    if self.dragging_knee {
                         let dy = cursor_y - self.last_drag_y;
                         if dy.abs() > 0.01 {
                             self.apply_knee_drag(cx, line, dy);
@@ -317,6 +316,38 @@ fn knee_drag_delta_db(dy: f32, height: f32, span: f32, from_top: bool) -> f32 {
 
 // Input release thresholds span -80..0 dB independently of the transfer graph zoom.
 const INPUT_RANGE_DB: f32 = 80.0;
+const INPUT_KNEE_MAX_DB: f32 = 40.0;
+const GR_KNEE_MAX_DB: f32 = 12.0;
+
+fn knee_max_db(line: ThresholdLine) -> f32 {
+    if line == ThresholdLine::InputLevel {
+        INPUT_KNEE_MAX_DB
+    } else {
+        GR_KNEE_MAX_DB
+    }
+}
+
+/// Keep `input_level_threshold_2_db` inside [-80, 0] with exact distance `knee_db` from primary.
+/// Prefers placing secondary below primary (matching defaults -20 / -40 dB) and reflects above
+/// only when primary sits within `knee_db` of the -80 dB floor.
+fn input_secondary_threshold(primary_db: f32, knee_db: f32) -> f32 {
+    let knee = knee_db.clamp(0.0, INPUT_KNEE_MAX_DB);
+    let below = primary_db - knee;
+    if below >= -INPUT_RANGE_DB {
+        below
+    } else {
+        (primary_db + knee).min(0.0)
+    }
+}
+
+/// Whether the region visually below the threshold line is "FASTER" on meter `index`.
+/// - `0` (INPUT): positive (+) = faster above, slower below; negative (−) = faster below.
+/// - `1` (CUT):   positive (+) = faster above (light GR), slower below (heavy GR).
+/// - `2` (BOOST): positive (+) = faster below (light boost), slower above (heavy boost).
+fn faster_below(index: usize, inverse: bool) -> bool {
+    (index == 2) != inverse
+}
+
 fn input_y(bounds: BoundingBox, db: f32) -> f32 {
     bounds.y + (-db / INPUT_RANGE_DB).clamp(0.0, 1.0) * bounds.h
 }
@@ -355,11 +386,13 @@ fn meter_thresholds(params: &ComposureParams) -> ThresholdList {
         len += 1;
     }
     if params.program_input_enabled() {
+        let primary = params.input_level_threshold_db.value();
+        let secondary = params.input_level_threshold_2_db.value();
         items[len] = (
             0,
             ThresholdLine::InputLevel,
-            params.input_level_threshold_db.value(),
-            0.0,
+            primary,
+            (primary - secondary).abs(),
         );
         len += 1;
     }
@@ -374,8 +407,8 @@ fn threshold_y(line: ThresholdLine, bounds: BoundingBox, db: f32, range: f32) ->
     }
 }
 
-fn knee_zone(track: BoundingBox, y: f32, knee: f32, scale: f32) -> (f32, f32) {
-    let half = (18.0 + (knee / 12.0).clamp(0.0, 1.0) * 45.0) * scale;
+fn knee_zone(track: BoundingBox, y: f32, knee: f32, max_knee: f32, scale: f32) -> (f32, f32) {
+    let half = (18.0 + (knee / max_knee.max(1.0)).clamp(0.0, 1.0) * 45.0) * scale;
     let top = (y - half).max(track.y);
     let bottom = (y + half).min(track.y + track.h);
     (top, bottom - top)
@@ -502,7 +535,7 @@ fn draw_pleasant_meters(
                 &mut d,
                 track,
                 threshold_y(*line, track, *db, range),
-                (index != 1) != inverse,
+                faster_below(index, inverse),
             );
         }
         if index != 0 {
@@ -559,6 +592,7 @@ fn draw_pleasant_meters(
         }
         let knee_active = active_knee
             && match index {
+                0 => active == Some(ThresholdLine::InputLevel),
                 1 => active == Some(ThresholdLine::GrBlendReduction),
                 2 => active == Some(ThresholdLine::GrBlendAddition),
                 _ => false,
@@ -567,8 +601,8 @@ fn draw_pleasant_meters(
             track.x + track.w * 0.5,
             height - 24.0,
             match index {
+                _ if knee_active => "KNEE",
                 0 => "INPUT",
-                1 | 2 if knee_active => "KNEE",
                 1 => "CUT",
                 _ => "BOOST",
             },
@@ -580,7 +614,7 @@ fn draw_pleasant_meters(
             .copied()
             .find(|(i, line, _, _)| *i == index && (index == 0 || active == Some(*line)));
         let readout = if let Some((_, _, db, knee)) = threshold {
-            if active_knee {
+            if knee_active {
                 format!("{knee:.1}")
             } else {
                 format!("{db:.1}")
@@ -605,32 +639,28 @@ fn draw_pleasant_meters(
         let hover = active == Some(line);
         let linked = (index == 0 && focus == ProgramFocus::InputThresh)
             || ((index == 1 || index == 2) && focus == ProgramFocus::GainThresh);
-        if matches!(
-            line,
-            ThresholdLine::GrBlendReduction | ThresholdLine::GrBlendAddition
-        ) {
-            let (top, h) = knee_zone(track, y, knee, 1.0);
-            let alpha = 0.75 - (knee / 12.0).clamp(0.0, 1.0) * 0.70;
-            let zone = (track.x - 7.0, top, track.w + 14.0, h);
-            d.rect(
-                zone.0,
-                zone.1,
-                zone.2,
-                zone.3,
-                VgColor {
-                    a: if hover && active_knee {
-                        (alpha + 0.18).min(0.95)
-                    } else if linked {
-                        (alpha + 0.10).min(0.90)
-                    } else {
-                        alpha
-                    },
-                    ..accent
+        let max_knee = knee_max_db(line);
+        let (top, h) = knee_zone(track, y, knee, max_knee, 1.0);
+        let alpha = 0.75 - (knee / max_knee).clamp(0.0, 1.0) * 0.70;
+        let zone = (track.x - 7.0, top, track.w + 14.0, h);
+        d.rect(
+            zone.0,
+            zone.1,
+            zone.2,
+            zone.3,
+            VgColor {
+                a: if hover && active_knee {
+                    (alpha + 0.18).min(0.95)
+                } else if linked {
+                    (alpha + 0.10).min(0.90)
+                } else {
+                    alpha
                 },
-            );
-            if hover && active_knee {
-                d.outline(zone, VgColor { a: 0.7, ..accent });
-            }
+                ..accent
+            },
+        );
+        if hover && active_knee {
+            d.outline(zone, VgColor { a: 0.7, ..accent });
         }
         d.grab_bar(
             (track.x - 5.0, y - 8.0, track.w + 10.0, 16.0),
@@ -690,6 +720,7 @@ struct MeterThresholdHandles {
     gr_cut_knee: ParamWidgetBase,
     gr_boost_knee: ParamWidgetBase,
     input_level: ParamWidgetBase,
+    input_level_2: ParamWidgetBase,
 }
 
 impl MeterThresholdHandles {
@@ -699,13 +730,10 @@ impl MeterThresholdHandles {
     {
         Self {
             input_level: ParamWidgetBase::new(cx, params, |p| &p.input_level_threshold_db),
-            gr_cut: ParamWidgetBase::new(cx, params.clone(), |p| {
-                &p.gr_blend_threshold_reduction_db
-            }),
-            gr_boost: ParamWidgetBase::new(cx, params.clone(), |p| {
-                &p.gr_blend_threshold_addition_db
-            }),
-            gr_cut_knee: ParamWidgetBase::new(cx, params.clone(), |p| {
+            input_level_2: ParamWidgetBase::new(cx, params, |p| &p.input_level_threshold_2_db),
+            gr_cut: ParamWidgetBase::new(cx, params, |p| &p.gr_blend_threshold_reduction_db),
+            gr_boost: ParamWidgetBase::new(cx, params, |p| &p.gr_blend_threshold_addition_db),
+            gr_cut_knee: ParamWidgetBase::new(cx, params, |p| {
                 &p.gr_blend_threshold_reduction_knee_db
             }),
             gr_boost_knee: ParamWidgetBase::new(cx, params, |p| {
@@ -717,32 +745,47 @@ impl MeterThresholdHandles {
     fn param_for(&self, line: ThresholdLine, knee: bool) -> Option<&ParamWidgetBase> {
         match (line, knee) {
             (ThresholdLine::InputLevel, false) => Some(&self.input_level),
+            (ThresholdLine::InputLevel, true) => Some(&self.input_level_2),
             (ThresholdLine::GrBlendReduction, false) => Some(&self.gr_cut),
             (ThresholdLine::GrBlendAddition, false) => Some(&self.gr_boost),
             (ThresholdLine::GrBlendReduction, true) => Some(&self.gr_cut_knee),
             (ThresholdLine::GrBlendAddition, true) => Some(&self.gr_boost_knee),
-            _ => None,
         }
     }
 
     fn begin_drag(&self, cx: &mut EventContext, line: ThresholdLine, knee: bool) {
-        if let Some(base) = self.param_for(line, knee) {
+        if line == ThresholdLine::InputLevel && !knee {
+            self.input_level.begin_set_parameter(cx);
+            self.input_level_2.begin_set_parameter(cx);
+        } else if let Some(base) = self.param_for(line, knee) {
             base.begin_set_parameter(cx);
         }
     }
 
     fn end_drag(&self, cx: &mut EventContext, line: ThresholdLine, knee: bool) {
-        if let Some(base) = self.param_for(line, knee) {
+        if line == ThresholdLine::InputLevel && !knee {
+            self.input_level.end_set_parameter(cx);
+            self.input_level_2.end_set_parameter(cx);
+        } else if let Some(base) = self.param_for(line, knee) {
             base.end_set_parameter(cx);
         }
     }
 
     fn apply_knee_drag(&self, cx: &mut EventContext, line: ThresholdLine, delta_db: f32) {
+        if line == ThresholdLine::InputLevel {
+            let primary = self.input_level.unmodulated_plain_value();
+            let secondary = self.input_level_2.unmodulated_plain_value();
+            let next_knee = ((primary - secondary).abs() + delta_db).clamp(0.0, INPUT_KNEE_MAX_DB);
+            let next_secondary = input_secondary_threshold(primary, next_knee);
+            self.input_level_2
+                .set_normalized_value(cx, self.input_level_2.preview_normalized(next_secondary));
+            return;
+        }
         let Some(base) = self.param_for(line, true) else {
             return;
         };
         let current = base.unmodulated_plain_value();
-        let v = (current + delta_db).clamp(0.0, 12.0);
+        let v = (current + delta_db).clamp(0.0, GR_KNEE_MAX_DB);
         base.set_normalized_value(cx, base.preview_normalized(v));
     }
 
@@ -753,16 +796,22 @@ impl MeterThresholdHandles {
         mouse_y: f32,
         bounds: BoundingBox,
         range: f32,
+        input_drag_knee_db: f32,
     ) {
+        if line == ThresholdLine::InputLevel {
+            let primary = input_db_from_y(bounds, mouse_y);
+            let secondary = input_secondary_threshold(primary, input_drag_knee_db);
+            self.input_level
+                .set_normalized_value(cx, self.input_level.preview_normalized(primary));
+            self.input_level_2
+                .set_normalized_value(cx, self.input_level_2.preview_normalized(secondary));
+            return;
+        }
         let Some(base) = self.param_for(line, false) else {
             return;
         };
-        let value = if line == ThresholdLine::InputLevel {
-            Some(input_db_from_y(bounds, mouse_y))
-        } else {
-            threshold_lines::meter_threshold_value_from_y(line, mouse_y, bounds, range)
-        };
-        let Some(v) = value else {
+        let Some(v) = threshold_lines::meter_threshold_value_from_y(line, mouse_y, bounds, range)
+        else {
             return;
         };
         base.set_normalized_value(cx, base.preview_normalized(v));
@@ -889,10 +938,42 @@ mod tests {
             assert!(input.x + input.w + 7.0 * scale < cut.x - 7.0 * scale);
             assert!(cut.x + cut.w + 7.0 * scale < boost.x - 7.0 * scale);
             assert!(boost.x + boost.w + 7.0 * scale <= bounds.x + bounds.w);
-            for track in [cut, boost] {
+            for (track, max_knee) in [
+                (input, INPUT_KNEE_MAX_DB),
+                (cut, GR_KNEE_MAX_DB),
+                (boost, GR_KNEE_MAX_DB),
+            ] {
                 for y in [track.y, track.y + track.h * 0.5, track.y + track.h] {
-                    let (top, height) = knee_zone(track, y, 12.0, scale);
+                    let (top, height) = knee_zone(track, y, max_knee, max_knee, scale);
                     assert!(top >= track.y && top + height <= track.y + track.h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn release_hint_polarity_matches_cp1_and_cp2() {
+        // INPUT (index 0): + is faster ABOVE (faster_below = false), - is faster BELOW.
+        assert!(!faster_below(0, false));
+        assert!(faster_below(0, true));
+        // CUT (index 1): + is faster ABOVE (light GR), - is faster BELOW (heavy GR).
+        assert!(!faster_below(1, false));
+        assert!(faster_below(1, true));
+        // BOOST (index 2): + is faster BELOW (light boost), - is faster ABOVE (heavy boost).
+        assert!(faster_below(2, false));
+        assert!(!faster_below(2, true));
+    }
+
+    #[test]
+    fn input_secondary_threshold_preserves_knee_width_and_range() {
+        assert_eq!(input_secondary_threshold(-20.0, 20.0), -40.0);
+        for primary in [-80.0, -65.0, -40.0, -20.0, 0.0] {
+            for knee in [0.0, 5.0, 20.0, 40.0] {
+                let secondary = input_secondary_threshold(primary, knee);
+                assert!((-INPUT_RANGE_DB..=0.0).contains(&secondary));
+                assert!(((primary - secondary).abs() - knee).abs() < 1e-4);
+                if primary - knee >= -INPUT_RANGE_DB {
+                    assert!(secondary <= primary);
                 }
             }
         }

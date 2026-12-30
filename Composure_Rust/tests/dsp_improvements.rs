@@ -44,7 +44,7 @@ fn release_is_continuous_at_fifty_percent() {
             e.global_smoothed_gain_db = -6.0;
             e.global_smoothed_gain_db_before_strength = -6.0;
             let samples = (1..sr as usize)
-                .find(|_| e.process_envelope_following(0.0, -12.0, 1.0, 0.0) >= -1.0)
+                .find(|_| e.process_envelope_following(0.0, -60.0, 1.0, 0.0) >= -1.0)
                 .unwrap();
             samples as f64 * 1000.0 / sr
         };

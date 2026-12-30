@@ -29,7 +29,7 @@ use model::*;
 
 pub struct DetectorEqView {
     parameter_watch: pleasant_ui::param::ParameterWatch,
-    last_levels: Cell<[u32; 8]>,
+    last_levels: Cell<[u32; 12]>,
     trails_until: Cell<std::time::Instant>,
     params: Arc<ComposureParams>,
     display: Arc<UiDisplay>,
@@ -92,6 +92,10 @@ impl DetectorEqView {
             display.input_dependence_activity.load(Ordering::Relaxed).to_bits(),
             display.input_rate_activity.load(Ordering::Relaxed).to_bits(),
             display.gr_dependence_activity.load(Ordering::Relaxed).to_bits(),
+            display.release_speed_activity.load(Ordering::Relaxed).to_bits(),
+            display.attack_stage_activity.load(Ordering::Relaxed).to_bits(),
+            display.hold_stage_activity.load(Ordering::Relaxed).to_bits(),
+            display.release_stage_activity.load(Ordering::Relaxed).to_bits(),
             self.params.graph_store.generation(),
         ];
         let changed = self.parameter_watch.changed();

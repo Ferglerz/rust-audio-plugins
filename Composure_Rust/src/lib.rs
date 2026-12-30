@@ -195,15 +195,30 @@ impl Plugin for Composure {
                     &self.ui_display.release_speed_activity,
                     self.chain.block_meter_release_speed_activity(),
                 ),
+                (
+                    &self.ui_display.attack_stage_activity,
+                    self.chain.block_meter_attack_stage_activity(),
+                ),
+                (
+                    &self.ui_display.hold_stage_activity,
+                    self.chain.block_meter_hold_stage_activity(),
+                ),
+                (
+                    &self.ui_display.release_stage_activity,
+                    self.chain.block_meter_release_stage_activity(),
+                ),
             ] {
                 let previous = meter.load(std::sync::atomic::Ordering::Relaxed);
                 let faded = previous * activity_decay;
                 let value = value as f32;
-                let activity = if value * previous < 0.0 || value.abs() >= faded.abs() {
+                let mut activity = if value * previous < 0.0 || value.abs() >= faded.abs() {
                     value
                 } else {
                     faded
                 };
+                if activity.abs() < 1e-4 {
+                    activity = 0.0;
+                }
                 meter.store(activity, std::sync::atomic::Ordering::Relaxed);
             }
             self.ui_display.update_debug_telemetry(

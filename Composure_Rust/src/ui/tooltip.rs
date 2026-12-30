@@ -74,7 +74,7 @@ fn hover_help(x: f32, screen_y: f32, params: &ComposureParams) -> &'static str {
         (standard(l.rms_knob), "RMS: set the detector's averaging time. Drag to adjust; click the value to type."),
         ((l.strength_knob.0, l.strength_knob.1, STRENGTH_KNOB_SIZE, STRENGTH_KNOB_H), "Strength: scale the gain change produced by the transfer curve. Shift for fine adjustment."),
         (standard(l.offset_knob), "Offset: shift the input level used by the transfer curve. Click the value to type."),
-        (standard((l.input_dependence_knob.0, l.input_dependence_knob.1)), "Input Thresh: modulates release around the INPUT meter marker · Right (+): faster below, slower above · Left (−): faster above · Drag the teal meter bar to move threshold."),
+        (standard((l.input_dependence_knob.0, l.input_dependence_knob.1)), "Input Thresh: modulates release around the INPUT meter marker · Right (+): faster above, slower below · Left (−): faster below · Drag the teal meter bar for threshold, shaded zone for knee."),
         (standard((ENV_X + 136.0, PROG_KNOB_Y)), "Gain Thresh: modulates release around CUT/BOOST meter markers · Right (+): faster on light GR, slower on heavy GR · Left (−): inverts · Drag meter bars for threshold, shaded zone for knee."),
         (standard((ENV_X + 258.0, PROG_KNOB_Y)), "Input Slew: modulates release when incoming level drops quickly · Right (+): faster release on drops · Left (−): slower release on drops · No meter threshold."),
         (harmonic(l.harmonic_drive), "Drive: set the amount of harmonic coloration. Enable Harmonics and raise Mix to hear it."),
@@ -110,9 +110,9 @@ fn hover_help(x: f32, screen_y: f32, params: &ComposureParams) -> &'static str {
         let input_end = meters_x + PLEASANT_METER_INSET + PLEASANT_METER_W + PLEASANT_METER_GAP * 0.5;
         if x < input_end {
             return if params.program_input_enabled() {
-                "INPUT meter: post-EQ detector level · Drag the teal marker to set the Input Thresh crossover between Faster and Slower release."
+                "INPUT meter: post-EQ detector level · Drag the teal marker to set the Input Thresh crossover · Drag the shaded zone (or Cmd+drag) to adjust knee width."
             } else {
-                "INPUT meter: post-EQ detector level · Turn Input Thresh away from 0% to reveal its draggable release threshold here."
+                "INPUT meter: post-EQ detector level · Turn Input Thresh away from 0% to reveal its draggable release threshold and knee here."
             };
         }
         return if params.program_gr_enabled() {

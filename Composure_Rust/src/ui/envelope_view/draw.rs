@@ -67,6 +67,25 @@ fn draw_release_band(
     );
 }
 
+fn draw_stage_wash(
+    d: &mut pleasant_ui::Draw<'_>,
+    stage: &[(f32, f32)],
+    rest_y: f32,
+    color: VgColor,
+    alpha: f32,
+) {
+    if stage.len() < 2 || alpha < 0.004 {
+        return;
+    }
+    let mut poly = Vec::with_capacity(stage.len() + 2);
+    poly.extend_from_slice(stage);
+    if let (Some(&first), Some(&last)) = (stage.first(), stage.last()) {
+        poly.push((last.0, rest_y));
+        poly.push((first.0, rest_y));
+        d.fill_poly(&poly, VgColor { a: alpha, ..color });
+    }
+}
+
 impl EnvelopeView {
     pub(super) fn draw_view(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let mut d = appearance::painter(cx, canvas, WIDTH);
@@ -120,6 +139,40 @@ impl EnvelopeView {
             GRAPH.3,
             anticipation,
         );
+        let attack_live = self
+            .display
+            .attack_stage_activity
+            .load(Ordering::Relaxed)
+            .clamp(0.0, 1.0);
+        let hold_live = self
+            .display
+            .hold_stage_activity
+            .load(Ordering::Relaxed)
+            .clamp(0.0, 1.0);
+        let release_live = self
+            .display
+            .release_stage_activity
+            .load(Ordering::Relaxed)
+            .clamp(0.0, 1.0);
+        let live_oct = if pd_active {
+            self.display.release_speed_activity.load(Ordering::Relaxed)
+        } else {
+            0.0
+        };
+        let has_live_pd_trace = pd_active && live_oct.abs() > 0.02;
+        let live_pd_col = if live_oct > 0.0 { TEAL } else { GOLD };
+
+        let stage_points = |left: f32, right: f32| -> Vec<(f32, f32)> {
+            points
+                .iter()
+                .copied()
+                .filter(|p| p.0 >= left && p.0 <= right)
+                .collect()
+        };
+        let attack_pts = stage_points(laid.start.0, laid.attack_end.0);
+        let hold_pts = stage_points(laid.attack_end.0, laid.hold_end.0);
+        let release_pts = stage_points(laid.hold_end.0, laid.release_end.0);
+
         for x in [
             laid.start.0,
             laid.attack_end.0,
@@ -127,6 +180,34 @@ impl EnvelopeView {
             laid.release_end.0,
         ] {
             d.line(x, GRAPH.1, x, GRAPH.1 + GRAPH.3, LINE, 1.0);
+        }
+
+        // Subtle live stage under-curve washes (fading to invisible when idle).
+        if attack_live > 0.01 {
+            draw_stage_wash(&mut d, &attack_pts, laid.rest_y, TEAL, 0.14 * attack_live);
+        }
+        if hold_live > 0.01 {
+            draw_stage_wash(&mut d, &hold_pts, laid.rest_y, GOLD, 0.14 * hold_live);
+        }
+        if release_live > 0.01 {
+            if has_live_pd_trace {
+                let live_pts = release_curve_points(&laid, values.release_curve, live_oct);
+                draw_stage_wash(
+                    &mut d,
+                    &live_pts,
+                    laid.rest_y,
+                    live_pd_col,
+                    0.14 * release_live,
+                );
+            } else {
+                draw_stage_wash(
+                    &mut d,
+                    &release_pts,
+                    laid.rest_y,
+                    TEAL,
+                    0.14 * release_live,
+                );
+            }
         }
 
         // DSP-faithful Program Dependence release spread and live operating-point overlay.
@@ -150,16 +231,23 @@ impl EnvelopeView {
                 let slow_pts = release_curve_points(&laid, values.release_curve, slow_oct);
                 draw_release_band(&mut d, &base_rel, &slow_pts, GOLD, fill_a, stroke_a);
             }
-            let live_oct = self.display.release_speed_activity.load(Ordering::Relaxed);
-            if live_oct.abs() > 0.02 {
+            if has_live_pd_trace {
                 let live_alpha = (live_oct.abs() / 0.18).clamp(0.0, 1.0);
                 let live_pts = release_curve_points(&laid, values.release_curve, live_oct);
-                let live_col = if live_oct > 0.0 { TEAL } else { GOLD };
+                let halo_strength = live_alpha * release_live.max(0.5);
+                d.poly(
+                    &live_pts,
+                    VgColor {
+                        a: 0.26 * halo_strength,
+                        ..live_pd_col
+                    },
+                    5.0,
+                );
                 d.poly(
                     &live_pts,
                     VgColor {
                         a: 0.90 * live_alpha,
-                        ..live_col
+                        ..live_pd_col
                     },
                     2.2,
                 );
@@ -175,26 +263,63 @@ impl EnvelopeView {
             active,
             Some(EnvelopeHit::ReleaseLength | EnvelopeHit::ReleaseCurve)
         );
-        // Draw stage paths separately so the active stage can brighten independently.
-        for (left, right, stage_active) in [
-            (laid.start.0, laid.attack_end.0, attack_active),
+        // Draw stage paths separately so the active or live-illuminated stage can brighten independently.
+        for (stage, stage_active, live, live_col, suppress_base_glow) in [
+            (&attack_pts, attack_active, attack_live, TEAL, false),
             (
-                laid.attack_end.0,
-                laid.hold_end.0,
+                &hold_pts,
                 active == Some(EnvelopeHit::HoldLength),
+                hold_live,
+                GOLD,
+                false,
             ),
-            (laid.hold_end.0, laid.release_end.0, release_active),
+            (
+                &release_pts,
+                release_active,
+                release_live,
+                TEAL,
+                has_live_pd_trace,
+            ),
         ] {
-            let stage: Vec<_> = points
-                .iter()
-                .copied()
-                .filter(|p| p.0 >= left && p.0 <= right)
-                .collect();
+            if live > 0.01 && !suppress_base_glow {
+                let glow_col = if stage_active { GOLD } else { live_col };
+                d.poly(
+                    stage,
+                    VgColor {
+                        a: 0.28 * live,
+                        ..glow_col
+                    },
+                    5.0,
+                );
+            }
+            let base_col = if stage_active {
+                GOLD
+            } else if live > 0.01 && !suppress_base_glow {
+                live_col
+            } else {
+                TEAL
+            };
             d.poly(
-                &stage,
-                if stage_active { GOLD } else { TEAL },
-                if stage_active { 3.0 } else { 2.0 },
+                stage,
+                base_col,
+                if stage_active {
+                    3.0
+                } else if live > 0.01 && !suppress_base_glow {
+                    2.0 + 0.6 * live
+                } else {
+                    2.0
+                },
             );
+            if live > 0.01 && !suppress_base_glow {
+                d.poly(
+                    stage,
+                    VgColor {
+                        a: 0.45 * live,
+                        ..TEXT
+                    },
+                    1.15,
+                );
+            }
         }
         for (hit, point) in [
             (EnvelopeHit::AttackCurve, laid.attack_curve),
@@ -209,13 +334,32 @@ impl EnvelopeView {
         }
         // Show duration proportions along the bottom edge of the preview.
         let mut x = GRAPH.0;
-        for (ms, color) in [
-            (values.attack_ms, TEAL),
-            (values.hold_ms, GOLD),
-            (values.release_ms, TEAL),
+        for (ms, color, live) in [
+            (values.attack_ms, TEAL, attack_live),
+            (values.hold_ms, GOLD, hold_live),
+            (values.release_ms, if has_live_pd_trace { live_pd_col } else { TEAL }, release_live),
         ] {
             let width = GRAPH.2 * ms / total;
-            d.rect(x, GRAPH.1 + GRAPH.3 - 5.0, width, 3.0, color);
+            let extra = if live > 0.01 { 1.5 * live } else { 0.0 };
+            d.rect(
+                x,
+                GRAPH.1 + GRAPH.3 - 5.0 - extra,
+                width,
+                3.0 + extra,
+                color,
+            );
+            if live > 0.01 && width > 1.0 {
+                d.rect(
+                    x,
+                    GRAPH.1 + GRAPH.3 - 5.0 - extra,
+                    width,
+                    1.0,
+                    VgColor {
+                        a: 0.50 * live,
+                        ..TEXT
+                    },
+                );
+            }
             x += width;
         }
         dashed_line(

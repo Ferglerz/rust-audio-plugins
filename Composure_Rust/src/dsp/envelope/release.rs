@@ -195,7 +195,7 @@ impl ReleaseCoeffs {
     }
 
     fn input_dependent_blend(&self, u: f64, inverse: bool) -> f64 {
-        let (blend_fast, blend_normal) = if inverse { (u, 1.0 - u) } else { (1.0 - u, u) };
+        let (blend_fast, blend_normal) = if inverse { (1.0 - u, u) } else { (u, 1.0 - u) };
         normalized_blend(
             blend_fast,
             blend_normal,
@@ -498,7 +498,7 @@ mod tests {
                 ..EnvelopeParams::default()
             };
             let response =
-                |p: &EnvelopeParams| c.release_response(p, -6.0, 0.0, -60.0, 6.0, true).3;
+                |p: &EnvelopeParams| c.release_response(p, -6.0, 0.0, -10.0, 6.0, true).3;
             let fixed = response(&p);
             p.input_dependence = 100.0;
             let input = response(&p);
@@ -529,14 +529,24 @@ mod tests {
     fn bipolar_negative_amounts_invert_influences() {
         let c = coeffs();
         let mut p = EnvelopeParams::default();
-        let response = |p: &EnvelopeParams| c.release_response(p, -6.0, 0.0, -60.0, 6.0, true).3;
 
-        // Normal input dependence vs inverted input dependence
+        // Normal input dependence (+): faster above threshold, slower (base) below.
+        // Inverted input dependence (-): faster below threshold, slower (base) above.
+        p.input_level_threshold_db = -20.0;
+        p.input_level_threshold_2_db = -40.0;
+        let base = c.release_coeff;
         p.input_dependence = 100.0;
-        let normal_input = response(&p);
+        let pos_above = c.release_response(&p, -6.0, 0.0, -10.0, 6.0, true).3;
+        let pos_below = c.release_response(&p, -6.0, 0.0, -60.0, 6.0, true).3;
+        assert!(pos_above < base, "positive Input Thresh must be faster above threshold");
+        assert!((pos_below - base).abs() < 1e-12, "positive Input Thresh must stay at base below threshold");
+
         p.input_dependence = -100.0;
-        let inverted_input = response(&p);
-        assert_ne!(normal_input, inverted_input);
+        let neg_above = c.release_response(&p, -6.0, 0.0, -10.0, 6.0, true).3;
+        let neg_below = c.release_response(&p, -6.0, 0.0, -60.0, 6.0, true).3;
+        assert!((neg_above - base).abs() < 1e-12, "negative Input Thresh must stay at base above threshold");
+        assert!(neg_below < base, "negative Input Thresh must be faster below threshold");
+        assert!((pos_above - neg_below).abs() < 1e-12);
 
         // Input slew rate
         p = EnvelopeParams::default();
