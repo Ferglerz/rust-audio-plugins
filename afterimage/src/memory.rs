@@ -1,4 +1,7 @@
-use crate::analysis::{Analyzer, Peak, PEAKS};
+use crate::{
+    analysis::{Analyzer, Peak, PEAKS},
+    params::Focus,
+};
 use pleasant_dsp::filters::{BiquadCoefficients, BiquadKind, TransposedDirectForm2};
 
 pub const TRACKS: usize = 12;
@@ -216,7 +219,17 @@ impl Memory {
         pitches
     }
 
-    pub fn update(&mut self, peaks: &[Peak; PEAKS], analyzer: &Analyzer) -> [f32; PEAKS] {
+    pub fn update(
+        &mut self,
+        peaks: &[Peak; PEAKS],
+        analyzer: &Analyzer,
+        focus: Focus,
+    ) -> [f32; PEAKS] {
+        let (min_hops, onset_gate, vibrato_ratio) = match focus {
+            Focus::Lead => (3u8, 0.16, 0.048),
+            Focus::Poly => (2u8, 0.08, 0.036),
+            Focus::Full => (2u8, 0.04, 0.036),
+        };
         self.strongest = peaks[0].level;
         let mut onsets = [0.; PEAKS];
         for t in &mut self.tracks {
@@ -226,13 +239,13 @@ impl Memory {
         }
         for (i, &p) in peaks.iter().take_while(|p| p.level > 0.).enumerate() {
             // Reserve already matched voices for close notes in the same frame.
-            // Recently live tracks tolerate slightly wider vibrato so vocal pitch
+            // Recently live tracks tolerate wider vibrato in Lead mode so vocal pitch
             // motion stays on one track instead of fracturing into micro-pitches.
             let matched = self.tracks.iter().position(|t| {
                 t.live == 0.
                     && t.hz > 0.
                     && if t.age <= 2.5 * self.dt {
-                        (t.hz - p.hz).abs() <= 5.0_f32.max(p.hz * 0.048)
+                        (t.hz - p.hz).abs() <= 5.0_f32.max(p.hz * vibrato_ratio)
                     } else {
                         nearby(t.hz, p.hz)
                     }
@@ -286,14 +299,12 @@ impl Memory {
                 && t.trough < 0.48 * t.crest
                 && t.average > 2.1 * t.trough
                 && t.average > 0.5 * t.crest;
-            // Require three stable consecutive hops (~32 ms) before admitting a pitch
-            // so short percussive transients, clicks, and vocal consonants do not latch.
-            if (!t.confirmed && t.consecutive >= 3) || (t.confirmed && swell) {
+            if (!t.confirmed && t.consecutive >= min_hops) || (t.confirmed && swell) {
                 t.confirmed = true;
                 if swell {
                     t.attack_len = 0;
                 }
-                if t.average >= self.strongest * 0.16 {
+                if t.average >= self.strongest * onset_gate {
                     onsets[i] = t.hz;
                 }
                 t.since_onset = 0.;
@@ -321,7 +332,13 @@ impl Memory {
                 t.agreement += factor * (target - t.agreement);
             }
             t.weight = if t.confirmed {
-                (0.72 * t.fast + 0.28 * t.slow) * (0.005 + 0.995 * t.agreement)
+                let env = 0.72 * t.fast + 0.28 * t.slow;
+                let balance = match focus {
+                    Focus::Lead => 0.005 + 0.995 * t.agreement,
+                    Focus::Poly => 0.18 + 0.82 * t.agreement.sqrt(),
+                    Focus::Full => 0.28 + 0.72 * t.agreement.sqrt(),
+                };
+                env * balance
             } else {
                 0.
             };

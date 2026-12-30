@@ -86,6 +86,7 @@ impl Plugin for Afterimage {
             return ProcessStatus::Normal;
         };
         engine.set_metering(self.params.editor.is_open());
+        let focus = self.params.focus.value();
         let mut decay = self.params.decay.value();
         for mut frame in buffer.iter_samples() {
             decay = self.params.decay.smoothed.next();
@@ -96,6 +97,7 @@ impl Plugin for Afterimage {
                 clear: self.params.clear.smoothed.next() * 0.01,
                 bloom: self.params.bloom.smoothed.next() * 0.01,
                 mix: self.params.mix.smoothed.next() * 0.01,
+                focus,
             };
             let mut channels = frame.iter_mut();
             let Some(l) = channels.next() else {

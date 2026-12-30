@@ -1,6 +1,7 @@
 use crate::{
     analysis::{Analyzer, PEAKS},
     memory::{nearby, Memory, Track},
+    params::Focus,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -102,9 +103,9 @@ pub struct Note {
     image: u16,
 }
 impl Note {
-    fn capture(&mut self, track: &Track, analyzer: &Analyzer) {
+    fn capture(&mut self, track: &Track, analyzer: &Analyzer, range: std::ops::RangeInclusive<f32>) {
         if track.live > 0. && track.average >= 0.75 * self.accent {
-            self.hz = track.hz.clamp(*MELODY_RANGE.start(), *MELODY_RANGE.end());
+            self.hz = track.hz.clamp(*range.start(), *range.end());
             for (i, harmonic) in self.harmonics.iter_mut().enumerate() {
                 let hz = self.hz * (i + 2) as f32;
                 let level = analyzer.tone_level(hz);
@@ -291,12 +292,14 @@ impl Phrase {
         memory: &Memory,
         analyzer: &Analyzer,
         image: &crate::image::Plot,
+        focus: Focus,
     ) {
         self.remember(image);
-        let onsets = onsets.map(|hz| if MELODY_RANGE.contains(&hz) { hz } else { 0. });
+        let range = focus.melody_range();
+        let onsets = onsets.map(|hz| if range.contains(&hz) { hz } else { 0. });
         let mut accepted = [0.; PEAKS];
         for (i, hz) in onsets.into_iter().enumerate() {
-            if hz > 0. && self.allows(clock, hz, image) {
+            if hz > 0. && self.allows(clock, hz, image, focus) {
                 accepted[i] = hz;
             }
         }
@@ -352,7 +355,7 @@ impl Phrase {
                     .iter()
                     .find(|t| t.live > 0. && nearby(t.hz, note.hz))
                 {
-                    note.capture(t, analyzer);
+                    note.capture(t, analyzer, range.clone());
                     if t.average > (note.accent * 0.07).max(0.00015) {
                         // Compensate for the extra confirmation hop so short note gates stay true.
                         note.gate = age + analyzer.hop as u64;
@@ -401,7 +404,7 @@ impl Phrase {
         }
     }
 
-    fn allows(&mut self, clock: u64, hz: f32, image: &crate::image::Plot) -> bool {
+    fn allows(&mut self, clock: u64, hz: f32, image: &crate::image::Plot, focus: Focus) -> bool {
         // A lit column holds the lane up to the register cap. A dark column
         // falls back to the short clock, so the first frames and a broken
         // streak can move again.
@@ -411,11 +414,22 @@ impl Phrase {
         } else {
             melody_gap(hz)
         };
-        let gap = (self.rate * seconds) as u64;
+        let scale = match focus {
+            Focus::Lead => 1.0,
+            Focus::Poly => 0.65,
+            Focus::Full => 0.45,
+        };
+        let gap = (self.rate * seconds * scale) as u64;
+        let merge_samples = (self.rate * 0.060) as u64;
         let blocked = self.capture.events[..self.capture.count]
             .iter()
             .any(|event| {
-                clock.saturating_sub(event.sample) < gap
+                let age = clock.saturating_sub(event.sample);
+                // In Poly/Full modes, allow simultaneous chord tones arriving within the merge window.
+                if focus != Focus::Lead && age < merge_samples {
+                    return false;
+                }
+                age < gap
                     && event.notes().iter().any(|note| {
                         let ratio = (note.hz / hz).max(hz / note.hz);
                         ratio < 2.2 && !nearby(note.hz, hz)
@@ -525,6 +539,7 @@ mod tests {
                 &memory,
                 &analyzer,
                 &crate::image::Plot::new(),
+                Focus::Lead,
             );
         }
         assert_eq!(phrase.playback.count, EVENTS);
@@ -576,15 +591,15 @@ mod tests {
         let mut high = Phrase::new(rate);
         let mut onset = [0.; PEAKS];
         onset[0] = 340.;
-        low.observe(0, onset, &memory, &analyzer, &crate::image::Plot::new());
+        low.observe(0, onset, &memory, &analyzer, &crate::image::Plot::new(), Focus::Lead);
         onset[0] = 460.;
-        low.observe(later, onset, &memory, &analyzer, &crate::image::Plot::new());
+        low.observe(later, onset, &memory, &analyzer, &crate::image::Plot::new(), Focus::Lead);
         assert_eq!(low.capture.count, 1);
         assert_eq!(low.capture.events[0].count, 1);
         onset[0] = 1500.;
-        high.observe(0, onset, &memory, &analyzer, &crate::image::Plot::new());
+        high.observe(0, onset, &memory, &analyzer, &crate::image::Plot::new(), Focus::Lead);
         onset[0] = 1900.;
-        high.observe(later, onset, &memory, &analyzer, &crate::image::Plot::new());
+        high.observe(later, onset, &memory, &analyzer, &crate::image::Plot::new(), Focus::Lead);
         assert_eq!(high.capture.count, 2);
     }
 }

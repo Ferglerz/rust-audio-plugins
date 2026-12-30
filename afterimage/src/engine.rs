@@ -3,7 +3,8 @@ use crate::{
     image::Plot,
     link::{self, Heard},
     memory::{Memory, Track, TRACKS},
-    phrase::{Bounce, Note, Phrase, Random, Reply, MELODY_RANGE, PARTIALS},
+    params::Focus,
+    phrase::{Bounce, Note, Phrase, Random, Reply, PARTIALS},
     space::Space,
 };
 use crossbeam_queue::ArrayQueue;
@@ -64,6 +65,7 @@ pub struct Settings {
     pub clear: f32,
     pub bloom: f32,
     pub mix: f32,
+    pub focus: Focus,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -74,6 +76,7 @@ impl Default for Settings {
             clear: 0.,
             bloom: 0.,
             mix: 0.3,
+            focus: Focus::Lead,
         }
     }
 }
@@ -279,6 +282,7 @@ struct BloomVoice {
     step_hz: f32,
     amp: f32,
     target_amp: f32,
+    stereo_quad: f32,
 }
 impl Default for BloomVoice {
     fn default() -> Self {
@@ -292,6 +296,7 @@ impl Default for BloomVoice {
             step_hz: -1.,
             amp: 0.,
             target_amp: 0.,
+            stereo_quad: 0.,
         }
     }
 }
@@ -456,8 +461,8 @@ impl Engine {
         self.history.force_push(Frame::default());
     }
     fn analyze(&mut self, s: Settings) {
-        let peaks = self.analyzer.peaks();
-        let onsets = self.memory.update(&peaks, &self.analyzer);
+        let peaks = self.analyzer.peaks_with_focus(s.focus);
+        let onsets = self.memory.update(&peaks, &self.analyzer, s.focus);
         let dt = self.hop_seconds;
         // Follow the balance either side of the wet shelf. Hold the last
         // voicing through silence while Decay releases the tail.
@@ -472,8 +477,14 @@ impl Engine {
         if power > 0. {
             self.treble_share += self.treble_mix * (high_power / power - self.treble_share);
         }
-        self.phrase
-            .observe(self.clock, onsets, &self.memory, &self.analyzer, &self.plot);
+        self.phrase.observe(
+            self.clock,
+            onsets,
+            &self.memory,
+            &self.analyzer,
+            &self.plot,
+            s.focus,
+        );
         let pitches = self.memory.settled_pitches(peaks[0].level);
         self.space.harmony.observe(pitches, dt);
         self.space.linger.observe(pitches);
@@ -507,17 +518,28 @@ impl Engine {
         if let Some(ear) = &mut self.link {
             ear.publish(heard_here(&self.memory));
             self.incoming = ear.gather(self.clock, self.rate);
-            self.steer_bloom(self.incoming, s.bloom);
+        } else {
+            self.incoming.fill(Heard::default());
         }
+        self.steer_bloom(self.incoming, s.bloom);
     }
 
     fn launch_cloud(&mut self, s: Settings) -> usize {
         let tracks = &self.memory.tracks;
         let max_weight = tracks.iter().map(|t| t.weight).fold(0.0_f32, f32::max);
-        let floor = max_weight * 0.12;
+        let (min_hz, floor_ratio) = match s.focus {
+            Focus::Lead => (125., 0.12),
+            Focus::Poly => (75., 0.06),
+            Focus::Full => (45., 0.03),
+        };
+        let floor = max_weight * floor_ratio;
         let score = |t: &Track| {
-            if t.weight >= floor && t.hz >= 125. {
-                t.weight * t.weight
+            if t.weight >= floor && t.hz >= min_hz {
+                match s.focus {
+                    Focus::Lead => t.weight * t.weight,
+                    Focus::Poly => t.weight.powf(1.4),
+                    Focus::Full => t.weight,
+                }
             } else {
                 0.
             }
@@ -562,11 +584,12 @@ impl Engine {
         let mut notes = [Note::default(); crate::analysis::PEAKS];
         notes[..count].copy_from_slice(self.phrase.event(event).notes());
         let gain = 1.8 / (count.max(1) as f32).sqrt();
+        let melody_range = s.focus.melody_range();
         for (index, note) in notes[..count].iter().enumerate() {
             if note.accent <= 0. {
                 continue;
             }
-            let multiple = if MELODY_RANGE.contains(&(note.hz * reply.multiple))
+            let multiple = if melody_range.contains(&(note.hz * reply.multiple))
                 && note.hz * reply.multiple < 0.425 * self.rate
             {
                 reply.multiple
@@ -632,22 +655,140 @@ impl Engine {
     }
 
     fn steer_bloom(&mut self, foreign: [Heard; crate::analysis::PEAKS], amount: f32) {
-        let max = foreign.iter().map(|note| note.level).fold(0., f32::max);
-        for (voice, note) in self.bloom.iter_mut().zip(foreign) {
-            let own = self
-                .memory
-                .tracks
-                .iter()
-                .any(|track| track.live > 0. && crate::memory::nearby(track.hz, note.hz));
-            if amount <= 0. || note.hz <= 40. || max < 1e-5 || note.level <= max * 0.18 || own {
+        let amount = if amount.is_finite() {
+            amount.clamp(0., 1.)
+        } else {
+            0.
+        };
+        if amount <= 0. {
+            for voice in &mut self.bloom {
                 voice.target_amp = 0.;
+            }
+            return;
+        }
+
+        // Fixed-size stack target list: (hz, target_amp, stereo_quad).
+        let mut targets = [(0.0_f32, 0.0_f32, 0.0_f32); crate::analysis::PEAKS];
+        let mut count = 0usize;
+
+        // 1. Prioritize cross-instance linked pitches when peers are sharing notes.
+        let max_foreign = foreign.iter().map(|note| note.level).fold(0., f32::max);
+        if max_foreign >= 1e-5 {
+            for note in foreign {
+                if count >= targets.len() {
+                    break;
+                }
+                let own = self
+                    .memory
+                    .tracks
+                    .iter()
+                    .any(|track| track.live > 0. && crate::memory::nearby(track.hz, note.hz));
+                if note.hz <= 40. || note.level <= max_foreign * 0.18 || own {
+                    continue;
+                }
+                targets[count] = (note.hz, amount * 0.12 * note.level / max_foreign, 0.0);
+                count += 1;
+            }
+        }
+
+        // 2. Local solo harmonic/octave shimmer from confirmed musical tracks.
+        //    Adds gentle upper octave (2f) and delicate twelfth (3f) halo voices
+        //    into unused Bloom slots so solo instances bloom musically too.
+        if self.release > 1e-4 && count < targets.len() {
+            let max_hz = 7500.0_f32.min(0.38 * self.rate);
+            let mut top = [(0.0_f32, 0.0_f32); 2];
+            for track in &self.memory.tracks {
+                if !track.is_confirmed() || track.hz < 75. || track.hz > max_hz {
+                    continue;
+                }
+                let energy = track.live.max(track.weight * self.release);
+                if energy < 0.0004 {
+                    continue;
+                }
+                if energy > top[0].1 {
+                    if top[0].0 > 0. && !crate::memory::nearby(top[0].0, track.hz) {
+                        top[1] = top[0];
+                    }
+                    top[0] = (track.hz, energy);
+                } else if energy > top[1].1 && !crate::memory::nearby(top[0].0, track.hz) {
+                    top[1] = (track.hz, energy);
+                }
+            }
+
+            let mut push_shimmer = |hz: f32, amp: f32, quad: f32| {
+                if count >= targets.len() || !(180.0..=max_hz).contains(&hz) || amp <= 1e-5 {
+                    return;
+                }
+                if targets[..count]
+                    .iter()
+                    .any(|&(existing, _, _)| crate::memory::nearby(existing, hz))
+                {
+                    return;
+                }
+                targets[count] = (hz, amp, quad);
+                count += 1;
+            };
+
+            if top[0].0 > 0. {
+                let (f0, e0) = top[0];
+                let drive = (e0 * 2.4).min(1.0) * self.release;
+                let oct = if f0 * 2.0 <= max_hz {
+                    f0 * 2.0
+                } else {
+                    f0 * 0.5
+                };
+                push_shimmer(oct, amount * 0.052 * drive, 0.52);
+                push_shimmer(f0 * 3.0, amount * 0.024 * drive, -0.52);
+            }
+            if top[1].0 > 0. {
+                let (f1, e1) = top[1];
+                let drive = (e1 * 2.4).min(1.0) * self.release;
+                push_shimmer(f1 * 2.0, amount * 0.034 * drive, -0.42);
+            }
+        }
+
+        // Match targets to voices without pitch-jumping active tones.
+        let mut assigned = [false; crate::analysis::PEAKS];
+        let mut voice_used = [false; crate::analysis::PEAKS];
+        for (ti, &(hz, amp, quad)) in targets[..count].iter().enumerate() {
+            if let Some(vi) = self.bloom.iter().enumerate().position(|(vi, voice)| {
+                !voice_used[vi] && voice.amp > 1e-4 && crate::memory::nearby(voice.hz, hz)
+            }) {
+                let voice = &mut self.bloom[vi];
+                voice.target_hz = hz;
+                voice.target_amp = amp;
+                voice.stereo_quad = quad;
+                assigned[ti] = true;
+                voice_used[vi] = true;
+            }
+        }
+        for (ti, &(hz, amp, quad)) in targets[..count].iter().enumerate() {
+            if assigned[ti] {
                 continue;
             }
+            let Some(vi) = self
+                .bloom
+                .iter()
+                .enumerate()
+                .filter(|(vi, _)| !voice_used[*vi])
+                .min_by(|(_, a), (_, b)| a.amp.total_cmp(&b.amp))
+                .map(|(vi, _)| vi)
+            else {
+                break;
+            };
+            let voice = &mut self.bloom[vi];
             if voice.amp < 1e-4 {
-                voice.hz = note.hz;
+                voice.hz = hz;
             }
-            voice.target_hz = note.hz;
-            voice.target_amp = amount * 0.12 * note.level / max;
+            voice.target_hz = hz;
+            voice.target_amp = amp;
+            voice.stereo_quad = quad;
+            voice_used[vi] = true;
+        }
+        for (vi, voice) in self.bloom.iter_mut().enumerate() {
+            if !voice_used[vi] {
+                voice.target_amp = 0.;
+            }
         }
     }
 
@@ -677,9 +818,16 @@ impl Engine {
             let inv = 1.5 - 0.5 * (re * re + im * im);
             voice.re = re * inv;
             voice.im = im * inv;
-            let sample = voice.im * voice.amp;
-            bus[0] += sample;
-            bus[1] += sample;
+            if voice.stereo_quad == 0. {
+                let sample = voice.im * voice.amp;
+                bus[0] += sample;
+                bus[1] += sample;
+            } else {
+                let main = voice.im * 0.85;
+                let side = voice.re * voice.stereo_quad;
+                bus[0] += (main + side) * voice.amp;
+                bus[1] += (main - side) * voice.amp;
+            }
         }
     }
 
@@ -723,7 +871,7 @@ impl Engine {
         let bloom_voice = self
             .bloom
             .iter()
-            .map(|v| (v.amp * 9.0).clamp(0., 1.))
+            .map(|v| (v.amp * 14.0).clamp(0., 1.))
             .fold(0.0_f32, f32::max);
         let incoming_level = self
             .incoming
@@ -1147,6 +1295,94 @@ mod performance_tests {
         assert!(std::iter::from_fn(|| here.history.pop())
             .any(|row| has_pitch(&row.incoming) && has_pitch(&row.bloom)));
         assert!(bloom > rest * 20. + 1e-6, "bloom {bloom} rest {rest}");
+    }
+
+    #[test]
+    fn solo_bloom_adds_subtle_harmonic_shimmer_without_peers() {
+        let rate = 48000.;
+        let measure_octave = |bloom_amt: f32| {
+            let history = Arc::new(History::new(ROWS));
+            let mut engine = Engine::new(rate, history.clone());
+            // Deliberately unlinked (solo instance, no peers).
+            let settings = Settings {
+                bloom: bloom_amt,
+                melody: 0.,
+                motion: 0.,
+                mix: 1.,
+                decay: 6.,
+                ..Settings::default()
+            };
+            let mut oct_quad = [0f64; 2];
+            let mut twelfth_quad = [0f64; 2];
+            for i in 0..(rate * 1.1) as usize {
+                let t = i as f32 / rate;
+                let x = if t < 0.75 {
+                    0.26 * (TAU * 440. * t).sin()
+                } else {
+                    0.
+                };
+                let y = engine.tick([x; 2], settings);
+                assert!(y.iter().all(|s| s.is_finite() && s.abs() < 4.));
+                if (0.35..0.95).contains(&t) {
+                    let mono = (y[0] + y[1]) as f64 * 0.5;
+                    let (s2, c2) = (TAU * 880. * t).sin_cos();
+                    oct_quad[0] += mono * c2 as f64;
+                    oct_quad[1] += mono * s2 as f64;
+                    let (s3, c3) = (TAU * 1320. * t).sin_cos();
+                    twelfth_quad[0] += mono * c3 as f64;
+                    twelfth_quad[1] += mono * s3 as f64;
+                }
+            }
+            let frames: Vec<_> = std::iter::from_fn(|| history.pop()).collect();
+            let saw_oct = frames.iter().any(|f| {
+                f.bloom
+                    .iter()
+                    .any(|b| (b.hz - 880.).abs() < 12. && b.level > 0.005)
+            });
+            let saw_twelfth = frames.iter().any(|f| {
+                f.bloom
+                    .iter()
+                    .any(|b| (b.hz - 1320.).abs() < 16. && b.level > 0.002)
+            });
+            let max_act = frames
+                .iter()
+                .map(|f| f.activity.bloom)
+                .fold(0.0_f32, f32::max);
+            (
+                oct_quad[0].hypot(oct_quad[1]),
+                twelfth_quad[0].hypot(twelfth_quad[1]),
+                saw_oct,
+                saw_twelfth,
+                max_act,
+            )
+        };
+
+        let (oct_off, twelfth_off, saw_oct_off, saw_tw_off, act_off) = measure_octave(0.);
+        let (oct_on, twelfth_on, saw_oct_on, saw_tw_on, act_on) = measure_octave(1.);
+
+        assert!(!saw_oct_off && !saw_tw_off && act_off == 0.);
+        assert!(saw_oct_on, "solo Bloom should synthesize 2f octave halo");
+        assert!(saw_tw_on, "solo Bloom should synthesize 3f twelfth halo");
+        assert!(act_on > 0.25, "solo Bloom activity too low: {act_on}");
+        assert!(
+            oct_on > oct_off * 10. + 0.5,
+            "solo Bloom octave energy {oct_on} should exceed off {oct_off}"
+        );
+        assert!(
+            twelfth_on > twelfth_off * 5. + 0.2,
+            "solo Bloom twelfth energy {twelfth_on} should exceed off {twelfth_off}"
+        );
+
+        // Silence with Bloom at 100% must stay completely silent.
+        let mut silent = Engine::new(rate, Arc::new(History::new(ROWS)));
+        let open = Settings {
+            bloom: 1.,
+            mix: 1.,
+            ..Settings::default()
+        };
+        for _ in 0..9600 {
+            assert_eq!(silent.tick([0.; 2], open), [0.; 2]);
+        }
     }
 
     #[test]

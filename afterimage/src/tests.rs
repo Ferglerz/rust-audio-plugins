@@ -509,3 +509,94 @@ fn activity_telemetry_reports_dominant_pitch_clear_and_wet_energy() {
     assert!(saw_clear, "activity telemetry missed active Clear damping");
     assert!(saw_wet, "activity telemetry missed wet/tail activity");
 }
+
+#[test]
+fn focus_modes_produce_distinct_lead_poly_and_full_tracking() {
+    use crate::params::Focus;
+
+    // 1. Multi-note chord with an octave and softer inner voice (C3, G3, C4, E4):
+    //    Poly retains the octave and inner chord voices far better than Lead.
+    let chord = [
+        (130.81_f32, 0.22_f32),
+        (196.00, 0.14),
+        (261.63, 0.18),
+        (329.63, 0.11),
+    ];
+    let run_chord = |focus: Focus| {
+        let mut engine = setup(RATE);
+        let settings = Settings {
+            focus,
+            melody: 0.7,
+            mix: 1.,
+            ..Settings::default()
+        };
+        for i in 0..(RATE * 0.9) as usize {
+            let t = i as f32 / RATE;
+            let x: f32 = chord
+                .iter()
+                .map(|&(hz, amp)| amp * (TAU * hz * t).sin())
+                .sum();
+            engine.tick([x; 2], settings);
+        }
+        let latched = chord
+            .iter()
+            .filter(|&&(hz, _)| {
+                engine
+                    .memory
+                    .tracks
+                    .iter()
+                    .any(|t| t.is_confirmed() && t.weight > 0.001 && nearby(t.hz, hz))
+            })
+            .count();
+        let octave_weight = engine
+            .memory
+            .tracks
+            .iter()
+            .find(|t| t.is_confirmed() && nearby(t.hz, 261.63))
+            .map_or(0., |t| t.weight);
+        (latched, octave_weight)
+    };
+    let (lead_chord_notes, lead_oct_w) = run_chord(Focus::Lead);
+    let (poly_chord_notes, poly_oct_w) = run_chord(Focus::Poly);
+    assert!(
+        poly_chord_notes == 4 && poly_chord_notes > lead_chord_notes,
+        "Poly should retain all 4 chord tones including octave (Poly={poly_chord_notes}, Lead={lead_chord_notes})"
+    );
+    assert!(
+        poly_oct_w > lead_oct_w * 4. + 0.002,
+        "Poly should keep C4 octave active (Poly={poly_oct_w}, Lead={lead_oct_w})"
+    );
+
+    // 2. Full-range ambient signal: low 82.4 Hz E2 + high 7400 Hz shimmer + 220 Hz with strong 2f/3f harmonics.
+    //    Lead excludes <125 Hz & >5500 Hz and folds overtones; Full tracks the full spectrum openly.
+    let run_wide = |focus: Focus| {
+        let mut engine = setup(RATE);
+        let settings = Settings {
+            focus,
+            melody: 0.5,
+            mix: 1.,
+            ..Settings::default()
+        };
+        for i in 0..(RATE * 0.8) as usize {
+            let t = i as f32 / RATE;
+            let x = 0.22 * (TAU * 82.41 * t).sin()
+                + 0.20 * (TAU * 220.0 * t).sin()
+                + 0.14 * (TAU * 440.0 * t).sin()
+                + 0.10 * (TAU * 660.0 * t).sin()
+                + 0.16 * (TAU * 7400.0 * t).sin();
+            engine.tick([x; 2], settings);
+        }
+        let has = |hz: f32| {
+            engine
+                .memory
+                .tracks
+                .iter()
+                .any(|t| t.is_confirmed() && t.weight > 0.001 && (t.hz - hz).abs() < hz * 0.05)
+        };
+        (has(82.41), has(7400.0), has(440.0))
+    };
+    let (lead_low, lead_high, lead_overtone) = run_wide(Focus::Lead);
+    let (full_low, full_high, full_overtone) = run_wide(Focus::Full);
+    assert!(!lead_low && !lead_high && !lead_overtone, "Lead should stay within vocal bounds and fold overtones");
+    assert!(full_low && full_high && full_overtone, "Full should openly track bass ({full_low}), high shimmer ({full_high}), and overtones ({full_overtone})");
+}

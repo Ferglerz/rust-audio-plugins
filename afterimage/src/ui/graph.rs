@@ -9,6 +9,42 @@ use nih_plug_vizia::vizia::vg::{
 };
 use pleasant_ui::graph::{AxisMapping, LogFrequencyAxis};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SoloMask(pub u8);
+
+impl SoloMask {
+    pub const WASH: u8 = 1 << 0;
+    pub const BLOOM: u8 = 1 << 1;
+    pub const MEMORY: u8 = 1 << 2;
+    pub const GRAINS: u8 = 1 << 3;
+    pub const INPUT: u8 = 1 << 4;
+
+    /// Map a control slot index to the graph visual layer it generates.
+    /// Clear (index 1) damps ringing pitches rather than generating a distinct layer.
+    pub const fn for_knob(index: usize) -> Option<u8> {
+        match index {
+            0 => Some(Self::WASH),
+            2 => Some(Self::BLOOM),
+            3 => Some(Self::MEMORY),
+            4 => Some(Self::GRAINS),
+            5 => Some(Self::INPUT),
+            _ => None,
+        }
+    }
+
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    pub const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    pub fn toggle(&mut self, bit: u8) {
+        self.0 ^= bit;
+    }
+}
+
 pub(super) struct VisualState {
     pub bloom: f32,
     pub motion: f32,
@@ -16,6 +52,21 @@ pub(super) struct VisualState {
     pub phase: f32,
     pub activity: Activity,
     pub link_full: bool,
+    pub solo: SoloMask,
+}
+
+fn with_layer_focus(d: &mut Draw, active: bool, any_solo: bool, draw: impl FnOnce(&mut Draw)) {
+    if !any_solo || active {
+        draw(d);
+        return;
+    }
+    let prev_dim = d.dimmed;
+    let prev_alpha = d.alpha_mul;
+    d.dimmed = true;
+    d.alpha_mul *= 0.22;
+    draw(d);
+    d.dimmed = prev_dim;
+    d.alpha_mul = prev_alpha;
 }
 
 pub(super) fn colors(light: bool) -> [Color; 3] {
@@ -147,7 +198,14 @@ impl Default for Wash {
     }
 }
 impl Wash {
-    fn draw(&mut self, d: &mut Draw, rows: &VecDeque<Frame>, changed: bool, bloom: f32) {
+    fn draw(
+        &mut self,
+        d: &mut Draw,
+        rows: &VecDeque<Frame>,
+        changed: bool,
+        bloom: f32,
+        solo: SoloMask,
+    ) {
         if changed || self.texture.is_none() {
             self.pixels.fill(RGBA8::default());
             for (age, frame) in rows.iter().rev().enumerate() {
@@ -178,27 +236,37 @@ impl Wash {
             );
             let mut field = Path::new();
             field.rect(x, y, w, h);
-            let base_alpha = 0.37 + 0.14 * bloom;
-            let tint = d.raw_color(with_alpha(wash_color(d.light), base_alpha));
-            d.c.fill_path(&field, &Paint::image_tint(id, x, y, w, h, 0., tint));
+            let any_solo = solo.any();
+            let wash_boost = if any_solo && solo.has(SoloMask::WASH) {
+                1.24
+            } else {
+                1.0
+            };
+            with_layer_focus(d, solo.has(SoloMask::WASH), any_solo, |d| {
+                let base_alpha = ((0.37 + 0.14 * bloom) * wash_boost).min(0.72);
+                let tint = d.raw_color(with_alpha(wash_color(d.light), base_alpha));
+                d.c.fill_path(&field, &Paint::image_tint(id, x, y, w, h, 0., tint));
+            });
             // Optical bloom halation pass on the reverb wash when Bloom rises.
             if bloom > 0.02 {
-                let lift = 7.0 * bloom * d.s;
-                let spread = 12.0 * bloom * d.s;
-                let bloom_alpha = bloom * if d.light { 0.24 } else { 0.38 };
-                let bloom_tint = d.raw_color(with_alpha(bloom_color(d.light), bloom_alpha));
-                d.c.fill_path(
-                    &field,
-                    &Paint::image_tint(
-                        id,
-                        x - spread * 0.5,
-                        y - lift,
-                        w + spread,
-                        h + lift * 1.4,
-                        0.,
-                        bloom_tint,
-                    ),
-                );
+                with_layer_focus(d, solo.has(SoloMask::BLOOM), any_solo, |d| {
+                    let lift = 7.0 * bloom * d.s;
+                    let spread = 12.0 * bloom * d.s;
+                    let bloom_alpha = bloom * if d.light { 0.24 } else { 0.38 };
+                    let bloom_tint = d.raw_color(with_alpha(bloom_color(d.light), bloom_alpha));
+                    d.c.fill_path(
+                        &field,
+                        &Paint::image_tint(
+                            id,
+                            x - spread * 0.5,
+                            y - lift,
+                            w + spread,
+                            h + lift * 1.4,
+                            0.,
+                            bloom_tint,
+                        ),
+                    );
+                });
             }
         }
     }
@@ -380,70 +448,132 @@ fn paint_bloom_motes(
     });
 }
 
+fn paint_telemetry_well(
+    d: &mut Draw,
+    rect: Rect,
+    accent: Color,
+    highlighted: bool,
+    dimmed: bool,
+) {
+    let (x, y, w, h) = rect;
+    let well_fill = if d.light {
+        with_alpha(rgb(245, 243, 238), if dimmed { 0.56 } else { 0.72 })
+    } else {
+        with_alpha(rgb(11, 15, 24), if dimmed { 0.44 } else { 0.62 })
+    };
+    let border_col = if highlighted {
+        with_alpha(accent, 0.72)
+    } else if d.light {
+        with_alpha(rgb(186, 186, 180), 0.75)
+    } else {
+        with_alpha(rgb(56, 68, 86), 0.58)
+    };
+    d.with_raw_colors(|d| {
+        d.rounded_rect(x, y, w, h, 5.5, well_fill);
+        if highlighted {
+            d.rounded_rect(x, y, w, h, 5.5, with_alpha(accent, 0.09));
+        }
+        // Subtle recessed micro-grid hairlines (Tableau Effects display style).
+        let grid_col = with_alpha(
+            if d.light { rgb(140, 148, 158) } else { rgb(120, 138, 165) },
+            if dimmed { 0.05 } else { 0.09 },
+        );
+        let segs = [
+            ((x + 6., y + h * 0.5), (x + w - 6., y + h * 0.5)),
+            ((x + w * 0.5, y + 22.), (x + w * 0.5, y + h - 8.)),
+        ];
+        d.stroke_segments(&segs, grid_col, 0.65);
+        // Sculptural top accent hairline inside the recessed well.
+        let bar_alpha = if highlighted {
+            0.85
+        } else if dimmed {
+            0.18
+        } else {
+            0.42
+        };
+        d.rounded_rect(x + 10., y + 1.5, w - 20., 1.8, 0.9, with_alpha(accent, bar_alpha));
+        d.outline_rounded(x, y, w, h, 5.5, border_col, if highlighted { 1.15 } else { 0.85 });
+    });
+}
+
 fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
     let cell_w = RIGHT - x10k;
     let cell_h = (BOTTOM - TOP) / 3.;
     let cx = x10k + cell_w * 0.5;
     let bloom = visual.bloom.clamp(0., 1.);
     let act = visual.activity;
-
-    // Subtle translucent veil integrating the three 10k-20k grid squares without box chrome.
-    let veil = if d.light {
-        with_alpha(rgb(246, 244, 238), 0.44)
-    } else {
-        with_alpha(rgb(12, 16, 26), 0.30)
-    };
-    d.with_raw_colors(|d| {
-        d.square_rect(x10k + 0.5, TOP, cell_w - 0.5, BOTTOM - TOP, veil);
-    });
+    let solo = visual.solo;
+    let any_solo = solo.any();
 
     let green = bloom_color(d.light);
     let pink = incoming_color(d.light);
     let [live, remembered, playing] = colors(d.light);
     let clear_accent = d.color(COLORS[1]);
-    let heading_color = with_alpha(MUTED, 0.78);
-    let quiet_muted = d.color(with_alpha(MUTED, 0.68));
-    let faint_muted = d.color(with_alpha(MUTED, 0.46));
+    let motion_col = if d.light {
+        rgb(122, 92, 194)
+    } else {
+        COLORS[4]
+    };
+    let heading_color = with_alpha(MUTED, 0.82);
+    let quiet_muted = d.color(with_alpha(MUTED, 0.72));
+    let faint_muted = d.color(with_alpha(MUTED, 0.48));
     let breath = 0.5 + 0.5 * visual.phase.sin();
+    let pad_x = 4.0;
+    let pad_y = 3.5;
 
-    // --- Square 1 (4s..6s): BLOOM aura & link status ---
+    // --- Square 1 (4s..6s): BLOOM aura, shimmer & link status ---
     let y0 = TOP;
-    d.with_label_font(|d| d.text_centered(cx, y0 + 17., "BLOOM", 9.5, heading_color));
-    let orb_y = y0 + 46.;
+    let well0 = (x10k + pad_x, y0 + pad_y, cell_w - pad_x * 2., cell_h - pad_y * 2.);
+    let bloom_hl = any_solo && solo.has(SoloMask::BLOOM);
+    let bloom_dim = any_solo && !solo.has(SoloMask::BLOOM);
+    paint_telemetry_well(d, well0, green, bloom_hl, bloom_dim);
+    let prev_alpha = d.alpha_mul;
+    if bloom_dim {
+        d.alpha_mul *= 0.48;
+    }
+    d.with_label_font(|d| d.text_centered(cx, y0 + 18., "BLOOM", 9.0, heading_color));
+    let orb_y = y0 + 45.;
     let energy = act.wet.max(act.tail * 0.75).max(act.bloom);
     let bloom_drive = bloom * (0.42 + 0.58 * energy);
     d.with_raw_colors(|d| {
         if bloom > 0.01 {
-            let glow_r = 12. + 14. * bloom * (0.9 + 0.14 * breath);
+            let glow_r = 12. + 13. * bloom * (0.9 + 0.14 * breath);
             d.soft_circle(
                 cx,
                 orb_y,
                 glow_r,
-                with_alpha(green, (0.18 + 0.42 * bloom_drive).min(0.65)),
+                with_alpha(green, (0.20 + 0.44 * bloom_drive).min(0.68)),
             );
             d.circle(
                 cx,
                 orb_y,
-                8.5 + 4.5 * bloom,
-                with_alpha(green, 0.28 + 0.40 * bloom_drive),
+                11.5 + 3.5 * bloom * breath,
+                with_alpha(green, 0.16 + 0.24 * bloom_drive),
                 false,
             );
             d.circle(
                 cx,
                 orb_y,
-                2.5 + 2.6 * bloom,
-                with_alpha(green, 0.75 + 0.25 * bloom_drive),
+                7.2 + 3.0 * bloom,
+                with_alpha(green, 0.34 + 0.40 * bloom_drive),
+                false,
+            );
+            d.circle(
+                cx,
+                orb_y,
+                2.5 + 2.4 * bloom,
+                with_alpha(green, 0.80 + 0.20 * bloom_drive),
                 true,
             );
         } else {
-            d.circle(cx, orb_y, 8.0, faint_muted, false);
-            d.circle(cx, orb_y, 2.2, quiet_muted, true);
+            d.circle(cx, orb_y, 7.8, faint_muted, false);
+            d.circle(cx, orb_y, 2.1, quiet_muted, true);
         }
     });
     let mut pct_buf = [0u8; 8];
     let pct_str = format_u32_suffix((bloom * 100.).round() as u32, b"%", &mut pct_buf);
     let pct_col = if bloom > 0.01 { green } else { quiet_muted };
-    d.with_raw_colors(|d| d.text_centered(cx, y0 + 73., pct_str, 10.5, pct_col));
+    d.with_raw_colors(|d| d.text_centered(cx, y0 + 71., pct_str, 10.5, pct_col));
 
     let mut link_buf = [0u8; 12];
     let (link_text, link_col) = if visual.link_full {
@@ -453,16 +583,26 @@ fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
             format_prefix_u32(b"LINK ", act.linked_peers as u32, &mut link_buf),
             pink,
         )
+    } else if bloom > 0.01 {
+        ("SHIMMER", green)
     } else {
         ("SOLO", quiet_muted)
     };
     d.with_raw_colors(|d| {
-        d.with_label_font(|d| d.text_centered(cx, y0 + 88., link_text, 9.0, link_col));
+        d.with_label_font(|d| d.text_centered(cx, y0 + 85., link_text, 8.8, link_col));
     });
+    d.alpha_mul = prev_alpha;
 
     // --- Square 2 (2s..4s): PITCH latch & Clear damping ---
     let y1 = TOP + cell_h;
-    d.with_label_font(|d| d.text_centered(cx, y1 + 17., "PITCH", 9.5, heading_color));
+    let well1 = (x10k + pad_x, y1 + pad_y, cell_w - pad_x * 2., cell_h - pad_y * 2.);
+    let pitch_hl = any_solo && (solo.has(SoloMask::MEMORY) || solo.has(SoloMask::INPUT));
+    let pitch_dim = any_solo && !pitch_hl;
+    paint_telemetry_well(d, well1, remembered, pitch_hl, pitch_dim);
+    if pitch_dim {
+        d.alpha_mul *= 0.48;
+    }
+    d.with_label_font(|d| d.text_centered(cx, y1 + 18., "PITCH", 9.0, heading_color));
     let mut note_buf = [0u8; 8];
     let label = note_name(act.dominant_hz, &mut note_buf);
     let note_col = if act.dominant_hz > 0. {
@@ -470,7 +610,7 @@ fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
     } else {
         faint_muted
     };
-    d.with_raw_colors(|d| d.text_centered(cx, y1 + 45., label, 15.0, note_col));
+    d.with_raw_colors(|d| d.text_centered(cx, y1 + 44., label, 15.0, note_col));
 
     let mut lock_buf = [0u8; 12];
     let (lock_str, lock_col) = if act.active_tracks > 0 {
@@ -482,25 +622,25 @@ fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
         ("IDLE", quiet_muted)
     };
     d.with_raw_colors(|d| {
-        d.with_label_font(|d| d.text_centered(cx, y1 + 64., lock_str, 9.0, lock_col));
+        d.with_label_font(|d| d.text_centered(cx, y1 + 61., lock_str, 8.8, lock_col));
     });
 
-    // Compact Clear damping meter bar (only illuminates when Clear is set or damping).
-    let bar_w = cell_w - 24.;
+    // Recessed Clear damping meter bar (illuminates when Clear is set or damping).
+    let bar_w = cell_w - 28.;
     let bar_x = cx - bar_w * 0.5;
-    let bar_y = y1 + 78.;
+    let bar_y = y1 + 74.;
     let clear_fill = act.clear.clamp(0., 1.);
-    d.line(bar_x, bar_y, bar_x + bar_w, bar_y, with_alpha(MUTED, 0.22), 2.0);
+    d.rounded_rect(bar_x, bar_y - 2., bar_w, 4., 2., with_alpha(MUTED, 0.20));
     if clear_fill > 0.01 || visual.clear > 0.01 {
-        let fill_w = (bar_w * clear_fill.max(visual.clear * 0.15)).min(bar_w);
+        let fill_w = (bar_w * clear_fill.max(visual.clear * 0.16)).clamp(4., bar_w);
         d.with_raw_colors(|d| {
-            d.line(
+            d.rounded_rect(
                 bar_x,
-                bar_y,
-                bar_x + fill_w,
-                bar_y,
-                with_alpha(clear_accent, 0.45 + 0.55 * clear_fill),
-                2.0,
+                bar_y - 2.,
+                fill_w,
+                4.,
+                2.,
+                with_alpha(clear_accent, 0.52 + 0.48 * clear_fill),
             );
         });
     }
@@ -512,21 +652,30 @@ fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
         faint_muted
     };
     d.with_raw_colors(|d| {
-        d.with_label_font(|d| d.text_centered(cx, y1 + 91., "CLEAR", 8.5, clear_label_col));
+        d.with_label_font(|d| d.text_centered(cx, y1 + 88., "CLEAR", 8.5, clear_label_col));
     });
+    d.alpha_mul = prev_alpha;
 
     // --- Square 3 (now..2s): SPACE stereo bounce orbit & grain count ---
     let y2 = TOP + cell_h * 2.;
-    d.with_label_font(|d| d.text_centered(cx, y2 + 17., "SPACE", 9.5, heading_color));
-    let radar_y = y2 + 49.;
-    let radar_r = 16.5;
-    d.circle(cx, radar_y, radar_r, with_alpha(MUTED, 0.28), false);
+    let well2 = (x10k + pad_x, y2 + pad_y, cell_w - pad_x * 2., cell_h - pad_y * 2.);
+    let space_hl = any_solo && (solo.has(SoloMask::GRAINS) || solo.has(SoloMask::WASH));
+    let space_dim = any_solo && !space_hl;
+    paint_telemetry_well(d, well2, motion_col, space_hl, space_dim);
+    if space_dim {
+        d.alpha_mul *= 0.48;
+    }
+    d.with_label_font(|d| d.text_centered(cx, y2 + 18., "SPACE", 9.0, heading_color));
+    let radar_y = y2 + 48.;
+    let radar_r = 16.0;
+    d.circle(cx, radar_y, radar_r, with_alpha(MUTED, 0.30), false);
+    d.circle(cx, radar_y, radar_r * 0.52, with_alpha(MUTED, 0.14), false);
     d.line(
         cx - radar_r + 3.,
         radar_y,
         cx + radar_r - 3.,
         radar_y,
-        with_alpha(MUTED, 0.14),
+        with_alpha(MUTED, 0.16),
         0.7,
     );
     d.line(
@@ -534,25 +683,21 @@ fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
         radar_y - radar_r + 3.,
         cx,
         radar_y + radar_r - 3.,
-        with_alpha(MUTED, 0.14),
+        with_alpha(MUTED, 0.16),
         0.7,
     );
     let spread = 0.35 + 0.65 * visual.motion;
     let bx = cx + act.bounce_x.clamp(-1., 1.) * (radar_r - 3.0) * spread;
     let by = radar_y + act.bounce_y.clamp(-1., 1.) * (radar_r - 3.0) * spread;
-    let motion_col = if d.light {
-        rgb(122, 92, 194)
-    } else {
-        COLORS[4]
-    };
     d.with_raw_colors(|d| {
+        d.line(cx, radar_y, bx, by, with_alpha(motion_col, 0.38), 1.1);
         d.soft_circle(
             bx,
             by,
             6.5 + 4.5 * visual.motion,
-            with_alpha(motion_col, 0.24 + 0.32 * act.motion.max(visual.motion * 0.4)),
+            with_alpha(motion_col, 0.26 + 0.34 * act.motion.max(visual.motion * 0.4)),
         );
-        d.circle(bx, by, 2.6, with_alpha(motion_col, 0.92), true);
+        d.circle(bx, by, 2.6, with_alpha(motion_col, 0.94), true);
     });
 
     let mut grn_buf = [0u8; 12];
@@ -565,8 +710,9 @@ fn paint_high_zone_telemetry(d: &mut Draw, visual: &VisualState, x10k: f32) {
         ("STILL", quiet_muted)
     };
     d.with_raw_colors(|d| {
-        d.with_label_font(|d| d.text_centered(cx, y2 + 84., grn_str, 9.5, grn_col));
+        d.with_label_font(|d| d.text_centered(cx, y2 + 83., grn_str, 9.2, grn_col));
     });
+    d.alpha_mul = prev_alpha;
 }
 
 fn format_u32_suffix<'a>(value: u32, suffix: &[u8], buf: &'a mut [u8]) -> &'a str {
@@ -654,9 +800,13 @@ pub(super) fn paint(
     d.c.fill_path(&field, &gradient);
 
     let x10k = x_pos(10_000.);
+    let solo = visual.solo;
+    let any_solo = solo.any();
     d.scissor(FIELD.0, FIELD.1, FIELD.2, FIELD.3);
-    paint_bloom_atmosphere(d, rows, visual, x10k);
-    wash.draw(d, rows, changed, bloom);
+    with_layer_focus(d, solo.has(SoloMask::BLOOM), any_solo, |d| {
+        paint_bloom_atmosphere(d, rows, visual, x10k);
+    });
+    wash.draw(d, rows, changed, bloom, solo);
 
     d.text_right(46., BOTTOM + 19., "Hz", 11., MUTED);
     const FREQ_TICKS: [(f32, &str); 9] = [
@@ -771,40 +921,93 @@ pub(super) fn paint(
     let green = bloom_color(d.light);
 
     // Optical bloom halation flares and widened luminous trace halos.
-    paint_bloom_motes(d, rows, visual, x10k);
-    if bloom > 0.02 {
-        memory.stroke(d, remembered, 26. + 18. * bloom, 0.045 * bloom);
-        memory.stroke(d, green, 14. + 10. * bloom, 0.045 * bloom);
-        grain.stroke(d, playing, 11. + 12. * bloom, 0.085 * bloom);
-        bloom_layer.stroke(d, green, 16. + 14. * bloom, 0.14 * bloom);
-        bloom_layer.stroke(d, green, 6. + 4. * bloom, 0.34 * bloom);
-    }
-    memory.stroke(d, remembered, 20., 0.045 + 0.025 * bloom);
-    memory.stroke(d, remembered, 10., 0.12 + 0.05 * bloom);
-    memory.stroke(d, remembered, 4., 0.30 + 0.08 * bloom);
-    memory.stroke(d, remembered, 1.8, 0.76);
-    input.stroke(d, live, 3.6 + 2.2 * bloom, 0.32 + 0.10 * bloom);
-    input.stroke(d, live, 1.1, 1.);
-    grain.stroke(d, playing, 6. + 3. * bloom, 0.10 + 0.06 * bloom);
-    grain.stroke(d, playing, 1.7, 0.9);
-    attacks.stroke(d, playing, 3. + 2. * bloom, 0.16 + 0.10 * bloom);
-    attacks.stroke(d, playing, 0.95, 1.);
-    incoming.stroke(d, pink, 1.3, 1.);
-    bloom_layer.stroke(d, green, 2.2 + 0.6 * bloom, 1.);
-    holds.stroke(d, live, 1.6, 1.);
-    copies.stroke(d, playing, 1.7, 1.);
+    with_layer_focus(d, solo.has(SoloMask::BLOOM), any_solo, |d| {
+        paint_bloom_motes(d, rows, visual, x10k);
+    });
+
+    // Memory & phrase markers (Melody knob)
+    with_layer_focus(d, solo.has(SoloMask::MEMORY), any_solo, |d| {
+        if bloom > 0.02 {
+            memory.stroke(d, remembered, 26. + 18. * bloom, 0.045 * bloom);
+            if !any_solo || solo.has(SoloMask::BLOOM) {
+                memory.stroke(d, green, 14. + 10. * bloom, 0.045 * bloom);
+            }
+        }
+        let boost = if any_solo && solo.has(SoloMask::MEMORY) {
+            1.15
+        } else {
+            1.0
+        };
+        memory.stroke(d, remembered, 20., (0.045 + 0.025 * bloom) * boost);
+        memory.stroke(d, remembered, 10., (0.12 + 0.05 * bloom) * boost);
+        memory.stroke(d, remembered, 4., (0.30 + 0.08 * bloom) * boost);
+        memory.stroke(d, remembered, 1.8, (0.76 * boost).min(1.));
+        holds.stroke(d, live, 1.6, 1.);
+        copies.stroke(d, playing, 1.7, 1.);
+    });
+
+    // Live input traces (Mix knob)
+    with_layer_focus(d, solo.has(SoloMask::INPUT), any_solo, |d| {
+        let width_boost = if any_solo && solo.has(SoloMask::INPUT) {
+            0.45
+        } else {
+            0.0
+        };
+        input.stroke(d, live, 3.6 + 2.2 * bloom + width_boost, 0.32 + 0.10 * bloom);
+        input.stroke(d, live, 1.1 + width_boost, 1.);
+    });
+
+    // Grains & attack cross-strokes (Motion knob)
+    with_layer_focus(d, solo.has(SoloMask::GRAINS), any_solo, |d| {
+        if bloom > 0.02 {
+            grain.stroke(d, playing, 11. + 12. * bloom, 0.085 * bloom);
+        }
+        let width_boost = if any_solo && solo.has(SoloMask::GRAINS) {
+            0.35
+        } else {
+            0.0
+        };
+        grain.stroke(d, playing, 6. + 3. * bloom, 0.10 + 0.06 * bloom);
+        grain.stroke(d, playing, 1.7 + width_boost, 0.94);
+        attacks.stroke(d, playing, 3. + 2. * bloom, 0.16 + 0.10 * bloom);
+        attacks.stroke(d, playing, 0.95 + width_boost, 1.);
+    });
+
+    // Bloom voices & incoming linked pitch ticks (Bloom knob)
+    with_layer_focus(d, solo.has(SoloMask::BLOOM), any_solo, |d| {
+        if bloom > 0.02 {
+            bloom_layer.stroke(d, green, 16. + 14. * bloom, 0.14 * bloom);
+            bloom_layer.stroke(d, green, 6. + 4. * bloom, 0.34 * bloom);
+        }
+        let width_boost = if any_solo && solo.has(SoloMask::BLOOM) {
+            0.5
+        } else {
+            0.0
+        };
+        incoming.stroke(d, pink, 1.3 + width_boost, 1.);
+        bloom_layer.stroke(d, green, 2.2 + 0.6 * bloom + width_boost, 1.);
+    });
 
     paint_high_zone_telemetry(d, visual, x10k);
     d.reset_scissor();
 
-    // Subtle luminous edge sheen on the graph frame as Bloom rises.
-    if bloom > 0.01 {
+    // Recessed frame bevel + subtle luminous edge sheen as Bloom rises.
+    d.outline_rounded(
+        FIELD.0,
+        FIELD.1,
+        FIELD.2,
+        FIELD.3,
+        pleasant_ui::theme::RADII.panel,
+        with_alpha(LINE, 0.85),
+        1.0,
+    );
+    if bloom > 0.01 && (!any_solo || solo.has(SoloMask::BLOOM)) {
         let energy = visual
             .activity
             .wet
             .max(visual.activity.tail * 0.75)
             .max(visual.activity.bloom);
-        let sheen = (0.12 + 0.36 * bloom * (0.4 + 0.6 * energy)) * if d.light { 0.65 } else { 1. };
+        let sheen = (0.14 + 0.38 * bloom * (0.4 + 0.6 * energy)) * if d.light { 0.68 } else { 1. };
         d.with_raw_colors(|d| {
             d.outline_rounded(
                 FIELD.0,
@@ -813,7 +1016,7 @@ pub(super) fn paint(
                 FIELD.3,
                 pleasant_ui::theme::RADII.panel,
                 with_alpha(green, sheen),
-                1.0 + 0.5 * bloom,
+                1.05 + 0.55 * bloom,
             );
         });
     }

@@ -1,26 +1,42 @@
 //! One complex transform carries both real input channels. Keep their powers
 //! separate so a wide or polarity-inverted source still produces pitch evidence.
+use crate::params::Focus;
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use std::{f32::consts::TAU, sync::Arc};
 
 pub const PEAKS: usize = 6;
-const MIN_PITCH_HZ: f32 = 125.;
-const MAX_PITCH_HZ: f32 = 5500.;
 const CANDIDATES: usize = 16;
 
-fn saliency_weight(hz: f32) -> f32 {
-    if hz < 200. {
-        let t = ((hz - MIN_PITCH_HZ) / (200. - MIN_PITCH_HZ)).clamp(0., 1.);
-        0.45 + 0.55 * t * t * (3. - 2. * t)
-    } else if hz > 2600. {
-        let t = ((hz - 2600.) / (MAX_PITCH_HZ - 2600.)).clamp(0., 1.);
-        1. - 0.55 * t * t * (3. - 2. * t)
-    } else {
-        1.
+fn saliency_weight(hz: f32, focus: Focus) -> f32 {
+    let (min_hz, max_hz) = focus.pitch_bounds();
+    match focus {
+        Focus::Lead => {
+            if hz < 200. {
+                let t = ((hz - min_hz) / (200. - min_hz)).clamp(0., 1.);
+                0.45 + 0.55 * t * t * (3. - 2. * t)
+            } else if hz > 2600. {
+                let t = ((hz - 2600.) / (max_hz - 2600.)).clamp(0., 1.);
+                1. - 0.55 * t * t * (3. - 2. * t)
+            } else {
+                1.
+            }
+        }
+        Focus::Poly => {
+            if hz < 110. {
+                let t = ((hz - min_hz) / (110. - min_hz)).clamp(0., 1.);
+                0.72 + 0.28 * t * t * (3. - 2. * t)
+            } else if hz > 4200. {
+                let t = ((hz - 4200.) / (max_hz - 4200.)).clamp(0., 1.);
+                1. - 0.28 * t * t * (3. - 2. * t)
+            } else {
+                1.
+            }
+        }
+        Focus::Full => 1.,
     }
 }
 
-fn local_valley_power(power: &[f32], i: usize) -> f32 {
+fn local_valley_power(power: &[f32], i: usize, focus: Focus) -> f32 {
     let mut ring = [0.0_f32; 6];
     let mut count = 0usize;
     for offset in [-5isize, -4, -3, 3, 4, 5] {
@@ -42,7 +58,13 @@ fn local_valley_power(power: &[f32], i: usize) -> f32 {
         }
         ring[b] = value;
     }
-    ring[count / 2]
+    // In Poly/Full modes, close-voiced chords place adjacent fundamentals only 2-4 FFT bins
+    // away, so use the lower quartile instead of the median to measure the true spectral floor.
+    let pick = match focus {
+        Focus::Lead => count / 2,
+        Focus::Poly | Focus::Full => (count / 4).min(count - 1),
+    };
+    ring[pick]
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,19 +166,30 @@ impl Analyzer {
                 best_i = lo + offset;
             }
         }
-        let valley = local_valley_power(&self.power, best_i);
+        let valley = local_valley_power(&self.power, best_i, Focus::Lead);
         if best_p < valley * 6. {
             return 0.;
         }
         best_p.sqrt() * 2. / size as f32
     }
 
+    #[cfg(test)]
     pub fn peaks(&mut self) -> [Peak; PEAKS] {
+        self.peaks_with_focus(Focus::Lead)
+    }
+
+    pub fn peaks_with_focus(&mut self, focus: Focus) -> [Peak; PEAKS] {
         self.transform();
         let size = self.audio.len();
         let hz_per_bin = self.rate / size as f32;
-        let min_bin = ((MIN_PITCH_HZ / hz_per_bin).floor() as usize).max(2);
-        let max_bin = ((MAX_PITCH_HZ / hz_per_bin).ceil() as usize).min(self.power.len() - 2);
+        let (min_hz, max_hz) = focus.pitch_bounds();
+        let min_bin = ((min_hz / hz_per_bin).floor() as usize).max(2);
+        let max_bin = ((max_hz / hz_per_bin).ceil() as usize).min(self.power.len() - 2);
+        let (mean_mul, max_mul, valley_mul, shoulder_mul) = match focus {
+            Focus::Lead => (4.5, 0.014, 18., 4.5),
+            Focus::Poly => (2.6, 0.005, 9., 1.8),
+            Focus::Full => (1.8, 0.003, 6., 1.5),
+        };
         let mut musical_total = 0.;
         let mut musical_count = 0usize;
         let mut musical_max = 0.0_f32;
@@ -178,8 +211,8 @@ impl Analyzer {
         } else {
             0.
         };
-        let floor = (musical_mean * 4.5)
-            .max(musical_max * 0.014)
+        let floor = (musical_mean * mean_mul)
+            .max(musical_max * max_mul)
             .max((size as f32 * 0.00008).powi(2));
         let mut candidates = [(Peak::default(), 0.0_f32); CANDIDATES];
         for i in min_bin..=max_bin {
@@ -187,20 +220,20 @@ impl Analyzer {
             if b < floor || b <= a || b < c {
                 continue;
             }
-            let valley = local_valley_power(&self.power, i);
+            let valley = local_valley_power(&self.power, i, focus);
             let inner_shoulder = self.power[i - 2].min(self.power[i + 2]);
-            if b < valley * 18. || b < inner_shoulder * 4.5 {
+            if b < valley * valley_mul || b < inner_shoulder * shoulder_mul {
                 continue;
             }
             // Parabolic interpolation on log magnitude reduces bin snapping.
             let (a, b_log, c) = (a.max(1e-25).ln(), b.ln(), c.max(1e-25).ln());
             let delta = (0.5 * (a - c) / (a - 2. * b_log + c).min(-1e-8)).clamp(-0.5, 0.5);
             let hz = (i as f32 + delta) * hz_per_bin;
-            if !(MIN_PITCH_HZ..=MAX_PITCH_HZ).contains(&hz) {
+            if !(min_hz..=max_hz).contains(&hz) {
                 continue;
             }
             let level = b.sqrt() * 2. / size as f32;
-            let score = level * saliency_weight(hz);
+            let score = level * saliency_weight(hz, focus);
             let peak = Peak {
                 hz,
                 level,
@@ -211,7 +244,7 @@ impl Analyzer {
                 candidates[at] = (peak, score);
             }
         }
-        // Fold harmonic overtones (2f..6f) into their fundamental and deduplicate near-unison peaks.
+        // Fold harmonic overtones according to the selected Focus mode and deduplicate near-unison peaks.
         let mut kept = [Peak::default(); PEAKS];
         let mut kept_scores = [0.0_f32; PEAKS];
         let valid = candidates
@@ -219,18 +252,34 @@ impl Analyzer {
             .take_while(|(p, _)| p.level > 0.)
             .count();
         for &(cand, score) in &candidates[..valid] {
-            let is_overtone = candidates[..valid].iter().any(|&(low, _)| {
-                if low.hz <= 0. || low.hz >= cand.hz * 0.55 {
-                    return false;
-                }
-                let ratio = cand.hz / low.hz;
-                let k = ratio.round();
-                if !(2.0..=6.0).contains(&k) || (ratio - k).abs() > 0.032 * k {
-                    return false;
-                }
-                let limit = if k <= 2.5 { 1.15 } else { 0.95 };
-                cand.level <= low.level * limit
-            });
+            let is_overtone = match focus {
+                Focus::Full => false,
+                Focus::Lead => candidates[..valid].iter().any(|&(low, _)| {
+                    if low.hz <= 0. || low.hz >= cand.hz * 0.55 {
+                        return false;
+                    }
+                    let ratio = cand.hz / low.hz;
+                    let k = ratio.round();
+                    if !(2.0..=6.0).contains(&k) || (ratio - k).abs() > 0.032 * k {
+                        return false;
+                    }
+                    let limit = if k <= 2.5 { 1.15 } else { 0.95 };
+                    cand.level <= low.level * limit
+                }),
+                Focus::Poly => candidates[..valid].iter().any(|&(low, _)| {
+                    if low.hz <= 0. || low.hz >= cand.hz * 0.55 {
+                        return false;
+                    }
+                    let ratio = cand.hz / low.hz;
+                    let k = ratio.round();
+                    // Keep strong octaves (2f) and chord voicings; fold only weak upper harmonics.
+                    if !(2.0..=6.0).contains(&k) || (ratio - k).abs() > 0.025 * k {
+                        return false;
+                    }
+                    let limit = if k <= 2.5 { 0.45 } else { 0.50 };
+                    cand.level <= low.level * limit
+                }),
+            };
             if is_overtone {
                 continue;
             }
