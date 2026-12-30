@@ -1,5 +1,5 @@
 use crate::{
-    analysis::PEAKS,
+    analysis::{Analyzer, PEAKS},
     memory::{nearby, Memory, Track},
 };
 use std::f32::consts::{PI, TAU};
@@ -23,7 +23,7 @@ impl Random {
 
 pub struct Bounce {
     pub x: f32,
-    y: f32,
+    pub y: f32,
     dx: f32,
     dy: f32,
     pub bias: f32,
@@ -67,7 +67,7 @@ impl Bounce {
 
 const EVENTS: usize = 16;
 pub const PARTIALS: usize = 6;
-pub const MELODY_RANGE: std::ops::RangeInclusive<f32> = 300.0..=2000.0;
+pub const MELODY_RANGE: std::ops::RangeInclusive<f32> = 180.0..=2200.0;
 pub const LOW_MELODY_HZ: f32 = 900.;
 pub const COPY_SECONDS: f32 = 0.22;
 
@@ -82,8 +82,8 @@ pub fn hold_cap(hz: f32) -> f32 {
 }
 
 fn register(hz: f32) -> f32 {
-    let low = 300f32.log2();
-    let high = 2000f32.log2();
+    let low = (*MELODY_RANGE.start()).log2();
+    let high = (*MELODY_RANGE.end()).log2();
     ((hz.max(1.).log2() - low) / (high - low)).clamp(0., 1.)
 }
 
@@ -102,17 +102,12 @@ pub struct Note {
     image: u16,
 }
 impl Note {
-    fn capture(&mut self, track: &Track, memory: &Memory) {
+    fn capture(&mut self, track: &Track, analyzer: &Analyzer) {
         if track.live > 0. && track.average >= 0.75 * self.accent {
             self.hz = track.hz.clamp(*MELODY_RANGE.start(), *MELODY_RANGE.end());
             for (i, harmonic) in self.harmonics.iter_mut().enumerate() {
                 let hz = self.hz * (i + 2) as f32;
-                let level = memory
-                    .tracks
-                    .iter()
-                    .filter(|t| (t.hz - hz).abs() < hz * 0.02)
-                    .map(|t| t.live)
-                    .fold(0., f32::max);
+                let level = analyzer.tone_level(hz);
                 *harmonic += 0.4 * ((level / track.live).min(1.) - *harmonic);
             }
         }
@@ -294,6 +289,7 @@ impl Phrase {
         clock: u64,
         onsets: [f32; PEAKS],
         memory: &Memory,
+        analyzer: &Analyzer,
         image: &crate::image::Plot,
     ) {
         self.remember(image);
@@ -356,9 +352,10 @@ impl Phrase {
                     .iter()
                     .find(|t| t.live > 0. && nearby(t.hz, note.hz))
                 {
-                    note.capture(t, memory);
+                    note.capture(t, analyzer);
                     if t.average > (note.accent * 0.07).max(0.00015) {
-                        note.gate = age;
+                        // Compensate for the extra confirmation hop so short note gates stay true.
+                        note.gate = age + analyzer.hop as u64;
                     }
                 }
             }
@@ -369,7 +366,7 @@ impl Phrase {
             || memory
                 .tracks
                 .iter()
-                .any(|t| t.live > (accent * 0.035).max(0.00015))
+                .any(|t| t.is_confirmed() && t.live > (accent * 0.035).max(0.00015))
         {
             self.last_sound = clock;
         }
@@ -518,6 +515,7 @@ mod tests {
         let rate = 48000.;
         let mut phrase = Phrase::new(rate);
         let memory = Memory::new(rate, 480);
+        let analyzer = Analyzer::new(rate);
         for i in 0..=EVENTS {
             let mut onsets = [0.; PEAKS];
             onsets[0] = 440.;
@@ -525,6 +523,7 @@ mod tests {
                 (i * 4000) as u64,
                 onsets,
                 &memory,
+                &analyzer,
                 &crate::image::Plot::new(),
             );
         }
@@ -571,20 +570,21 @@ mod tests {
     fn low_marks_wait_longer_than_high_marks_before_a_new_pitch() {
         let rate = 48000.;
         let memory = Memory::new(rate, 512);
+        let analyzer = Analyzer::new(rate);
         let later = (0.12 * rate) as u64;
         let mut low = Phrase::new(rate);
         let mut high = Phrase::new(rate);
         let mut onset = [0.; PEAKS];
         onset[0] = 340.;
-        low.observe(0, onset, &memory, &crate::image::Plot::new());
+        low.observe(0, onset, &memory, &analyzer, &crate::image::Plot::new());
         onset[0] = 460.;
-        low.observe(later, onset, &memory, &crate::image::Plot::new());
+        low.observe(later, onset, &memory, &analyzer, &crate::image::Plot::new());
         assert_eq!(low.capture.count, 1);
         assert_eq!(low.capture.events[0].count, 1);
         onset[0] = 1500.;
-        high.observe(0, onset, &memory, &crate::image::Plot::new());
+        high.observe(0, onset, &memory, &analyzer, &crate::image::Plot::new());
         onset[0] = 1900.;
-        high.observe(later, onset, &memory, &crate::image::Plot::new());
+        high.observe(later, onset, &memory, &analyzer, &crate::image::Plot::new());
         assert_eq!(high.capture.count, 2);
     }
 }

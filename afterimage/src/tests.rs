@@ -317,3 +317,195 @@ fn persisted_editor_scale_survives_an_instance_round_trip() {
     assert_eq!(restored.editor.user_scale_factor(), 1.75);
     assert_eq!(restored.serialize_fields(), source.serialize_fields());
 }
+
+fn vocal_lead_note(hz: f32, age: f32, length: f32) -> f32 {
+    if !(0.0..length).contains(&age) {
+        return 0.;
+    }
+    let env = (age / 0.025).min(1.) * ((length - age) / 0.03).min(1.);
+    // 5.5 Hz vibrato (~35 cents peak-to-peak) with rich harmonic overtones.
+    let phase = TAU * hz * age + 0.35 * (TAU * 5.5 * age).sin();
+    let mut sum = 0.;
+    for (h, weight) in [
+        (1., 1.00),
+        (2., 0.58),
+        (3., 0.36),
+        (4., 0.22),
+        (5., 0.12),
+        (6., 0.07),
+    ] {
+        sum += weight * (phase * h).sin();
+    }
+    0.18 * env * sum
+}
+
+fn kick_and_percussion(t: f32, rng: &mut Random) -> f32 {
+    let mut out = 0.;
+    // Punchy low-end kick every 0.35 s sweeping 105 Hz -> 48 Hz.
+    let kick_age = t % 0.35;
+    if kick_age < 0.14 {
+        let env = (kick_age / 0.003).min(1.) * (-24. * kick_age).exp();
+        let phase = TAU * (48. * kick_age + (105. - 48.) * (1. - (-32. * kick_age).exp()) / 32.);
+        out += 0.62 * env * phase.sin();
+    }
+    // Broadband snare/hi-hat bursts every 0.22 s.
+    let hit_age = t % 0.22;
+    if hit_age < 0.055 {
+        let env = (hit_age / 0.0015).min(1.) * (-45. * hit_age).exp();
+        let noise = rng.unit() * 2. - 1.;
+        out += 0.38 * env * noise;
+    }
+    out
+}
+
+#[test]
+fn harmonic_vocal_melody_latches_fundamentals_without_overtone_micro_pitches() {
+    let mut engine = setup(RATE);
+    let settings = Settings {
+        melody: 0.75,
+        motion: 0.3,
+        mix: 1.,
+        ..Settings::default()
+    };
+    let melody_notes = [(0.05, 220., 0.42), (0.62, 293.66, 0.42), (1.18, 369.99, 0.46)];
+    let mut max_confirmed_tracks = 0usize;
+    for i in 0..(RATE * 2.4) as usize {
+        let t = i as f32 / RATE;
+        let x: f32 = melody_notes
+            .iter()
+            .map(|&(start, hz, len)| vocal_lead_note(hz, t - start, len))
+            .sum();
+        engine.tick([x; 2], settings);
+        let active = engine
+            .memory
+            .tracks
+            .iter()
+            .filter(|track| track.weight > 0.001)
+            .count();
+        max_confirmed_tracks = max_confirmed_tracks.max(active);
+    }
+    assert_eq!(engine.phrase.len(), 3, "expected 3 melodic phrase events");
+    for (idx, &(_, expected_hz, _)) in melody_notes.iter().enumerate() {
+        let notes = engine.phrase.event(idx).notes();
+        assert_eq!(
+            notes.len(),
+            1,
+            "event {idx} latched stray overtone micro-pitches: {:?}",
+            notes.iter().map(|n| n.hz).collect::<Vec<_>>()
+        );
+        assert!(
+            (notes[0].hz - expected_hz).abs() < expected_hz * 0.04,
+            "event {idx} latched {} Hz instead of {expected_hz} Hz",
+            notes[0].hz
+        );
+    }
+    assert!(
+        max_confirmed_tracks <= 5,
+        "too many simultaneous tracks ({max_confirmed_tracks}) for a monophonic vocal line"
+    );
+}
+
+#[test]
+fn low_end_kick_and_percussive_noise_do_not_muddy_or_steal_lead_pitch() {
+    // 1. Drums & sub-bass alone should not latch stray melodic pitches.
+    let mut drums_only = setup(RATE);
+    let mut rng = Random::default();
+    let settings = Settings {
+        melody: 0.8,
+        mix: 1.,
+        ..Settings::default()
+    };
+    let mut drum_tracks = 0usize;
+    for i in 0..(RATE * 1.6) as usize {
+        let t = i as f32 / RATE;
+        let x = kick_and_percussion(t, &mut rng);
+        drums_only.tick([x; 2], settings);
+        drum_tracks = drum_tracks.max(
+            drums_only
+                .memory
+                .tracks
+                .iter()
+                .filter(|track| track.weight > 0.0005)
+                .count(),
+        );
+    }
+    assert_eq!(
+        drum_tracks, 0,
+        "kick/percussion alone should not create confirmed pitch tracks"
+    );
+    assert_eq!(
+        drums_only.phrase.len(),
+        0,
+        "kick/percussion alone should not trigger melody phrase events"
+    );
+
+    // 2. A lead tone over heavy kick + snare/hi-hat still latches cleanly without sub/high stray tracks.
+    let mut mixed = setup(RATE);
+    let mut rng = Random::default();
+    for i in 0..(RATE * 1.6) as usize {
+        let t = i as f32 / RATE;
+        let drums = kick_and_percussion(t, &mut rng);
+        let lead = vocal_lead_note(440., t - 0.15, 0.65);
+        mixed.tick([drums + lead; 2], settings);
+    }
+    assert!(
+        mixed
+            .memory
+            .tracks
+            .iter()
+            .filter(|track| track.weight > 0.0005)
+            .all(|track| (125.0..=5500.0).contains(&track.hz)),
+        "found out-of-range low-end or sibilance track: {:?}",
+        mixed
+            .memory
+            .tracks
+            .iter()
+            .filter(|t| t.weight > 0.0005)
+            .map(|t| t.hz)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        mixed.phrase.len() >= 1
+            && (0..mixed.phrase.len()).any(|i| mixed
+                .phrase
+                .event(i)
+                .notes()
+                .iter()
+                .any(|n| (n.hz - 440.).abs() < 15.)),
+        "lead 440 Hz failed to latch over kick and percussion"
+    );
+}
+
+#[test]
+fn activity_telemetry_reports_dominant_pitch_clear_and_wet_energy() {
+    let history = Arc::new(History::new(ROWS));
+    let mut engine = Engine::new(RATE, history.clone());
+    let settings = Settings {
+        clear: 0.85,
+        motion: 0.6,
+        melody: 0.6,
+        mix: 0.5,
+        ..Settings::default()
+    };
+    for i in 0..(RATE * 1.4) as usize {
+        let x = tone(440., i as f32 / RATE);
+        engine.tick([x; 2], settings);
+    }
+    let mut saw_pitch = false;
+    let mut saw_clear = false;
+    let mut saw_wet = false;
+    while let Some(frame) = history.pop() {
+        if (frame.activity.dominant_hz - 440.).abs() < 10. && frame.activity.active_tracks >= 1 {
+            saw_pitch = true;
+        }
+        if frame.activity.clear > 0.1 {
+            saw_clear = true;
+        }
+        if frame.activity.wet > 0.01 && frame.activity.tail > 0.5 {
+            saw_wet = true;
+        }
+    }
+    assert!(saw_pitch, "activity telemetry missed dominant 440 Hz pitch");
+    assert!(saw_clear, "activity telemetry missed active Clear damping");
+    assert!(saw_wet, "activity telemetry missed wet/tail activity");
+}

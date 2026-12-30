@@ -135,6 +135,15 @@ impl Linger {
         1. - cut * 0.75
     }
 
+    /// Peak normalized damping depth across active linger slots (0..1) for UI metering.
+    pub fn activity(&self) -> f32 {
+        self.slots
+            .iter()
+            .filter(|slot| slot.hz > 0.)
+            .map(|slot| (slot.depth / MAX_DEPTH).clamp(0., 1.))
+            .fold(0., f32::max)
+    }
+
     /// Keep a held pitch from entering the reverb again until it has recovered.
     pub fn attenuate_input(&mut self, input: &mut [f32; 2]) {
         for slot in &mut self.slots {

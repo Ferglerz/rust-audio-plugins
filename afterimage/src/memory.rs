@@ -61,6 +61,10 @@ impl Track {
         &self.attack[..self.attack_len]
     }
 
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
     pub fn texture_age(&self, decay: f32) -> f32 {
         // A sustained note slowly sheds its attack. A released pitch blooms sooner.
         let t = (self.age + 0.22 * self.since_onset) / (0.12 * decay).max(0.2);
@@ -222,10 +226,17 @@ impl Memory {
         }
         for (i, &p) in peaks.iter().take_while(|p| p.level > 0.).enumerate() {
             // Reserve already matched voices for close notes in the same frame.
-            let matched = self
-                .tracks
-                .iter()
-                .position(|t| t.live == 0. && t.hz > 0. && nearby(t.hz, p.hz));
+            // Recently live tracks tolerate slightly wider vibrato so vocal pitch
+            // motion stays on one track instead of fracturing into micro-pitches.
+            let matched = self.tracks.iter().position(|t| {
+                t.live == 0.
+                    && t.hz > 0.
+                    && if t.age <= 2.5 * self.dt {
+                        (t.hz - p.hz).abs() <= 5.0_f32.max(p.hz * 0.048)
+                    } else {
+                        nearby(t.hz, p.hz)
+                    }
+            });
             let Some(index) = matched.or_else(|| {
                 self.tracks
                     .iter()
@@ -246,7 +257,13 @@ impl Memory {
             if matched.is_none() || t.age > 1.5 * self.dt {
                 t.consecutive = 0;
             }
-            t.consecutive = t.consecutive.saturating_add(1);
+            let pitch_stable = fresh || (p.hz - t.hz).abs() <= 5.0_f32.max(t.hz * 0.028);
+            if !t.confirmed && !pitch_stable {
+                t.consecutive = 1;
+                t.hz = p.hz;
+            } else {
+                t.consecutive = t.consecutive.saturating_add(1);
+            }
             if fresh {
                 t.since_onset = 0.;
                 t.average = p.level;
@@ -259,7 +276,7 @@ impl Memory {
                 t.trough = t.average;
                 t.crest = t.average;
             } else {
-                t.hz += 0.45 * (p.hz - t.hz);
+                t.hz += 0.35 * (p.hz - t.hz);
             }
             t.average += self.average_mix * (p.level - t.average);
             t.trough = t.trough.min(t.average);
@@ -269,14 +286,16 @@ impl Memory {
                 && t.trough < 0.48 * t.crest
                 && t.average > 2.1 * t.trough
                 && t.average > 0.5 * t.crest;
-            // A single FFT frame can contain sidelobes at a sharp level step.
-            // Wait for a second observation before admitting a pitch to the phrase.
-            if (!t.confirmed && t.consecutive >= 2) || (t.confirmed && swell) {
+            // Require three stable consecutive hops (~32 ms) before admitting a pitch
+            // so short percussive transients, clicks, and vocal consonants do not latch.
+            if (!t.confirmed && t.consecutive >= 3) || (t.confirmed && swell) {
                 t.confirmed = true;
                 if swell {
                     t.attack_len = 0;
                 }
-                onsets[i] = t.hz;
+                if t.average >= self.strongest * 0.16 {
+                    onsets[i] = t.hz;
+                }
                 t.since_onset = 0.;
                 t.trough = t.average;
                 t.crest = t.average;

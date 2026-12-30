@@ -79,6 +79,7 @@ pub struct Ear {
     index: usize,
     seq: [u64; SLOTS],
     fresh: [u64; SLOTS],
+    peers: u8,
 }
 impl Ear {
     pub fn claim() -> Option<Self> {
@@ -93,12 +94,18 @@ impl Ear {
             index,
             seq: [0; SLOTS],
             fresh: [0; SLOTS],
+            peers: 0,
         })
+    }
+
+    pub fn active_peers(&self) -> u8 {
+        self.peers
     }
 
     pub fn reset(&mut self) {
         self.publish([Heard::default(); PEAKS]);
         self.fresh.fill(0);
+        self.peers = 0;
         self.seq = std::array::from_fn(|i| slots()[i].seq.current());
     }
 
@@ -109,6 +116,7 @@ impl Ear {
     pub fn gather(&mut self, clock: u64, rate: f32) -> [Heard; PEAKS] {
         let stale = (rate * 0.25) as u64;
         let mut out = [Heard::default(); PEAKS];
+        let mut peers = 0u8;
         for (i, slot) in slots().iter().enumerate() {
             if i == self.index || !slot.used.load(Ordering::Acquire) {
                 continue;
@@ -121,6 +129,7 @@ impl Ear {
             if self.fresh[i] == 0 || clock.saturating_sub(self.fresh[i]) > stale {
                 continue;
             }
+            peers = peers.saturating_add(1);
             let Some(heard) = slot.read() else {
                 continue;
             };
@@ -135,6 +144,7 @@ impl Ear {
                 }
             }
         }
+        self.peers = peers;
         out
     }
 }

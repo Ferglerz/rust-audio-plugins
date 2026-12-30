@@ -4,6 +4,46 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use std::{f32::consts::TAU, sync::Arc};
 
 pub const PEAKS: usize = 6;
+const MIN_PITCH_HZ: f32 = 125.;
+const MAX_PITCH_HZ: f32 = 5500.;
+const CANDIDATES: usize = 16;
+
+fn saliency_weight(hz: f32) -> f32 {
+    if hz < 200. {
+        let t = ((hz - MIN_PITCH_HZ) / (200. - MIN_PITCH_HZ)).clamp(0., 1.);
+        0.45 + 0.55 * t * t * (3. - 2. * t)
+    } else if hz > 2600. {
+        let t = ((hz - 2600.) / (MAX_PITCH_HZ - 2600.)).clamp(0., 1.);
+        1. - 0.55 * t * t * (3. - 2. * t)
+    } else {
+        1.
+    }
+}
+
+fn local_valley_power(power: &[f32], i: usize) -> f32 {
+    let mut ring = [0.0_f32; 6];
+    let mut count = 0usize;
+    for offset in [-5isize, -4, -3, 3, 4, 5] {
+        let idx = i as isize + offset;
+        if idx >= 1 && (idx as usize) < power.len() {
+            ring[count] = power[idx as usize];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0.;
+    }
+    for a in 1..count {
+        let value = ring[a];
+        let mut b = a;
+        while b > 0 && ring[b - 1] > value {
+            ring[b] = ring[b - 1];
+            b -= 1;
+        }
+        ring[b] = value;
+    }
+    ring[count / 2]
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Peak {
@@ -84,11 +124,42 @@ impl Analyzer {
         self.fft
             .process_with_scratch(&mut self.work, &mut self.scratch);
     }
+    /// Measure linear amplitude of a narrow spectral component at `hz` from the latest FFT.
+    pub fn tone_level(&self, hz: f32) -> f32 {
+        let size = self.audio.len();
+        if hz <= 0. || hz >= 0.48 * self.rate {
+            return 0.;
+        }
+        let bin = (hz * size as f32 / self.rate).round() as usize;
+        if bin < 2 || bin + 1 >= self.power.len() {
+            return 0.;
+        }
+        let lo = bin.saturating_sub(1).max(1);
+        let hi = (bin + 1).min(self.power.len() - 1);
+        let mut best_i = bin;
+        let mut best_p = 0.0_f32;
+        for (offset, &p) in self.power[lo..=hi].iter().enumerate() {
+            if p > best_p {
+                best_p = p;
+                best_i = lo + offset;
+            }
+        }
+        let valley = local_valley_power(&self.power, best_i);
+        if best_p < valley * 6. {
+            return 0.;
+        }
+        best_p.sqrt() * 2. / size as f32
+    }
+
     pub fn peaks(&mut self) -> [Peak; PEAKS] {
         self.transform();
         let size = self.audio.len();
-        let mut total = 0.;
-        let mut maximum = 0.0_f32;
+        let hz_per_bin = self.rate / size as f32;
+        let min_bin = ((MIN_PITCH_HZ / hz_per_bin).floor() as usize).max(2);
+        let max_bin = ((MAX_PITCH_HZ / hz_per_bin).ceil() as usize).min(self.power.len() - 2);
+        let mut musical_total = 0.;
+        let mut musical_count = 0usize;
+        let mut musical_max = 0.0_f32;
         for i in 1..self.power.len() {
             let a = self.work[i];
             let b = self.work[size - i].conj();
@@ -96,37 +167,98 @@ impl Analyzer {
             let right = (a - b).norm_sqr();
             self.right[i] = right > left;
             self.power[i] = left.max(right);
-            total += self.power[i];
-            maximum = maximum.max(self.power[i]);
+            if i >= min_bin && i <= max_bin {
+                musical_total += self.power[i];
+                musical_count += 1;
+                musical_max = musical_max.max(self.power[i]);
+            }
         }
-        let hz_per_bin = self.rate / size as f32;
-        let floor = (total / self.power.len() as f32 * 14.)
-            .max(maximum * 0.0064)
+        let musical_mean = if musical_count > 0 {
+            musical_total / musical_count as f32
+        } else {
+            0.
+        };
+        let floor = (musical_mean * 4.5)
+            .max(musical_max * 0.014)
             .max((size as f32 * 0.00008).powi(2));
-        let mut result = [Peak::default(); PEAKS];
-        for i in 2..self.power.len() - 1 {
+        let mut candidates = [(Peak::default(), 0.0_f32); CANDIDATES];
+        for i in min_bin..=max_bin {
             let [a, b, c] = [self.power[i - 1], self.power[i], self.power[i + 1]];
             if b < floor || b <= a || b < c {
+                continue;
+            }
+            let valley = local_valley_power(&self.power, i);
+            let inner_shoulder = self.power[i - 2].min(self.power[i + 2]);
+            if b < valley * 18. || b < inner_shoulder * 4.5 {
                 continue;
             }
             // Parabolic interpolation on log magnitude reduces bin snapping.
             let (a, b_log, c) = (a.max(1e-25).ln(), b.ln(), c.max(1e-25).ln());
             let delta = (0.5 * (a - c) / (a - 2. * b_log + c).min(-1e-8)).clamp(-0.5, 0.5);
             let hz = (i as f32 + delta) * hz_per_bin;
-            if !(40.0..=18000.).contains(&hz) {
+            if !(MIN_PITCH_HZ..=MAX_PITCH_HZ).contains(&hz) {
                 continue;
             }
+            let level = b.sqrt() * 2. / size as f32;
+            let score = level * saliency_weight(hz);
             let peak = Peak {
                 hz,
-                level: b.sqrt() * 2. / size as f32,
+                level,
                 channel: self.right[i] as usize,
             };
-            if let Some(at) = result.iter().position(|p| p.level < peak.level) {
-                result[at..].rotate_right(1);
-                result[at] = peak;
+            if let Some(at) = candidates.iter().position(|(_, s)| *s < score) {
+                candidates[at..].rotate_right(1);
+                candidates[at] = (peak, score);
             }
         }
-        result
+        // Fold harmonic overtones (2f..6f) into their fundamental and deduplicate near-unison peaks.
+        let mut kept = [Peak::default(); PEAKS];
+        let mut kept_scores = [0.0_f32; PEAKS];
+        let valid = candidates
+            .iter()
+            .take_while(|(p, _)| p.level > 0.)
+            .count();
+        for &(cand, score) in &candidates[..valid] {
+            let is_overtone = candidates[..valid].iter().any(|&(low, _)| {
+                if low.hz <= 0. || low.hz >= cand.hz * 0.55 {
+                    return false;
+                }
+                let ratio = cand.hz / low.hz;
+                let k = ratio.round();
+                if !(2.0..=6.0).contains(&k) || (ratio - k).abs() > 0.032 * k {
+                    return false;
+                }
+                let limit = if k <= 2.5 { 1.15 } else { 0.95 };
+                cand.level <= low.level * limit
+            });
+            if is_overtone {
+                continue;
+            }
+            let duplicate = kept.iter().any(|existing| {
+                existing.level > 0.
+                    && (existing.hz - cand.hz).abs() <= 4.0_f32.max(cand.hz * 0.035)
+            });
+            if duplicate {
+                continue;
+            }
+            if let Some(at) = kept_scores.iter().position(|&s| s < score) {
+                kept[at..].rotate_right(1);
+                kept_scores[at..].rotate_right(1);
+                kept[at] = cand;
+                kept_scores[at] = score;
+            }
+        }
+        // Order surviving peaks by descending true level so peaks[0].level is always the strongest.
+        for a in 1..PEAKS {
+            let p = kept[a];
+            let mut b = a;
+            while b > 0 && kept[b - 1].level < p.level {
+                kept[b] = kept[b - 1];
+                b -= 1;
+            }
+            kept[b] = p;
+        }
+        kept
     }
 }
 

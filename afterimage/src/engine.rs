@@ -28,6 +28,22 @@ pub struct Emission {
 }
 
 #[derive(Clone, Copy, Default)]
+pub struct Activity {
+    pub tail: f32,
+    pub clear: f32,
+    pub bloom: f32,
+    pub melody: f32,
+    pub motion: f32,
+    pub wet: f32,
+    pub bounce_x: f32,
+    pub bounce_y: f32,
+    pub dominant_hz: f32,
+    pub active_tracks: u8,
+    pub active_grains: u8,
+    pub linked_peers: u8,
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct Frame {
     pub number: u64,
     pub wet: WetBands,
@@ -36,6 +52,7 @@ pub struct Frame {
     pub decisions: crate::phrase::Decisions,
     pub tracks: [Trace; TRACKS],
     pub grains: [Emission; VOICES],
+    pub activity: Activity,
 }
 pub type History = ArrayQueue<Frame>;
 
@@ -291,6 +308,9 @@ pub struct Engine {
     focus_mix: f32,
     wet_low: [f32; 2],
     wet_low_coeff: f32,
+    exc_low: [f32; 2],
+    exc_low_coeff: f32,
+    wet_peak: f32,
     treble_share: f32,
     pub mono_output: bool,
     pub(crate) memory: Memory,
@@ -343,6 +363,9 @@ impl Engine {
             wet_low: [0.; 2],
             treble_share: 0.5,
             wet_low_coeff: 1. - (-std::f32::consts::TAU * 480. / rate).exp(),
+            exc_low: [0.; 2],
+            exc_low_coeff: 1. - (-std::f32::consts::TAU * 95. / rate).exp(),
+            wet_peak: 0.,
             mono_output: false,
             phrase: Phrase::new(rate),
             bounce: Default::default(),
@@ -410,6 +433,8 @@ impl Engine {
         self.plot.reset();
         self.plot_in = self.row_samples;
         self.wet_low.fill(0.);
+        self.exc_low.fill(0.);
+        self.wet_peak = 0.;
         self.treble_share = 0.5;
         self.bounce = Bounce::default();
         self.rng = Random::default();
@@ -448,7 +473,7 @@ impl Engine {
             self.treble_share += self.treble_mix * (high_power / power - self.treble_share);
         }
         self.phrase
-            .observe(self.clock, onsets, &self.memory, &self.plot);
+            .observe(self.clock, onsets, &self.memory, &self.analyzer, &self.plot);
         let pitches = self.memory.settled_pitches(peaks[0].level);
         self.space.harmony.observe(pitches, dt);
         self.space.linger.observe(pitches);
@@ -488,16 +513,26 @@ impl Engine {
 
     fn launch_cloud(&mut self, s: Settings) -> usize {
         let tracks = &self.memory.tracks;
-        let total = tracks.iter().map(|t| t.weight).sum::<f32>();
+        let max_weight = tracks.iter().map(|t| t.weight).fold(0.0_f32, f32::max);
+        let floor = max_weight * 0.12;
+        let score = |t: &Track| {
+            if t.weight >= floor && t.hz >= 125. {
+                t.weight * t.weight
+            } else {
+                0.
+            }
+        };
+        let total = tracks.iter().map(score).sum::<f32>();
         let mut draw = self.rng.unit() * total;
         let picked = tracks.iter().find(|t| {
-            draw -= t.weight;
-            t.weight > 0. && draw <= 0.
+            let w = score(t);
+            draw -= w;
+            w > 0. && draw <= 0.
         });
         let jitter = 0.88 + 0.24 * self.rng.unit();
         let age = picked.map_or(0., |t| t.texture_age(s.decay));
         let spacing = (0.048 - 0.020 * age) * jitter;
-        if let Some(track) = picked.filter(|_| total > 0.00002) {
+        if let Some(track) = picked.filter(|_| max_weight > 0.00002) {
             // Leave room for a whole chord to answer on its original onset.
             if let Some(voice) = self.grains[..VOICES - crate::analysis::PEAKS]
                 .iter_mut()
@@ -571,18 +606,17 @@ impl Engine {
         gain: f32,
         decay: f32,
     ) {
-        let copied = self
-            .phrase
-            .melody_copy(event, index)
-            .map(|copy| copy.len().min(self.grains[voice_at].audio.len() - 1))
-            .filter(|n| *n > 64)
-            .unwrap_or(0);
-        if copied > 64 {
-            for i in 0..copied {
-                let sample = self.phrase.melody_copy(event, index).unwrap()[i];
-                self.grains[voice_at].audio[i] = sample;
+        let copied = if let Some(copy) = self.phrase.melody_copy(event, index) {
+            let n = copy.len().min(self.grains[voice_at].audio.len() - 1);
+            if n > 64 {
+                self.grains[voice_at].audio[..n].copy_from_slice(&copy[..n]);
+                n
+            } else {
+                0
             }
-        }
+        } else {
+            0
+        };
         let focus = self.memory.reply_focus(note.hz);
         let release = self.release;
         let rate = self.rate;
@@ -651,22 +685,70 @@ impl Engine {
 
     fn publish(&mut self) {
         self.row_number += 1;
+        let mut dominant_hz = 0.0_f32;
+        let mut dominant_score = 0.0_f32;
+        let mut active_tracks = 0u8;
         let tracks = std::array::from_fn(|i| {
             let t = &self.memory.tracks[i];
+            let mem = t.weight * self.release;
+            let score = t.live.max(mem * 0.8);
+            if t.hz > 0. && (t.live > 0.0003 || mem > 0.0005) {
+                active_tracks = active_tracks.saturating_add(1);
+                if score > dominant_score {
+                    dominant_score = score;
+                    dominant_hz = t.hz;
+                }
+            }
             Trace {
                 hz: t.hz,
                 level: t.live,
-                memory: t.weight * self.release,
+                memory: mem,
             }
         });
+        let mut reply_activity = 0.0_f32;
+        let mut active_grains = 0u8;
         for grain in &mut self.grains {
+            if grain.length > 0 {
+                active_grains = active_grains.saturating_add(1);
+                if grain.reply_source_hz > 0. {
+                    reply_activity = reply_activity.max((grain.meter * 4.5).clamp(0., 1.));
+                }
+            }
             grain.emit(&mut self.emissions);
         }
         let grains = std::mem::take(&mut self.emissions);
+        let wet_bands = self.wet_meter.frame();
+        let wet_level = (self.wet_peak * 2.6).clamp(0., 1.);
+        self.wet_peak = 0.;
+        let bloom_voice = self
+            .bloom
+            .iter()
+            .map(|v| (v.amp * 9.0).clamp(0., 1.))
+            .fold(0.0_f32, f32::max);
+        let incoming_level = self
+            .incoming
+            .iter()
+            .map(|n| (n.level * 4.0).clamp(0., 1.))
+            .fold(0.0_f32, f32::max);
+        let activity = Activity {
+            tail: (self.release * 0.75 + wet_level * 0.25).clamp(0., 1.),
+            clear: self.space.linger.activity(),
+            bloom: bloom_voice.max(incoming_level * 0.55),
+            melody: reply_activity,
+            motion: (self.bounce.x.hypot(self.bounce.y) * wet_level.max(self.release * 0.5))
+                .clamp(0., 1.),
+            wet: wet_level,
+            bounce_x: self.bounce.x,
+            bounce_y: self.bounce.y,
+            dominant_hz,
+            active_tracks,
+            active_grains,
+            linked_peers: self.link.as_ref().map_or(0, link::Ear::active_peers),
+        };
         self.history.force_push(Frame {
             decisions: std::mem::take(&mut self.phrase.decisions),
             number: self.row_number,
-            wet: self.wet_meter.frame(),
+            wet: wet_bands,
             incoming: self.incoming,
             bloom: self.bloom.map(|voice| Heard {
                 hz: voice.hz,
@@ -674,6 +756,7 @@ impl Engine {
             }),
             tracks,
             grains,
+            activity,
         });
     }
 
@@ -702,10 +785,15 @@ impl Engine {
                 grain.add(&mut grain_bus, s.melody, tone);
             }
         }
-        let mut excitation = std::array::from_fn(|i| 0.23 * input[i] + 0.85 * grain_bus[i]);
+        let mut excitation = std::array::from_fn(|i| {
+            self.exc_low[i] += self.exc_low_coeff * (input[i] - self.exc_low[i]);
+            self.exc_low[i] = crate::flush_tiny(self.exc_low[i]);
+            let clean_input = input[i] - self.exc_low[i];
+            0.23 * clean_input + 0.85 * grain_bus[i]
+        });
         self.bloom_into(&mut excitation);
         let wash = self.space.tick(excitation, s.clear);
-        let dry = [0.23 * input[0], 0.23 * input[1]];
+        let dry = std::array::from_fn(|i| 0.23 * (input[i] - self.exc_low[i]));
         let image_wash = self.image_space.tick(dry, 0.);
         self.wash_meter.push(image_wash);
         self.plot_in -= 1;
@@ -722,6 +810,7 @@ impl Engine {
                 + self.wet_low[i] * (0.55 - 0.20 * self.treble_share)
         });
         if self.metering {
+            self.wet_peak = self.wet_peak.max(wet[0].abs().max(wet[1].abs()));
             self.wet_meter.push(if self.mono_output {
                 [(wet[0] + wet[1]) * 0.5; 2]
             } else {
@@ -751,7 +840,7 @@ fn heard_here(memory: &Memory) -> [Heard; crate::analysis::PEAKS] {
     for track in memory
         .tracks
         .iter()
-        .filter(|track| track.hz > 0. && track.live > 0.00015)
+        .filter(|track| track.is_confirmed() && track.hz > 0. && track.live > 0.00015)
     {
         if let Some(slot) = heard.iter_mut().min_by(|a, b| a.level.total_cmp(&b.level)) {
             if track.live > slot.level {
