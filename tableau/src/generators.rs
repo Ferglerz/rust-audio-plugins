@@ -36,6 +36,13 @@ impl Generator {
     pub fn refresh(&mut self) {
         self.refresh = true
     }
+    /// Force an immediate grain burst across active granular streams.
+    pub fn trigger_burst(&mut self) {
+        self.live_cloud.trigger_burst();
+        for &idx in &self.indices[..self.len] {
+            self.streams[idx].cloud.trigger_burst();
+        }
+    }
     fn gains(&mut self, j: usize, lib: &Library, levels: [f32; crate::patch::CUES]) {
         let mut target = [0.; crate::patch::CUES];
         for (cue, level) in levels.into_iter().enumerate() {

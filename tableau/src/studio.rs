@@ -879,6 +879,11 @@ impl Cloud {
             ..Self::default()
         }
     }
+    /// Trigger an immediate grain spawn on the next audio sample.
+    #[inline]
+    pub fn trigger_burst(&mut self) {
+        self.next = 0.;
+    }
     #[inline]
     pub fn tick<const SIDE: usize>(
         &mut self,
@@ -1159,6 +1164,14 @@ impl Body {
         let norm = 1.15 / sum_sq.sqrt().max(0.5);
         for mode in &mut self.modes[..self.count] {
             mode.gain *= norm;
+        }
+    }
+
+    /// Inject an external strike/impact impulse into the physical resonator.
+    #[inline]
+    pub fn strike(&mut self, strength: f32) {
+        if strength > 0. {
+            self.restrike = self.restrike.max(strength.clamp(0., 1.));
         }
     }
 
