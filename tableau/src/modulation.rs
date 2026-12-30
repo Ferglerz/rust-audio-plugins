@@ -764,7 +764,7 @@ pub struct ModCache {
     pub dz_decay: f32,
     pad_speed_key: [u32; 3],
     pad_speed_val: f32,
-    pub demand_mask: u32,
+    pub demand_mask: u64,
     pub direct_routes: bool,
     pub timing_active: bool,
     pub design_gen: u64,
@@ -801,7 +801,7 @@ impl Default for ModCache {
             dz_decay: 1.,
             pad_speed_key: [u32::MAX; 3],
             pad_speed_val: 0.,
-            demand_mask: u32::MAX,
+            demand_mask: u64::MAX,
             direct_routes: false,
             timing_active: false,
             design_gen: 1,
@@ -950,62 +950,62 @@ impl ModCache {
         mixer: &crate::morph::Mixer,
         base_knobs: &[f32; N],
         preview: Option<crate::morph::Preview>,
-    ) -> u32 {
+    ) -> u64 {
         if routes.is_dense() {
-            return u32::MAX;
+            return u64::MAX;
         }
         let mut mask = routes.demand_mask(d) | mixer.demand_mask();
         match preview {
             Some(crate::morph::Preview::Sound(s, k, _)) => {
-                mask |= 1u32 << s;
+                mask |= 1u64 << s;
                 let code = d.modifiers.get(s, k);
                 if code & MUTE == 0 {
                     if let Some(v) = code.checked_sub(1).filter(|&v| (v as usize) < SOURCES.len()) {
-                        mask |= 1u32 << v;
+                        mask |= 1u64 << v;
                     }
                 }
             }
             Some(crate::morph::Preview::Scene(s, slot, _)) => {
-                mask |= 1u32 << s;
+                mask |= 1u64 << s;
                 let code = d.scene_via[s][slot];
                 if code & MUTE == 0 {
                     if let Some(v) = code.checked_sub(1).filter(|&v| (v as usize) < SOURCES.len()) {
-                        mask |= 1u32 << v;
+                        mask |= 1u64 << v;
                     }
                 }
             }
             None => {}
         }
         if base_knobs[AUDIO] > 0.0001 || routes.touches_key(AUDIO) {
-            mask |= 1u32 << 0;
+            mask |= 1u64 << 0;
         }
         if base_knobs[AUDIO + 1] > 0.0001 || routes.touches_key(AUDIO + 1) {
-            mask |= 1u32 << 1;
+            mask |= 1u64 << 1;
         }
         if base_knobs[AUDIO_EXT_MAIN] > 0.0001 || routes.touches_key(AUDIO_EXT_MAIN) {
-            mask |= 1u32 << MAIN_MOD;
+            mask |= 1u64 << MAIN_MOD;
         }
         if base_knobs[AUDIO_EXT_AUX] > 0.0001 || routes.touches_key(AUDIO_EXT_AUX) {
-            mask |= 1u32 << AUX_MOD;
+            mask |= 1u64 << AUX_MOD;
         }
         // Transitive closure across Math, Formula generators, and Gesture generators.
         for _ in 0..4 {
             let prev = mask;
             for j in 0..2 {
-                if mask & (1u32 << (9 + j)) != 0 {
+                if mask & (1u64 << (9 + j)) != 0 {
                     let base = MATH + j * 7;
                     let op_active = crate::studio::pick(base_knobs[base], crate::studio::OPS.len()) != 0
                         || routes.touches_key(base);
                     if op_active {
                         if routes.touches_key(base + 1) || routes.touches_key(base + 2) {
-                            return u32::MAX;
+                            return u64::MAX;
                         }
                         let a = crate::studio::pick(base_knobs[base + 1], SOURCES.len());
                         let b = crate::studio::pick(base_knobs[base + 2], SOURCES.len());
-                        mask |= (1u32 << a) | (1u32 << b);
+                        mask |= (1u64 << a) | (1u64 << b);
                     }
                 }
-                if mask & (1u32 << (11 + j)) != 0 {
+                if mask & (1u64 << (11 + j)) != 0 {
                     let g = &d.generators[j];
                     if g.mode == 5 {
                         mask |= g.formula.source_mask();
@@ -1013,20 +1013,20 @@ impl ModCache {
                 }
             }
             for (j, &src_id) in EXPRESSION_SOURCES.iter().enumerate() {
-                if mask & (1u32 << src_id) != 0 {
+                if mask & (1u64 << src_id) != 0 {
                     let g = &d.gestures[j];
                     match g.mode {
                         crate::studio::ExpressionMode::Direct => {}
                         crate::studio::ExpressionMode::Formula => {
                             mask |= g.formula.source_mask();
                             if g.formula.uses_phase() && d.generators[0].mode != 0 {
-                                mask |= 1u32 << 11;
+                                mask |= 1u64 << 11;
                             }
                         }
                         crate::studio::ExpressionMode::Shaped => {
-                            mask |= 1u32 << SLIDE;
+                            mask |= 1u64 << SLIDE;
                             if g.spec.combine == 2 {
-                                mask |= 1u32 << PRESSURE;
+                                mask |= 1u64 << PRESSURE;
                             }
                             let drv = match g.spec.driver {
                                 0 => PRESSURE,
@@ -1038,7 +1038,7 @@ impl ModCache {
                                 6 => 0,
                                 _ => 2,
                             };
-                            mask |= 1u32 << drv;
+                            mask |= 1u64 << drv;
                         }
                     }
                 }
@@ -1171,12 +1171,12 @@ impl Extra {
         settings: &Settings,
         cache: &ModCache,
         shared: Option<&Self>,
-        mask: u32,
+        mask: u64,
         note: u8,
     ) {
         let curves = &settings.design.curves;
         for (j, l) in curves.shapes.iter().enumerate() {
-            if mask & (1u32 << (15 + j)) == 0 {
+            if mask & (1u64 << (15 + j)) == 0 {
                 continue;
             }
             let c = &cache.curves[j];
@@ -1284,7 +1284,7 @@ impl Extra {
             }
         }
         for (j, random) in self.random.iter_mut().enumerate() {
-            if mask & (1u32 << (7 + j)) != 0 {
+            if mask & (1u64 << (7 + j)) != 0 {
                 random.advance_knob(dt, k[RANDOM + j]);
             }
         }

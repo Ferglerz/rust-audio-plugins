@@ -3,7 +3,8 @@
 use crate::morph::Sources;
 use crate::patch::{
     AUX_MOD, CHORD_SIZE, CHORD_SPAN, GAIN_REDUCTION, GLIDE_VELOCITY,
-    MAIN_MOD, MOD_WHEEL, PITCH_WHEEL, PRESSURE, SLIDE,
+    MAIN_MOD, MOD_WHEEL, ORBIT_ACCEL, ORBIT_CURVATURE, ORBIT_DIR_X, ORBIT_DIR_Y,
+    ORBIT_PROXIMITY, ORBIT_SPEED, PITCH_WHEEL, PRESSURE, SLIDE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +55,7 @@ pub struct Formula {
     code: [Op; LIMIT],
     len: usize,
     hash: u64,
-    source_mask: u32,
+    source_mask: u64,
     uses_phase: bool,
     uses_draw: bool,
     uses_ctx: bool,
@@ -104,7 +105,7 @@ impl Formula {
         self.len
     }
     #[inline]
-    pub fn source_mask(&self) -> u32 {
+    pub fn source_mask(&self) -> u64 {
         self.source_mask
     }
     #[inline]
@@ -160,7 +161,7 @@ impl Formula {
                 Op::Phase => out.uses_phase = true,
                 Op::Draw => out.uses_draw = true,
                 Op::Key | Op::Dz | Op::Gate | Op::Env => out.uses_ctx = true,
-                Op::Source(i) => out.source_mask |= 1u32 << i,
+                Op::Source(i) => out.source_mask |= 1u64 << i,
                 _ => {}
             }
         }
@@ -315,6 +316,12 @@ impl Parser<'_> {
                 "size" => Source(CHORD_SIZE as u8),
                 "span" => Source(CHORD_SPAN as u8),
                 "gr" => Source(GAIN_REDUCTION as u8),
+                "ospd" => Source(ORBIT_SPEED as u8),
+                "oacc" => Source(ORBIT_ACCEL as u8),
+                "odx" => Source(ORBIT_DIR_X as u8),
+                "ody" => Source(ORBIT_DIR_Y as u8),
+                "ocrv" => Source(ORBIT_CURVATURE as u8),
+                "oprx" => Source(ORBIT_PROXIMITY as u8),
                 "p" | "z" => Source(PRESSURE as u8),
                 "s" => Source(SLIDE as u8),
                 "w" => Source(MOD_WHEEL as u8),

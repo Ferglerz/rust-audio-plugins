@@ -256,6 +256,20 @@ pub const GLIDE_VELOCITY: usize = 27;
 pub const CHORD_SIZE: usize = 28;
 pub const CHORD_SPAN: usize = 29;
 pub const GAIN_REDUCTION: usize = 30;
+pub const ORBIT_SPEED: usize = 31;
+pub const ORBIT_ACCEL: usize = 32;
+pub const ORBIT_DIR_X: usize = 33;
+pub const ORBIT_DIR_Y: usize = 34;
+pub const ORBIT_CURVATURE: usize = 35;
+pub const ORBIT_PROXIMITY: usize = 36;
+pub const ORBIT_MOTION_SOURCES: [usize; 6] = [
+    ORBIT_SPEED,
+    ORBIT_ACCEL,
+    ORBIT_DIR_X,
+    ORBIT_DIR_Y,
+    ORBIT_CURVATURE,
+    ORBIT_PROXIMITY,
+];
 pub const AMP_SOURCES: [usize; 4] = [2, 5, 6, ENV4_SOURCE];
 pub const ADSR: [usize; 4] = [ATTACK, ENV2, ENV2 + 4, 276];
 #[cfg(test)]
@@ -264,7 +278,7 @@ pub fn link_adsr<T: Copy>(k: &mut [T; N]) {
         k.copy_within(ATTACK..=RELEASE, start);
     }
 }
-pub const SOURCES: [&str; 31] = [
+pub const SOURCES: [&str; 37] = [
     "LFO 1",
     "LFO 2",
     "Env 1",
@@ -296,6 +310,12 @@ pub const SOURCES: [&str; 31] = [
     "Chord size",
     "Chord span",
     "Gain reduction",
+    "Orbit speed",
+    "Orbit accel",
+    "Orbit dir X",
+    "Orbit dir Y",
+    "Orbit curve",
+    "Orbit prox",
 ];
 pub const ENV2: usize = 32;
 pub const RANDOM: usize = 40;
@@ -1968,5 +1988,5 @@ pub fn is_lfo(s: usize) -> bool {
 }
 
 pub fn bipolar_source(s: usize) -> bool {
-    is_lfo(s) || matches!(s, PITCH_WHEEL | GLIDE_VELOCITY)
+    is_lfo(s) || matches!(s, PITCH_WHEEL | GLIDE_VELOCITY | ORBIT_DIR_X | ORBIT_DIR_Y)
 }

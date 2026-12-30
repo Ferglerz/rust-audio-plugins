@@ -1223,7 +1223,7 @@ impl Engine {
                 return;
             }
             let mask = if !right && is_newest {
-                u32::MAX
+                u64::MAX
             } else {
                 mod_cache.demand_mask
             };
@@ -1269,6 +1269,33 @@ impl Engine {
             } else {
                 &voice.values
             };
+            let design = &self.settings.design;
+            let orbit_xy = if self.mixer.orbit {
+                let independent = design.pad.per_voice || drivers[201] > 0.;
+                voice.orbit = if independent {
+                    let speed = mod_cache.pad_speed(drivers[200], drivers[199], self.settings.bpm);
+                    design.pad.advance_with_speed(voice.orbit, dt, speed)
+                } else {
+                    shared.orbit
+                };
+                if !independent && voice.orbit_glide.position().is_none() {
+                    voice.orbit_glide = shared.orbit_glide;
+                }
+                let base_xy = design.pad.base_xy(drivers, voice.orbit, voice.note);
+                let glide_xy = voice.orbit_glide.step(base_xy, dt, self.fade_s);
+                let [jx, jy] =
+                    crate::studio::Pad::jitter_offset(voice.orbit, voice.note, drivers[209]);
+                let xy = [glide_xy[0] + jx, glide_xy[1] + jy];
+                voice
+                    .orbit_motion
+                    .step(xy, dt, &design.pad, self.mixer.enabled);
+                Some(xy)
+            } else {
+                voice.orbit_glide.reset();
+                voice.orbit_motion.reset();
+                None
+            };
+            voice.orbit_motion.write(&mut voice.sources);
             voice
                 .processor
                 .process_cached(drivers, &mut voice.sources, dt, right, mask);
@@ -1303,7 +1330,6 @@ impl Engine {
                     .advance(&self.settings.design.timing, &voice.sources, dt);
             }
             let feed = voice.timing.feed(&voice.sources);
-            let design = &self.settings.design;
             voice.cue = self.cue.unwrap_or(LIVE);
             let mut weights = if self.mixer.poly {
                 self.mixer.mix_feeds(
@@ -1314,25 +1340,8 @@ impl Engine {
             } else {
                 shared.weights
             };
-            if self.mixer.orbit {
-                let independent = design.pad.per_voice || drivers[201] > 0.;
-                voice.orbit = if independent {
-                    let speed = mod_cache.pad_speed(drivers[200], drivers[199], self.settings.bpm);
-                    design.pad.advance_with_speed(voice.orbit, dt, speed)
-                } else {
-                    shared.orbit
-                };
-                if !independent && voice.orbit_glide.position().is_none() {
-                    voice.orbit_glide = shared.orbit_glide;
-                }
-                let base_xy = design.pad.base_xy(drivers, voice.orbit, voice.note);
-                let glide_xy = voice.orbit_glide.step(base_xy, dt, self.fade_s);
-                let [jx, jy] =
-                    crate::studio::Pad::jitter_offset(voice.orbit, voice.note, drivers[209]);
-                let xy = [glide_xy[0] + jx, glide_xy[1] + jy];
+            if let Some(xy) = orbit_xy {
                 design.pad.apply_xy(&mut weights, self.mixer.enabled, xy);
-            } else {
-                voice.orbit_glide.reset();
             }
             voice.weights = weights;
             // Mirror patch weight normalization, retaining cue tails while a note is held.

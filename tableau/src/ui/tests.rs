@@ -471,7 +471,7 @@ fn active_routes_reveal_destinations_and_inspector_returns_from_scene_inputs() {
     tap(&mut ui, &mut ev, (155., 145. + 45. * n as f32, 140., 34.));
     assert_eq!(ui.page, Page::Oscillators(0));
     assert_eq!(ui.highlight.unwrap().0, FRAME_POSITION);
-    assert_eq!(N, 532);
+    assert_eq!(N, 536);
     for (i, name) in NAMES.iter().enumerate() {
         if retired(i) {
             assert!(ui.locate(i).is_none());
@@ -783,6 +783,7 @@ fn tab_respects_text_entry_and_all_source_tiles() {
         ui.input(&mut ev, &WindowEvent::KeyUp(Code::Tab, None), x, y);
     };
     for s in 0..SOURCES.len() {
+        ui.orbit_menu = ORBIT_MOTION_SOURCES.contains(&s);
         let (x, y, _, _) = source(s);
         tab(&mut ui, x + 9., y + 10.);
         assert_eq!(ui.selected, Some(s));
@@ -792,6 +793,7 @@ fn tab_respects_text_entry_and_all_source_tiles() {
         assert_eq!(ui.selected, Some(s));
         tab(&mut ui, cut_x, cut_y);
     }
+    ui.orbit_menu = false;
     ui.rename = Some(SceneRename::new(0, "Aurora".into()));
     tab(&mut ui, 45., 550.);
     assert!(ui.selected.is_none() && ui.rename.is_some());
@@ -2064,6 +2066,7 @@ fn edit_bend_delete_and_restore_points_and_preview_each_source() {
     );
     assert_eq!(ui.controls.design.read().lfos[0].count, 5);
     for s in 0..SOURCES.len() {
+        ui.orbit_menu = ORBIT_MOTION_SOURCES.contains(&s);
         let r = source(s);
         ui.input(&mut ev, &down, r.0 + 12., r.1 + 12.);
         for i in 0..4 {
@@ -2079,6 +2082,7 @@ fn edit_bend_delete_and_restore_points_and_preview_each_source() {
         ui.input(&mut ev, &up, 0., 0.);
         assert_eq!(ui.preview(), None);
     }
+    ui.orbit_menu = false;
 }
 
 #[test]
@@ -2897,7 +2901,10 @@ fn rail_groups_macros_across_top_and_grids_without_overlap() {
         boxes.push((label, r));
     }
     for s in 0..SOURCES.len() {
-        if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+        if matches!(
+            s,
+            MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN | ORBIT_SPEED..=ORBIT_PROXIMITY
+        ) {
             continue;
         }
         boxes.push((SOURCES[s], source(s)));
@@ -3361,6 +3368,9 @@ fn left_sources_and_signal_path_links_work_across_the_compact_pages() {
     for (page, _) in TABS {
         ui.page = page;
         for s in 0..SOURCES.len() {
+            if ORBIT_MOTION_SOURCES.contains(&s) {
+                continue;
+            }
             let (x, y, w, h) = source(s);
             assert!(x >= MOD_STRIP.0 && x + w <= MOD_STRIP.0 + MOD_STRIP.2);
             assert!(
@@ -4951,6 +4961,9 @@ fn motion_follows_rail_and_orbit_is_independent_of_the_center_editor() {
     assert_eq!(ui.page, Page::Filters);
     tap(&mut ui, &mut ev, ModGroup::Lfos.header_rect());
     for s in 0..SOURCES.len() {
+        if ORBIT_MOTION_SOURCES.contains(&s) {
+            continue;
+        }
         let (x, y, _, _) = source(s);
         tap(&mut ui, &mut ev, (x + 5., y + 5., 8., 8.));
         assert_eq!(ui.page, Page::Motion(s), "{}", SOURCES[s]);
