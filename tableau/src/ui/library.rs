@@ -844,6 +844,8 @@ impl Surface {
                         | Hit::Back
                         | Hit::InputLinks(..)
                         | Hit::CaptureLive(_)
+                        | Hit::CaptureBody
+                        | Hit::ClearBody
                         | Hit::InputAction(InputControl::ScListen | InputControl::FreezeRing(_))
                         | Hit::Eco
                         | Hit::Rail(_)

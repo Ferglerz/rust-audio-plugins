@@ -1057,13 +1057,486 @@ fn body_mode_ratio(material_pos: f32, i: usize, stiffness: f32) -> f32 {
     ratio * (1. + b * (n - 1.).powi(2)).sqrt()
 }
 
+pub const BODY_MODES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyMode {
+    /// Frequency ratio relative to the profile fundamental.
+    pub ratio: f32,
+    /// Relative linear modal amplitude (0..=1.0 after peak normalization).
+    pub gain: f32,
+    /// Estimated modal decay time (RT60, -60 dB) in seconds.
+    pub rt60: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyProfile {
+    pub name: String,
+    pub fundamental_hz: f32,
+    pub mode_count: usize,
+    pub modes: [BodyMode; BODY_MODES],
+}
+
+impl BodyProfile {
+    pub fn valid(&self) -> bool {
+        self.fundamental_hz.is_finite()
+            && (20.0..=20000.0).contains(&self.fundamental_hz)
+            && (1..=BODY_MODES).contains(&self.mode_count)
+            && self.modes[..self.mode_count].iter().all(|m| {
+                m.ratio.is_finite()
+                    && (0.05..=64.0).contains(&m.ratio)
+                    && m.gain.is_finite()
+                    && (0.0..=2.0).contains(&m.gain)
+                    && m.rt60.is_finite()
+                    && (0.002..=60.0).contains(&m.rt60)
+            })
+    }
+
+    /// Analyze captured stereo PCM into up to 32 tracked resonant modes with
+    /// parabolic frequency estimation and per-partial RT60 decay regression.
+    pub fn from_pcm(pcm: &[[i16; 2]], rate: u32, name: String) -> Result<Self, &'static str> {
+        use rustfft::{num_complex::Complex32, FftPlanner};
+
+        if !(8000..=192000).contains(&rate) {
+            return Err("Capture requires 8–192 kHz");
+        }
+        if pcm.len() < 512 {
+            return Err("Capture too short for body analysis");
+        }
+
+        let mono: Vec<f32> = pcm
+            .iter()
+            .map(|&[l, r]| (l as f32 + r as f32) / 65536.0)
+            .collect();
+        let max_abs = mono.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        if max_abs < 1e-4 {
+            return Err("Silent input");
+        }
+
+        // Choose window size balancing frequency and temporal decay resolution.
+        let size: usize = if mono.len() >= 4096 { 2048 } else { 1024 };
+        let hop: usize = ((mono.len().saturating_sub(size)) / 96).clamp(size / 8, size / 2);
+        let rate_f = rate as f32;
+        let window: Vec<f32> = (0..size)
+            .map(|i| 0.5 * (1.0 - (TAU * i as f32 / size as f32).cos()))
+            .collect();
+        let win_sum: f32 = window.iter().sum();
+
+        // Compute frame starts spanning the capture.
+        let mut frame_starts = Vec::new();
+        let mut pos = 0usize;
+        while pos + size <= mono.len() {
+            frame_starts.push(pos);
+            pos += hop;
+        }
+        if frame_starts.is_empty() {
+            frame_starts.push(0);
+        }
+        // If only a single full frame fits, pad it cleanly.
+        if frame_starts.len() < 2 {
+            return Err("Capture too short for decay tracking");
+        }
+
+        let fft = FftPlanner::new().plan_fft_forward(size);
+        let mut buf = vec![Complex32::new(0.0, 0.0); size];
+        let mut mag_db = vec![0.0f32; size / 2 + 1];
+        let min_bin = ((40.0 * size as f32 / rate_f).ceil() as usize).max(1);
+        let max_bin = (size / 2 - 1).min(((rate_f * 0.45) * size as f32 / rate_f) as usize);
+
+        // Locate global peak spectral level across frames to establish noise floor.
+        let mut frame_peaks: Vec<Vec<(f32, f32)>> = Vec::with_capacity(frame_starts.len());
+        let mut frame_rms: Vec<f32> = Vec::with_capacity(frame_starts.len());
+        let mut global_max_db = -140.0f32;
+
+        for &start in &frame_starts {
+            let mut sum_sq = 0.0f32;
+            for i in 0..size {
+                let s = mono.get(start + i).copied().unwrap_or(0.0);
+                sum_sq += s * s;
+                buf[i] = Complex32::new(s * window[i], 0.0);
+            }
+            frame_rms.push((sum_sq / size as f32).sqrt());
+            fft.process(&mut buf);
+
+            for (k, c) in buf[..=size / 2].iter().enumerate() {
+                let norm = (c.norm() * 2.0 / win_sum.max(1.0)).max(1e-7);
+                mag_db[k] = 20.0 * norm.log10();
+            }
+
+            let mut frame_max = -140.0f32;
+            let mut raw = Vec::new();
+            for k in min_bin..max_bin {
+                let beta = mag_db[k];
+                let alpha = mag_db[k - 1];
+                let gamma = mag_db[k + 1];
+                if beta > alpha && beta >= gamma {
+                    let denom = alpha - 2.0 * beta + gamma;
+                    let p = if denom.abs() > 1e-6 {
+                        (0.5 * (alpha - gamma) / denom).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    };
+                    let freq = (k as f32 + p) * rate_f / size as f32;
+                    let db = beta - 0.25 * (alpha - gamma) * p;
+                    if db > frame_max {
+                        frame_max = db;
+                    }
+                    raw.push((freq, db));
+                }
+            }
+            if frame_max > global_max_db {
+                global_max_db = frame_max;
+            }
+            // Keep top 48 peaks per frame to bound tracking work.
+            raw.sort_by(|a, b| b.1.total_cmp(&a.1));
+            raw.truncate(48);
+            frame_peaks.push(raw);
+        }
+
+        let noise_floor_db = global_max_db - 66.0;
+        let peak_rms = frame_rms.iter().copied().fold(0.0f32, f32::max);
+        let onset_frame = frame_rms
+            .iter()
+            .position(|&r| r >= peak_rms * 0.15)
+            .unwrap_or(0);
+
+        struct Track {
+            points: Vec<(f32, f32, f32)>, // (time_s, freq_hz, amp_db)
+            last_freq: f32,
+            last_db: f32,
+            missed: usize,
+        }
+
+        let mut active: Vec<Track> = Vec::new();
+        let mut finished: Vec<Track> = Vec::new();
+
+        for (fi, peaks) in frame_peaks.iter().enumerate().skip(onset_frame) {
+            let t = (frame_starts[fi] - frame_starts[onset_frame]) as f32 / rate_f;
+            let filtered: Vec<(f32, f32)> = peaks
+                .iter()
+                .copied()
+                .filter(|&(_, db)| db >= noise_floor_db)
+                .collect();
+            let mut used = vec![false; filtered.len()];
+
+            // Match strongest active tracks first.
+            let mut order: Vec<usize> = (0..active.len()).collect();
+            order.sort_by(|&a, &b| active[b].last_db.total_cmp(&active[a].last_db));
+
+            for ti in order {
+                let track = &mut active[ti];
+                let tol = (track.last_freq * 0.035).max(18.0);
+                let mut best: Option<(usize, f32)> = None;
+                for (pi, &(freq, _)) in filtered.iter().enumerate() {
+                    if used[pi] {
+                        continue;
+                    }
+                    let diff = (freq - track.last_freq).abs();
+                    if diff <= tol && best.is_none_or(|(_, bd)| diff < bd) {
+                        best = Some((pi, diff));
+                    }
+                }
+                if let Some((pi, _)) = best {
+                    used[pi] = true;
+                    let (freq, db) = filtered[pi];
+                    track.last_freq = 0.75 * track.last_freq + 0.25 * freq;
+                    track.last_db = db;
+                    track.missed = 0;
+                    track.points.push((t, freq, db));
+                } else {
+                    track.missed += 1;
+                }
+            }
+
+            // Retire lost tracks.
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].missed > 2 {
+                    finished.push(active.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+
+            // Spawn new tracks for unmatched peaks.
+            for (pi, &(freq, db)) in filtered.iter().enumerate() {
+                if !used[pi] {
+                    active.push(Track {
+                        points: vec![(t, freq, db)],
+                        last_freq: freq,
+                        last_db: db,
+                        missed: 0,
+                    });
+                }
+            }
+        }
+        finished.extend(active);
+
+        struct Candidate {
+            freq: f32,
+            amp_lin: f32,
+            rt60: f32,
+            score: f32,
+        }
+
+        let mut candidates = Vec::new();
+        for track in finished {
+            if track.points.len() < 3 {
+                continue;
+            }
+            let (peak_idx, &(_, _, peak_db)) = track
+                .points
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1 .2.total_cmp(&b.1 .2))
+                .unwrap();
+            let decay_floor = (peak_db - 48.0).max(noise_floor_db + 6.0);
+            let decay_pts: Vec<(f32, f32)> = track.points[peak_idx..]
+                .iter()
+                .copied()
+                .take_while(|&(_, _, db)| db >= decay_floor)
+                .map(|(t, _, db)| (t, db))
+                .collect();
+
+            // Amplitude-weighted frequency estimate over the track.
+            let (mut wsum, mut fsum) = (0.0f64, 0.0f64);
+            for &(_, f, db) in &track.points {
+                let w = 10.0f64.powf((db - peak_db) as f64 / 20.0);
+                wsum += w;
+                fsum += w * f as f64;
+            }
+            let freq_est = (fsum / wsum.max(1e-12)) as f32;
+            if !(30.0..=rate_f * 0.45).contains(&freq_est) {
+                continue;
+            }
+
+            // OLS linear regression on log-magnitude (dB) vs time (s) for RT60.
+            let rt60 = if decay_pts.len() >= 3 {
+                let n = decay_pts.len() as f64;
+                let mean_t = decay_pts.iter().map(|&(t, _)| t as f64).sum::<f64>() / n;
+                let mean_db = decay_pts.iter().map(|&(_, db)| db as f64).sum::<f64>() / n;
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for &(t, db) in &decay_pts {
+                    let dt = t as f64 - mean_t;
+                    num += dt * (db as f64 - mean_db);
+                    den += dt * dt;
+                }
+                if den > 1e-9 {
+                    let slope = num / den; // dB / s
+                    if slope < -0.5 {
+                        (-60.0 / slope).clamp(0.01, 20.0) as f32
+                    } else {
+                        12.0
+                    }
+                } else {
+                    1.0
+                }
+            } else {
+                let t0 = track.points[peak_idx].0;
+                let t1 = track.points.last().unwrap().0;
+                let dt = (t1 - t0).max(0.01);
+                let drop = (peak_db - track.points.last().unwrap().2).max(3.0);
+                (dt * 60.0 / drop).clamp(0.02, 12.0)
+            };
+
+            let amp_lin = 10.0f32.powf((peak_db - global_max_db) / 20.0);
+            let score = amp_lin * rt60.sqrt();
+            candidates.push(Candidate {
+                freq: freq_est,
+                amp_lin,
+                rt60,
+                score,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Err("No resonant modes detected");
+        }
+
+        // Select top candidates with deduplication so sidelobes do not steal mode slots.
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut selected: Vec<Candidate> = Vec::with_capacity(BODY_MODES);
+        for c in candidates {
+            if selected
+                .iter()
+                .any(|s| ((c.freq - s.freq).abs() / s.freq.max(1.0)) < 0.025)
+            {
+                continue;
+            }
+            selected.push(c);
+            if selected.len() == BODY_MODES {
+                break;
+            }
+        }
+
+        if selected.is_empty() {
+            return Err("No resonant modes detected");
+        }
+
+        selected.sort_by(|a, b| a.freq.total_cmp(&b.freq));
+
+        // Use lowest strong mode as playable fundamental reference.
+        let peak_amp = selected
+            .iter()
+            .fold(0.0f32, |a, c| a.max(c.amp_lin))
+            .max(1e-6);
+        let fundamental_hz = selected
+            .iter()
+            .find(|c| c.amp_lin >= peak_amp * 0.18 && c.freq >= 45.0)
+            .or_else(|| selected.first())
+            .map_or(261.6256, |c| c.freq)
+            .clamp(20.0, 20000.0);
+
+        let mut modes = [BodyMode::default(); BODY_MODES];
+        for (slot, c) in modes.iter_mut().zip(selected.iter()) {
+            *slot = BodyMode {
+                ratio: (c.freq / fundamental_hz).clamp(0.125, 32.0),
+                gain: (c.amp_lin / peak_amp).clamp(0.0, 1.0),
+                rt60: c.rt60.clamp(0.01, 20.0),
+            };
+        }
+
+        Ok(Self {
+            name,
+            fundamental_hz,
+            mode_count: selected.len(),
+            modes,
+        })
+    }
+}
+
 pub struct BodyModePreview {
     pub ratio: f32,
     pub gain: f32,
     pub decay_weight: f32,
 }
 
+fn parametric_body_mode(k: &[f32; N], i: usize) -> BodyMode {
+    let n = i as f32 + 1.;
+    let ratio = body_mode_ratio(k[225], i, k[233]);
+    let gain = ((n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])).abs();
+    let base_time = 0.03 + 16. * k[228].powi(2);
+    let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
+    let tune = (4. * (k[231] - 0.5)).exp2();
+    let freq_scale = (ratio * tune).max(0.1).powf(1.25);
+    let damp_scale = n * (1. - fd) + freq_scale * fd;
+    let rt60 = (base_time / (1. + k[229] * damp_scale * 0.65)).max(0.002);
+    BodyMode { ratio, gain, rt60 }
+}
+
+fn morph_body_mode(a: BodyMode, b: BodyMode, t: f32) -> BodyMode {
+    let ra = a.ratio.max(0.05);
+    let rb = b.ratio.max(0.05);
+    let da = a.rt60.max(0.002);
+    let db = b.rt60.max(0.002);
+    BodyMode {
+        ratio: (ra.ln() + t * (rb.ln() - ra.ln())).exp(),
+        gain: a.gain + t * (b.gain - a.gain),
+        rt60: (da.ln() + t * (db.ln() - da.ln())).exp(),
+    }
+}
+
+/// Blend resonator modes across the live profile and active Slide/Orbit scenes.
+/// Returns `(modes, mode_count)`.
+pub fn morph_body_modes(
+    k: &[f32; N],
+    library: &crate::assets::Library,
+    cue: usize,
+    weights: &[f32; SLOTS.len()],
+) -> ([BodyMode; BODY_MODES], usize) {
+    let base_prof = library.body_at(cue);
+    let mut count = base_prof.map_or(BODY_MODES, |p| p.mode_count);
+    let mut modes = std::array::from_fn(|i| {
+        if let Some(p) = base_prof {
+            if i < p.mode_count {
+                p.modes[i]
+            } else {
+                BodyMode::default()
+            }
+        } else {
+            parametric_body_mode(k, i)
+        }
+    });
+
+    blend_steps(*weights, |scene_idx, amount| {
+        let target_prof = library.body_at(FIRST + scene_idx);
+        let t = amount.unwrap_or(1.0);
+        let target_count = target_prof.map_or(BODY_MODES, |p| p.mode_count);
+        let next_count = count.max(target_count).min(BODY_MODES);
+        for (i, mode) in modes[..next_count].iter_mut().enumerate() {
+            let target = if let Some(p) = target_prof {
+                if i < p.mode_count {
+                    p.modes[i]
+                } else {
+                    BodyMode {
+                        ratio: mode.ratio.max(1.0),
+                        gain: 0.0,
+                        rt60: mode.rt60.max(0.02),
+                    }
+                }
+            } else {
+                parametric_body_mode(k, i)
+            };
+            let current = if i < count {
+                *mode
+            } else {
+                BodyMode {
+                    ratio: target.ratio.max(1.0),
+                    gain: 0.0,
+                    rt60: target.rt60.max(0.02),
+                }
+            };
+            *mode = if amount.is_none() {
+                target
+            } else {
+                morph_body_mode(current, target, t)
+            };
+        }
+        count = if amount.is_none() {
+            target_count
+        } else {
+            next_count
+        };
+    });
+
+    (modes, count)
+}
+
 pub fn body_mode_preview(k: &[f32; N], i: usize) -> BodyModePreview {
+    body_mode_preview_for(k, i, None)
+}
+
+pub fn body_mode_preview_for(
+    k: &[f32; N],
+    i: usize,
+    profile: Option<&BodyProfile>,
+) -> BodyModePreview {
+    if let Some(p) = profile {
+        let m = if i < p.mode_count {
+            p.modes[i]
+        } else {
+            return BodyModePreview {
+                ratio: 1.0,
+                gain: 0.0,
+                decay_weight: 0.0,
+            };
+        };
+        let n = i as f32 + 1.;
+        let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
+        let tune = (4. * (k[231] - 0.5)).exp2();
+        let freq_scale = (m.ratio * tune).max(0.1).powf(1.25);
+        let damp_scale = n * (1. - fd) + freq_scale * fd;
+        let decay_scale = (4. * (k[228] - 0.5)).exp2();
+        let rt60 = (m.rt60 * decay_scale / (1. + k[229] * damp_scale * 0.65)).clamp(0.002, 20.0);
+        let decay_weight = (rt60 / (rt60 + 0.5)).clamp(0.0, 1.0);
+        let gain = m.gain * (m.ratio.max(0.5)).powf((k[232] - 0.5) * 0.8);
+        return BodyModePreview {
+            ratio: m.ratio,
+            gain,
+            decay_weight,
+        };
+    }
     let n = i as f32 + 1.;
     let ratio = body_mode_ratio(k[225], i, k[233]);
     let raw_gain = ((n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])).abs();
@@ -1090,6 +1563,7 @@ struct Mode {
 pub struct Body {
     modes: [Mode; 32],
     mode_inputs: [f32; 12],
+    captured_key: u64,
     seed: u32,
     age: f32,
     count: usize,
@@ -1121,9 +1595,10 @@ impl Body {
             k[BODY_REL_DAMP],
             rel_flag,
         ];
-        if self.count == count && self.mode_inputs == inputs {
+        if self.captured_key == 0 && self.count == count && self.mode_inputs == inputs {
             return;
         }
+        self.captured_key = 0;
         self.count = count;
         self.mode_inputs = inputs;
         let base = hz * (4. * (k[231] - 0.5)).exp2();
@@ -1162,6 +1637,98 @@ impl Body {
         }
     }
 
+    fn prepare_modes_captured(
+        &mut self,
+        k: &[f32; N],
+        hz: f32,
+        rate: f32,
+        eco: bool,
+        released: bool,
+        library: &crate::assets::Library,
+        cue: usize,
+        weights: &[f32; SLOTS.len()],
+    ) {
+        let mut key = 0xcbf29ce484222325u64;
+        key = mix_u64(key, cue as u32);
+        for &w in weights {
+            key = mix_u64(key, w.to_bits());
+        }
+        let ptr_mix = library.body_at(cue).map_or(0usize, |p| p as *const _ as usize);
+        key = mix_u64(key, ptr_mix as u32);
+        key = mix_u64(key, (ptr_mix >> 32) as u32);
+        for i in 0..SLOTS.len() {
+            if weights[i] > 0. {
+                let p = library.body_at(FIRST + i).map_or(0usize, |p| p as *const _ as usize);
+                key = mix_u64(key, p as u32);
+                key = mix_u64(key, (p >> 32) as u32);
+            }
+        }
+        let key = key.max(1);
+
+        let (morphed, morphed_count) = morph_body_modes(k, library, cue, weights);
+        let raw_count = (4 + pick(k[236], 29)).min(morphed_count.max(1));
+        let count = if eco { raw_count.min(12) } else { raw_count };
+        let rel_flag = if released { 1. } else { 0. };
+        let inputs = [
+            hz,
+            rate,
+            k[225],
+            k[228],
+            k[229],
+            k[BODY_FREQ_DAMP],
+            k[231],
+            k[232],
+            k[233],
+            k[235],
+            k[BODY_REL_DAMP],
+            rel_flag,
+        ];
+        if self.captured_key == key && self.count == count && self.mode_inputs == inputs {
+            return;
+        }
+        self.captured_key = key;
+        self.count = count;
+        self.mode_inputs = inputs;
+
+        let base = hz * (4. * (k[231] - 0.5)).exp2();
+        let stiffness = k[233];
+        let b = 0.045 * stiffness * stiffness;
+        let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
+        let rel_damp = k[BODY_REL_DAMP].clamp(0., 1.);
+        let decay_scale = (4. * (k[228] - 0.5)).exp2();
+        let tilt = (k[232] - 0.5) * 0.8;
+        let mut sum_sq = 0f32;
+        for (i, mode) in self.modes[..self.count].iter_mut().enumerate() {
+            let n = i as f32 + 1.;
+            let m = morphed[i];
+            let ratio = m.ratio * (1. + b * (n - 1.).powi(2)).sqrt();
+            let freq = base * ratio;
+            let angle = TAU * (freq / rate).min(0.46);
+            let freq_scale = (freq / 261.6256).max(0.1).powf(1.25);
+            let damp_scale = n * (1. - fd) + freq_scale * fd;
+            let mut time = m.rt60.max(0.002) * decay_scale / (1. + k[229] * damp_scale * 0.65);
+            if released && rel_damp > 0.0001 {
+                let rel_rate = 1. + 24. * rel_damp * rel_damp * (1. + 0.35 * (n - 1.).min(8.));
+                time /= rel_rate;
+            }
+            let decay = (-6.91 / (time.max(0.002) * rate)).exp();
+            let (s, c) = angle.sin_cos();
+            mode.a = c * decay;
+            mode.b = s * decay;
+            mode.gain = if freq < rate * 0.45 {
+                let g = m.gain * (m.ratio.max(0.5)).powf(tilt);
+                sum_sq += g * g;
+                g
+            } else {
+                0.
+            };
+        }
+        let norm = 1.15 / sum_sq.sqrt().max(0.5);
+        for mode in &mut self.modes[..self.count] {
+            mode.gain *= norm;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn tick_expressive(
         &mut self,
@@ -1175,12 +1742,44 @@ impl Body {
         eco: bool,
         released: bool,
     ) -> f32 {
+        self.tick_expressive_with_body(
+            k,
+            input,
+            ext_exciter,
+            hz,
+            rate,
+            dz,
+            touch_mode,
+            eco,
+            released,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_expressive_with_body(
+        &mut self,
+        k: &[f32; N],
+        input: f32,
+        ext_exciter: f32,
+        hz: f32,
+        rate: f32,
+        dz: f32,
+        touch_mode: bool,
+        eco: bool,
+        released: bool,
+        body_source: Option<(&crate::assets::Library, usize, &[f32; SLOTS.len()])>,
+    ) -> f32 {
         if k[BODY] == 0. {
             return input;
         }
         if self.until == 0 || released != self.was_released {
             self.was_released = released;
-            self.prepare_modes(k, hz, rate, eco, released);
+            if let Some((library, cue, weights)) = body_source {
+                self.prepare_modes_captured(k, hz, rate, eco, released, library, cue, weights);
+            } else {
+                self.prepare_modes(k, hz, rate, eco, released);
+            }
             self.until = 32;
         }
         self.until -= 1;
@@ -1333,6 +1932,362 @@ fn body_freq_damp_release_damp_and_feedback_behave_as_expected() {
         peak = peak.max(y.abs());
     }
     assert!(peak > 0.1, "expected feedback body output, got {peak}");
+}
+
+#[test]
+fn capture_body_tracks_partials_and_rt60_decays() {
+    let rate = 48000u32;
+    let len = (rate * 2) as usize;
+    let freqs = [220.0f32, 605.0, 1180.0, 1890.0, 2740.0];
+    let amps = [1.0f32, 0.7, 0.5, 0.3, 0.15];
+    let rt60s = [1.8f32, 1.2, 0.7, 0.4, 0.25];
+
+    let pcm: Vec<[i16; 2]> = (0..len)
+        .map(|i| {
+            let t = i as f32 / rate as f32;
+            let attack = (t / 0.002).min(1.0);
+            let mut s = 0.0f32;
+            for ((&f, &a), &rt60) in freqs.iter().zip(&amps).zip(&rt60s) {
+                s += a * (-6.907755 * t / rt60).exp() * (TAU * f * t).sin();
+            }
+            let v = (attack * s * 0.32 * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            [v, v]
+        })
+        .collect();
+
+    let profile = BodyProfile::from_pcm(&pcm, rate, "Test ping".into()).expect("profile");
+    assert!(profile.valid());
+    assert!(
+        (profile.fundamental_hz - 220.0).abs() / 220.0 < 0.02,
+        "expected ~220 Hz fundamental, got {}",
+        profile.fundamental_hz
+    );
+    assert!(
+        profile.mode_count >= 5,
+        "expected >= 5 modes, got {}",
+        profile.mode_count
+    );
+
+    for (idx, ((&f, &a), &rt60)) in freqs.iter().zip(&amps).zip(&rt60s).enumerate() {
+        let expected_ratio = f / freqs[0];
+        let matched = profile.modes[..profile.mode_count]
+            .iter()
+            .min_by(|m1, m2| {
+                (m1.ratio - expected_ratio)
+                    .abs()
+                    .total_cmp(&(m2.ratio - expected_ratio).abs())
+            })
+            .expect("matched mode");
+        assert!(
+            (matched.ratio - expected_ratio).abs() / expected_ratio < 0.025,
+            "mode {idx}: expected ratio {expected_ratio:.3}, got {:.3}",
+            matched.ratio
+        );
+        assert!(
+            (matched.gain - a).abs() < 0.2,
+            "mode {idx}: expected gain {a:.3}, got {:.3}",
+            matched.gain
+        );
+        assert!(
+            (matched.rt60 - rt60).abs() / rt60 < 0.30,
+            "mode {idx}: expected rt60 {rt60:.3}s, got {:.3}s",
+            matched.rt60
+        );
+    }
+}
+
+#[test]
+fn capture_body_rejects_silent_and_morphs_across_scenes() {
+    let silent = vec![[0i16; 2]; 8192];
+    assert!(BodyProfile::from_pcm(&silent, 48000, "Silent".into()).is_err());
+
+    let mut lib = crate::assets::Library::default();
+    let mut prof_a = BodyProfile {
+        name: "Body A".into(),
+        fundamental_hz: 220.0,
+        mode_count: 2,
+        modes: [BodyMode::default(); BODY_MODES],
+    };
+    prof_a.modes[0] = BodyMode {
+        ratio: 1.0,
+        gain: 1.0,
+        rt60: 1.0,
+    };
+    prof_a.modes[1] = BodyMode {
+        ratio: 2.0,
+        gain: 0.4,
+        rt60: 0.5,
+    };
+
+    let mut prof_b = BodyProfile {
+        name: "Body B".into(),
+        fundamental_hz: 220.0,
+        mode_count: 2,
+        modes: [BodyMode::default(); BODY_MODES],
+    };
+    prof_b.modes[0] = BodyMode {
+        ratio: 1.0,
+        gain: 0.6,
+        rt60: 4.0,
+    };
+    prof_b.modes[1] = BodyMode {
+        ratio: 4.0,
+        gain: 1.0,
+        rt60: 2.0,
+    };
+
+    lib.body = Some(std::sync::Arc::new(prof_a));
+    lib.store(0, &crate::modulation::Design::default());
+    std::sync::Arc::make_mut(lib.snapshots[0].as_mut().unwrap()).body =
+        Some(std::sync::Arc::new(prof_b));
+
+    let k = Patch::default().knobs;
+    let mut weights = [0.0f32; SLOTS.len()];
+    weights[0] = 0.5;
+    let (morphed, count) = morph_body_modes(&k, &lib, 0, &weights);
+    assert_eq!(count, 2);
+    // Log-midpoint of 2.0 and 4.0 is sqrt(8) ~= 2.828.
+    assert!((morphed[1].ratio - 8.0f32.sqrt()).abs() < 0.02);
+    // Linear midpoint of 0.4 and 1.0 is 0.7.
+    assert!((morphed[1].gain - 0.7).abs() < 0.02);
+    // Log-midpoint of 0.5 and 2.0 is 1.0.
+    assert!((morphed[1].rt60 - 1.0).abs() < 0.02);
+
+    // Verify resonator renders finite output while morphing across Slide/Orbit weights.
+    let mut body = Body::default();
+    let mut mk = k;
+    mk[BODY] = 1.0;
+    mk[226] = 0.6;
+    mk[228] = 0.5;
+    mk[229] = 0.0;
+    mk[236] = 1.0;
+    let mut energy = 0.0f32;
+    for i in 0..8000 {
+        weights[0] = (i as f32 / 8000.0).clamp(0.0, 1.0);
+        let y = body.tick_expressive_with_body(
+            &mk,
+            0.0,
+            0.0,
+            220.0,
+            48000.0,
+            0.0,
+            false,
+            false,
+            false,
+            Some((&lib, 0, &weights)),
+        );
+        assert!(y.is_finite());
+        energy += y.abs();
+    }
+    assert!(energy > 10.0, "expected audible morphed body output, got {energy}");
+}
+
+#[test]
+#[ignore]
+fn capture_body_generate_examples() {
+    use rustfft::{num_complex::Complex32, FftPlanner};
+    use std::path::Path;
+
+    let out_dir = Path::new(
+        "/Users/ferg/.gemini/antigravity/brain/2d64a176-2a86-4b13-a31c-a387c4a323ab/scratch/examples/capture-body",
+    );
+    std::fs::create_dir_all(out_dir).expect("create output dir");
+
+    let rate = 48000u32;
+    let sr = rate as f32;
+
+    // Synthesize a 2s resonant glass/chime object ping with distinct inharmonic modes & RT60s.
+    let src_len = (rate * 2) as usize;
+    let freqs = [261.63f32, 718.0, 1342.0, 2110.0, 2985.0, 4120.0, 5490.0];
+    let amps = [1.0f32, 0.72, 0.58, 0.36, 0.24, 0.14, 0.08];
+    let rt60s = [1.9f32, 1.35, 0.92, 0.58, 0.36, 0.22, 0.14];
+    let mut seed = 0x1234_5678u32;
+    let source_pcm: Vec<[i16; 2]> = (0..src_len)
+        .map(|i| {
+            let t = i as f32 / sr;
+            let attack = (t / 0.0015).min(1.0);
+            let click = (2.0 * random(&mut seed) - 1.0) * 0.25 * (-t * 400.0).exp();
+            let mut l = click;
+            let mut r = click;
+            for (idx, ((&f, &a), &rt60)) in freqs.iter().zip(&amps).zip(&rt60s).enumerate() {
+                let env = a * (-6.907755 * t / rt60).exp();
+                let spread = if idx % 2 == 0 { 0.999 } else { 1.001 };
+                l += env * (TAU * f * t).sin();
+                r += env * (TAU * f * spread * t).sin();
+            }
+            let norm = 0.26;
+            [
+                (attack * l * norm * 32767.0).round().clamp(-32768.0, 32767.0) as i16,
+                (attack * r * norm * 32767.0).round().clamp(-32768.0, 32767.0) as i16,
+            ]
+        })
+        .collect();
+
+    let profile =
+        BodyProfile::from_pcm(&source_pcm, rate, "Glass ping".into()).expect("capture profile");
+
+    let mut lib = crate::assets::Library::default();
+    lib.body = Some(std::sync::Arc::new(profile.clone()));
+
+    let write_wav = |name: &str, samples: &[[i16; 2]]| {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(out_dir.join(name), spec).expect("wav writer");
+        for &[l, r] in samples {
+            w.write_sample(l).unwrap();
+            w.write_sample(r).unwrap();
+        }
+        w.finalize().unwrap();
+    };
+
+    let render_sequence = |captured: bool| -> Vec<[i16; 2]> {
+        // 4 struck notes (C3, G3, C4, E4; 0.8s each) + 1 bowed sustained note (A3; 1.5s)
+        let notes: &[(f32, usize, f32)] = &[
+            (130.81, (sr * 0.8) as usize, 0.0),
+            (196.00, (sr * 0.8) as usize, 0.0),
+            (261.63, (sr * 0.8) as usize, 0.0),
+            (329.63, (sr * 0.8) as usize, 0.0),
+            (220.00, (sr * 1.5) as usize, 0.55),
+        ];
+        let total = notes.iter().map(|&(_, n, _)| n).sum();
+        let mut out = Vec::with_capacity(total);
+        let weights = [0.0f32; SLOTS.len()];
+        let mut k = Patch::default().knobs;
+        k[BODY] = 1.0;
+        k[225] = 1.0 / 6.0; // Glass material for stock comparison
+        k[228] = 0.5;
+        k[229] = 0.08;
+        k[BODY_FREQ_DAMP] = 0.35;
+        k[231] = 0.5;
+        k[232] = 0.5;
+        k[233] = 0.0;
+        k[235] = 0.5;
+        k[236] = 1.0;
+        k[BODY_REL_DAMP] = 0.3;
+
+        for (note_idx, &(hz, frames, bow)) in notes.iter().enumerate() {
+            k[226] = if bow > 0.0 { 0.25 } else { 0.72 };
+            k[227] = bow;
+            let mut body_l = Body::default();
+            let mut body_r = Body::default();
+            body_r.seed = 0x9e37_79b9 ^ (note_idx as u32);
+            let rel_at = (frames as f32 * 0.82) as usize;
+            for i in 0..frames {
+                let released = i >= rel_at;
+                let src = captured.then_some((&lib, 0, &weights));
+                let l = body_l.tick_expressive_with_body(
+                    &k, 0.0, 0.0, hz, sr, 0.0, false, false, released, src,
+                );
+                let r = body_r.tick_expressive_with_body(
+                    &k,
+                    0.0,
+                    0.0,
+                    hz * 1.0012,
+                    sr,
+                    0.0,
+                    false,
+                    false,
+                    released,
+                    src,
+                );
+                out.push([
+                    (l * 0.75 * 32767.0).round().clamp(-32768.0, 32767.0) as i16,
+                    (r * 0.75 * 32767.0).round().clamp(-32768.0, 32767.0) as i16,
+                ]);
+            }
+        }
+        out
+    };
+
+    let before_pcm = render_sequence(false);
+    let after_pcm = render_sequence(true);
+
+    write_wav("source.wav", &source_pcm);
+    write_wav("before.wav", &before_pcm);
+    write_wav("after.wav", &after_pcm);
+
+    let stats = |pcm: &[[i16; 2]]| -> (f32, f32) {
+        let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        for &[l, r] in pcm {
+            let fl = l as f32 / 32768.0;
+            let fr = r as f32 / 32768.0;
+            peak = peak.max(fl.abs()).max(fr.abs());
+            sum_sq += (fl * fl + fr * fr) as f64;
+        }
+        let rms = (sum_sq / (pcm.len() * 2) as f64).sqrt() as f32;
+        (
+            20.0 * peak.max(1e-7).log10(),
+            20.0 * rms.max(1e-7).log10(),
+        )
+    };
+
+    // Compare FFT log-magnitude spectrum on the C4 note (note index 2).
+    let c4_offset = (sr * 1.6) as usize;
+    let fft_len = 8192;
+    let fft = FftPlanner::new().plan_fft_forward(fft_len);
+    let spec_vec = |pcm: &[[i16; 2]], offset: usize| -> Vec<f32> {
+        let mut buf: Vec<Complex32> = (0..fft_len)
+            .map(|i| {
+                let [l, r] = pcm.get(offset + i).copied().unwrap_or([0, 0]);
+                let w = 0.5 * (1.0 - (TAU * i as f32 / fft_len as f32).cos());
+                Complex32::new(((l as f32 + r as f32) / 65536.0) * w, 0.0)
+            })
+            .collect();
+        fft.process(&mut buf);
+        let max_m = buf[1..fft_len / 2]
+            .iter()
+            .fold(1e-7f32, |a, c| a.max(c.norm()));
+        buf[1..fft_len / 2]
+            .iter()
+            .map(|c| (20.0 * (c.norm() / max_m).max(1e-4).log10() + 80.0).max(0.0))
+            .collect()
+    };
+    let cosine = |a: &[f32], b: &[f32]| -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            dot += (x * y) as f64;
+            na += (x * x) as f64;
+            nb += (y * y) as f64;
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+    };
+    let s_src = spec_vec(&source_pcm, 0);
+    let s_bef = spec_vec(&before_pcm, c4_offset);
+    let s_aft = spec_vec(&after_pcm, c4_offset);
+
+    let (src_pk, src_rms) = stats(&source_pcm);
+    let (bef_pk, bef_rms) = stats(&before_pcm);
+    let (aft_pk, aft_rms) = stats(&after_pcm);
+
+    println!(
+        "CAPTURE_BODY_METRICS: modes={} f0={:.2}Hz src=({:.2}dBpk/{:.2}dBrms) before=({:.2}dBpk/{:.2}dBrms cos={:.4}) after=({:.2}dBpk/{:.2}dBrms cos={:.4})",
+        profile.mode_count,
+        profile.fundamental_hz,
+        src_pk,
+        src_rms,
+        bef_pk,
+        bef_rms,
+        cosine(&s_src, &s_bef),
+        aft_pk,
+        aft_rms,
+        cosine(&s_src, &s_aft),
+    );
+    for (i, m) in profile.modes[..profile.mode_count].iter().enumerate() {
+        println!(
+            "  mode[{i}]: ratio={:.4} ({:.1}Hz) gain={:.3} rt60={:.3}s",
+            m.ratio,
+            m.ratio * profile.fundamental_hz,
+            m.gain,
+            m.rt60
+        );
+    }
 }
 
 pub const BINS: usize = 24;
