@@ -67,7 +67,11 @@ pub const NOISE_END: usize = NOISE_RING + 7;
 pub const FILTER_MODE_Y: [usize; FILTERS] = [NOISE_END, NOISE_END + 1, NOISE_END + 2];
 pub const FILTER_SPREAD: [usize; FILTERS] = [242, NOISE_END + 3, NOISE_END + 4];
 pub const BODY_REL_DAMP: usize = NOISE_END + 5;
-pub const N: usize = BODY_REL_DAMP + 1;
+pub const BODY_B_MATERIAL: usize = NOISE_END + 6;
+pub const BODY_B_TUNE: usize = NOISE_END + 7;
+pub const BODY_COUPLING: usize = NOISE_END + 8;
+pub const BODY_COUPLING_PRESS: usize = NOISE_END + 9;
+pub const N: usize = BODY_COUPLING_PRESS + 1;
 
 pub const fn matrix_key(group: usize, to: usize, from: usize) -> usize {
     if to == 3 {
@@ -389,7 +393,7 @@ pub const GROUPS: [(usize, &str); 49] = [
     (454, "Osc symmetry"),
     (457, "Noise modulation"),
 ];
-pub const DESTINATIONS: [usize; 477] = [
+pub const DESTINATIONS: [usize; 481] = [
     // Osc A
     0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
     // A · Sampler
@@ -434,7 +438,7 @@ pub const DESTINATIONS: [usize; 477] = [
     196, 197, 199, 200, 201, 209,
     // Resonance
     224, 225, 226, 227, 228, 229, BODY_FREQ_DAMP, 231, 232, 233, BODY_FEEDBACK, 235, 236, 237,
-    BODY_REL_DAMP,
+    BODY_REL_DAMP, BODY_B_MATERIAL, BODY_B_TUNE, BODY_COUPLING, BODY_COUPLING_PRESS,
     // A · Drift
     238, 239, 240, 243, 246, 247, 248,
     // Transfer curve
@@ -1020,6 +1024,10 @@ pub const NAMES: [&str; N] = [
     "F2 cutoff spread",
     "F3 cutoff spread",
     "Rel damp",
+    "B material",
+    "B tune",
+    "Coupling",
+    "Pressure coupling",
 ];
 
 pub fn bipolar(i: usize) -> bool {
@@ -1072,6 +1080,7 @@ pub fn readout(i: usize, n: f32) -> String {
     }
 
     match variation_key(i) {
+        BODY_B_MATERIAL | BODY_B_TUNE => crate::studio::label(i, n),
         i if FILTER_MODE_Y.contains(&i) => format!("{:.0}%", n * 100.),
         i if FILTER_SPREAD.contains(&i) => format!("{:.0}%", n * 100.),
         FX_EXT..FX_END => crate::effects::readout(i, n),
@@ -1662,6 +1671,10 @@ impl Default for Patch {
                 0., 0., 0., // Filter response Y (F1, F2, F3)
                 0., 0., // Filter cutoff spread (F2, F3)
                 0., // Body release damp
+                0., // Body B material (Wood)
+                0.5, // Body B tune (0 st)
+                0., // Body coupling
+                0., // Body pressure-to-coupling
             ],
             depth: [[0.; N]; SOURCES.len()],
         };

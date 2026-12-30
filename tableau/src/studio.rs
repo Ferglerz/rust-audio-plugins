@@ -78,7 +78,7 @@ pub fn choices(i: usize) -> Option<&'static [&'static str]> {
         182 | 189 => &OPS,
         183 | 184 | 190 | 191 => &SOURCES,
         199 => &["Manual", "Loop", "Reverse", "Bounce", "Random", "Free"],
-        225 => &[
+        225 | BODY_B_MATERIAL => &[
             "Wood", "Glass", "Metal", "String", "Membrane", "Ceramic", "Custom",
         ],
 
@@ -92,7 +92,7 @@ pub fn label(i: usize, n: f32) -> String {
     }
     match i {
         160 | 167 | 354 => format!("+{:.1} ms", 60. * n * n),
-        231 => format!("{:+.1} st", 48. * (n - 0.5)),
+        231 | BODY_B_TUNE => format!("{:+.1} st", 48. * (n - 0.5)),
         236 => format!("{}", 4 + pick(n, 29)),
         248 => format!("{:.2} Hz", 0.05 + 1.8 * n),
         _ => format!("{:.1}%", 100. * n),
@@ -159,6 +159,10 @@ pub fn help(i: usize) -> &'static str {
  BODY_FREQ_DAMP=>"Blend frequency-dependent damping with mode-index damping so higher pitches and overtones decay faster.",
  BODY_FEEDBACK=>"Feed resonator output back through a nonlinear contact shaper for buzz, rattle, or self-resonance.",
  BODY_REL_DAMP=>"Increase resonator damping when a note is released, like a damper felt or hand mute.",
+ BODY_B_MATERIAL=>"Select the modal material for Body B when Topology is Parallel or Serial.",
+ BODY_B_TUNE=>"Transpose Body B independently of Body A in semitones (±24 st).",
+ BODY_COUPLING=>"Cross-couple Body A and Body B. In Serial it drives B from A with soft back-coupling; in Parallel it exchanges energy bidirectionally.",
+ BODY_COUPLING_PRESS=>"Add per-note pressure/aftertouch to the effective coupling amount.",
  BODY..DRIFT=>"Raise Mix and Strike or Bow to excite the resonators. Tune and Stiffness shape their intervals.",
  238=>"Set the depth of slow pitch movement while a note sounds.",
  239=>"Set how far pitch varies at each note start, up to 35 cents sharp or flat.",
@@ -1063,17 +1067,46 @@ pub struct BodyModePreview {
     pub decay_weight: f32,
 }
 
-pub fn body_mode_preview(k: &[f32; N], i: usize) -> BodyModePreview {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyTopology {
+    #[default]
+    Single,
+    Parallel,
+    Serial,
+}
+impl BodyTopology {
+    pub const ALL: [Self; 3] = [Self::Single, Self::Parallel, Self::Serial];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single",
+            Self::Parallel => "Parallel",
+            Self::Serial => "Serial",
+        }
+    }
+    pub fn split_budget(self, total: usize) -> (usize, usize) {
+        match self {
+            Self::Single => (total, 0),
+            Self::Parallel | Self::Serial => {
+                let a = total.div_ceil(2);
+                (a, total - a)
+            }
+        }
+    }
+}
+
+pub fn body_mode_preview_for(k: &[f32; N], i: usize, body_b: bool) -> BodyModePreview {
     let n = i as f32 + 1.;
-    let ratio = body_mode_ratio(k[225], i, k[233]);
+    let material = if body_b { k[BODY_B_MATERIAL] } else { k[225] };
+    let tune_knob = if body_b { k[BODY_B_TUNE] } else { k[231] };
+    let ratio = body_mode_ratio(material, i, k[233]);
     let raw_gain = ((n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232])).abs();
     let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
-    let tune = (4. * (k[231] - 0.5)).exp2();
+    let tune = (4. * (tune_knob - 0.5)).exp2();
     let freq_scale = (ratio * tune).max(0.1).powf(1.25);
     let damp_scale = n * (1. - fd) + freq_scale * fd;
     let decay_weight = 1. / (1. + k[229] * damp_scale * 0.65);
     BodyModePreview {
-        ratio,
+        ratio: ratio * tune / (4. * (k[231] - 0.5)).exp2().max(1e-3),
         gain: raw_gain,
         decay_weight,
     }
@@ -1089,24 +1122,82 @@ struct Mode {
 #[derive(Default)]
 pub struct Body {
     modes: [Mode; 32],
-    mode_inputs: [f32; 12],
+    mode_inputs: [f32; 15],
     seed: u32,
     age: f32,
-    count: usize,
+    count_a: usize,
+    count_b: usize,
     until: usize,
     last_y: f32,
+    last_y_a: f32,
+    last_y_b: f32,
     prev_y: f32,
     mallet_lp: f32,
     prev_dz: f32,
     restrike: f32,
     was_released: bool,
 }
+fn fill_body_modes(
+    modes: &mut [Mode],
+    material: f32,
+    base: f32,
+    k: &[f32; N],
+    rate: f32,
+    released: bool,
+) {
+    if modes.is_empty() {
+        return;
+    }
+    let stiffness = k[233];
+    let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
+    let rel_damp = k[BODY_REL_DAMP].clamp(0., 1.);
+    let base_time = 0.03 + 16. * k[228].powi(2);
+    let mut sum_sq = 0f32;
+    for (i, mode) in modes.iter_mut().enumerate() {
+        let n = i as f32 + 1.;
+        let ratio = body_mode_ratio(material, i, stiffness);
+        let freq = base * ratio;
+        let angle = TAU * (freq / rate).min(0.46);
+        let freq_scale = (freq / 261.6256).max(0.1).powf(1.25);
+        let damp_scale = n * (1. - fd) + freq_scale * fd;
+        let mut time = base_time / (1. + k[229] * damp_scale * 0.65);
+        if released && rel_damp > 0.0001 {
+            let rel_rate = 1. + 24. * rel_damp * rel_damp * (1. + 0.35 * (n - 1.).min(8.));
+            time /= rel_rate;
+        }
+        let decay = (-6.91 / (time.max(0.002) * rate)).exp();
+        let (s, c) = angle.sin_cos();
+        mode.a = c * decay;
+        mode.b = s * decay;
+        mode.gain = if freq < rate * 0.45 {
+            let g = (n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232]);
+            sum_sq += g * g;
+            g
+        } else {
+            0.
+        };
+    }
+    let norm = 1.15 / sum_sq.sqrt().max(0.5);
+    for mode in modes {
+        mode.gain *= norm;
+    }
+}
 impl Body {
-    fn prepare_modes(&mut self, k: &[f32; N], hz: f32, rate: f32, eco: bool, released: bool) {
+    fn prepare_modes(
+        &mut self,
+        k: &[f32; N],
+        hz: f32,
+        rate: f32,
+        eco: bool,
+        released: bool,
+        topology: BodyTopology,
+    ) {
         let raw_count = 4 + pick(k[236], 29);
-        let count = if eco { raw_count.min(12) } else { raw_count };
+        let total = if eco { raw_count.min(12) } else { raw_count };
+        let (count_a, count_b) = topology.split_budget(total);
         let rel_flag = if released { 1. } else { 0. };
-        // Strike, bow, feedback and mix change excitation, not mode coefficients.
+        let topo_flag = topology as u8 as f32;
+        // Strike, bow, feedback, coupling and mix change excitation, not mode coefficients.
         let inputs = [
             hz,
             rate,
@@ -1120,46 +1211,27 @@ impl Body {
             k[235],
             k[BODY_REL_DAMP],
             rel_flag,
+            topo_flag,
+            k[BODY_B_MATERIAL],
+            k[BODY_B_TUNE],
         ];
-        if self.count == count && self.mode_inputs == inputs {
+        if self.count_a == count_a && self.count_b == count_b && self.mode_inputs == inputs {
             return;
         }
-        self.count = count;
+        self.count_a = count_a;
+        self.count_b = count_b;
         self.mode_inputs = inputs;
-        let base = hz * (4. * (k[231] - 0.5)).exp2();
-        let stiffness = k[233];
-        let fd = k[BODY_FREQ_DAMP].clamp(0., 1.);
-        let rel_damp = k[BODY_REL_DAMP].clamp(0., 1.);
-        let base_time = 0.03 + 16. * k[228].powi(2);
-        let mut sum_sq = 0f32;
-        for (i, mode) in self.modes[..self.count].iter_mut().enumerate() {
-            let n = i as f32 + 1.;
-            let ratio = body_mode_ratio(k[225], i, stiffness);
-            let freq = base * ratio;
-            let angle = TAU * (freq / rate).min(0.46);
-            let freq_scale = (freq / 261.6256).max(0.1).powf(1.25);
-            let damp_scale = n * (1. - fd) + freq_scale * fd;
-            let mut time = base_time / (1. + k[229] * damp_scale * 0.65);
-            if released && rel_damp > 0.0001 {
-                let rel_rate = 1. + 24. * rel_damp * rel_damp * (1. + 0.35 * (n - 1.).min(8.));
-                time /= rel_rate;
-            }
-            let decay = (-6.91 / (time.max(0.002) * rate)).exp();
-            let (s, c) = angle.sin_cos();
-            mode.a = c * decay;
-            mode.b = s * decay;
-            mode.gain = if freq < rate * 0.45 {
-                let g = (n * (0.5 + 0.49 * k[235]) * PI).sin() / n.powf(1.35 - k[232]);
-                sum_sq += g * g;
-                g
-            } else {
-                0.
-            };
-        }
-        let norm = 1.15 / sum_sq.sqrt().max(0.5);
-        for mode in &mut self.modes[..self.count] {
-            mode.gain *= norm;
-        }
+        let base_a = hz * (4. * (k[231] - 0.5)).exp2();
+        let base_b = hz * (4. * (k[BODY_B_TUNE] - 0.5)).exp2();
+        fill_body_modes(&mut self.modes[..count_a], k[225], base_a, k, rate, released);
+        fill_body_modes(
+            &mut self.modes[count_a..count_a + count_b],
+            k[BODY_B_MATERIAL],
+            base_b,
+            k,
+            rate,
+            released,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1174,13 +1246,15 @@ impl Body {
         touch_mode: bool,
         eco: bool,
         released: bool,
+        topology: BodyTopology,
+        pressure: f32,
     ) -> f32 {
         if k[BODY] == 0. {
             return input;
         }
-        if self.until == 0 || released != self.was_released {
+        if self.until == 0 || released != self.was_released || self.mode_inputs[12] != topology as u8 as f32 {
             self.was_released = released;
-            self.prepare_modes(k, hz, rate, eco, released);
+            self.prepare_modes(k, hz, rate, eco, released, topology);
             self.until = 32;
         }
         self.until -= 1;
@@ -1223,13 +1297,69 @@ impl Body {
             + fb_drive)
             .tanh();
         self.age += 1. / rate;
-        let mut y = 0.;
-        for mode in &mut self.modes[..self.count] {
-            let a = mode.x * mode.a - mode.y * mode.b + x * mode.gain;
-            mode.y = mode.x * mode.b + mode.y * mode.a;
-            mode.x = a;
-            y += mode.y;
-        }
+        let eff_coupling =
+            (k[BODY_COUPLING] + k[BODY_COUPLING_PRESS] * pressure.clamp(0., 1.)).clamp(0., 1.);
+        let split = self.count_a;
+        let end = split + self.count_b;
+        let y = match topology {
+            BodyTopology::Single => {
+                let mut y_a = 0.;
+                for mode in &mut self.modes[..split] {
+                    let a = mode.x * mode.a - mode.y * mode.b + x * mode.gain;
+                    mode.y = mode.x * mode.b + mode.y * mode.a;
+                    mode.x = a;
+                    y_a += mode.y;
+                }
+                self.last_y_a = y_a;
+                self.last_y_b = 0.;
+                y_a
+            }
+            BodyTopology::Parallel => {
+                // Keep bidirectional modal coupling calibrated to the resonator's
+                // excitation scale (~0.04x) so energy trades cleanly without runaway.
+                let c_feed = 0.014 * eff_coupling;
+                let drive_a = (x + c_feed * (self.last_y_b * 0.5).tanh()).tanh();
+                let drive_b = (x + c_feed * (self.last_y_a * 0.5).tanh()).tanh();
+                let mut y_a = 0.;
+                for mode in &mut self.modes[..split] {
+                    let a = mode.x * mode.a - mode.y * mode.b + drive_a * mode.gain;
+                    mode.y = mode.x * mode.b + mode.y * mode.a;
+                    mode.x = a;
+                    y_a += mode.y;
+                }
+                let mut y_b = 0.;
+                for mode in &mut self.modes[split..end] {
+                    let a = mode.x * mode.a - mode.y * mode.b + drive_b * mode.gain;
+                    mode.y = mode.x * mode.b + mode.y * mode.a;
+                    mode.x = a;
+                    y_b += mode.y;
+                }
+                self.last_y_a = y_a;
+                self.last_y_b = y_b;
+                0.70710677 * (y_a + y_b)
+            }
+            BodyTopology::Serial => {
+                let drive_a = (x + 0.008 * eff_coupling * (self.last_y_b * 0.5).tanh()).tanh();
+                let mut y_a = 0.;
+                for mode in &mut self.modes[..split] {
+                    let a = mode.x * mode.a - mode.y * mode.b + drive_a * mode.gain;
+                    mode.y = mode.x * mode.b + mode.y * mode.a;
+                    mode.x = a;
+                    y_a += mode.y;
+                }
+                let drive_b = (0.05 * eff_coupling * (y_a * 0.5).tanh()).tanh();
+                let mut y_b = 0.;
+                for mode in &mut self.modes[split..end] {
+                    let a = mode.x * mode.a - mode.y * mode.b + drive_b * mode.gain;
+                    mode.y = mode.x * mode.b + mode.y * mode.a;
+                    mode.x = a;
+                    y_b += mode.y;
+                }
+                self.last_y_a = y_a;
+                self.last_y_b = y_b;
+                y_a * (1. - 0.5 * eff_coupling) + y_b * (0.75 * eff_coupling)
+            }
+        };
         self.prev_y = self.last_y;
         self.last_y = y;
         input + k[BODY] * ((y * 0.5).tanh() - input)
@@ -1256,12 +1386,15 @@ fn body_modes_match_uncached_refreshes_across_control_changes() {
                 235,
                 236,
                 BODY_REL_DAMP,
-            ][i / 64 % 10];
+                BODY_B_MATERIAL,
+                BODY_B_TUNE,
+            ][i / 64 % 12];
             k[key] = 0.73 - 0.0004 * i as f32;
         }
         let hz = if i < 683 { 110. } else { 220. };
         let sr = if i < 812 { 96000. } else { 88200. };
         let released = i >= 900;
+        let topology = BodyTopology::ALL[(i / 350) % 3];
         let tick = |body: &mut Body| {
             body.tick_expressive(
                 &k,
@@ -1273,9 +1406,11 @@ fn body_modes_match_uncached_refreshes_across_control_changes() {
                 false,
                 (321..565).contains(&i),
                 released,
+                topology,
+                0.25,
             )
         };
-        reference.mode_inputs = [0.; 12];
+        reference.mode_inputs[0] = 0.;
         assert_eq!(tick(&mut cached).to_bits(), tick(&mut reference).to_bits(), "tick {i}");
     }
 }
@@ -1296,7 +1431,19 @@ fn body_freq_damp_release_damp_and_feedback_behave_as_expected() {
         k[BODY_REL_DAMP] = rel_damp;
         let mut energy = 0f32;
         for i in 0..12000 {
-            let y = body.tick_expressive(&k, 0., 0., hz, sr, 0., false, false, i >= release_at);
+            let y = body.tick_expressive(
+                &k,
+                0.,
+                0.,
+                hz,
+                sr,
+                0.,
+                false,
+                false,
+                i >= release_at,
+                BodyTopology::Single,
+                0.,
+            );
             assert!(y.is_finite());
             if i >= 6000 {
                 energy += y.abs();
@@ -1328,11 +1475,245 @@ fn body_freq_damp_release_damp_and_feedback_behave_as_expected() {
     k[BODY_FEEDBACK] = 1.0;
     let mut peak = 0f32;
     for _ in 0..8000 {
-        let y = fb_body.tick_expressive(&k, 0., 0., 220., sr, 0., false, false, false);
+        let y = fb_body.tick_expressive(
+            &k,
+            0.,
+            0.,
+            220.,
+            sr,
+            0.,
+            false,
+            false,
+            false,
+            BodyTopology::Single,
+            0.,
+        );
         assert!(y.is_finite() && y.abs() <= 1.05);
         peak = peak.max(y.abs());
     }
     assert!(peak > 0.1, "expected feedback body output, got {peak}");
+}
+
+#[test]
+fn coupled_dual_resonator_shared_budget_topologies_and_pressure() {
+    let sr = 48000.;
+    // 1. Shared mode budget strictly bounds total active modes in full and eco.
+    for total in [4usize, 12, 17, 32] {
+        for topo in BodyTopology::ALL {
+            let (a, b) = topo.split_budget(total);
+            assert_eq!(a + b, total);
+            assert!(a + b <= 32);
+            if topo != BodyTopology::Single {
+                assert!(a >= 2 && b >= 2);
+            }
+        }
+    }
+
+    // 2. Serial with coupling=0 matches Body A output; coupling>0 drives Body B and stays finite.
+    let mut k = Patch::default().knobs;
+    k[BODY] = 1.;
+    k[225] = 3. / 6.; // String
+    k[BODY_B_MATERIAL] = 0.; // Wood
+    k[BODY_B_TUNE] = 0.5 + 7. / 48.; // +7 st
+    k[226] = 0.6;
+    k[228] = 0.45;
+    k[229] = 0.25;
+    k[236] = 1.; // 32 total -> 16 A + 16 B
+    let mut render = |topo: BodyTopology, coupling: f32, press_depth: f32, press: f32| {
+        let mut body = Body::default();
+        k[BODY_COUPLING] = coupling;
+        k[BODY_COUPLING_PRESS] = press_depth;
+        k[BODY_FEEDBACK] = if coupling == 1. { 0.85 } else { 0. };
+        let mut out = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            let y = body.tick_expressive(
+                &k, 0., 0., 220., sr, 0., false, false, false, topo, press,
+            );
+            assert!(y.is_finite() && y.abs() <= 1.05);
+            out.push(y);
+        }
+        (body.count_a, body.count_b, out)
+    };
+    let (ca0, cb0, ser0) = render(BodyTopology::Serial, 0., 0., 0.);
+    let (ca1, cb1, ser1) = render(BodyTopology::Serial, 0.8, 0., 0.);
+    let (_, _, ser_press) = render(BodyTopology::Serial, 0., 0.8, 1.);
+    assert_eq!((ca0, cb0), (16, 16));
+    assert_eq!((ca1, cb1), (16, 16));
+    // Pressure-to-coupling produces bit-identical trajectory to setting coupling directly.
+    assert_eq!(ser1, ser_press);
+    let diff_ser: f32 = ser0.iter().zip(&ser1).map(|(a, b)| (a - b).abs()).sum();
+    assert!(diff_ser > 1.0, "expected serial coupling to change output: {diff_ser}");
+
+    // 3. Parallel exchanges energy between A and B when coupling rises.
+    let (_, _, par0) = render(BodyTopology::Parallel, 0., 0., 0.);
+    let (_, _, par1) = render(BodyTopology::Parallel, 1., 0., 0.);
+    let diff_par: f32 = par0.iter().zip(&par1).map(|(a, b)| (a - b).abs()).sum();
+    assert!(diff_par > 1.0, "expected parallel coupling to change output: {diff_par}");
+
+    // 4. Independent Body B tuning alters output spectrum.
+    let mut b_low = Body::default();
+    let mut b_high = Body::default();
+    k[BODY_FEEDBACK] = 0.;
+    k[BODY_COUPLING] = 0.75;
+    k[BODY_COUPLING_PRESS] = 0.;
+    k[BODY_B_TUNE] = 0.25; // -12 st
+    let mut diff_tune = 0f32;
+    for _ in 0..1024 {
+        let y0 = b_low.tick_expressive(
+            &k, 0., 0., 220., sr, 0., false, false, false, BodyTopology::Parallel, 0.,
+        );
+        k[BODY_B_TUNE] = 0.75; // +12 st
+        let y1 = b_high.tick_expressive(
+            &k, 0., 0., 220., sr, 0., false, false, false, BodyTopology::Parallel, 0.,
+        );
+        k[BODY_B_TUNE] = 0.25;
+        diff_tune += (y0 - y1).abs();
+    }
+    assert!(diff_tune > 1.0, "expected Body B tune to change output: {diff_tune}");
+}
+
+#[test]
+#[ignore]
+fn coupled_res_render_examples() {
+    let dir = std::path::Path::new(
+        "/Users/ferg/.gemini/antigravity/brain/2d64a176-2a86-4b13-a31c-a387c4a323ab/scratch/examples/coupled-res",
+    );
+    std::fs::create_dir_all(dir).expect("create example dir");
+    let sr = 48000u32;
+    let total_samples = (sr * 4) as usize;
+    let notes: [(usize, f32); 4] = [
+        (0, 220.0),              // A3
+        (sr as usize, 261.6256), // C4
+        (sr as usize * 2, 329.6276), // E4
+        (sr as usize * 3, 440.0),    // A4
+    ];
+    let write_wav = |name: &str, samples: &[[f32; 2]]| {
+        let path = dir.join(name);
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).expect("wav create");
+        for &[l, r] in samples {
+            let sl = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+            let sr_s = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+            w.write_sample(sl).expect("write L");
+            w.write_sample(sr_s).expect("write R");
+        }
+        w.finalize().expect("wav finalize");
+        path
+    };
+    let render_case = |topo: BodyTopology,
+                       mat_a: f32,
+                       mat_b: f32,
+                       tune_b_st: f32,
+                       coupling: f32,
+                       press_depth: f32| {
+        let mut k = Patch::default().knobs;
+        k[BODY] = 1.0;
+        k[225] = mat_a;
+        k[226] = 0.72; // Strike
+        k[227] = 0.0;  // Pure struck transient for clear modal comparison
+        k[228] = 0.42; // Decay
+        k[229] = 0.28; // Damping
+        k[BODY_FREQ_DAMP] = 0.45;
+        k[231] = 0.5;  // Body A tune 0 st
+        k[232] = 0.62; // Brightness
+        k[233] = 0.18; // Stiffness
+        k[BODY_FEEDBACK] = 0.08;
+        k[235] = 0.34; // Pickup
+        k[236] = 1.0;  // Full 32-mode shared budget
+        k[237] = 0.22; // Mallet hardness
+        k[BODY_REL_DAMP] = 0.35;
+        k[BODY_B_MATERIAL] = mat_b;
+        k[BODY_B_TUNE] = (0.5 + tune_b_st / 48.0).clamp(0.0, 1.0);
+        k[BODY_COUPLING] = coupling;
+        k[BODY_COUPLING_PRESS] = press_depth;
+        let mut out = vec![[0.0f32; 2]; total_samples];
+        for (idx, &(start, hz)) in notes.iter().enumerate() {
+            let pan = [-0.35f32, 0.28, -0.22, 0.38][idx];
+            let gl = ((1.0 - pan) * 0.5).sqrt();
+            let gr = ((1.0 + pan) * 0.5).sqrt();
+            let mut body_l = Body::default();
+            let mut body_r = Body::default();
+            let note_len = sr as usize + sr as usize / 2;
+            let end = (start + note_len).min(total_samples);
+            for i in start..end {
+                let t = (i - start) as f32 / sr as f32;
+                let released = t > 0.72;
+                let pressure = if released {
+                    0.0
+                } else {
+                    (t / 0.65).clamp(0.0, 1.0)
+                };
+                // Slight L/R tuning offset (2.5 cents) for natural stereo image.
+                let l = body_l.tick_expressive(
+                    &k, 0.0, 0.0, hz * 0.9986, sr as f32, 0.0, true, false, released, topo,
+                    pressure,
+                );
+                let r = body_r.tick_expressive(
+                    &k, 0.0, 0.0, hz * 1.0014, sr as f32, 0.0, true, false, released, topo,
+                    pressure,
+                );
+                out[i][0] += l * gl * 0.68;
+                out[i][1] += r * gr * 0.68;
+            }
+        }
+        out
+    };
+    let stats = |buf: &[[f32; 2]]| {
+        let mut peak = 0.0f32;
+        let mut sq = 0.0f64;
+        let mut diff_lr = 0.0f64;
+        let mut hf = 0.0f64;
+        let mut tot = 0.0f64;
+        let mut prev_m = 0.0f32;
+        for &[l, r] in buf {
+            peak = peak.max(l.abs()).max(r.abs());
+            sq += (l * l + r * r) as f64;
+            diff_lr += ((l - r) * (l - r)) as f64;
+            let m = 0.5 * (l + r);
+            hf += ((m - prev_m) * (m - prev_m)) as f64;
+            tot += (m * m) as f64;
+            prev_m = m;
+        }
+        let rms = (sq / (2 * buf.len()) as f64).sqrt();
+        let stereo_diff = (diff_lr / buf.len() as f64).sqrt();
+        let zcr_bright = (hf / tot.max(1e-12)).sqrt();
+        (peak, rms, stereo_diff, zcr_bright)
+    };
+    let rms_diff = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+        let sq: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d0 = x[0] - y[0];
+                let d1 = x[1] - y[1];
+                (d0 * d0 + d1 * d1) as f64
+            })
+            .sum();
+        (sq / (2 * a.len()) as f64).sqrt()
+    };
+
+    // Before: single-body String (32 modes)
+    let before = render_case(BodyTopology::Single, 3.0 / 6.0, 0.0, 0.0, 0.0, 0.0);
+    // After Serial: String A (16 modes) -> Wood Body B (16 modes, -12 st, pressure-coupled)
+    let after_serial = render_case(BodyTopology::Serial, 3.0 / 6.0, 0.0, -12.0, 0.62, 0.32);
+    // After Parallel: String/Tine A (16 modes) + Metal Bar B (16 modes, +7 st, pressure-coupled)
+    let after_parallel = render_case(BodyTopology::Parallel, 3.0 / 6.0, 2.0 / 6.0, 7.0, 0.55, 0.35);
+
+    let p_b = write_wav("before.wav", &before);
+    let p_s = write_wav("after_serial.wav", &after_serial);
+    let p_p = write_wav("after_parallel.wav", &after_parallel);
+
+    let sb = stats(&before);
+    let ss = stats(&after_serial);
+    let sp = stats(&after_parallel);
+    println!("before:         peak={:.4} rms={:.4} lr_diff={:.4} bright={:.4} path={}", sb.0, sb.1, sb.2, sb.3, p_b.display());
+    println!("after_serial:   peak={:.4} rms={:.4} lr_diff={:.4} bright={:.4} diff_vs_before={:.4} path={}", ss.0, ss.1, ss.2, ss.3, rms_diff(&before, &after_serial), p_s.display());
+    println!("after_parallel: peak={:.4} rms={:.4} lr_diff={:.4} bright={:.4} diff_vs_before={:.4} path={}", sp.0, sp.1, sp.2, sp.3, rms_diff(&before, &after_parallel), p_p.display());
 }
 
 pub const BINS: usize = 24;

@@ -175,6 +175,7 @@ pub enum Hit {
     TouchPersist,
     ExpressiveSetup,
     BodyPlace,
+    BodyTopology,
     GestureMode,
     GestureRecipe,
     GestureDriver,
@@ -854,8 +855,8 @@ pub fn knobs_for_view(
         }
         Page::Resonance(_) => {
             for (band, keys) in RESONANCE_BANDS.into_iter().enumerate() {
-                for (col, key) in keys.into_iter().enumerate() {
-                    visit(key, resonance_cell(band, col), NAMES[key]);
+                for (col, key) in keys.iter().copied().enumerate() {
+                    visit(key, resonance_cell_n(band, col, keys.len()), NAMES[key]);
                 }
             }
         }
@@ -1128,6 +1129,9 @@ pub fn hit_for_view(
             }
         }
         Page::Resonance(_) => {
+            if over(BODY_TOPOLOGY) {
+                return Some(Hit::BodyTopology);
+            }
             if over(BODY_PLACE) {
                 return Some(Hit::BodyPlace);
             }
@@ -1615,24 +1619,27 @@ pub fn shape_points(i: usize) -> [f32; 9] {
         0.5 + 0.5 * y
     })
 }
+pub const BODY_TOPOLOGY: Rect = (494.0, 82.0, 156.0, 31.0);
 pub const BODY_PLACE: Rect = (659.0, 82.0, 195.0, 31.0);
-pub const BODY_GRAPH: Rect = (287.0, 126.0, 566.0, 152.0);
-pub const RESONANCE_BAND_TITLES: [&str; 3] = ["Exciter", "Body", "Decay & Output"];
-pub const RESONANCE_BANDS: [[usize; 5]; 3] = [
-    [225, 226, 237, 227, BODY_FEEDBACK],
-    [231, 233, 236, 235, 232],
-    [228, 229, BODY_FREQ_DAMP, BODY_REL_DAMP, 224],
+pub const BODY_GRAPH: Rect = (287.0, 122.0, 566.0, 144.0);
+pub const RESONANCE_BAND_TITLES: [&str; 4] = ["Exciter", "Body A", "Body B", "Decay & Output"];
+pub const RESONANCE_BANDS: [&[usize]; 4] = [
+    &[225, 226, 237, 227, BODY_FEEDBACK],
+    &[231, 233, 236, 235, 232],
+    &[BODY_B_MATERIAL, BODY_B_TUNE, BODY_COUPLING, BODY_COUPLING_PRESS],
+    &[228, 229, BODY_FREQ_DAMP, BODY_REL_DAMP, 224],
 ];
 pub fn resonance_band_y(band: usize) -> f32 {
-    292. + band as f32 * 114.
+    276. + band as f32 * 92.
 }
-pub fn resonance_cell(band: usize, col: usize) -> Rect {
-    let w = (566. - 40.) / 5.;
+pub fn resonance_cell_n(band: usize, col: usize, cols: usize) -> Rect {
+    let gap = 10.;
+    let w = (566. - gap * (cols as f32 - 1.)) / cols as f32;
     (
-        287. + col as f32 * (w + 10.),
-        resonance_band_y(band) + 22.,
+        287. + col as f32 * (w + gap),
+        resonance_band_y(band) + 20.,
         w,
-        82.,
+        66.,
     )
 }
 pub const ENV_SPREAD_SLIDER: Rect = (274., 74., 160., 32.);

@@ -2787,6 +2787,7 @@ impl Surface {
             Some(Hit::AmpMode)=>"Envelope uses ADSR × velocity. Touch (Z) swells continuously from Pressure. Blend combines strike transient and Touch sustain.",
             Some(Hit::TouchPersist)=>"Decay persistence time in ms when releasing Pressure in Touch or Blend amp mode.",
             Some(Hit::ExpressiveSetup)=>"One-click setup: Blend amp, MPE lower zone, Bow Swell on Pressure routed Per note to Gravity 2.",
+            Some(Hit::BodyTopology)=>"Single runs all modes on Body A. Parallel feeds Exciter into A+B with bidirectional coupling. Serial feeds Exciter through A into B.",
             Some(Hit::BodyPlace)=>"Place resonator after filters (default), before filters, or in parallel with the filter rack.",
             Some(Hit::GestureMode)=>"Direct passes the input unchanged. Shaped and Formula process it for every route from this source.",
             Some(Hit::GestureRecipe)=>"Load a shaping preset for all routes from this source.",

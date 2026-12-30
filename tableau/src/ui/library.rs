@@ -1074,6 +1074,7 @@ impl Surface {
         }
         if has(5) {
             p.design.body_place = source.design.body_place;
+            p.design.body_topology = source.design.body_topology;
             p.design.bypass.resonance = source.design.bypass.resonance;
         }
         if has(3) {

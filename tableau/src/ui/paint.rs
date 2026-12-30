@@ -2361,6 +2361,9 @@ impl Surface {
                 BODY_FREQ_DAMP => Some((Track::CutHigh, false, false)),
                 BODY_REL_DAMP => Some((Track::Decay, false, false)),
                 232 => Some((Track::SpectralTilt, false, false)),
+                BODY_B_TUNE => Some((Track::PitchRuler, true, false)),
+                BODY_COUPLING => Some((Track::Feedback, false, false)),
+                BODY_COUPLING_PRESS => Some((Track::Mix, false, false)),
                 224 => Some((Track::Mix, false, false)),
                 _ => None,
             },
@@ -2388,7 +2391,16 @@ impl Surface {
         let k = &f.values;
         let c = color(BODY);
         self.title(d, 288., 103., "Resonance", 15., c);
-        let place = self.controls.view_design().body_place;
+        let design = self.controls.view_design();
+        let topology = design.body_topology;
+        choices::select(
+            d,
+            BODY_TOPOLOGY,
+            topology.label(),
+            c,
+            topology != crate::studio::BodyTopology::Single,
+        );
+        let place = design.body_place;
         choices::select(
             d,
             BODY_PLACE,
@@ -2396,7 +2408,7 @@ impl Surface {
             c,
             place != crate::studio::BodyPlace::PostFilters,
         );
-        let n = 4 + crate::studio::pick(
+        let total_modes = 4 + crate::studio::pick(
             if self.controls.design.read().eco {
                 k[236].min(0.28)
             } else {
@@ -2404,7 +2416,13 @@ impl Surface {
             },
             29,
         );
-        d.text(404., 103., &format!("{n} modes"), 13., c);
+        let (modes_a, modes_b) = topology.split_budget(total_modes);
+        let count_label = if modes_b == 0 {
+            format!("{total_modes} modes")
+        } else {
+            format!("{modes_a}+{modes_b} modes")
+        };
+        d.text(392., 103., &count_label, 12.5, c);
         self.knob_state(236).draw(d, |d| {
             let (x, y, w, h) = BODY_GRAPH;
             let base_y = y + h;
@@ -2416,8 +2434,8 @@ impl Surface {
                 let tx = x + pad + span * (oct.ln() / max_ln);
                 d.line(tx, y + 6., tx, base_y, tint(LINE, 0.45), 1.);
             }
-            for i in 0..n {
-                let m = crate::studio::body_mode_preview(k, i);
+            for i in 0..modes_a {
+                let m = crate::studio::body_mode_preview_for(k, i, false);
                 let pos = (m.ratio.max(0.8).ln() / max_ln).clamp(0., 1.);
                 let mx = x + pad + span * pos;
                 let amp_h = (m.gain.min(1.25) / 1.25) * (h - 16.);
@@ -2427,6 +2445,19 @@ impl Surface {
                 }
                 d.line(mx, base_y, mx, base_y - damped_h, tint(c, 0.65), 3.2);
                 d.circle(mx, base_y - damped_h, 3.0, c, true);
+            }
+            let c_b = rgb(120, 210, 255);
+            for i in 0..modes_b {
+                let m = crate::studio::body_mode_preview_for(k, i, true);
+                let pos = (m.ratio.max(0.8).ln() / max_ln).clamp(0., 1.);
+                let mx = x + pad + span * pos;
+                let amp_h = (m.gain.min(1.25) / 1.25) * (h - 16.);
+                let damped_h = (amp_h * (0.2 + 0.8 * m.decay_weight)).max(2.);
+                if amp_h > damped_h + 1.5 {
+                    d.line(mx, base_y, mx, base_y - amp_h, tint(c_b, 0.18), 2.0);
+                }
+                d.line(mx, base_y, mx, base_y - damped_h, tint(c_b, 0.55), 2.4);
+                d.circle(mx, base_y - damped_h, 2.5, c_b, true);
             }
         });
         for (band, title) in RESONANCE_BAND_TITLES.into_iter().enumerate() {
