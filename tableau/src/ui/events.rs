@@ -2483,7 +2483,7 @@ impl Surface {
                 _ if engine_control(i).is_some_and(|(j, n)| n == 4 && self.engines()[j] == Kind::LiveCloud) =>
                     "Lookback places grains behind the live input. The shaded window shows Size and Scatter. Available history limits the age while the buffer fills.",
                 _ if engine_control(i).is_some_and(|(j, n)| n == 12 && self.engines()[j] == Kind::LiveCloud) =>
-                    "Freeze reduces drift relative to the newest input. The capture buffer keeps recording.",
+                    "Below 50% slows read drift. At 50% and above, latches a snapshot so grains keep playing while input records.",
                 _ if engine_control(i).is_some_and(|(j, n)| n == 13 && self.engines()[j] == Kind::LiveCloud) =>
                     "Transpose the live grains independently of the oscillator pitch.",
                 _ if engine_control(i).is_some()=>crate::studio::help(i),

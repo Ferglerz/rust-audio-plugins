@@ -30,9 +30,34 @@ pub struct Generator {
     elapsed: f64,
     cloud_time: f64,
     scan_time: f64,
+    base_seed: u32,
+    slot: usize,
     pub position: f32,
 }
 impl Generator {
+    pub fn seed(&mut self, base: u32, slot: usize) {
+        self.base_seed = base;
+        self.slot = slot;
+        let voice_salt = crate::studio::mix_seed(base, slot as u32 + 1);
+        self.live_cloud.seed(voice_salt);
+        for (i, s) in self.streams.iter_mut().enumerate() {
+            s.cloud
+                .seed(crate::studio::mix_seed(voice_salt, (i + 1) as u32 * 31));
+        }
+    }
+    pub fn set_live_options(
+        &mut self,
+        octave_scatter: f32,
+        timing_scatter: f32,
+        feedback: f32,
+        feedback_cutoff: f32,
+    ) {
+        self.live_cloud
+            .set_live_options(octave_scatter, timing_scatter, feedback, feedback_cutoff);
+    }
+    pub fn live_cloud_mut(&mut self) -> &mut Cloud {
+        &mut self.live_cloud
+    }
     pub fn refresh(&mut self) {
         self.refresh = true
     }
@@ -55,7 +80,11 @@ impl Generator {
                 .unwrap_or(cue);
             let stream = &mut self.streams[canonical];
             if stream.identity != id {
+                let mut cloud = Cloud::default();
+                let voice_salt = crate::studio::mix_seed(self.base_seed, self.slot as u32 + 1);
+                cloud.seed(crate::studio::mix_seed(voice_salt, (canonical + 1) as u32 * 31));
                 *stream = Stream {
+                    cloud,
                     identity: id,
                     cue: canonical,
                     ..Default::default()
@@ -125,7 +154,10 @@ impl Generator {
         if self.kind != kind {
             // Switching between Sample and Granular retains the playhead.
             if !(self.kind.player() && kind.player()) {
-                *self = Self::default()
+                let base_seed = self.base_seed;
+                let slot = self.slot;
+                *self = Self::default();
+                self.seed(base_seed, slot);
             }
             self.kind = kind;
             self.refresh = true;

@@ -555,6 +555,10 @@ impl CaptureHistory {
 /// Pre-allocated stereo circular buffer for live granular playback and capture.
 pub struct RingBuffer {
     data: Vec<[f32; 2]>,
+    snapshot: Vec<[f32; 2]>,
+    snapshot_head: usize,
+    snapshot_valid: usize,
+    snapshot_frozen: bool,
     pub history: Arc<CaptureHistory>,
     written: u64,
     recent: usize,
@@ -567,6 +571,10 @@ impl RingBuffer {
         let cap = ((rate * RING_SECONDS).round() as usize).clamp(8192, 384_000);
         Self {
             data: vec![[0.; 2]; cap],
+            snapshot: vec![[0.; 2]; cap],
+            snapshot_head: 0,
+            snapshot_valid: 0,
+            snapshot_frozen: false,
             history: Arc::new(CaptureHistory::new(rate, cap)),
             written: 0,
             recent: 0,
@@ -584,10 +592,41 @@ impl RingBuffer {
     pub fn has_signal(&self) -> bool {
         self.recent > 0
     }
+    pub fn is_snapshot_frozen(&self) -> bool {
+        self.snapshot_frozen
+    }
+    pub fn snapshot_valid(&self) -> usize {
+        self.snapshot_valid
+    }
+    /// Latch a true snapshot copy of the current ring buffer while live recording continues.
+    pub fn capture_snapshot(&mut self) {
+        if self.data.is_empty() {
+            return;
+        }
+        self.snapshot.copy_from_slice(&self.data);
+        self.snapshot_head = self.head;
+        self.snapshot_valid = self.valid;
+        self.snapshot_frozen = true;
+    }
+    pub fn release_snapshot(&mut self) {
+        self.snapshot_frozen = false;
+    }
+    /// Latch snapshot on rising edge (`false -> true`), release on falling edge.
+    pub fn set_snapshot_freeze(&mut self, freeze: bool) {
+        if freeze && !self.snapshot_frozen {
+            self.capture_snapshot();
+        } else if !freeze && self.snapshot_frozen {
+            self.release_snapshot();
+        }
+    }
     pub fn reset(&mut self) {
         self.history.reset.store(self.written, Ordering::Release);
         self.recent = 0;
         self.data.fill([0.; 2]);
+        self.snapshot.fill([0.; 2]);
+        self.snapshot_head = 0;
+        self.snapshot_valid = 0;
+        self.snapshot_frozen = false;
         self.head = 0;
         self.valid = 0;
         self.frozen = false;
@@ -627,6 +666,24 @@ impl RingBuffer {
         let i1 = if i0 == 0 { cap - 1 } else { i0 - 1 };
         let a = self.data[i0];
         let b = self.data[i1];
+        [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+    }
+    /// Wrap-safe linear read `delay_samples` behind the latched snapshot head.
+    /// Falls back to live `read_back` when no snapshot is frozen.
+    #[inline]
+    pub fn read_snapshot(&self, delay_samples: f32) -> [f32; 2] {
+        if !self.snapshot_frozen || self.snapshot_valid < 2 || self.snapshot.len() < 2 {
+            return self.read_back(delay_samples);
+        }
+        let cap = self.snapshot.len();
+        let max_d = (self.snapshot_valid - 1) as f32;
+        let d = delay_samples.clamp(1., max_d);
+        let n = d as usize;
+        let frac = d - n as f32;
+        let i0 = (self.snapshot_head + cap - n) % cap;
+        let i1 = if i0 == 0 { cap - 1 } else { i0 - 1 };
+        let a = self.snapshot[i0];
+        let b = self.snapshot[i1];
         [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
     }
 }
