@@ -2890,6 +2890,7 @@ impl Surface {
             Some(Hit::ProbExcite(ProbExciteControl::Regularity))=>"Cycle timing regularity from rain-like stochastic (0%) to steady clock (100%).",
             Some(Hit::ProbExcite(ProbExciteControl::Drive))=>"Cycle how strongly held-note Pressure accelerates rate and lifts probability.",
             Some(Hit::ProbExcite(ProbExciteControl::Quantize))=>"Cycle maximum BPM rhythmic grid quantization controlled by Slide.",
+            Some(Hit::BodyTopology)=>"Single runs all modes on Body A. Parallel feeds Exciter into A+B with bidirectional coupling. Serial feeds Exciter through A into B.",
             Some(Hit::BodyPlace)=>"Place resonator after filters (default), before filters, or in parallel with the filter rack.",
             Some(Hit::CaptureBody)=>"Analyze the latest buffered audio into tracked resonator modes with frequency, gain, and RT60 decay.",
             Some(Hit::ClearBody)=>"Clear the captured body profile and return to the parametric material modes.",

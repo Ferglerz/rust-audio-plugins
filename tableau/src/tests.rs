@@ -3290,7 +3290,7 @@ fn formula_tokens_and_all_gesture_recipes_are_finite_unit() {
 
 #[test]
 fn body_stick_slip_bow_and_material_morph_and_placements_work() {
-    use crate::studio::{Body, BodyPlace};
+    use crate::studio::{Body, BodyPlace, BodyTopology};
     let mut k = Patch::default().knobs;
     k[BODY] = 1.;
     k[226] = 0.0; // bow only
@@ -3302,7 +3302,19 @@ fn body_stick_slip_bow_and_material_morph_and_placements_work() {
     for i in 0..8000 {
         // Sweep continuously through all 7 materials during bowing.
         k[225] = (i as f32 / 8000.).clamp(0., 1.);
-        let y = body.tick_expressive(&k, 0., 0., 220., 48000., 0., true, false, false);
+        let y = body.tick_expressive(
+            &k,
+            0.,
+            0.,
+            220.,
+            48000.,
+            0.,
+            true,
+            false,
+            false,
+            BodyTopology::Single,
+            0.,
+        );
         assert!(y.is_finite());
         peak = peak.max(y.abs());
     }

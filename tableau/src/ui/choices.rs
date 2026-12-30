@@ -273,6 +273,7 @@ impl Surface {
                 }
             }
             Hit::TouchPersist => SETTINGS_TOUCH_PERSIST,
+            Hit::BodyTopology => BODY_TOPOLOGY,
             Hit::BodyPlace => BODY_PLACE,
             Hit::GestureMode => gesture_mode_btn(self.page_gesture_row()?),
             Hit::GestureRecipe => gesture_recipe_btn(self.page_gesture_row()?),
@@ -406,6 +407,10 @@ impl Surface {
                     })
                     .to_vec(),
                 self.controls.setup.read().touch_persist as usize,
+            ),
+            Hit::BodyTopology => (
+                strings(&crate::studio::BodyTopology::ALL.map(crate::studio::BodyTopology::label)),
+                self.controls.design.read().body_topology as usize,
             ),
             Hit::BodyPlace => (
                 strings(&crate::studio::BodyPlace::ALL.map(crate::studio::BodyPlace::label)),
@@ -735,6 +740,10 @@ impl Surface {
                             }
                             Hit::TouchPersist => {
                                 self.controls.setup.write().touch_persist = n as u8
+                            }
+                            Hit::BodyTopology => {
+                                self.controls.design.write().body_topology =
+                                    crate::studio::BodyTopology::ALL[n]
                             }
                             Hit::BodyPlace => {
                                 self.controls.design.write().body_place =

@@ -311,12 +311,22 @@ impl Availability {
             {
                 Blocked("Choose a playback mode other than Manual to move along the path.")
             }
-            225..=237 | BODY_REL_DAMP if k[BODY] == 0. && k[226] == 0. && k[227] == 0. => {
+            225..=237 | BODY_REL_DAMP | BODY_B_MATERIAL | BODY_B_TUNE | BODY_COUPLING | BODY_COUPLING_PRESS
+                if k[BODY] == 0. && k[226] == 0. && k[227] == 0. =>
+            {
                 Quiet("Raise Resonance mix and either Strike or Bow to hear the resonator.")
             }
-            225..=237 | BODY_REL_DAMP if k[BODY] == 0. => Quiet("Raise Resonance mix to hear the resonator."),
-            BODY..=237 | BODY_REL_DAMP if k[226] == 0. && k[227] == 0. && !matches!(i, 226 | 227) => {
+            225..=237 | BODY_REL_DAMP | BODY_B_MATERIAL | BODY_B_TUNE | BODY_COUPLING | BODY_COUPLING_PRESS
+                if k[BODY] == 0. => Quiet("Raise Resonance mix to hear the resonator."),
+            BODY..=237 | BODY_REL_DAMP | BODY_B_MATERIAL | BODY_B_TUNE | BODY_COUPLING | BODY_COUPLING_PRESS
+                if k[226] == 0. && k[227] == 0. && !matches!(i, 226 | 227) =>
+            {
                 Quiet("Raise Strike or Bow to excite the resonator.")
+            }
+            BODY_B_MATERIAL | BODY_B_TUNE | BODY_COUPLING | BODY_COUPLING_PRESS
+                if self.design.body_topology == crate::studio::BodyTopology::Single =>
+            {
+                Quiet("Switch Resonance topology to Parallel or Serial to use Body B and Coupling.")
             }
             SHAPE..=288 if curve_users(k).is_empty() => {
                 Quiet("Enable Waveshaper and raise Mix, choose Drawn with drive or select Curve on a macro.")

@@ -271,6 +271,8 @@ pub struct Design {
     #[serde(default)]
     pub body_place: crate::studio::BodyPlace,
     #[serde(default)]
+    pub body_topology: crate::studio::BodyTopology,
+    #[serde(default)]
     pub input: crate::input::InputDesign,
     pub eco: bool,
     #[serde(default)]

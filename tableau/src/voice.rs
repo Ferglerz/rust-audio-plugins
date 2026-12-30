@@ -1676,6 +1676,8 @@ impl Voice {
                 crate::input::BodyExciteSource::Aux => ext_aux[ch],
             };
             let body_place = settings.design.body_place;
+            let body_topology = settings.design.body_topology;
+            let pressure = self.sources[PRESSURE];
             let pre_body_in = (buses[0][ch] + buses[1][ch] + buses[2][ch]) * 0.5;
             let body_on = STUDIO && !settings.design.bypass.resonance && k[BODY] > 0.;
             let body_source = library
@@ -1692,6 +1694,8 @@ impl Voice {
                     settings.amp_mode != crate::performance::AmpMode::Envelope,
                     settings.design.eco,
                     released,
+                    body_topology,
+                    pressure,
                     body_source,
                 );
                 let delta = shaped - pre_body_in;
@@ -1710,6 +1714,8 @@ impl Voice {
                         settings.amp_mode != crate::performance::AmpMode::Envelope,
                         settings.design.eco,
                         released,
+                        body_topology,
+                        pressure,
                         body_source,
                     ),
                     crate::studio::BodyPlace::Parallel => {
@@ -1723,6 +1729,8 @@ impl Voice {
                             settings.amp_mode != crate::performance::AmpMode::Envelope,
                             settings.design.eco,
                             released,
+                            body_topology,
+                            pressure,
                             body_source,
                         );
                         post + k[BODY] * (wet - post)
