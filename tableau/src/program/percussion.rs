@@ -75,6 +75,38 @@ const GAIN: [f32; COUNT] = [
 pub(super) fn build(p: &mut Program, index: usize) {
     let (family, i) = locate(index);
     (family.voice)(p, i);
+    // Coupled dual resonators on resonant acoustic hits & probabilistic droplets on foley percussion.
+    let name = entry(index).name;
+    if p.live.knobs[BODY] > 0. {
+        match name {
+            "Concert Marimba" | "Copper Timpani" | "Orchard Taiko" => {
+                p.design.body_topology = crate::studio::BodyTopology::Serial;
+                p.live.knobs[BODY_B_MATERIAL] = 0.; // Wood resonance chamber
+                p.live.knobs[BODY_B_TUNE] = 0.25; // -12 st
+                p.live.knobs[BODY_COUPLING] = 0.42;
+            }
+            "Motor Vibes" | "Kettle Gong" | "Cloud Bowl" => {
+                p.design.body_topology = crate::studio::BodyTopology::Parallel;
+                p.live.knobs[BODY_B_MATERIAL] = 1. / 6.; // Glass shimmer overtones
+                p.live.knobs[BODY_B_TUNE] = 0.75; // +12 st
+                p.live.knobs[BODY_COUPLING] = 0.40;
+            }
+            _ => {}
+        }
+    }
+    if matches!(name, "Rainstick" | "Leaking Tap") {
+        p.design.prob_excite = crate::prob_excite::Config {
+            enabled: true,
+            target: crate::prob_excite::Target::Resonator,
+            rate_hz: if name == "Rainstick" { 4.5 } else { 2.2 },
+            probability: 0.65,
+            regularity: 0.15,
+            pressure_drive: 0.72,
+            velocity_weight: 0.60,
+            chord_scale: 0.45,
+            slide_quantize: 0.20,
+        };
+    }
     // A quick cue change keeps the next attack intact. The mod wheel
     // blends the current stroke into scene 4 without changing cues.
     p.fade = 0.04;

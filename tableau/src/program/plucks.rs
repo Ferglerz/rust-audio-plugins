@@ -85,6 +85,15 @@ pub(super) fn build(p: &mut Program, index: usize) {
     let release = (voice.layers[0].3 * 0.28).clamp(65., 1900.);
     strike(p, voice.layers, voice.cutoff, release);
     shape(p, voice);
+    if matches!(
+        voice.preset.name,
+        "Nylon Rosette" | "Willow Lever Harp" | "Courtyard Qanun"
+    ) {
+        // Gentle sympathetic soundboard shimmer while preserving zero ADSR sustain.
+        let b = effect(crate::effects::SYMPATHY);
+        p.live.knobs[b..b + 6].copy_from_slice(&[0.55, 0.50, 0.40, 0.35, 0.72, 0.24]);
+        p.live.knobs[b + POWER] = 1.;
+    }
     p.trim_layers(GAIN[index]);
     scenes(p, voice.preset, voice.variations);
 }

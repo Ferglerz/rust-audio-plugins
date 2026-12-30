@@ -70,6 +70,37 @@ pub(super) fn build(p: &mut Program, i: usize) {
     let period = PERIOD[i] as f32;
     contours(p, i, period);
     space(p, i);
+    // Tasteful Pad Halo diffusion on cosmic/frost/shore pads and subtle organic prob_excite on water pads.
+    let halo = match i {
+        // Frost: Milk glass, A bell underwater, Lenticular, Glass harmonica, Sea of mirrors
+        15 | 16 | 20 | 23 | 24 => Some([0.54, 0.64, 0.70, 0.62, 0.86, 0.32]),
+        // Shore: Still Estuary, Night Crossing, Drift Ice, Cove at Dusk
+        31 | 33 | 37 | 44 => Some([0.50, 0.60, 0.66, 0.46, 0.84, 0.30]),
+        // Cosmic: Redshift, Binary Suns, Eclipse Choir, Ion Tail, Rings of Saturn
+        c if c >= COSMIC_START && matches!(c - COSMIC_START, 0 | 1 | 3 | 5 | 8) => {
+            Some([0.55, 0.65, 0.68, 0.56, 0.85, 0.34])
+        }
+        _ => None,
+    };
+    if let Some(params) = halo {
+        let b = effect(crate::effects::PAD_HALO);
+        p.live.knobs[b..b + 6].copy_from_slice(&params);
+        p.live.knobs[b + crate::effects::POWER] = 1.;
+    }
+    if matches!(i, 5 | 8) {
+        // Earth: The Old Reservoir & Drowned Orchard — gentle pressure-sensitive water ripples.
+        p.design.prob_excite = crate::prob_excite::Config {
+            enabled: true,
+            target: crate::prob_excite::Target::Resonator,
+            rate_hz: if i == 5 { 1.8 } else { 2.2 },
+            probability: 0.48,
+            regularity: 0.15,
+            pressure_drive: 0.70,
+            velocity_weight: 0.55,
+            chord_scale: 0.50,
+            slide_quantize: 0.25,
+        };
+    }
     scenes(p, i, period);
 }
 

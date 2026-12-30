@@ -487,14 +487,26 @@ impl Program {
         p.voice_expression(index);
         // Author these on the live sound before building its five variations.
         // The dynamics routes use the compressors already active in the bank.
-        use crate::effects::{DELAY, REVERB};
+        use crate::effects::{DELAY, PAD_HALO, POWER, REVERB};
+        let enable_halo = |k: &mut [f32; N], tilt: f32, mix: f32| {
+            let b = effect(PAD_HALO);
+            k[b..b + 6].copy_from_slice(&[0.55, 0.65, 0.68, tilt, 0.85, mix]);
+            k[b + POWER] = 1.;
+        };
         match index {
             1 => { // Glass current
                 p.live.depth[CHORD_SIZE][effect(DELAY) + 5] = -0.18;
                 p.live.depth[CHORD_SPAN][POS_A] = 0.23;
+                enable_halo(&mut p.live.knobs, 0.58, 0.30);
             }
             3 => p.live.depth[CHORD_SIZE][RES] = -0.18, // Copper keys
             4 => p.live.depth[CHORD_SPAN][effect(REVERB) + 5] = 0.24, // Tidal air
+            6 => { // Orbit lead
+                p.live.depth[ORBIT_SPEED][CUTOFF] = 0.22;
+                p.live.depth[ORBIT_CURVATURE][RES] = 0.18;
+            }
+            19 => enable_halo(&mut p.live.knobs, 0.64, 0.32), // Frost canopy
+            21 => enable_halo(&mut p.live.knobs, 0.54, 0.30), // Solar veil
             58 => { // Velvet choir
                 p.live.depth[CHORD_SIZE][stack(0) + 1] = -0.2;
                 p.live.depth[CHORD_SPAN][3] = -0.23;
@@ -503,6 +515,10 @@ impl Program {
             }
             65 => p.live.depth[GAIN_REDUCTION][effect(REVERB) + 5] = -0.2, // Felt upright
             67 => p.live.depth[GAIN_REDUCTION][DRIVE_A] = -0.22, // Wurli bark
+            82 => { // Orbit bells
+                p.live.depth[ORBIT_PROXIMITY][POS_A] = 0.24;
+                p.live.depth[ORBIT_SPEED][effect(REVERB) + 5] = 0.14;
+            }
             _ => {}
         }
         if index != 0 {
@@ -872,8 +888,9 @@ impl Program {
         let k = &mut self.live.knobs;
         match slot {
             0 => {
-                // Touch cello: stick-slip Body string + Bow Swell gesture
+                // Touch cello: stick-slip Body string -> Wood coupled body + Bow Swell + Sympathy
                 self.design.gestures[0].apply_recipe(0); // Bow Swell
+                self.design.body_topology = crate::studio::BodyTopology::Serial;
                 self.routes[connection(PRESSURE, 2)] = Route {
                     depth: 1.,
                     per_note: true,
@@ -890,15 +907,23 @@ impl Program {
                 k[BODY_FEEDBACK] = 0.16;
                 k[235] = 0.38; // pickup
                 k[BODY_REL_DAMP] = 0.52;
+                k[BODY_B_MATERIAL] = 0.; // Wood resonance box
+                k[BODY_B_TUNE] = 0.25; // -12 st
+                k[BODY_COUPLING] = 0.48;
+                k[BODY_COUPLING_PRESS] = 0.28;
                 k[CUTOFF] = 0.62;
                 k[effect(4) + 5] = 0.28;
                 k[effect(4) + 6] = 1.;
+                let sb = effect(crate::effects::SYMPATHY);
+                k[sb..sb + 6].copy_from_slice(&[0.55, 0.50, 0.38, 0.42, 0.78, 0.26]);
+                k[sb + crate::effects::POWER] = 1.;
                 self.live.depth[PRESSURE][227] = 0.42;
                 self.live.depth[SLIDE][235] = 0.45;
                 self.live.depth[KEY_SOURCE][CUTOFF] = -0.22;
             }
             1 => {
-                // Strike and bow: dZ impact strike + Z continuous bow
+                // Strike and bow: dZ impact strike + Z continuous bow + Parallel coupled Metal + Sympathy
+                self.design.body_topology = crate::studio::BodyTopology::Parallel;
                 k[POSITIONS[0] + 4] = 0.35;
                 k[BODY] = 0.29;
                 k[225] = 0.17; // Wood <-> Glass
@@ -910,12 +935,19 @@ impl Program {
                 k[BODY_FEEDBACK] = 0.14;
                 k[237] = 0.22; // Mallet hardness
                 k[BODY_REL_DAMP] = 0.28;
+                k[BODY_B_MATERIAL] = 2. / 6.; // Metal
+                k[BODY_B_TUNE] = 0.5 + 7. / 48.; // +7 st
+                k[BODY_COUPLING] = 0.42;
+                k[BODY_COUPLING_PRESS] = 0.32;
                 self.live.depth[STRIKE_SOURCE][226] = 0.4;
                 self.live.depth[STRIKE_SOURCE][CUTOFF] = 0.35;
                 self.live.depth[PRESSURE][227] = 0.75;
                 self.live.depth[SLIDE][225] = 0.5;
                 k[effect(4) + 5] = 0.25;
                 k[effect(4) + 6] = 1.;
+                let sb = effect(crate::effects::SYMPATHY);
+                k[sb..sb + 6].copy_from_slice(&[0.50, 0.52, 0.35, 0.40, 0.76, 0.24]);
+                k[sb + crate::effects::POWER] = 1.;
             }
             2 => {
                 // Bamboo breath: Pipe + Formant 4-corner pad
@@ -939,8 +971,9 @@ impl Program {
                 k[effect(3) + 6] = 1.;
             }
             3 => {
-                // Pluck to glass: String waveguide morphing into Body Glass
+                // Pluck to glass: String waveguide morphing into Parallel Glass + String Body
                 self.design.gestures[0].apply_recipe(3); // Pressure × Slide
+                self.design.body_topology = crate::studio::BodyTopology::Parallel;
                 k[POSITIONS[0] + 4] = 0.65;
                 k[core_corners(0)[0]] = Self::core(crate::studio::CORE_STRING);
                 k[core_corners(0)[1]] = Self::core(crate::studio::CORE_FORMANT);
@@ -954,6 +987,10 @@ impl Program {
                 k[226] = 0.72;
                 k[BODY_FREQ_DAMP] = 0.24;
                 k[BODY_REL_DAMP] = 0.34;
+                k[BODY_B_MATERIAL] = 3. / 6.; // String
+                k[BODY_B_TUNE] = 0.5; // 0 st
+                k[BODY_COUPLING] = 0.38;
+                k[BODY_COUPLING_PRESS] = 0.22;
                 self.live.depth[SLIDE][BODY] = 0.12;
                 self.live.depth[SLIDE][225] = 0.4;
                 self.live.depth[PRESSURE][MODE] = 0.45;
@@ -1303,6 +1340,30 @@ impl Program {
                 k[227] = if bowed { 0.78 } else { 0.0 }; // Bow
                 k[229] = 0.35 + 0.08 * f;
                 k[236] = 0.45 + 0.08 * f;
+                match idx {
+                    0 | 3 => {
+                        // Koto string & Bowed cello: Serial String -> Wood chamber + Sympathy
+                        self.design.body_topology = crate::studio::BodyTopology::Serial;
+                        k[BODY_B_MATERIAL] = 0.; // Wood
+                        k[BODY_B_TUNE] = 0.25; // -12 st
+                        k[BODY_COUPLING] = 0.46;
+                        k[BODY_COUPLING_PRESS] = 0.24;
+                        let sb = effect(crate::effects::SYMPATHY);
+                        k[sb..sb + 6].copy_from_slice(&[0.52, 0.50, 0.38, 0.40, 0.74, 0.24]);
+                        k[sb + POWER] = 1.;
+                    }
+                    1 | 2 => {
+                        // Marimba wood & Glass harp: Parallel coupled resonator + gentle Sympathy
+                        self.design.body_topology = crate::studio::BodyTopology::Parallel;
+                        k[BODY_B_MATERIAL] = if idx == 1 { 5. / 6. } else { 2. / 6. };
+                        k[BODY_B_TUNE] = if idx == 1 { 0.25 } else { 0.5 + 7. / 48. };
+                        k[BODY_COUPLING] = 0.40;
+                        let sb = effect(crate::effects::SYMPATHY);
+                        k[sb..sb + 6].copy_from_slice(&[0.48, 0.54, 0.34, 0.36, 0.76, 0.22]);
+                        k[sb + POWER] = 1.;
+                    }
+                    _ => {}
+                }
                 self.live.depth[3][CUTOFF] = 0.28;
                 self.live.depth[PRESSURE][227] = if bowed { 0.35 } else { 0.0 };
                 k[effect(REVERB) + POWER] = 1.;
@@ -1608,7 +1669,7 @@ impl Program {
                 self.design.input.vocoder_stereo = true;
             }
             2 => {
-                // Live Granular Halo: Osc A = Live Cloud Main, shimmer Delay + Reverb
+                // Live Granular Halo: Osc A = Live Cloud Main, shimmer Delay + Reverb + Pad Halo
                 self.library.set_sources(k, [LiveCloud, Table, Table]);
                 self.library.input_bus[0] = 0;
                 k[4] = 0.85;
@@ -1617,19 +1678,25 @@ impl Program {
                 k[grain(0) + 1] = 0.18;
                 k[grain(0) + 2] = 0.45;
                 k[grain(0) + 3] = 0.7;
+                k[grain(0) + 4] = 0.26;
                 k[grain(0) + 6] = 0.85;
                 k[grain(0) + 7] = 0.3;
+                self.live.depth[PRESSURE][grain(0) + 9] = 0.65;
                 k[effect(DELAY) + POWER] = 1.;
                 k[effect(DELAY) + 5] = 0.35;
                 k[effect(REVERB) + POWER] = 1.;
                 k[effect(REVERB)] = 0.82;
                 k[effect(REVERB) + 1] = 0.74;
                 k[effect(REVERB) + 5] = 0.5;
+                let hb = effect(crate::effects::PAD_HALO);
+                k[hb..hb + 6].copy_from_slice(&[0.55, 0.65, 0.68, 0.56, 0.85, 0.30]);
+                k[hb + POWER] = 1.;
                 self.design.input.thru = ThruMode::VoiceThru;
             }
             3 => {
-                // Modal Drum Resonator: Body excited by Aux In
+                // Modal Drum Resonator: Parallel Metal + Membrane Body excited by Aux In
                 self.library.set_sources(k, [Table, Table, Table]);
+                self.design.body_topology = crate::studio::BodyTopology::Parallel;
                 k[4] = 0.1;
                 k[9] = 0.;
                 // The modal oscillators can ring at full scale from Aux alone.
@@ -1642,13 +1709,16 @@ impl Program {
                 k[BODY_FREQ_DAMP] = 0.32;
                 k[BODY_FEEDBACK] = 0.18;
                 k[236] = 0.55;
+                k[BODY_B_MATERIAL] = 4. / 6.; // Membrane
+                k[BODY_B_TUNE] = 0.5 - 5. / 48.; // -5 st
+                k[BODY_COUPLING] = 0.45;
                 self.design.input.body_excite = BodyExciteSource::Aux;
                 self.design.input.thru = ThruMode::VoiceThru;
                 k[effect(REVERB) + POWER] = 1.;
                 k[effect(REVERB) + 5] = 0.3;
             }
             _ => {
-                // Dual-Input Orbit: Main mod -> Orbit X, Aux mod -> Orbit Y, Spectral Carve
+                // Dual-Input Orbit: Main mod -> Orbit X, Aux mod -> Orbit Y, Spectral Bloom
                 self.library.set_sources(k, [Table, Saw, Table]);
                 self.routes[crate::morph::connection(MAIN_MOD, 1)] = Route {
                     depth: 0.9,
@@ -1659,9 +1729,12 @@ impl Program {
                     ..Default::default()
                 };
                 k[effect(SPECTRAL) + POWER] = 1.;
-                k[effect(SPECTRAL)] = 0.7;
-                k[effect(SPECTRAL) + 5] = 1.;
-                self.design.input.spectral_mode = SpectralMode::Carve;
+                k[effect(SPECTRAL)] = 0.68;
+                k[effect(SPECTRAL) + 2] = 0.25;
+                k[effect(SPECTRAL) + 3] = 0.78;
+                k[effect(SPECTRAL) + 4] = 0.25;
+                k[effect(SPECTRAL) + 5] = 0.80;
+                self.design.input.spectral_mode = SpectralMode::Bloom;
                 self.design.input.spectral_source = 0;
             }
         }
@@ -1671,7 +1744,19 @@ impl Program {
             p.knobs.iter().all(|x| (0.0..=1.).contains(x))
                 && p.depth.iter().flatten().all(|x| x.abs() <= 1.)
         }
-        self.design.pad.count as usize <= crate::studio::ORBIT_POINTS
+        let pe = self.design.prob_excite;
+        (0.25..=32.0).contains(&pe.rate_hz)
+            && [
+                pe.probability,
+                pe.regularity,
+                pe.pressure_drive,
+                pe.velocity_weight,
+                pe.chord_scale,
+                pe.slide_quantize,
+            ]
+            .into_iter()
+            .all(|x| (0.0..=1.0).contains(&x))
+            && self.design.pad.count as usize <= crate::studio::ORBIT_POINTS
             && self
                 .design
                 .pad
@@ -2302,6 +2387,20 @@ mod tests {
                 }
             }
             assert!(peak > 1e-5, "{name}");
+            assert!(peak <= 1.05, "{name} clipped: peak={peak}");
         }
+    }
+
+    #[test]
+    fn program_valid_rejects_out_of_range_prob_excite() {
+        let mut p = Program::shipped(0);
+        assert!(p.valid());
+        p.design.prob_excite.rate_hz = 0.0;
+        assert!(!p.valid());
+        p.design.prob_excite.rate_hz = f32::NAN;
+        assert!(!p.valid());
+        p.design.prob_excite = Default::default();
+        p.design.prob_excite.probability = 1.5;
+        assert!(!p.valid());
     }
 }

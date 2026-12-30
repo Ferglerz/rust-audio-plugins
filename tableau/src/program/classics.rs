@@ -101,6 +101,34 @@ fn finish_layers(
     gain: f32,
     vary: impl Fn(usize, &mut Patch),
 ) {
+    let vintage = match preset.name {
+        "Xa Brass Ensemble" | "Concert Horns" | "Cello Division" | "Four Pole Strings" => {
+            Some([0.30, 0.38, 0.35, 0.12, 0.22, 0.28])
+        }
+        "Tape Choir" => Some([0.32, 0.38, 0.36, 0.38, 0.28, 0.30]),
+        "Five Voice Brass" | "Sawtooth Choir" | "Spun Silk" | "Ten Saw Bass" => {
+            Some([0.28, 0.35, 0.32, 0.10, 0.20, 0.26])
+        }
+        "Brass Horizon" | "Pressure Viola" | "Silver Bows" | "Midnight Estuary" => {
+            Some([0.34, 0.40, 0.34, 0.14, 0.22, 0.28])
+        }
+        "Six Voice Strings" | "Pulse Blanket" | "June Brass" => {
+            Some([0.24, 0.30, 0.36, 0.12, 0.22, 0.26])
+        }
+        "Slow Polaroid" => Some([0.28, 0.32, 0.38, 0.26, 0.30, 0.34]),
+        "Opening Fanfare" | "Parade Strings" | "Paper Lanterns" | "Heliotrope" => {
+            Some([0.26, 0.32, 0.30, 0.10, 0.20, 0.25])
+        }
+        "Walnut Bass" | "Three Saw Bass" | "Velvet Portamento" => {
+            Some([0.24, 0.30, 0.40, 0.08, 0.22, 0.26])
+        }
+        _ => None,
+    };
+    if let Some(params) = vintage {
+        let b = effect(crate::effects::VINTAGE);
+        p.live.knobs[b..b + 6].copy_from_slice(&params);
+        p.live.knobs[b + crate::effects::POWER] = 1.;
+    }
     p.trim_layers(gain);
     p.live.knobs[AUX] = (p.live.knobs[AUX] * gain).min(1.);
     for row in &mut p.live.depth {

@@ -376,12 +376,187 @@ fn scale_level(patch: &mut Patch, key: usize, gain: f32) {
 
 /// Calibrate Live and build all 5 named scenes cleanly, enforcing valid ranges,
 /// tracking contract, and consistent -6 dB Output.
+/// Tasteful curated feature enhancements for expansion presets before scene cloning.
+fn apply_curated_features(p: &mut Program, name: &str) {
+    use crate::effects::{PAD_HALO, SUSTAINER, SYMPATHY, VINTAGE};
+    use crate::prob_excite::{Config as PeConfig, Target as PeTarget};
+    use crate::studio::BodyTopology;
+
+    let k = &mut p.live.knobs;
+    let d = &mut p.live.depth;
+
+    // A. Vintage warmth / analog drift / tape flutter on electromechanical & vintage digital classics.
+    match name {
+        "Tape Flutes" | "Tape Celli" | "Tape Brass Choir" => {
+            set_fx(k, VINTAGE, [0.32, 0.36, 0.38, 0.34, 0.32, 0.30]);
+        }
+        "Crackle Tape Strings" => {
+            set_fx(k, VINTAGE, [0.36, 0.38, 0.38, 0.42, 0.36, 0.34]);
+        }
+        "Suitcase Tine 73" | "Tape Felt Upright" => {
+            set_fx(k, VINTAGE, [0.24, 0.34, 0.36, 0.20, 0.28, 0.26]);
+        }
+        "PPG Analog Hybrid" | "PPG Velvet Strings" | "Fairlight Air Choir" => {
+            set_fx(k, VINTAGE, [0.22, 0.28, 0.30, 0.14, 0.28, 0.24]);
+        }
+        "Warm Tape Memory" => {
+            set_fx(k, VINTAGE, [0.40, 0.38, 0.38, 0.38, 0.42, 0.34]);
+        }
+        _ => {}
+    }
+
+    // B. Pad Halo stereo phase diffusion & shimmer on deep cosmic / cinema pads.
+    match name {
+        "Nebula Filaments" | "Polar Aurora" | "Infinite Horizon" => {
+            set_fx(k, PAD_HALO, [0.56, 0.66, 0.68, 0.58, 0.86, 0.32]);
+        }
+        "Offworld Swell Pad" | "Pacific Mist Keys" | "Alien Monolith" => {
+            set_fx(k, PAD_HALO, [0.52, 0.62, 0.66, 0.54, 0.84, 0.28]);
+        }
+        _ => {}
+    }
+
+    // C. Sympathy + Coupled Dual Resonators on acoustic/electro-mech/alchemy resonator presets.
+    match name {
+        "Suitcase Tine 73" | "Dyno Bright Tine" | "Electric Grand 80" | "Tape Felt Upright" => {
+            if k[BODY] > 0. {
+                p.design.body_topology = BodyTopology::Parallel;
+                k[BODY_B_MATERIAL] = if name.contains("Tine") { 2. / 6. } else { 0. };
+                k[BODY_B_TUNE] = 0.5;
+                k[BODY_COUPLING] = 0.35;
+                set_fx(k, SYMPATHY, [0.52, 0.48, 0.38, 0.36, 0.74, 0.22]);
+            }
+        }
+        "Parallel Metal Choir" => {
+            p.design.body_topology = BodyTopology::Parallel;
+            k[BODY_B_MATERIAL] = 1. / 6.; // Glass overtone partner
+            k[BODY_B_TUNE] = 0.5 + 7. / 48.; // +7 st
+            k[BODY_COUPLING] = 0.46;
+            k[BODY_COUPLING_PRESS] = 0.28;
+            set_fx(k, SYMPATHY, [0.60, 0.58, 0.32, 0.44, 0.84, 0.30]);
+        }
+        "Feedback Guitar" | "Cyber Sitar" => {
+            p.design.body_topology = BodyTopology::Serial;
+            k[BODY_B_MATERIAL] = 0.; // Wood resonant body
+            k[BODY_B_TUNE] = 0.25; // -12 st
+            k[BODY_COUPLING] = 0.48;
+            k[BODY_COUPLING_PRESS] = 0.28;
+            set_fx(k, SYMPATHY, [0.56, 0.54, 0.36, 0.42, 0.78, 0.28]);
+        }
+        _ => {}
+    }
+
+    // D. Sustainer singing harmonic bloom on expressive leads / feedback instruments.
+    match name {
+        "Feedback Guitar" => set_fx(k, SUSTAINER, [0.62, 0.65, 0.72, 0.30, 0.62, 0.36]),
+        "Singing Saw" => set_fx(k, SUSTAINER, [0.52, 0.56, 0.64, 0.32, 0.60, 0.30]),
+        "Bowed Formant Pipe" | "Sub Harmonic Whale" => {
+            set_fx(k, SUSTAINER, [0.46, 0.50, 0.60, 0.34, 0.58, 0.28]);
+        }
+        "Rainy Neon Brass" | "Desert Duduk Pipe" => {
+            set_fx(k, SUSTAINER, [0.44, 0.48, 0.56, 0.34, 0.58, 0.26]);
+        }
+        _ => {}
+    }
+
+    // E. Orbit movement modulation sources on Orbit-driven pads and Mod Lab showcases.
+    match name {
+        "Dual-Axis Wheel Pad" => {
+            d[ORBIT_SPEED][CUTOFF] = 0.22;
+            d[ORBIT_ACCEL][DRIVE_A] = 0.18;
+            d[ORBIT_CURVATURE][POS_A] = 0.24;
+            d[ORBIT_PROXIMITY][RES] = 0.20;
+        }
+        "Sixty Second Prism" | "Nebula Filaments" | "Alien Monolith" | "Orbiting Moons"
+        | "Pulsar Beacon" => {
+            d[ORBIT_PROXIMITY][CUTOFF] = 0.16;
+            d[ORBIT_DIR_X][FILTER_SPREAD[0]] = 0.22;
+            d[ORBIT_SPEED][POS_A] = 0.14;
+        }
+        _ => {}
+    }
+
+    // F. Probabilistic re-excitation on rain, droplet, crackle, and swarm textures.
+    let pe = match name {
+        "Plaster Wall Crackle" | "Dry Twigs & Bark" => Some(PeConfig {
+            enabled: true,
+            target: PeTarget::Resonator,
+            rate_hz: 3.8,
+            probability: 0.62,
+            regularity: 0.14,
+            pressure_drive: 0.78,
+            velocity_weight: 0.65,
+            chord_scale: 0.50,
+            slide_quantize: 0.25,
+        }),
+        "Wet Slate Raindrop" | "Limestone Cave Drip" => Some(PeConfig {
+            enabled: true,
+            target: PeTarget::Resonator,
+            rate_hz: 2.8,
+            probability: 0.60,
+            regularity: 0.18,
+            pressure_drive: 0.75,
+            velocity_weight: 0.65,
+            chord_scale: 0.55,
+            slide_quantize: 0.35,
+        }),
+        "Pebble Rattler" | "Autumn Leaf Scatter" => Some(PeConfig {
+            enabled: true,
+            target: PeTarget::All,
+            rate_hz: 4.6,
+            probability: 0.68,
+            regularity: 0.16,
+            pressure_drive: 0.80,
+            velocity_weight: 0.65,
+            chord_scale: 0.55,
+            slide_quantize: 0.30,
+        }),
+        "Hydro Droplet" | "Woodpecker Tap" | "Glitch Micro Bell" | "Resonant Bubble" => {
+            Some(PeConfig {
+                enabled: true,
+                target: if matches!(name, "Glitch Micro Bell" | "Resonant Bubble") {
+                    PeTarget::Grains
+                } else {
+                    PeTarget::Resonator
+                },
+                rate_hz: 4.4,
+                probability: 0.65,
+                regularity: 0.24,
+                pressure_drive: 0.72,
+                velocity_weight: 0.60,
+                chord_scale: 0.50,
+                slide_quantize: 0.65,
+            })
+        }
+        "Metallic Rain" | "Neural Swarm" => Some(PeConfig {
+            enabled: true,
+            target: if name == "Metallic Rain" {
+                PeTarget::All
+            } else {
+                PeTarget::Grains
+            },
+            rate_hz: 4.2,
+            probability: 0.66,
+            regularity: 0.20,
+            pressure_drive: 0.75,
+            velocity_weight: 0.65,
+            chord_scale: 0.55,
+            slide_quantize: 0.60,
+        }),
+        _ => None,
+    };
+    if let Some(cfg) = pe {
+        p.design.prob_excite = cfg;
+    }
+}
+
 pub fn finish_expansion(
     p: &mut Program,
     preset: ShippedPreset,
     gain: f32,
     vary: impl Fn(usize, &mut Patch),
 ) {
+    apply_curated_features(p, preset.name);
     clamp_patch(&mut p.live);
     let mut g = gain;
     let max_lvl = [POS_A + 4, POS_B + 4, POS_C + 4, AUX]

@@ -112,6 +112,12 @@ pub(super) fn build(p: &mut Program, i: usize) {
     p.fade = 0.055;
     p.routes[connection(4, 3)].depth = 1.;
     voice(p, horn);
+    if matches!(horn.preset.name, "Round French Horn" | "Evening Flugelhorn") {
+        // Very light singing harmonic Sustainer on solo conical horns (restrained mix).
+        let b = effect(crate::effects::SUSTAINER);
+        p.live.knobs[b..b + 6].copy_from_slice(&[0.35, 0.40, 0.45, 0.38, 0.55, 0.18]);
+        p.live.knobs[b + crate::effects::POWER] = 1.;
+    }
     if horn.variations.iter().any(|v| matches!(v, Art::Finish(_))) {
         scenes::ending(p);
     }

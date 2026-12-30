@@ -83,6 +83,23 @@ pub(super) fn echo(k: &mut [f32; N], time: f32, feedback: f32, wet: f32) {
 
 pub(super) fn build(p: &mut Program, i: usize) {
     voice(p, i);
+    if p.live.knobs[BODY] > 0. {
+        match PRESETS[i].name {
+            "Clay Udu" => {
+                p.design.body_topology = crate::studio::BodyTopology::Serial;
+                p.live.knobs[BODY_B_MATERIAL] = 0.; // Hollow Wood chamber
+                p.live.knobs[BODY_B_TUNE] = 0.5 - 7. / 48.; // -7 st
+                p.live.knobs[BODY_COUPLING] = 0.42;
+            }
+            "Steel Petals" => {
+                p.design.body_topology = crate::studio::BodyTopology::Parallel;
+                p.live.knobs[BODY_B_MATERIAL] = 1. / 6.; // Glass overtone ring
+                p.live.knobs[BODY_B_TUNE] = 0.75; // +12 st
+                p.live.knobs[BODY_COUPLING] = 0.40;
+            }
+            _ => {}
+        }
+    }
     p.trim_layers(TRIM[i]);
     if i < 10 {
         p.live.depth[MOD_WHEEL][CUTOFF] = 0.12;

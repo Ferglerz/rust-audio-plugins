@@ -71,6 +71,13 @@ fn fx(k: &mut [f32; N], unit: usize, rate: f32, mix: f32) {
 
 pub(super) fn build(p: &mut Program, i: usize) {
     voice(p, i);
+    if matches!(i, 14 | 18 | 21) {
+        // Marsh Pipe, Cinder Bow, Choir of One: subtle singing harmonic sustain bloom.
+        let b = effect(crate::effects::SUSTAINER);
+        let mix = if i == 18 { 0.30 } else { 0.26 };
+        p.live.knobs[b..b + 6].copy_from_slice(&[0.45, 0.48, 0.58, 0.32, 0.60, mix]);
+        p.live.knobs[b + POWER] = 1.;
+    }
     super::envelopes::layers(&mut p.live.knobs, PRESETS[i]);
     p.trim_layers(TRIM[i]);
     scenes(p, i);
