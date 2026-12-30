@@ -72,6 +72,7 @@ pub(super) struct AssetEditor {
     pub spectrum: Option<Spectrum>,
     pub tween_cache: std::cell::RefCell<Option<TweenCache>>,
     pub tween_hover_since: std::cell::Cell<Option<std::time::Instant>>,
+    pub pad_seed: std::cell::Cell<u32>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileKind {
@@ -272,6 +273,47 @@ impl Surface {
             }
 
             Bake => drawing.cycles[f] = Spectrum::bake(&drawing.cycles[f], drawing.transform),
+            Pad => {
+                use crate::spectral_pad::{harmonics_from_spectrum, PadConfig, PadSource};
+                let seed = self.assets.pad_seed.get().wrapping_add(1);
+                self.assets.pad_seed.set(seed);
+                let cfg = PadConfig {
+                    seed,
+                    ..PadConfig::default()
+                };
+                let result = if self.assets.mode != TableTool::Wave {
+                    let spectrum = Spectrum::read(&drawing.cycles[f]);
+                    let harmonics = harmonics_from_spectrum(&spectrum);
+                    crate::spectral_pad::generate_clip(
+                        format!("{} Pad", drawing.name),
+                        PadSource::Harmonics(&harmonics),
+                        &cfg,
+                    )
+                } else {
+                    crate::spectral_pad::generate_clip(
+                        format!("{} Pad", drawing.name),
+                        PadSource::Cycle(&drawing.cycles[f]),
+                        &cfg,
+                    )
+                };
+                match result {
+                    Ok(clip) => {
+                        if self.controls.solo().is_none() {
+                            self.edit_live(cx);
+                        }
+                        let previous = self.controls.edit_clip(osc).replace(Arc::new(clip));
+                        drop(previous);
+                        self.controls.library.write().engines[osc] = Kind::Sample;
+                        Value::Knob(trim(osc)).once(self, cx, 0.0);
+                        Value::Knob(trim(osc) + 1).once(self, cx, 1.0);
+                        Value::Knob(PLAYBACK + osc).once(self, cx, 1.0);
+                        self.assets.inspect = None;
+                        self.bank_edited(cx);
+                    }
+                    Err(e) => self.assets.error = Some(e),
+                }
+                return;
+            }
             _ => return,
         }
         self.assets.error = self.publish_table(osc, drawing).err();
@@ -1019,7 +1061,7 @@ impl Surface {
             let transform = custom.map(|t| t.drawing.transform).unwrap_or_default();
             let start = self.assets.band * PAGE;
             let band = format!("{}–{}", start + 1, start + PAGE);
-            let choice = format!("Spectral   {transform:?}");
+            let choice = format!("Spec {transform:?}");
             d.panel_fill(TABLE_MODES, tint(LINE, 0.72));
             for (tool, r) in TABLE_TOOLS {
                 use TableTool::*;
@@ -1032,6 +1074,7 @@ impl Surface {
                     Tween => "Tween",
                     Transform => &choice,
                     Bake => "Bake",
+                    Pad => "Pad",
                 };
                 self.state(Hit::Wavetable(tool)).draw(d, |d| {
                     match tool {

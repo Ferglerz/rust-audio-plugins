@@ -339,6 +339,10 @@ impl TryFrom<RawClip> for Clip {
     }
 }
 impl Clip {
+    pub fn from_pcm(name: String, rate: u32, pcm: Vec<[i16; 2]>) -> Result<Self, &'static str> {
+        Self::try_from(RawClip { name, rate, pcm })
+    }
+
     pub fn strike() -> Self {
         let rate = 48000;
         let pcm = (0..48000)

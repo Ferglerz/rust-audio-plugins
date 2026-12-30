@@ -14,6 +14,7 @@ mod patch;
 mod performance;
 mod playback;
 mod program;
+mod spectral_pad;
 mod spectrum;
 mod studio;
 mod timing;

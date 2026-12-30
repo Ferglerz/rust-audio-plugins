@@ -2072,6 +2072,7 @@ pub enum TableTool {
     Tween,
     Transform,
     Bake,
+    Pad,
 }
 impl TableTool {
     pub fn help(self) -> &'static str {
@@ -2085,6 +2086,7 @@ impl TableTool {
             Self::Tween=>"Interpolate all interior frames between the first and last using levels and shortest phase paths.",
             Self::Transform=>"Choose the spectral transform for all frames. Route to Spectral to blend it in per scene.",
             Self::Bake=>"Apply the full transform to this frame. Set Spectral to zero to hear just the baked result.",
+            Self::Pad=>"Generate an offline stereo PadSynth sample from this frame (new phase seed each click) and load it looping.",
         }
     }
 }
@@ -2095,14 +2097,15 @@ const fn table_segment(index: usize) -> Rect {
     let (x, y, w, h) = TABLE_MODES;
     (x + index as f32 * (w / 3.), y, w / 3., h)
 }
-pub const TABLE_TOOLS: [(TableTool, Rect); 7] = [
+pub const TABLE_TOOLS: [(TableTool, Rect); 8] = [
     (TableTool::Wave, table_segment(0)),
     (TableTool::Levels, table_segment(1)),
     (TableTool::Phase, table_segment(2)),
     (TableTool::Band, (759., 530., 71., 30.)),
     (TableTool::Tween, TABLE_TWEEN),
-    (TableTool::Transform, (282., 605., 188., 31.)),
-    (TableTool::Bake, (476., 605., 84., 31.)),
+    (TableTool::Transform, (282., 605., 138., 31.)),
+    (TableTool::Bake, (425., 605., 62., 31.)),
+    (TableTool::Pad, (492., 605., 68., 31.)),
 ];
 pub fn choice_button((x, y, w, _): Rect) -> Rect {
     (x + 5., y + 28., w - 10., 34.)
