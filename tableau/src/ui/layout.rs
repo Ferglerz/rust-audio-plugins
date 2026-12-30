@@ -495,6 +495,7 @@ pub fn source(s: usize) -> Rect {
             WHEEL_PANEL.2 - 115.,
             28.,
         ),
+        ORBIT_SPEED..=ORBIT_PROXIMITY => orbit_motion_chip(s - ORBIT_SPEED, false),
         _ => unreachable!(),
     }
 }
@@ -730,7 +731,7 @@ pub fn group_tab(i: usize) -> Rect {
 pub const SHORT: [&str; SOURCES.len()] = [
     "L1", "L2", "E1", "Vel", "Whl", "E2", "E3", "Hold", "Smth", "M1", "M2", "M3", "M4", "Press.",
     "Sld", "L3", "L4", "E5", "E6", "E7", "E8", "Key", "Strk", "Main", "Aux", "E4",
-    "Bnd", "Gld", "Sz", "Sp", "GR",
+    "Bnd", "Gld", "Sz", "Sp", "GR", "OSpd", "OAcc", "ODX", "ODY", "OCrv", "OPrx",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionKey {
@@ -753,7 +754,7 @@ pub fn matrix(row: usize, s: usize) -> Rect {
     // Keep LFOs and envelopes in rail order while routing by source ID.
     const COLUMN: [usize; SOURCES.len()] = [
         0, 1, 4, 12, 15, 5, 6, 20, 21, 22, 23, 24, 25, 16, 17, 2, 3, 8, 9, 10, 11, 18, 19,
-        26, 27, 7, 14, 13, 28, 29, 30,
+        26, 27, 7, 14, 13, 28, 29, 30, 31, 32, 33, 34, 35, 36,
     ];
     let step = (851. - 155.) / SOURCES.len() as f32;
     (
@@ -2135,14 +2136,23 @@ pub fn wide_graph() -> Rect {
     let (x, y, w, h) = wide_pad();
     (x + 24., y + 24., w - 48., h - 48.)
 }
-pub const WIDE_PER_VOICE: Rect = (900., 526., 112., 30.);
-pub const WIDE_CLOSE_LOOP: Rect = (1018., 526., 112., 30.);
-pub const WIDE_RESET: Rect = (900., 562., 230., 30.);
+pub const WIDE_PER_VOICE: Rect = (900., 502., 74., 26.);
+pub const WIDE_CLOSE_LOOP: Rect = (978., 502., 74., 26.);
+pub const WIDE_RESET: Rect = (1056., 502., 74., 26.);
 pub const WIDE_ORBIT: Rect = (16. - LEFT, 64., 858. + LEFT, 588.);
 pub const FULL_CANVAS: Rect = (-LEFT, 0., SIZE.0, SIZE.1);
 pub const ORBIT_GRAPH: Rect = (909., 376., 212., 212.);
 pub const ORBIT_HIT: Rect = (899., 366., 232., 232.);
-pub const ORBIT_MENU: Rect = (548., 280., 326., 192.);
+pub const ORBIT_MENU: Rect = (548., 280., 326., 254.);
+pub fn orbit_motion_chip(idx: usize, expanded: bool) -> Rect {
+    let col = (idx % 3) as f32;
+    let row = (idx / 3) as f32;
+    if expanded {
+        (900. + col * 78., 538. + row * 28., 74., 24.)
+    } else {
+        (562. + col * 101., 470. + row * 28., 96., 24.)
+    }
+}
 pub const ORBIT_OPTIONS: [usize; 4] = [199, 200, 209, 201];
 pub fn orbit_control(key: usize) -> Rect {
     if key == 196 || key == 197 {

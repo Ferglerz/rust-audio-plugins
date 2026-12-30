@@ -323,6 +323,115 @@ impl OrbitGlide {
     }
 }
 
+/// Clean-room kinematic modulation extractor for moving Orbit positions.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct OrbitMotion {
+    prev_xy: [f32; 2],
+    prev_vel: [f32; 2],
+    prev_speed: f32,
+    prev_dir: [f32; 2],
+    initialized: bool,
+    pub speed: f32,
+    pub accel: f32,
+    pub dir_x: f32,
+    pub dir_y: f32,
+    pub curvature: f32,
+    pub proximity: f32,
+}
+
+impl OrbitMotion {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    pub fn step(
+        &mut self,
+        xy: [f32; 2],
+        dt: f32,
+        pad: &Pad,
+        enabled: [bool; SLOTS.len()],
+    ) {
+        let mut prox = 0.0f32;
+        for (i, node) in pad.nodes.iter().enumerate() {
+            if enabled[i] && !pad.disabled[i] {
+                let d = (xy[0] - node[0]).hypot(xy[1] - node[1]);
+                prox = prox.max(gravity_falloff(d, GRAVITY_RADIUS));
+            }
+        }
+        let prox = prox.clamp(0., 1.);
+
+        if !self.initialized || dt <= 1e-6 {
+            self.prev_xy = xy;
+            self.prev_vel = [0., 0.];
+            self.prev_speed = 0.;
+            self.prev_dir = [0., 0.];
+            self.proximity = prox;
+            self.initialized = true;
+            return;
+        }
+
+        let dx = xy[0] - self.prev_xy[0];
+        let dy = xy[1] - self.prev_xy[1];
+        let ds = dx.hypot(dy);
+        let vx = dx / dt;
+        let vy = dy / dt;
+        let raw_speed = ds / dt;
+
+        // Smoothly saturate speed so typical orbits stay expressive without clipping.
+        let target_speed = (raw_speed / (raw_speed + 0.75)).clamp(0., 1.);
+
+        let dvx = vx - self.prev_vel[0];
+        let dvy = vy - self.prev_vel[1];
+        let raw_accel = dvx.hypot(dvy) / dt;
+        let target_accel = (raw_accel / (raw_accel + 6.0)).clamp(0., 1.);
+
+        let (target_dir_x, target_dir_y, target_curv) = if raw_speed > 1e-4 {
+            let ux = vx / raw_speed;
+            let uy = vy / raw_speed;
+            let curv = if self.prev_speed > 1e-4 {
+                let dux = ux - self.prev_dir[0];
+                let duy = uy - self.prev_dir[1];
+                let kappa = dux.hypot(duy) / ds.max(1e-3);
+                (kappa / (kappa + 8.0)).clamp(0., 1.)
+            } else {
+                0.
+            };
+            self.prev_dir = [ux, uy];
+            (ux, uy, curv)
+        } else {
+            (0., 0., 0.)
+        };
+
+        let a_speed = dt / (dt + 0.018);
+        let a_accel = dt / (dt + 0.025);
+        let a_dir = dt / (dt + 0.015);
+        let a_curv = dt / (dt + 0.022);
+        let a_prox = dt / (dt + 0.010);
+
+        self.speed += a_speed * (target_speed - self.speed);
+        self.accel += a_accel * (target_accel - self.accel);
+        self.dir_x += a_dir * (target_dir_x - self.dir_x);
+        self.dir_y += a_dir * (target_dir_y - self.dir_y);
+        self.curvature += a_curv * (target_curv - self.curvature);
+        self.proximity += a_prox * (prox - self.proximity);
+
+        self.prev_xy = xy;
+        self.prev_vel = [vx, vy];
+        self.prev_speed = raw_speed;
+    }
+
+    #[inline]
+    pub fn write(&self, out: &mut [f32; SOURCES.len()]) {
+        out[ORBIT_SPEED] = self.speed.clamp(0., 1.);
+        out[ORBIT_ACCEL] = self.accel.clamp(0., 1.);
+        out[ORBIT_DIR_X] = self.dir_x.clamp(-1., 1.);
+        out[ORBIT_DIR_Y] = self.dir_y.clamp(-1., 1.);
+        out[ORBIT_CURVATURE] = self.curvature.clamp(0., 1.);
+        out[ORBIT_PROXIMITY] = self.proximity.clamp(0., 1.);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pad {
     pub nodes: [[f32; 2]; SLOTS.len()],
@@ -743,7 +852,7 @@ impl Default for Processor {
 impl Processor {
     #[allow(dead_code)]
     pub fn process(&mut self, k: &[f32; N], src: &mut crate::morph::Sources, dt: f32, right: bool) {
-        self.process_cached(k, src, dt, right, u32::MAX);
+        self.process_cached(k, src, dt, right, u64::MAX);
     }
 
     pub fn process_cached(
@@ -752,10 +861,10 @@ impl Processor {
         src: &mut crate::morph::Sources,
         dt: f32,
         right: bool,
-        mask: u32,
+        mask: u64,
     ) {
         for j in 0..2 {
-            if mask & (1u32 << (9 + j)) == 0 {
+            if mask & (1u64 << (9 + j)) == 0 {
                 continue;
             }
             let i = MATH + j * 7;
@@ -1819,12 +1928,12 @@ impl Processor {
         src: &mut crate::morph::Sources,
         ctx: crate::formula::Context,
         dt: f32,
-        mask: u32,
+        mask: u64,
     ) {
         let mut evaluated = 0u8;
         for (j, g) in settings.design.gestures.iter().enumerate() {
             let src_id = EXPRESSION_SOURCES[j];
-            if mask & (1u32 << src_id) == 0 {
+            if mask & (1u64 << src_id) == 0 {
                 continue;
             }
             evaluated |= 1 << j;
@@ -1974,10 +2083,10 @@ impl Processor {
         dt: f32,
         gate: bool,
         shared: Option<(&Self, &crate::morph::Sources)>,
-        mask: u32,
+        mask: u64,
     ) {
         for (j, g) in settings.design.generators.iter().enumerate() {
-            if g.mode == 0 || (mask & (1u32 << (11 + j)) == 0) {
+            if g.mode == 0 || (mask & (1u64 << (11 + j)) == 0) {
                 continue;
             }
             let speed = src[11 + j];

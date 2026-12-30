@@ -2897,7 +2897,10 @@ fn rail_groups_macros_across_top_and_grids_without_overlap() {
         boxes.push((label, r));
     }
     for s in 0..SOURCES.len() {
-        if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+        if matches!(
+            s,
+            MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN | ORBIT_SPEED..=ORBIT_PROXIMITY
+        ) {
             continue;
         }
         boxes.push((SOURCES[s], source(s)));
@@ -3361,6 +3364,9 @@ fn left_sources_and_signal_path_links_work_across_the_compact_pages() {
     for (page, _) in TABS {
         ui.page = page;
         for s in 0..SOURCES.len() {
+            if ORBIT_MOTION_SOURCES.contains(&s) {
+                continue;
+            }
             let (x, y, w, h) = source(s);
             assert!(x >= MOD_STRIP.0 && x + w <= MOD_STRIP.0 + MOD_STRIP.2);
             assert!(

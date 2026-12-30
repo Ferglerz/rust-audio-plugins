@@ -559,6 +559,7 @@ impl Default for Voice {
             timing: Default::default(),
             orbit: 0.,
             orbit_glide: Default::default(),
+            orbit_motion: Default::default(),
             active: false,
             held: false,
             note: 0,
@@ -613,6 +614,7 @@ pub struct Voice {
     pub gesture: GestureState,
     pub orbit: f32,
     pub orbit_glide: crate::studio::OrbitGlide,
+    pub orbit_motion: crate::studio::OrbitMotion,
     pub extra: Extra,
     pub active: bool,
     pub held: bool,
@@ -751,10 +753,10 @@ impl Voice {
         shared: &crate::morph::Shared,
         right: bool,
         input_mod: [f32; 2],
-        mask: u32,
+        mask: u64,
     ) {
         for j in 0..2 {
-            if mask & (1u32 << j) == 0 {
+            if mask & (1u64 << j) == 0 {
                 continue;
             }
             let shape = self.values[RATE_1 + 1 + 2 * j];
@@ -818,7 +820,7 @@ impl Voice {
             settings,
             &mut cache,
             None,
-            u32::MAX,
+            u64::MAX,
             0,
             true,
             true,
@@ -837,7 +839,7 @@ impl Voice {
         settings: &Settings,
         cache: &mut crate::modulation::ModCache,
         shared_extra: Option<&Extra>,
-        mask: u32,
+        mask: u64,
         base_gen: u64,
         has_structural_dest: bool,
         has_adsr_dest: bool,
@@ -967,7 +969,7 @@ impl Voice {
             &color
         };
         for (i, key) in [RATE_1, RATE_2].into_iter().enumerate() {
-            if mask & (1u32 << i) == 0 {
+            if mask & (1u64 << i) == 0 {
                 continue;
             }
             let lfo = &settings.design.lfos[i];

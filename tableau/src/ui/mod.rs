@@ -480,7 +480,7 @@ impl Surface {
             );
         }
         let row = ORBIT_OPTIONS.iter().position(|&i| i == key).unwrap();
-        (900., 368. + 38. * row as f32, 230., 32.)
+        (900., 368. + 32. * row as f32, 230., 28.)
     }
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.raw_hit_at(x, y).filter(|&h| !self.state(h).blocked())
@@ -526,6 +526,11 @@ impl Surface {
                 if point_in_rect(x, y, WIDE_RESET) {
                     return Some(Hit::OrbitButton(3));
                 }
+                if let Some(i) =
+                    (0..ORBIT_MOTION_SOURCES.len()).find(|&i| point_in_rect(x, y, orbit_motion_chip(i, true)))
+                {
+                    return Some(Hit::Source(ORBIT_MOTION_SOURCES[i]));
+                }
                 return ORBIT_OPTIONS
                     .into_iter()
                     .find(|&i| point_in_rect(x, y, self.orbit_field(i)))
@@ -546,6 +551,11 @@ impl Surface {
             }
             if point_in_rect(x, y, panel_button(8)) {
                 return Some(Hit::OrbitButton(6));
+            }
+            if let Some(i) =
+                (0..ORBIT_MOTION_SOURCES.len()).find(|&i| point_in_rect(x, y, orbit_motion_chip(i, false)))
+            {
+                return Some(Hit::Source(ORBIT_MOTION_SOURCES[i]));
             }
             return ORBIT_OPTIONS
                 .into_iter()

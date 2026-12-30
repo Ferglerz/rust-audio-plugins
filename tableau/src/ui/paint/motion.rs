@@ -11,6 +11,12 @@ impl Surface {
     fn source_level(&self, f: &Frame, s: usize) -> f32 {
         if matches!(s, CHORD_SIZE | CHORD_SPAN | GAIN_REDUCTION) {
             f.shared[s]
+        } else if (ORBIT_SPEED..=ORBIT_PROXIMITY).contains(&s) {
+            if f.voices == 0 {
+                f.shared[s]
+            } else {
+                f.sources[s]
+            }
         } else if s == PITCH_WHEEL && f.voices == 0 {
             2. * f.wheels[0] - 1.
         } else if f.voices == 0 {

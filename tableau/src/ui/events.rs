@@ -2304,6 +2304,18 @@ impl Surface {
                 "Main compressor attenuation before makeup and Mix. Full at 24 dB. Use gr in formulas."
             } else if s == GLIDE_VELOCITY {
                 "Glide speed is positive going up, negative going down and zero at rest. Drag to a control or scene."
+            } else if s == ORBIT_SPEED {
+                "Normalized Orbit travel speed per voice. Zero at rest, rises on fast paths. Use ospd in formulas."
+            } else if s == ORBIT_ACCEL {
+                "Orbit velocity change magnitude per voice. Spikes on starts, stops and sharp turns. Use oacc in formulas."
+            } else if s == ORBIT_DIR_X {
+                "Horizontal unit direction of Orbit motion (-1 left, +1 right, 0 at rest). Use odx in formulas."
+            } else if s == ORBIT_DIR_Y {
+                "Vertical unit direction of Orbit motion (-1 up, +1 down, 0 at rest). Use ody in formulas."
+            } else if s == ORBIT_CURVATURE {
+                "Path turning curvature per voice. Low on straight segments, high on tight bends. Use ocrv in formulas."
+            } else if s == ORBIT_PROXIMITY {
+                "Gravity proximity to the nearest enabled scene planet. Full on a planet. Use oprx in formulas."
             } else if matches!(self.page, Page::Motion(_))
                 && self.hover.is_some_and(|(x, _)| x < 0.)
             {

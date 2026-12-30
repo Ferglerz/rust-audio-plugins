@@ -73,6 +73,12 @@ pub(super) const SOURCE: [Ink; SOURCES.len()] = [
     AQUA,          // Chord size
     IRIS,          // Chord span
     APRICOT,       // Gain reduction
+    AQUA,          // Orbit speed
+    APRICOT,       // Orbit accel
+    SKY,           // Orbit dir X
+    IRIS,          // Orbit dir Y
+    ROSE,          // Orbit curve
+    GOLD,          // Orbit prox
 ];
 const STAGE: [Ink; 5] = [AQUA, IRIS, GOLD, APRICOT, SKY];
 
@@ -827,7 +833,10 @@ impl Surface {
             button(d, r, label, AQUA, self.page == page);
         }
         for (s, &c) in SOURCE.iter().enumerate() {
-            if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+            if matches!(
+                s,
+                MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN | ORBIT_SPEED..=ORBIT_PROXIMITY
+            ) {
                 continue;
             }
             let r = source(s);
@@ -1692,7 +1701,51 @@ impl Surface {
         });
     }
 
-    fn orbit_options(&self, d: &mut Draw, p: &Patch) {
+    fn orbit_motion_chips(&self, d: &mut Draw, p: &Patch, f: &Frame, expanded: bool) {
+        const LABELS: [&str; 6] = ["Speed", "Accel", "Dir X", "Dir Y", "Curve", "Prox"];
+        for (i, (&s, &label)) in ORBIT_MOTION_SOURCES.iter().zip(&LABELS).enumerate() {
+            let r = orbit_motion_chip(i, expanded);
+            let (x, y, w, h) = r;
+            let c = SOURCE[s];
+            let on = self.source() == Some(s);
+            let hover = d.is_hovered(r);
+            let assigned = self.source_assigned(p, s);
+            let live = if f.voices == 0 {
+                f.shared[s]
+            } else {
+                f.sources[s]
+            };
+            d.panel(r, PANEL, if on { c } else if hover { tint(c, 0.7) } else { LINE });
+            if on || hover {
+                d.panel_fill(r, tint(c, if on { 0.16 } else { 0.08 }));
+            }
+            if assigned {
+                d.circle(x + 6., y + 9., 1.8, c, true);
+            }
+            d.with_label_font(|d| {
+                d.text_centered(
+                    x + w * 0.5,
+                    y + 13.,
+                    label,
+                    10.5,
+                    if on || hover || assigned { c } else { TEXT },
+                );
+            });
+            let (left, bw, cy) = (x + 6., w - 12., y + h - 4.5);
+            if bipolar_source(s) {
+                slider_fill(d, (left, cy, bw), 2.4, 0.5, 0.5 + 0.5 * live.clamp(-1., 1.), c);
+                d.square_rect(left + 0.5 * bw - 0.5, cy - 2., 1., 4., MUTED);
+            } else {
+                d.rounded_rect(left, cy - 1.2, bw, 2.4, 1.2, LINE);
+                let fill = live.clamp(0., 1.);
+                if fill > 0. {
+                    d.rounded_rect(left, cy - 1.2, bw * fill, 2.4, 1.2, c);
+                }
+            }
+        }
+    }
+
+    fn orbit_options(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let c = color(ORBIT);
         let pad = self.controls.design.read().pad;
         let (x, y, w, h) = ORBIT_MENU;
@@ -1713,6 +1766,7 @@ impl Surface {
         self.state(Hit::OrbitButton(6)).draw(d, |d| {
             button(d, panel_button(8), "Close loop", c, pad.closed);
         });
+        self.orbit_motion_chips(d, p, f, false);
     }
 
     fn orbit(
@@ -1803,6 +1857,7 @@ impl Surface {
             });
             self.state(Hit::OrbitButton(3))
                 .draw(d, |d| button(d, WIDE_RESET, "Reset", ROSE, false));
+            self.orbit_motion_chips(d, p, f, true);
             return;
         }
         let r = panel_button(2);
@@ -2138,7 +2193,7 @@ impl Surface {
         self.scenes(d, p, f, fraction);
         if self.orbit_menu {
             d.hover = menu_hover;
-            self.orbit_options(d, p);
+            self.orbit_options(d, p, f);
         }
         if motion.is_none()
             && fraction == 0.

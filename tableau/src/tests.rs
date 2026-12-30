@@ -4088,7 +4088,7 @@ fn modulator_caches_match_reference_and_invalidate_when_dirty() {
         let mut a = src_a;
         let mut b = src_a;
         p_ref.evaluate_gestures(&settings, &mut a, ctx, 0.0005);
-        p_cached.evaluate_gestures_cached(&settings, &cache, &mut b, ctx, 0.0005, u32::MAX);
+        p_cached.evaluate_gestures_cached(&settings, &cache, &mut b, ctx, 0.0005, u64::MAX);
         for id in EXPRESSION_SOURCES {
             assert!((a[id] - b[id]).abs() < 1e-6, "step {step} src {id}: {} vs {}", a[id], b[id]);
         }
@@ -4111,7 +4111,7 @@ fn modulator_caches_match_reference_and_invalidate_when_dirty() {
             e_cached.release();
         }
         e_ref.advance(0.002, &base, &settings, 60);
-        e_cached.advance_cached(0.002, &base, &settings, &cache, None, u32::MAX, 60);
+        e_cached.advance_cached(0.002, &base, &settings, &cache, None, u64::MAX, 60);
         let mut out_r = [0.; SOURCES.len()];
         let mut out_c = [0.; SOURCES.len()];
         e_ref.write(&mut out_r, [0.; 4]);
@@ -4400,4 +4400,314 @@ fn real_presets_all_exist_and_carry_real_tag() {
             "{name} missing Real tag bit"
         );
     }
+}
+
+#[test]
+fn orbit_motion_kinematics_derive_speed_accel_dir_curvature_and_proximity() {
+    use crate::studio::{OrbitMotion, Pad};
+
+    let pad = Pad::default();
+    let enabled = [true; SLOTS.len()];
+    let dt = 0.01;
+
+    // 1. Stationary right on planet 0 -> speed/accel/dir/curvature stay 0, proximity = 1.
+    let mut m = OrbitMotion::default();
+    for _ in 0..10 {
+        m.step(pad.nodes[0], dt, &pad, enabled);
+    }
+    assert!(m.speed < 1e-4, "stationary speed={}", m.speed);
+    assert!(m.accel < 1e-4, "stationary accel={}", m.accel);
+    assert!(m.dir_x.abs() < 1e-4 && m.dir_y.abs() < 1e-4);
+    assert!(m.curvature < 1e-4);
+    assert!((m.proximity - 1.0).abs() < 1e-4, "on-planet prox={}", m.proximity);
+
+    // 2. Straight rightward motion -> speed > 0, dir_x -> +1, dir_y ~ 0, curvature ~ 0.
+    let mut m = OrbitMotion::default();
+    for i in 0..40 {
+        m.step([0.1 + i as f32 * 0.015, 0.5], dt, &pad, enabled);
+    }
+    assert!(m.speed > 0.5, "linear speed={}", m.speed);
+    assert!(m.dir_x > 0.85 && m.dir_y.abs() < 0.05, "dir=({}, {})", m.dir_x, m.dir_y);
+    assert!(m.curvature < 0.02, "straight curvature={}", m.curvature);
+
+    // 3. Sharp reversal spikes acceleration and curvature.
+    let accel_before = m.accel;
+    m.step([0.65, 0.5], dt, &pad, enabled);
+    m.step([0.55, 0.5], dt, &pad, enabled);
+    assert!(m.accel > accel_before + 0.1, "reversal accel {} vs {}", m.accel, accel_before);
+
+    // 4. Circular path -> positive curvature and rotating unit direction.
+    let mut m = OrbitMotion::default();
+    let r = 0.2;
+    for i in 0..60 {
+        let a = i as f32 * 0.12;
+        m.step([0.5 + r * a.cos(), 0.5 + r * a.sin()], dt, &pad, enabled);
+    }
+    assert!(m.speed > 0.5, "circle speed={}", m.speed);
+    assert!(m.curvature > 0.2, "circle curvature={}", m.curvature);
+    assert!(m.dir_x.hypot(m.dir_y) > 0.5);
+
+    // 5. Disabled scene planet is ignored by proximity.
+    let mut no_p0 = enabled;
+    no_p0[0] = false;
+    let mut m = OrbitMotion::default();
+    m.step(pad.nodes[0], dt, &pad, no_p0);
+    assert!(m.proximity < 0.5, "disabled planet 0 prox={}", m.proximity);
+}
+
+#[test]
+fn orbit_motion_formulas_and_engine_routes_work() {
+    use crate::formula::Formula;
+    use crate::modulation::Design;
+
+    for (kw, idx) in [
+        ("ospd", ORBIT_SPEED),
+        ("oacc", ORBIT_ACCEL),
+        ("odx", ORBIT_DIR_X),
+        ("ody", ORBIT_DIR_Y),
+        ("ocrv", ORBIT_CURVATURE),
+        ("oprx", ORBIT_PROXIMITY),
+    ] {
+        let f = Formula::compile(kw).expect(kw);
+        assert_eq!(f.source_mask(), 1u64 << idx, "mask mismatch for {kw}");
+        let mut src = [0.; SOURCES.len()];
+        src[idx] = 0.42;
+        let out = f.evaluate(0., 0., &src);
+        assert!((out - 0.42).abs() < 1e-6, "eval mismatch for {kw}: {out}");
+    }
+
+    // Verify Engine produces live Orbit motion sources and modulates audio when routed.
+    let mut bank = Bank::default();
+    let mut patch = bank.slots[0].as_ref().unwrap().sound;
+    patch.knobs[CUTOFF] = 0.35;
+    patch.knobs[RES] = 0.3;
+    patch.knobs[199] = 1. / 5.; // Orbit playback: Forward
+    patch.knobs[200] = 0.85; // Fast orbit
+    let mut slot1 = patch;
+    slot1.knobs[POS_A] = 0.65;
+    bank.slots[0].as_mut().unwrap().sound = patch;
+    if let Some(s1) = bank.slots[1].as_mut() {
+        s1.sound = slot1;
+    }
+
+    let mut design = Design::default();
+    design.pad.path[0] = [0.15, 0.25];
+    design.pad.path[1] = [0.85, 0.25];
+    design.pad.path[2] = [0.85, 0.75];
+    design.pad.path[3] = [0.15, 0.75];
+    design.pad.count = 4;
+    design.pad.set_closed(true);
+
+    let library = crate::assets::Library::default();
+    let render = |routed: bool| {
+        let mut e = Engine::new(48_000.);
+        e.settings.design = design;
+        let mut p = patch;
+        if routed {
+            p.depth[ORBIT_SPEED][CUTOFF] = 0.55;
+            p.depth[ORBIT_DIR_X][RES] = 0.35;
+            p.depth[ORBIT_CURVATURE][POS_A] = 0.4;
+        }
+        e.configure(&bank, p, LIVE, 0., [0.; SLOTS.len()], [Route::default(); CONNECTIONS]);
+        e.note_on(0, 60, 0.85, None);
+        let mut peak_speed = 0.0f32;
+        let mut max_abs_dir_x = 0.0f32;
+        let mut peak_curv = 0.0f32;
+        let mut samples = Vec::with_capacity(24_000);
+        for block in 0..(24_000 / CONTROL) {
+            let start = block * CONTROL;
+            e.render(&library, start..start + CONTROL, |_, pair| {
+                samples.push((pair[0], pair[1]));
+            });
+            let f = e.frame();
+            peak_speed = peak_speed.max(f.sources[ORBIT_SPEED]);
+            max_abs_dir_x = max_abs_dir_x.max(f.sources[ORBIT_DIR_X].abs());
+            peak_curv = peak_curv.max(f.sources[ORBIT_CURVATURE]);
+        }
+        assert!(peak_speed > 0.2, "expected live orbit speed, got {peak_speed}");
+        assert!(max_abs_dir_x > 0.3, "expected live orbit dir X, got {max_abs_dir_x}");
+        assert!(peak_curv > 0.05, "expected live orbit curvature, got {peak_curv}");
+        samples
+    };
+
+    let before = render(false);
+    let after = render(true);
+    let rms_diff = (before
+        .iter()
+        .zip(&after)
+        .map(|(&(bl, br), &(al, ar))| (al - bl).powi(2) + (ar - br).powi(2))
+        .sum::<f32>()
+        / (2. * before.len() as f32))
+        .sqrt();
+    assert!(rms_diff > 1e-3, "expected audible diff from Orbit motion routing, got {rms_diff}");
+}
+
+#[test]
+#[ignore]
+fn render_orbit_motion_examples() {
+    use crate::modulation::Design;
+    use std::io::Write;
+    let out_dir = "/Users/ferg/.gemini/antigravity/brain/2d64a176-2a86-4b13-a31c-a387c4a323ab/scratch/examples/orbit-motion";
+    std::fs::create_dir_all(out_dir).expect("create output dir");
+
+    let sr = 48_000u32;
+    let total_samples = (sr as usize) * 4;
+    let release_at = (sr as usize) * 32 / 10;
+
+    let mut bank = Bank::default();
+    let mut base = bank.slots[0].as_ref().unwrap().sound;
+    base.knobs[CUTOFF] = 0.28;
+    base.knobs[RES] = 0.28;
+    base.knobs[ATTACK] = 0.14;
+    base.knobs[DECAY] = 0.45;
+    base.knobs[SUSTAIN] = 0.85;
+    base.knobs[RELEASE] = 0.42;
+    base.knobs[POS_A] = 0.18;
+    base.knobs[POS_B] = 0.62;
+    base.knobs[MIX] = 0.45;
+    base.knobs[OUT] = 0.62;
+    base.knobs[199] = 1. / 5.; // Forward orbit
+    base.knobs[200] = 0.68; // Musical moving orbit speed
+
+    let mut slot1 = base;
+    slot1.knobs[POS_A] = 0.72;
+    slot1.knobs[CUTOFF] = 0.42;
+    let mut slot2 = base;
+    slot2.knobs[POS_B] = 0.22;
+    slot2.knobs[RES] = 0.48;
+    bank.slots[0].as_mut().unwrap().sound = base;
+    if let Some(s1) = bank.slots[1].as_mut() {
+        s1.sound = slot1;
+    }
+    if let Some(s2) = bank.slots[2].as_mut() {
+        s2.sound = slot2;
+    }
+
+    // Curved looping path with straight sweeps and tight bends near planets.
+    let mut design = Design::default();
+    let pts = [
+        [0.50, 0.10],
+        [0.88, 0.34],
+        [0.64, 0.50],
+        [0.78, 0.84],
+        [0.24, 0.82],
+        [0.40, 0.50],
+        [0.12, 0.34],
+    ];
+    for (i, p) in pts.into_iter().enumerate() {
+        design.pad.path[i] = p;
+    }
+    design.pad.count = pts.len() as u8;
+    design.pad.set_closed(true);
+    design.pad.rebuild_bends();
+
+    let library = crate::assets::Library::default();
+    let notes = [48u8, 55, 58, 62, 63]; // C3, G3, Bb3, D4, Eb4
+
+    let render = |routed: bool| {
+        let mut e = Engine::new(sr as f32);
+        e.settings.design = design;
+        let mut p = base;
+        if routed {
+            p.depth[ORBIT_SPEED][CUTOFF] = 0.48;
+            p.depth[ORBIT_ACCEL][DRIVE_A] = 0.32;
+            p.depth[ORBIT_DIR_X][FILTER_SPREAD[0]] = 0.65;
+            p.depth[ORBIT_DIR_Y][RES] = 0.30;
+            p.depth[ORBIT_CURVATURE][POS_A] = 0.42;
+            p.depth[ORBIT_PROXIMITY][MIX] = 0.28;
+        }
+        e.configure(&bank, p, LIVE, 0., [0.; SLOTS.len()], [Route::default(); CONNECTIONS]);
+        for &n in &notes {
+            e.note_on(0, n, 0.78, None);
+        }
+        let mut peaks = [0.0f32; 6];
+        let mut out = Vec::with_capacity(total_samples);
+        let mut released = false;
+        let mut pos = 0usize;
+        while pos < total_samples {
+            if !released && pos >= release_at {
+                for &n in &notes {
+                    e.note_off(0, n, None, false);
+                }
+                released = true;
+            }
+            let end = (pos + CONTROL).min(total_samples);
+            e.render(&library, pos..end, |_, pair| {
+                out.push((pair[0], pair[1]));
+            });
+            let f = e.frame();
+            for (k, &s) in ORBIT_MOTION_SOURCES.iter().enumerate() {
+                peaks[k] = peaks[k].max(f.sources[s].abs());
+            }
+            pos = end;
+        }
+        (out, peaks)
+    };
+
+    let (before, _) = render(false);
+    let (after, peaks) = render(true);
+
+    let write_wav = |path: &str, data: &[(f32, f32)]| {
+        let mut file = std::fs::File::create(path).expect("create wav");
+        let data_bytes = (data.len() * 4) as u32;
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16u32.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap();
+        file.write_all(&2u16.to_le_bytes()).unwrap();
+        file.write_all(&sr.to_le_bytes()).unwrap();
+        file.write_all(&(sr * 4).to_le_bytes()).unwrap();
+        file.write_all(&4u16.to_le_bytes()).unwrap();
+        file.write_all(&16u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_bytes.to_le_bytes()).unwrap();
+        for &(l, r) in data {
+            let li = (l.clamp(-1., 1.) * 32767.0) as i16;
+            let ri = (r.clamp(-1., 1.) * 32767.0) as i16;
+            file.write_all(&li.to_le_bytes()).unwrap();
+            file.write_all(&ri.to_le_bytes()).unwrap();
+        }
+    };
+
+    let before_path = format!("{out_dir}/before.wav");
+    let after_path = format!("{out_dir}/after.wav");
+    write_wav(&before_path, &before);
+    write_wav(&after_path, &after);
+
+    let stats = |data: &[(f32, f32)]| {
+        let n = data.len() as f32;
+        let rms = (data.iter().map(|&(l, r)| l * l + r * r).sum::<f32>() / (2. * n)).sqrt();
+        let peak = data.iter().map(|&(l, r)| l.abs().max(r.abs())).fold(0.0f32, f32::max);
+        let mid_e: f32 = data.iter().map(|&(l, r)| (0.5 * (l + r)).powi(2)).sum();
+        let side_e: f32 = data.iter().map(|&(l, r)| (0.5 * (l - r)).powi(2)).sum();
+        let width = (side_e / mid_e.max(1e-12)).sqrt();
+        let mut bright_e = 0.0f32;
+        for w in data.windows(2) {
+            let dl = w[1].0 - w[0].0;
+            let dr = w[1].1 - w[0].1;
+            bright_e += dl * dl + dr * dr;
+        }
+        let brightness = (bright_e / (2. * n)).sqrt() / rms.max(1e-12);
+        (rms, peak, width, brightness)
+    };
+    let (b_rms, b_peak, b_width, b_bright) = stats(&before);
+    let (a_rms, a_peak, a_width, a_bright) = stats(&after);
+    let rms_diff = (before
+        .iter()
+        .zip(&after)
+        .map(|(&(bl, br), &(al, ar))| (al - bl).powi(2) + (ar - br).powi(2))
+        .sum::<f32>()
+        / (2. * before.len() as f32))
+        .sqrt();
+    let peak_diff = before
+        .iter()
+        .zip(&after)
+        .map(|(&(bl, br), &(al, ar))| (al - bl).abs().max((ar - br).abs()))
+        .fold(0.0f32, f32::max);
+    println!("before: rms={b_rms:.5} peak={b_peak:.5} width={b_width:.4} brightness={b_bright:.4}");
+    println!("after:  rms={a_rms:.5} peak={a_peak:.5} width={a_width:.4} brightness={a_bright:.4}");
+    println!("diff:   rms_diff={rms_diff:.5} peak_diff={peak_diff:.5}");
+    println!("orbit_motion_peaks: speed={:.3} accel={:.3} dir_x={:.3} dir_y={:.3} curve={:.3} prox={:.3}",
+        peaks[0], peaks[1], peaks[2], peaks[3], peaks[4], peaks[5]);
 }
