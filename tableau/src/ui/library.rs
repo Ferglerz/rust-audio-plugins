@@ -844,6 +844,8 @@ impl Surface {
                         | Hit::Back
                         | Hit::InputLinks(..)
                         | Hit::CaptureLive(_)
+                        | Hit::CaptureBody
+                        | Hit::ClearBody
                         | Hit::InputAction(InputControl::ScListen | InputControl::FreezeRing(_))
                         | Hit::Eco
                         | Hit::Rail(_)
@@ -1075,6 +1077,7 @@ impl Surface {
         if has(5) {
             p.design.body_place = source.design.body_place;
             p.design.bypass.resonance = source.design.bypass.resonance;
+            p.library.body = source.library.body;
         }
         if has(3) {
             p.design.order = source.design.order;

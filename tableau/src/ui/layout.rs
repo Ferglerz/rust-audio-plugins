@@ -176,6 +176,8 @@ pub enum Hit {
     ExpressiveSetup,
     ProbExcite(ProbExciteControl),
     BodyPlace,
+    CaptureBody,
+    ClearBody,
     GestureMode,
     GestureRecipe,
     GestureDriver,
@@ -1132,6 +1134,12 @@ pub fn hit_for_view(
             if over(BODY_PLACE) {
                 return Some(Hit::BodyPlace);
             }
+            if over(BODY_CAPTURE_BTN) {
+                return Some(Hit::CaptureBody);
+            }
+            if over(BODY_CLEAR_BTN) {
+                return Some(Hit::ClearBody);
+            }
         }
         Page::Filters | Page::Paths | Page::Unison(_) | Page::OscMod(_) => {
             if matches!(page, Page::Filters) {
@@ -1623,6 +1631,8 @@ pub fn shape_points(i: usize) -> [f32; 9] {
         0.5 + 0.5 * y
     })
 }
+pub const BODY_CAPTURE_BTN: Rect = (486.0, 82.0, 108.0, 31.0);
+pub const BODY_CLEAR_BTN: Rect = (600.0, 82.0, 52.0, 31.0);
 pub const BODY_PLACE: Rect = (659.0, 82.0, 195.0, 31.0);
 pub const BODY_GRAPH: Rect = (287.0, 126.0, 566.0, 152.0);
 pub const RESONANCE_BAND_TITLES: [&str; 3] = ["Exciter", "Body", "Decay & Output"];

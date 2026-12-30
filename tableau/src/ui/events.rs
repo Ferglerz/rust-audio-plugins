@@ -718,6 +718,59 @@ impl Surface {
                 let bus = usize::from(self.controls.library.read().input_bus[j] != 0);
                 self.capture_audio(bus, j);
             }
+            Hit::CaptureBody => {
+                let preferred = match self.controls.design.read().input.body_excite {
+                    crate::input::BodyExciteSource::Aux => [1, 0],
+                    _ => [0, 1],
+                };
+                let histories = self.monitor.histories.read().clone();
+                let mut result = Err("No audio buffered");
+                for bus in preferred {
+                    let Some(history) = histories[bus].as_ref() else {
+                        continue;
+                    };
+                    match history.snapshot() {
+                        Ok(pcm) => {
+                            let label = if bus == 0 { "Main body" } else { "Aux body" };
+                            result = crate::studio::BodyProfile::from_pcm(
+                                &pcm,
+                                history.rate,
+                                label.into(),
+                            );
+                            if result.is_ok() {
+                                break;
+                            }
+                        }
+                        Err(reason) => result = Err(reason),
+                    }
+                }
+                match result {
+                    Ok(profile) => {
+                        self.history.staged =
+                            Some(Box::new(crate::program::Program::capture(&self.controls)));
+                        self.dirty.set(false);
+                        *self.controls.edit_body() = Some(Arc::new(profile));
+                        self.body_status = None;
+                        self.bank_edited(cx);
+                        self.history.commit();
+                    }
+                    Err(reason) => {
+                        self.body_status = Some(reason);
+                    }
+                }
+            }
+            Hit::ClearBody => {
+                let cue = self.controls.solo().map_or(0, |s| FIRST + s);
+                if self.controls.library.read().body_at(cue).is_some() {
+                    self.history.staged =
+                        Some(Box::new(crate::program::Program::capture(&self.controls)));
+                    self.dirty.set(false);
+                    *self.controls.edit_body() = None;
+                    self.body_status = None;
+                    self.bank_edited(cx);
+                    self.history.commit();
+                }
+            }
             Hit::InputAction(InputControl::FreezeRing(bus)) => {
                 self.capture_audio(bus, self.last_osc)
             }
@@ -2838,6 +2891,8 @@ impl Surface {
             Some(Hit::ProbExcite(ProbExciteControl::Drive))=>"Cycle how strongly held-note Pressure accelerates rate and lifts probability.",
             Some(Hit::ProbExcite(ProbExciteControl::Quantize))=>"Cycle maximum BPM rhythmic grid quantization controlled by Slide.",
             Some(Hit::BodyPlace)=>"Place resonator after filters (default), before filters, or in parallel with the filter rack.",
+            Some(Hit::CaptureBody)=>"Analyze the latest buffered audio into tracked resonator modes with frequency, gain, and RT60 decay.",
+            Some(Hit::ClearBody)=>"Clear the captured body profile and return to the parametric material modes.",
             Some(Hit::GestureMode)=>"Direct passes the input unchanged. Shaped and Formula process it for every route from this source.",
             Some(Hit::GestureRecipe)=>"Load a shaping preset for all routes from this source.",
             Some(Hit::GestureDriver)=>"Primary expressive signal feeding this gesture shaper.",

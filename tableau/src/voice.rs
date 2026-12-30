@@ -1678,8 +1678,11 @@ impl Voice {
             let body_place = settings.design.body_place;
             let pre_body_in = (buses[0][ch] + buses[1][ch] + buses[2][ch]) * 0.5;
             let body_on = STUDIO && !settings.design.bypass.resonance && k[BODY] > 0.;
+            let body_source = library
+                .has_body()
+                .then_some((library, self.cue, &self.weights));
             if body_on && body_place == crate::studio::BodyPlace::PreFilters {
-                let shaped = mem[ch].body.tick_expressive(
+                let shaped = mem[ch].body.tick_expressive_with_body(
                     k,
                     pre_body_in,
                     ext_exciter,
@@ -1689,6 +1692,7 @@ impl Voice {
                     settings.amp_mode != crate::performance::AmpMode::Envelope,
                     settings.design.eco,
                     released,
+                    body_source,
                 );
                 let delta = shaped - pre_body_in;
                 buses[0][ch] += delta;
@@ -1696,7 +1700,7 @@ impl Voice {
             let mut post = self.rack.process_sample(k, buses, ch, &mut mem[ch]);
             if body_on {
                 post = match body_place {
-                    crate::studio::BodyPlace::PostFilters => mem[ch].body.tick_expressive(
+                    crate::studio::BodyPlace::PostFilters => mem[ch].body.tick_expressive_with_body(
                         k,
                         post,
                         ext_exciter,
@@ -1706,9 +1710,10 @@ impl Voice {
                         settings.amp_mode != crate::performance::AmpMode::Envelope,
                         settings.design.eco,
                         released,
+                        body_source,
                     ),
                     crate::studio::BodyPlace::Parallel => {
-                        let wet = mem[ch].body.tick_expressive(
+                        let wet = mem[ch].body.tick_expressive_with_body(
                             k,
                             pre_body_in,
                             ext_exciter,
@@ -1718,6 +1723,7 @@ impl Voice {
                             settings.amp_mode != crate::performance::AmpMode::Envelope,
                             settings.design.eco,
                             released,
+                            body_source,
                         );
                         post + k[BODY] * (wet - post)
                     }

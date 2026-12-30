@@ -441,4 +441,13 @@ impl Controls {
             parking_lot::RwLockWriteGuard::map(self.library.write(), |lib| &mut lib.tables[i])
         }
     }
+    pub fn edit_body(
+        &self,
+    ) -> parking_lot::MappedRwLockWriteGuard<'_, Option<Arc<crate::studio::BodyProfile>>> {
+        if let Some(t) = self.snapshot_mut() {
+            parking_lot::MappedRwLockWriteGuard::map(t, |t| &mut t.body)
+        } else {
+            parking_lot::RwLockWriteGuard::map(self.library.write(), |lib| &mut lib.body)
+        }
+    }
 }

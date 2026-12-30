@@ -2401,7 +2401,20 @@ impl Surface {
         let k = &f.values;
         let c = color(BODY);
         self.title(d, 288., 103., "Resonance", 15., c);
-        let place = self.controls.view_design().body_place;
+        let design = self.controls.view_design();
+        let place = design.body_place;
+        let lib = self.controls.view_library();
+        let cue = self.controls.solo().map_or(0, |s| FIRST + s);
+        let profile = lib.body_at(cue);
+        let has_profile = profile.is_some();
+        button(d, BODY_CAPTURE_BTN, "Capture", c, false);
+        button(
+            d,
+            BODY_CLEAR_BTN,
+            "Clear",
+            if has_profile { c } else { MUTED },
+            false,
+        );
         choices::select(
             d,
             BODY_PLACE,
@@ -2409,14 +2422,15 @@ impl Surface {
             c,
             place != crate::studio::BodyPlace::PostFilters,
         );
-        let n = 4 + crate::studio::pick(
-            if self.controls.design.read().eco {
+        let raw_n = 4 + crate::studio::pick(
+            if design.eco {
                 k[236].min(0.28)
             } else {
                 k[236]
             },
             29,
         );
+        let n = profile.map_or(raw_n, |p| raw_n.min(p.mode_count));
         d.text(404., 103., &format!("{n} modes"), 13., c);
         self.knob_state(236).draw(d, |d| {
             let (x, y, w, h) = BODY_GRAPH;
@@ -2430,7 +2444,7 @@ impl Surface {
                 d.line(tx, y + 6., tx, base_y, tint(LINE, 0.45), 1.);
             }
             for i in 0..n {
-                let m = crate::studio::body_mode_preview(k, i);
+                let m = crate::studio::body_mode_preview_for(k, i, profile);
                 let pos = (m.ratio.max(0.8).ln() / max_ln).clamp(0., 1.);
                 let mx = x + pad + span * pos;
                 let amp_h = (m.gain.min(1.25) / 1.25) * (h - 16.);
@@ -2440,6 +2454,13 @@ impl Surface {
                 }
                 d.line(mx, base_y, mx, base_y - damped_h, tint(c, 0.65), 3.2);
                 d.circle(mx, base_y - damped_h, 3.0, c, true);
+            }
+            if let Some(status) = self.body_status {
+                d.text_right(x + w - 8., y + 18., status, 11.5, MUTED);
+            } else if let Some(p) = profile {
+                let tag = format!("{} · {:.0} Hz", p.name, p.fundamental_hz);
+                let fitted = d.fit_text(&tag, 260., 11.5).into_owned();
+                d.text_right(x + w - 8., y + 18., &fitted, 11.5, tint(c, 0.85));
             }
         });
         for (band, title) in RESONANCE_BAND_TITLES.into_iter().enumerate() {

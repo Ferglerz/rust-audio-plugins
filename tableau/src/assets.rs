@@ -189,6 +189,7 @@ pub struct Library {
     pub input_bus: [u8; 3],
     #[serde(default)]
     pub noise_color: [NoiseColor; 3],
+    pub body: Option<Arc<crate::studio::BodyProfile>>,
     pub clips: Clips,
 }
 
@@ -219,6 +220,11 @@ impl Library {
             && self.bypass == other.bypass
             && self.input_bus == other.input_bus
             && self.noise_color == other.noise_color
+            && match (&self.body, &other.body) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
             && same(&self.snapshots, &other.snapshots)
             && same(&self.tables, &other.tables)
             && same(&self.clips, &other.clips)
@@ -435,6 +441,8 @@ struct LibraryData {
     input_bus: [u8; 3],
     #[serde(default)]
     noise_color: [NoiseColor; 3],
+    #[serde(default)]
+    body: Option<Arc<crate::studio::BodyProfile>>,
     tables: [Option<Arc<Custom>>; 3],
     snapshots: [Option<Arc<Timbre>>; crate::patch::SLOTS.len()],
     pool: Vec<Arc<Clip>>,
@@ -466,6 +474,7 @@ impl From<Library> for LibraryData {
             bypass: l.bypass,
             input_bus: l.input_bus,
             noise_color: l.noise_color,
+            body: l.body,
             tables: l.tables,
             snapshots: l.snapshots,
             pool,
@@ -506,6 +515,7 @@ impl TryFrom<LibraryData> for Library {
             bypass: d.bypass,
             input_bus: d.input_bus,
             noise_color: d.noise_color,
+            body: d.body,
             tables: d.tables,
             snapshots: d.snapshots,
             clips: files(0),
@@ -523,11 +533,25 @@ impl Library {
         })
     }
     pub fn valid(&self) -> bool {
-        self.clips
-            .iter()
-            .chain(self.snapshots.iter().flatten().flat_map(|s| &s.clips))
-            .flatten()
-            .all(|c| (2..=1_200_000).contains(&c.pcm.len()) && (8000..=192000).contains(&c.rate))
+        self.body.as_deref().is_none_or(crate::studio::BodyProfile::valid)
+            && self
+                .snapshots
+                .iter()
+                .flatten()
+                .all(|s| s.body.as_deref().is_none_or(crate::studio::BodyProfile::valid))
+            && self
+                .clips
+                .iter()
+                .chain(self.snapshots.iter().flatten().flat_map(|s| &s.clips))
+                .flatten()
+                .all(|c| (2..=1_200_000).contains(&c.pcm.len()) && (8000..=192000).contains(&c.rate))
+    }
+    pub fn has_body(&self) -> bool {
+        self.body.is_some() || self.snapshots.iter().flatten().any(|s| s.body.is_some())
+    }
+    pub fn body_at(&self, cue: usize) -> Option<&crate::studio::BodyProfile> {
+        self.snapshot(cue)
+            .map_or(self.body.as_deref(), |s| s.body.as_deref())
     }
     pub fn clip_at(&self, j: usize, cue: usize) -> Option<&Clip> {
         self.snapshot(cue).map_or(&self.clips, |s| &s.clips)[j].as_deref()
@@ -537,6 +561,8 @@ impl Library {
 pub struct Timbre {
     #[serde(default)]
     pub offsets: crate::unison::Offsets,
+    #[serde(default)]
+    pub body: Option<Arc<crate::studio::BodyProfile>>,
     #[serde(skip)]
     pub clips: Clips,
     pub tables: [Option<Arc<Custom>>; 3],
@@ -555,6 +581,7 @@ impl Timbre {
 impl Library {
     pub fn store(&mut self, i: usize, d: &crate::modulation::Design) {
         self.snapshots[i] = Some(Arc::new(Timbre {
+            body: self.body.clone(),
             clips: self.clips.clone(),
             tables: self.tables.clone(),
             offsets: d.offsets,
