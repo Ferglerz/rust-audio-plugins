@@ -358,10 +358,11 @@ pub enum SpectralMode {
     Carve,
     Imprint,
     Cross,
+    Bloom,
 }
 impl SpectralMode {
-    pub const ALL: [Self; 3] = [Self::Carve, Self::Imprint, Self::Cross];
-    pub const LABELS: [&'static str; 3] = ["Carve", "Imprint", "Cross"];
+    pub const ALL: [Self; 4] = [Self::Carve, Self::Imprint, Self::Cross, Self::Bloom];
+    pub const LABELS: [&'static str; 4] = ["Carve", "Imprint", "Cross", "Bloom"];
     pub fn label(self) -> &'static str {
         Self::LABELS[self as usize]
     }

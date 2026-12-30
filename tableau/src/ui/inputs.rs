@@ -74,7 +74,7 @@ impl InputControl {
             Self::ScListen => "Hold to hear the compressor detector. Release to return to the rack output.",
             Self::VocRouting => "Choose the carrier and modulator. Synth includes the direct Main send and earlier effects.",
             Self::VocStereo => "Process the vocoder’s left and right channels separately.",
-            Self::SpectralMode => "Carve, imprint or cross the rack spectrum with the selected input.",
+            Self::SpectralMode => "Carve, imprint, cross or bloom the rack spectrum with the selected input.",
             Self::SpectralSource => "Choose the external spectrum used by the Spectral insert.",
         }
     }
