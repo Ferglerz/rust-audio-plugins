@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const WIDTH: f32 = appearance::ENVELOPE_GRAPH_W;
+#[cfg(test)]
 pub(super) const HEIGHT: f32 = appearance::ENVELOPE_GRAPH_H;
 pub(super) const LOOK_BAR: (f32, f32, f32, f32) = (
     12.0,
@@ -8,8 +9,11 @@ pub(super) const LOOK_BAR: (f32, f32, f32, f32) = (
     WIDTH - 24.0 - appearance::PRESERVATION_W - 6.0,
     30.0,
 );
-pub(super) const GRAPH: (f32, f32, f32, f32) = (12.0, 50.0, WIDTH - 24.0, HEIGHT - 96.0);
-pub(super) const LABEL_H: f32 = 36.0;
+pub(super) const GRAPH: (f32, f32, f32, f32) = (12.0, 44.0, WIDTH - 24.0, 80.0);
+pub(super) const SLIDERS_Y: f32 = 132.0;
+pub(super) const SLIDER_ROW_H: f32 = 32.0;
+pub(super) const SLIDER_ROW_GAP: f32 = 4.0;
+pub(super) const THUMB_HALF_W: f32 = 3.0;
 
 // Lookahead belongs to this editor; shared envelope geometry stays attack/hold/release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +29,8 @@ pub(super) enum EnvelopeHit {
 pub(super) fn layout(viewport: Viewport, values: EnvelopeValues) -> EnvelopeLayout {
     let values = values.clamped();
     let third = 1.0 / 3.0;
-    let rest_y = viewport.y + viewport.height - 24.0;
-    let hold_y = viewport.y + 24.0;
+    let rest_y = viewport.y + viewport.height - 16.0;
+    let hold_y = viewport.y + 14.0;
     let start = (viewport.x, rest_y);
     let attack_end = (viewport.x + viewport.width * third, hold_y);
     let hold_end = (viewport.x + viewport.width * (2.0 * third), hold_y);

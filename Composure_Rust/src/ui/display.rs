@@ -212,6 +212,27 @@ struct BlockVisualInner {
     last_update: Instant,
 }
 
+/// Shared focus link between Program Dependence knobs, meter thresholds, and envelope graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProgramFocus {
+    None = 0,
+    InputThresh = 1,
+    GainThresh = 2,
+    InputSlew = 3,
+}
+
+impl ProgramFocus {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::InputThresh,
+            2 => Self::GainThresh,
+            3 => Self::InputSlew,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Shared between audio thread and editor.
 pub struct UiDisplay {
     pub sample_rate: AtomicF32Crate,
@@ -221,7 +242,9 @@ pub struct UiDisplay {
     pub input_rate_activity: AtomicF32Crate,
     pub input_dependence_activity: AtomicF32Crate,
     pub gr_dependence_activity: AtomicF32Crate,
+    pub release_speed_activity: AtomicF32Crate,
     pub gr_db: AtomicF32Crate,
+    program_focus: std::sync::atomic::AtomicU8,
     /// Interior graph point count for overlay label.
     pub graph_interior_points: std::sync::atomic::AtomicU32,
     /// Bumped when graph point count changes so labels refresh.
@@ -251,7 +274,9 @@ impl Default for UiDisplay {
             input_rate_activity: AtomicF32Crate::new(0.0),
             input_dependence_activity: AtomicF32Crate::new(0.0),
             gr_dependence_activity: AtomicF32Crate::new(0.0),
+            release_speed_activity: AtomicF32Crate::new(0.0),
             gr_db: AtomicF32Crate::new(0.0),
+            program_focus: std::sync::atomic::AtomicU8::new(ProgramFocus::None as u8),
             graph_interior_points: std::sync::atomic::AtomicU32::new(4),
             graph_points_version: std::sync::atomic::AtomicU32::new(0),
             graph_hint_visible: std::sync::atomic::AtomicBool::new(false),
@@ -282,6 +307,26 @@ impl Default for UiDisplay {
 }
 
 impl UiDisplay {
+    pub fn set_program_focus(&self, focus: ProgramFocus) -> bool {
+        let prev = self.program_focus.swap(focus as u8, Ordering::Relaxed);
+        prev != focus as u8
+    }
+
+    pub fn clear_program_focus(&self, focus: ProgramFocus) -> bool {
+        self.program_focus
+            .compare_exchange(
+                focus as u8,
+                ProgramFocus::None as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    pub fn program_focus(&self) -> ProgramFocus {
+        ProgramFocus::from_u8(self.program_focus.load(Ordering::Relaxed))
+    }
+
     pub fn set_graph_hint(&self, visible: bool) {
         self.graph_hint_visible.store(visible, Ordering::Relaxed);
     }

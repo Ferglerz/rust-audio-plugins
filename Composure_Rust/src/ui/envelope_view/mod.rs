@@ -160,11 +160,12 @@ impl EnvelopeView {
         let lookahead_on_graph = hit == EnvelopeHit::Lookahead && origin.1 >= GRAPH.1;
         let start_norm = if time_slider {
             let current = timing_slider_norm(hit, self.values());
-            if (origin.0 - Self::timing_thumb(hit, current)).abs() <= 3.0 {
+            if (origin.0 - Self::timing_thumb(hit, current)).abs() <= THUMB_HALF_W + 2.0 {
                 current
             } else {
                 let track = Self::timing_track(hit);
-                let norm = ((origin.0 - track.0 - 2.0) / (track.2 - 4.0)).clamp(0.0, 1.0);
+                let norm = ((origin.0 - track.0 - THUMB_HALF_W) / (track.2 - THUMB_HALF_W * 2.0))
+                    .clamp(0.0, 1.0);
                 let plain = timing_slider_plain(hit, norm, cx.modifiers().shift());
                 self.set_plain(cx, hit, plain);
                 norm

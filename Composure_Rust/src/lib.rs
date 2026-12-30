@@ -191,6 +191,10 @@ impl Plugin for Composure {
                     &self.ui_display.gr_dependence_activity,
                     self.chain.block_meter_gr_dependence_activity(),
                 ),
+                (
+                    &self.ui_display.release_speed_activity,
+                    self.chain.block_meter_release_speed_activity(),
+                ),
             ] {
                 let previous = meter.load(std::sync::atomic::Ordering::Relaxed);
                 let faded = previous * activity_decay;

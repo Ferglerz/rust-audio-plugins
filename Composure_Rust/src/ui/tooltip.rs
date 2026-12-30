@@ -1,5 +1,6 @@
 //! Bottom hover help, drawn separately from the parameter widgets.
-use super::{appearance::*, layout::ControlLayout, theme};
+use super::{appearance::*, layout::ControlLayout, theme, EditorData};
+use crate::params::ComposureParams;
 use nih_plug_vizia::vizia::prelude::*;
 use pleasant_ui::{draw::TOOLTIP_HEIGHT, point_in_rect, BG, MUTED};
 
@@ -39,6 +40,7 @@ impl View for TooltipView {
         }
         let x = (cx.mouse().cursorx - b.x) / scale;
         let y = (cx.mouse().cursory - b.y) / scale + PLEASANT_EDITOR_HEIGHT as f32 - TOOLTIP_HEIGHT;
+        let params = EditorData::params.get(cx);
         let mut d = super::appearance::painter(cx, canvas, PLEASANT_EDITOR_WIDTH as f32);
         d.square_rect(0.0, 0.0, PLEASANT_EDITOR_WIDTH as f32, TOOLTIP_HEIGHT, BG);
         d.bottom_tooltip(
@@ -48,13 +50,13 @@ impl View for TooltipView {
                 PLEASANT_EDITOR_WIDTH as f32 - 64.0,
                 TOOLTIP_HEIGHT,
             ),
-            hover_help(x, y),
+            hover_help(x, y, &params),
             MUTED,
         );
     }
 }
 
-fn hover_help(x: f32, screen_y: f32) -> &'static str {
+fn hover_help(x: f32, screen_y: f32, params: &ComposureParams) -> &'static str {
     if screen_y < HEADER_H {
         return if x > PLEASANT_EDITOR_WIDTH as f32 - 160.0 {
             "Cycle Dark, Light, and Auto appearance."
@@ -72,9 +74,9 @@ fn hover_help(x: f32, screen_y: f32) -> &'static str {
         (standard(l.rms_knob), "RMS: set the detector's averaging time. Drag to adjust; click the value to type."),
         ((l.strength_knob.0, l.strength_knob.1, STRENGTH_KNOB_SIZE, STRENGTH_KNOB_H), "Strength: scale the gain change produced by the transfer curve. Shift for fine adjustment."),
         (standard(l.offset_knob), "Offset: shift the input level used by the transfer curve. Click the value to type."),
-        (standard((l.input_dependence_knob.0, l.input_dependence_knob.1)), "Input threshold dependence: vary the envelope response with the incoming level."),
-        (standard((ENV_X + 136.0, PROG_KNOB_Y)), "Gain threshold dependence: vary the envelope response with gain reduction."),
-        (standard((ENV_X + 258.0, PROG_KNOB_Y)), "Input slew: vary the envelope response with changes in the incoming level."),
+        (standard((l.input_dependence_knob.0, l.input_dependence_knob.1)), "Input Thresh: modulates release around the INPUT meter marker · Right (+): faster below, slower above · Left (−): faster above · Drag the teal meter bar to move threshold."),
+        (standard((ENV_X + 136.0, PROG_KNOB_Y)), "Gain Thresh: modulates release around CUT/BOOST meter markers · Right (+): faster on light GR, slower on heavy GR · Left (−): inverts · Drag meter bars for threshold, shaded zone for knee."),
+        (standard((ENV_X + 258.0, PROG_KNOB_Y)), "Input Slew: modulates release when incoming level drops quickly · Right (+): faster release on drops · Left (−): slower release on drops · No meter threshold."),
         (harmonic(l.harmonic_drive), "Drive: set the amount of harmonic coloration. Enable Harmonics and raise Mix to hear it."),
         (harmonic(l.harmonic_mix), "Mix: blend the harmonic coloration with the clean signal."),
         (harmonic(l.harmonic_even), "Even: adjust the even-harmonic contribution."),
@@ -87,8 +89,37 @@ fn hover_help(x: f32, screen_y: f32) -> &'static str {
     ] {
         if point_in_rect(x, y, rect) { return text; }
     }
-    if point_in_rect(x, y, (ENV_X, ENVELOPE_GRAPH_Y, ENV_W, ENVELOPE_GRAPH_H)) {
-        return "Adjust the envelope graph to shape attack and release timing.";
+    if point_in_rect(x, y, (ENVELOPE_GRAPH_X, ENVELOPE_GRAPH_Y, ENVELOPE_GRAPH_W, ENVELOPE_GRAPH_H)) {
+        let local_y = y - ENVELOPE_GRAPH_Y;
+        if local_y < 42.0 {
+            return "Lookahead: delays audio so compression anticipates transients · Drag to adjust · Shift for fine.";
+        }
+        if local_y < 128.0 {
+            return "Envelope preview: shows Attack, Hold, Release curves and active Program Dependence release spread · Drag curve nodes to shape attack/release.";
+        }
+        if local_y < 166.0 {
+            return "Attack: drag slider directly to set attack time · Click value to type · Shift for fine · Cmd+click to reset.";
+        }
+        if local_y < 202.0 {
+            return "Hold: drag slider directly to hold peak gain change before release · Click value to type · Shift for fine · Cmd+click to reset.";
+        }
+        return "Release: drag slider directly to set base release time (modulated by Program Dependence when active) · Click value to type · Shift for fine · Cmd+click to reset.";
+    }
+    let meters_x = meter_x().0;
+    if point_in_rect(x, y, (meters_x, graph_y(), PLEASANT_METERS_W, PLEASANT_METER_HEIGHT)) {
+        let input_end = meters_x + PLEASANT_METER_INSET + PLEASANT_METER_W + PLEASANT_METER_GAP * 0.5;
+        if x < input_end {
+            return if params.program_input_enabled() {
+                "INPUT meter: post-EQ detector level · Drag the teal marker to set the Input Thresh crossover between Faster and Slower release."
+            } else {
+                "INPUT meter: post-EQ detector level · Turn Input Thresh away from 0% to reveal its draggable release threshold here."
+            };
+        }
+        return if params.program_gr_enabled() {
+            "CUT / BOOST meters: gain reduction and boost · Drag a marker to set its Gain Thresh crossover · Drag the shaded zone (or Cmd+drag) to adjust knee width."
+        } else {
+            "CUT / BOOST meters: gain reduction and boost · Turn Gain Thresh away from 0% to reveal draggable release thresholds and knees here."
+        };
     }
     if point_in_rect(x, y, (TRANS_X, ENV_Y, TRANS_W, SIDE_H)) {
         return "Edit the transfer curve to shape dynamics · Ctrl/Cmd for fine adjust · Use SC EQ to edit detector filtering";
@@ -97,7 +128,7 @@ fn hover_help(x: f32, screen_y: f32) -> &'static str {
         return "Harmonics: use the power icon to enable or bypass coloration; Mix blends it with the clean signal.";
     }
     if point_in_rect(x, y, (ENV_X, PROG_Y, ENV_W, PROG_H)) {
-        return "Program dependence: use the power icon to enable or bypass the level-dependent envelope controls.";
+        return "Program Dependence: varies release speed with input level, gain reduction, or input slew · Use the power icon to bypass.";
     }
     "Hover a control for help · Drag to adjust · Click a value to type · Shift for fine adjustment"
 }

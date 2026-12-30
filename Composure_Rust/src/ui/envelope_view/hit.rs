@@ -16,12 +16,11 @@ impl EnvelopeView {
             EnvelopeHit::ReleaseLength => 2,
             _ => return None,
         };
-        let width = (WIDTH - 20.0) / 3.0;
         Some((
-            10.0 + width * index as f32,
-            HEIGHT - LABEL_H - 8.0,
-            width,
-            LABEL_H,
+            10.0,
+            SLIDERS_Y + (SLIDER_ROW_H + SLIDER_ROW_GAP) * index as f32,
+            WIDTH - 20.0,
+            SLIDER_ROW_H,
         ))
     }
 
@@ -40,18 +39,20 @@ impl EnvelopeView {
     }
 
     pub(super) fn timing_track(hit: EnvelopeHit) -> (f32, f32, f32, f32) {
-        let (x, y, w, _) = Self::label_rect(hit).unwrap();
-        (x + 4.0, y + 23.0, w - 10.0, 12.0)
+        let (x, y, w, _) =
+            Self::label_rect(hit).unwrap_or((10.0, SLIDERS_Y, WIDTH - 20.0, SLIDER_ROW_H));
+        (x + 68.0, y + 5.0, w - 144.0, 22.0)
     }
 
     pub(super) fn timing_thumb(hit: EnvelopeHit, norm: f32) -> f32 {
         let (x, _, w, _) = Self::timing_track(hit);
-        x + 2.0 + (w - 4.0) * norm
+        x + THUMB_HALF_W + (w - THUMB_HALF_W * 2.0) * norm
     }
 
     pub(super) fn timing_value_rect(hit: EnvelopeHit) -> (f32, f32, f32, f32) {
-        let (x, y, w, _) = Self::label_rect(hit).unwrap();
-        (x + w - 65.0, y, 59.0, 18.0)
+        let (x, y, w, _) =
+            Self::label_rect(hit).unwrap_or((10.0, SLIDERS_Y, WIDTH - 20.0, SLIDER_ROW_H));
+        (x + w - 70.0, y + 4.0, 68.0, 24.0)
     }
 
     pub(super) fn zone_rect(laid: &EnvelopeLayout, hit: EnvelopeHit) -> (f32, f32, f32, f32) {

@@ -183,6 +183,7 @@ pub struct EnvelopeEngine {
     pub input_rate_activity: f64,
     pub input_dependence_activity: f64,
     pub gr_dependence_activity: f64,
+    pub release_speed_activity: f64,
     attack: AttackCoeffs,
     hold: HoldState,
     release: ReleaseCoeffs,
@@ -207,6 +208,7 @@ impl Default for EnvelopeEngine {
             input_rate_activity: 0.0,
             input_dependence_activity: 0.0,
             gr_dependence_activity: 0.0,
+            release_speed_activity: 0.0,
             attack: default_attack,
             hold: HoldState::default(),
             release: default_release,
@@ -309,6 +311,7 @@ impl EnvelopeEngine {
         self.input_rate_activity = 0.0;
         self.input_dependence_activity = 0.0;
         self.gr_dependence_activity = 0.0;
+        self.release_speed_activity = 0.0;
 
         if is_attack {
             let attack_coef = self.attack_coeff_for_sample(target_gr_db);
@@ -354,7 +357,7 @@ impl EnvelopeEngine {
             let current = self.global_smoothed_gain_db;
             if self.activity_metering && (current - target_gr_db).abs() > EPS {
                 let speed = |c| (advance(current, target_gr_db, c) - current).abs().max(EPS);
-                if input_effect != 0.0 || gr_effect != 0.0 {
+                if input_effect != 0.0 || gr_effect != 0.0 || coefficient != base_rel_coef {
                     let fixed_speed = speed(fixed);
                     if input_effect != 0.0 {
                         self.input_dependence_activity =
@@ -364,9 +367,11 @@ impl EnvelopeEngine {
                         self.gr_dependence_activity =
                             (speed(fixed + gr_effect) / fixed_speed).log2();
                     }
-                }
-                if coefficient != base_rel_coef {
-                    self.input_rate_activity = (speed(coefficient) / speed(base_rel_coef)).log2();
+                    if coefficient != base_rel_coef {
+                        self.input_rate_activity =
+                            (speed(coefficient) / speed(base_rel_coef)).log2();
+                    }
+                    self.release_speed_activity = (speed(coefficient) / fixed_speed).log2();
                 }
             }
             self.global_smoothed_gain_db = advance(current, target_gr_db, coefficient);
@@ -405,6 +410,7 @@ impl EnvelopeEngine {
         self.input_rate_activity = 0.0;
         self.input_dependence_activity = 0.0;
         self.gr_dependence_activity = 0.0;
+        self.release_speed_activity = 0.0;
     }
 
     pub fn flush_denormals(&mut self) {

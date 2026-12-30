@@ -1,7 +1,13 @@
 //! Parameter control painting helpers (knobs, switches, activity arcs, harmonic icon buttons).
-use super::{appearance::painter, display::UiDisplay, layout::*, EditorData};
+use super::{
+    appearance::painter,
+    display::{ProgramFocus, UiDisplay},
+    draw_helpers::gr_vg_color,
+    layout::*,
+    EditorData,
+};
 use nih_plug_vizia::vizia::prelude::*;
-use nih_plug_vizia::vizia::vg::Color;
+use nih_plug_vizia::vizia::vg::{Color, LineCap, Paint, Path};
 use nih_plug_vizia::widgets::param_base::ParamWidgetBase;
 use pleasant_ui::{Draw, GOLD, LINE, MUTED, TEAL};
 
@@ -231,6 +237,187 @@ pub(in crate::ui) fn draw_knob_activity(
         color,
         3.0,
     );
+}
+
+pub(in crate::ui) fn program_focus_for_name(name: &str) -> Option<ProgramFocus> {
+    match name {
+        "Input Threshold" | "Input Dep" => Some(ProgramFocus::InputThresh),
+        "Gain Threshold" | "GR Dep" => Some(ProgramFocus::GainThresh),
+        "Input Slew Rate" | "Input Rate" => Some(ProgramFocus::InputSlew),
+        _ => None,
+    }
+}
+
+fn draw_gradient_vertical_arrow(
+    d: &mut Draw,
+    x: f32,
+    tail_y: f32,
+    tip_y: f32,
+    color: Color,
+    alpha: f32,
+) {
+    let dir = (tip_y - tail_y).signum();
+    let head_len = 5.6;
+    let half_w = 4.2;
+    let shaft_end = tip_y - dir * (head_len - 0.8);
+    let sx = d.ox + (x + d.offset_x) * d.s;
+    let sy0 = d.oy + tail_y * d.s;
+    let sy1 = d.oy + shaft_end * d.s;
+
+    let tip_col = d.color(Color { a: alpha, ..color });
+    let tail_col = Color {
+        a: tip_col.a * 0.12,
+        ..tip_col
+    };
+
+    let mut shaft = Path::new();
+    shaft.move_to(sx, sy0);
+    shaft.line_to(sx, sy1);
+    let mut paint = Paint::linear_gradient(sx, sy0, sx, sy1, tail_col, tip_col);
+    paint.set_line_width(2.6 * d.s);
+    paint.set_line_cap(LineCap::Round);
+    d.c.stroke_path(&shaft, &paint);
+
+    let head_base = tip_y - dir * head_len;
+    d.fill_poly(
+        &[
+            (x, tip_y),
+            (x - half_w, head_base),
+            (x + half_w, head_base),
+        ],
+        Color { a: alpha, ..color },
+    );
+}
+
+fn draw_gradient_chevrons(
+    d: &mut Draw,
+    x: f32,
+    cy: f32,
+    point_right: bool,
+    color: Color,
+    alpha: f32,
+) {
+    let dir = if point_right { 1.0 } else { -1.0 };
+    // Two nested chevrons fading from tail to leading tip.
+    for (offset, weight) in [(-2.8, 0.45), (2.6, 1.0)] {
+        let tip_x = x + dir * offset;
+        let back_x = tip_x - dir * 4.8;
+        d.poly(
+            &[(back_x, cy - 5.5), (tip_x, cy), (back_x, cy + 5.5)],
+            Color {
+                a: alpha * weight,
+                ..color
+            },
+            2.0,
+        );
+    }
+}
+
+fn meter_tint(gr_sign: f32) -> Color {
+    let c = gr_vg_color(gr_sign, 1.0);
+    Color {
+        r: c.r + (1.0 - c.r) * 0.14,
+        g: c.g + (1.0 - c.g) * 0.14,
+        b: c.b + (1.0 - c.b) * 0.14,
+        a: 1.0,
+    }
+}
+
+/// Flanking bipolar gradient cues around Program Dependence knobs linking direction and meter markers.
+pub(in crate::ui) fn draw_program_knob_cues(
+    cx: &DrawContext,
+    canvas: &mut Canvas,
+    name: &str,
+    norm: f32,
+    display: &UiDisplay,
+) {
+    let Some(kind) = program_focus_for_name(name) else {
+        return;
+    };
+    let params = EditorData::params.get(cx);
+    let inactive = !params.program_on.value();
+    let focused = !inactive && display.program_focus() == kind;
+
+    let scale = cx.scale_factor();
+    let w = cx.bounds().w / scale;
+    let h = cx.bounds().h / scale;
+    let layout = pleasant_ui::draw::KnobLayout::new((0.0, 0.0, w, h)).with_text_sizes(13.0, 15.0);
+    let mut d = painter(cx, canvas, w);
+
+    let signed = (norm - 0.5) * 2.0;
+    let mag = signed.abs();
+    let (left_alpha, right_alpha) = if inactive {
+        (0.20, 0.20)
+    } else if mag < 0.01 {
+        let a = if focused { 0.78 } else { 0.44 };
+        (a, a)
+    } else if signed > 0.0 {
+        (
+            if focused { 0.42 } else { 0.22 },
+            (0.60 + 0.40 * mag).min(1.0),
+        )
+    } else {
+        (
+            (0.60 + 0.40 * mag).min(1.0),
+            if focused { 0.42 } else { 0.22 },
+        )
+    };
+
+    let left_col = if inactive { MUTED } else { GOLD };
+    let right_col = if inactive { MUTED } else { TEAL };
+    let cy = layout.cy;
+    let xl = 9.0;
+    let xr = w - 9.0;
+
+    match kind {
+        ProgramFocus::InputThresh => {
+            let bar_col = if inactive { MUTED } else { TEAL };
+            for (x, a) in [(xl, left_alpha), (xr, right_alpha)] {
+                let bar_a = (a * 0.85).max(if focused { 0.65 } else { 0.30 });
+                d.line(x - 5.0, cy, x + 5.0, cy, Color { a: bar_a, ..bar_col }, 2.0);
+            }
+            // Left (-): faster ABOVE input threshold; Right (+): faster BELOW input threshold.
+            draw_gradient_vertical_arrow(&mut d, xl, cy - 2.0, cy - 19.0, left_col, left_alpha);
+            draw_gradient_vertical_arrow(&mut d, xr, cy + 2.0, cy + 19.0, right_col, right_alpha);
+        }
+        ProgramFocus::GainThresh => {
+            let cut_col = if inactive { MUTED } else { meter_tint(-1.0) };
+            let boost_col = if inactive { MUTED } else { meter_tint(1.0) };
+            for (x, a) in [(xl, left_alpha), (xr, right_alpha)] {
+                let bar_a = (a * 0.85).max(if focused { 0.65 } else { 0.30 });
+                d.line(x - 5.0, cy, x, cy, Color { a: bar_a, ..cut_col }, 2.0);
+                d.line(x, cy, x + 5.0, cy, Color { a: bar_a, ..boost_col }, 2.0);
+            }
+            // Matches CUT meter: Left (-) faster deeper past threshold; Right (+) faster lighter above.
+            draw_gradient_vertical_arrow(&mut d, xl, cy + 2.0, cy + 19.0, left_col, left_alpha);
+            draw_gradient_vertical_arrow(&mut d, xr, cy - 2.0, cy - 19.0, right_col, right_alpha);
+        }
+        ProgramFocus::InputSlew => {
+            // No meter threshold bar: horizontal gradient chevrons show slower (-) vs faster (+) on drops.
+            draw_gradient_chevrons(&mut d, xl, cy, false, left_col, left_alpha);
+            draw_gradient_chevrons(&mut d, xr, cy, true, right_col, right_alpha);
+        }
+        ProgramFocus::None => {}
+    }
+
+    if focused {
+        let halo_col = if mag < 0.01 || signed >= 0.0 {
+            TEAL
+        } else {
+            GOLD
+        };
+        let start = 135.0_f32.to_radians();
+        let sweep = 270.0_f32.to_radians();
+        knob_arc(
+            &mut d,
+            &layout,
+            layout.radius + 8.5,
+            start,
+            sweep,
+            Color { a: 0.48, ..halo_col },
+            1.4,
+        );
+    }
 }
 
 pub(in crate::ui) fn draw_knob_guide(

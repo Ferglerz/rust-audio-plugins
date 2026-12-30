@@ -9,7 +9,7 @@ use nih_plug_vizia::widgets::util::ModifiersExt;
 
 use crate::params::ComposureParams;
 
-use super::display::{UiDisplay, METER_TRAIL_FADE_PEAK, TRAIL_MAX_AGE_SECS};
+use super::display::{ProgramFocus, UiDisplay, METER_TRAIL_FADE_PEAK, TRAIL_MAX_AGE_SECS};
 use super::draw_helpers::{self, gr_vg_color};
 use super::threshold_lines::{self, ThresholdLine};
 
@@ -26,6 +26,7 @@ pub struct GrMeterView<L, R, P> {
     hovered_knee: bool,
     last_drag_y: f32,
     meter_captured: bool,
+    focused_source: Option<ProgramFocus>,
 }
 
 impl GrMeterView<(), (), ()> {
@@ -56,6 +57,7 @@ impl GrMeterView<(), (), ()> {
             hovered_knee: false,
             last_drag_y: 0.0,
             meter_captured: false,
+            focused_source: None,
         }
         .build(cx, |_| {})
     }
@@ -112,6 +114,25 @@ where
         self.dragging_threshold.or(self.hovered_threshold)
     }
 
+    fn sync_program_focus(&mut self, line: Option<ThresholdLine>) {
+        let next = line.map(|l| match l {
+            ThresholdLine::InputLevel => ProgramFocus::InputThresh,
+            ThresholdLine::GrBlendReduction | ThresholdLine::GrBlendAddition => {
+                ProgramFocus::GainThresh
+            }
+        });
+        if self.focused_source == next {
+            return;
+        }
+        if let Some(prev) = self.focused_source.take() {
+            self.display.clear_program_focus(prev);
+        }
+        if let Some(focus) = next {
+            self.display.set_program_focus(focus);
+            self.focused_source = Some(focus);
+        }
+    }
+
     fn is_gr_line(line: ThresholdLine) -> bool {
         matches!(
             line,
@@ -143,6 +164,7 @@ where
         }
         self.last_drag_y = mouse_y;
         self.meter_captured = true;
+        self.sync_program_focus(Some(line));
         self.handles.begin_drag(cx, line, knee_mode);
         cx.capture();
     }
@@ -152,6 +174,7 @@ where
             self.handles.end_drag(cx, line, self.dragging_knee);
         }
         self.dragging_knee = false;
+        self.sync_program_focus(self.hovered_threshold);
         if self.meter_captured {
             cx.release();
             self.meter_captured = false;
@@ -228,6 +251,15 @@ where
                     let hit = self.threshold_hit(cx, &params, cursor_x, cursor_y, range);
                     self.hovered_threshold = hit.map(|(line, _)| line);
                     self.hovered_knee = hit.is_some_and(|(_, knee)| knee);
+                    self.sync_program_focus(self.hovered_threshold);
+                    cx.needs_redraw();
+                }
+            }
+            WindowEvent::MouseLeave => {
+                if self.dragging_threshold.is_none() {
+                    self.hovered_threshold = None;
+                    self.hovered_knee = false;
+                    self.sync_program_focus(None);
                     cx.needs_redraw();
                 }
             }
@@ -439,10 +471,27 @@ fn draw_pleasant_meters(
     let mut d = super::appearance::painter(cx, canvas, PLEASANT_METERS_W);
     let input = display.input_meter_db.load(Ordering::Relaxed);
     let thresholds = meter_thresholds(params);
+    let focus = display.program_focus();
     for index in 0..3 {
         let track = pleasant_track(bounds, 1.0, index);
         let accent = pleasant_meter_accent(index);
+        let linked = params.program_on.value()
+            && ((index == 0 && focus == ProgramFocus::InputThresh)
+                || ((index == 1 || index == 2) && focus == ProgramFocus::GainThresh));
         d.rect(track.x, track.y, track.w, track.h, LINE);
+        if linked {
+            d.rect(
+                track.x,
+                track.y,
+                track.w,
+                track.h,
+                VgColor { a: 0.10, ..accent },
+            );
+            d.outline(
+                (track.x, track.y, track.w, track.h),
+                VgColor { a: 0.65, ..accent },
+            );
+        }
         if let Some((_, line, db, _)) = thresholds.iter().find(|(i, _, _, _)| *i == index) {
             let inverse = if index == 0 {
                 params.input_dependence.value() < 0.0
@@ -554,6 +603,8 @@ fn draw_pleasant_meters(
         let y = threshold_y(line, track, db, range);
         let accent = pleasant_meter_accent(index);
         let hover = active == Some(line);
+        let linked = (index == 0 && focus == ProgramFocus::InputThresh)
+            || ((index == 1 || index == 2) && focus == ProgramFocus::GainThresh);
         if matches!(
             line,
             ThresholdLine::GrBlendReduction | ThresholdLine::GrBlendAddition
@@ -569,6 +620,8 @@ fn draw_pleasant_meters(
                 VgColor {
                     a: if hover && active_knee {
                         (alpha + 0.18).min(0.95)
+                    } else if linked {
+                        (alpha + 0.10).min(0.90)
                     } else {
                         alpha
                     },
@@ -581,8 +634,53 @@ fn draw_pleasant_meters(
         }
         d.grab_bar(
             (track.x - 5.0, y - 8.0, track.w + 10.0, 16.0),
-            if hover && !active_knee { TEXT } else { accent },
+            if (hover && !active_knee) || linked {
+                TEXT
+            } else {
+                accent
+            },
         );
+    }
+    // When hovering an inactive (0%) Program Dependence threshold knob, show a subtle
+    // ghost line on the linked meter so users immediately discover where the marker lives.
+    if params.program_on.value() {
+        if focus == ProgramFocus::InputThresh && !params.program_input_enabled() {
+            let track = pleasant_track(bounds, 1.0, 0);
+            let y = threshold_y(
+                ThresholdLine::InputLevel,
+                track,
+                params.input_level_threshold_db.value(),
+                range,
+            );
+            draw_ghost_threshold(&mut d, track, y, pleasant_meter_accent(0));
+        } else if focus == ProgramFocus::GainThresh && !params.program_gr_enabled() {
+            for (index, line, db) in [
+                (
+                    1,
+                    ThresholdLine::GrBlendReduction,
+                    params.gr_blend_threshold_reduction_db.value(),
+                ),
+                (
+                    2,
+                    ThresholdLine::GrBlendAddition,
+                    params.gr_blend_threshold_addition_db.value(),
+                ),
+            ] {
+                let track = pleasant_track(bounds, 1.0, index);
+                let y = threshold_y(line, track, db, range);
+                draw_ghost_threshold(&mut d, track, y, pleasant_meter_accent(index));
+            }
+        }
+    }
+}
+
+fn draw_ghost_threshold(d: &mut pleasant_ui::Draw, track: BoundingBox, y: f32, accent: VgColor) {
+    let mut x = track.x - 4.0;
+    let end = track.x + track.w + 4.0;
+    let color = VgColor { a: 0.55, ..accent };
+    while x < end {
+        d.line(x, y, (x + 5.0).min(end), y, color, 1.5);
+        x += 8.0;
     }
 }
 

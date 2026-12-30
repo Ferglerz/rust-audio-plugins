@@ -67,6 +67,13 @@ impl View for ImageKnob {
             norm,
         );
         super::appearance::draw_knob_activity(cx, canvas, self.param_base.name(), &self.display);
+        super::appearance::draw_program_knob_cues(
+            cx,
+            canvas,
+            self.param_base.name(),
+            norm,
+            &self.display,
+        );
         super::appearance::draw_knob_guide(cx, canvas, self.param_base.name(), norm, self.hovered);
         if !inactive {
             self.value_edit
@@ -100,6 +107,14 @@ impl View for ImageKnob {
             };
             if self.hovered != hovered {
                 self.hovered = hovered;
+                if let Some(focus) = super::appearance::program_focus_for_name(self.param_base.name())
+                {
+                    if hovered {
+                        self.display.set_program_focus(focus);
+                    } else {
+                        self.display.clear_program_focus(focus);
+                    }
+                }
                 cx.needs_redraw();
             }
 
@@ -139,6 +154,15 @@ impl View for ImageKnob {
                         self.step_set,
                         false,
                     ) {
+                        if !inside {
+                            self.hovered = false;
+                            if let Some(focus) =
+                                super::appearance::program_focus_for_name(self.param_base.name())
+                            {
+                                self.display.clear_program_focus(focus);
+                            }
+                            cx.needs_redraw();
+                        }
                         meta.consume();
                     }
                 }

@@ -119,7 +119,8 @@ impl EnvelopeView {
                                         self.param(hit).unmodulated_plain_value()
                                     } else {
                                         let norm = drag.start_norm
-                                            + dx / (Self::timing_track(hit).2 - 4.0);
+                                            + dx / (Self::timing_track(hit).2
+                                                - THUMB_HALF_W * 2.0);
                                         timing_slider_plain(hit, norm, fine)
                                     }
                                 } else {
@@ -256,15 +257,16 @@ impl EnvelopeView {
                             }
                             Code::Escape => self.edit = None,
                             _ => {
-                                let edit = self.edit.as_mut().unwrap();
-                                edit.handle_key(cx, *code);
-                                if !matches!(key, Some(Key::Character(_)))
-                                    && !cx.modifiers().command()
-                                {
-                                    if let Some(c) =
-                                        pleasant_ui::typed_char(*code, cx.modifiers().shift())
+                                if let Some(edit) = self.edit.as_mut() {
+                                    edit.handle_key(cx, *code);
+                                    if !matches!(key, Some(Key::Character(_)))
+                                        && !cx.modifiers().command()
                                     {
-                                        edit.insert(&c.to_string());
+                                        if let Some(c) =
+                                            pleasant_ui::typed_char(*code, cx.modifiers().shift())
+                                        {
+                                            edit.insert(&c.to_string());
+                                        }
                                     }
                                 }
                             }

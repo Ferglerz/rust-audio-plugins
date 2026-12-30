@@ -359,6 +359,70 @@ impl ReleaseCoeffs {
     }
 }
 
+/// Static `(faster_ratio, slower_ratio)` release-speed bounds for UI preview.
+/// Both ratios are relative to the fixed base release speed (`faster >= 1.0`, `slower <= 1.0`).
+pub fn release_speed_bounds(
+    release_rate: f64,
+    input_dependence: f64,
+    gr_dependence: f64,
+    input_rate_amount: f64,
+) -> (f64, f64) {
+    const PREVIEW_SRATE: f64 = 48_000.0;
+    const MIN_RATIO: f64 = 0.03125;
+    const MAX_RATIO: f64 = 8.0;
+
+    let mut coeffs = ReleaseCoeffs::default();
+    coeffs.update_release_coefficient(release_rate, PREVIEW_SRATE);
+    let base = coeffs.release_coeff;
+    let base_step = (1.0 - base).max(EPS);
+
+    let input_w = (input_dependence.abs() * 0.01).clamp(0.0, 1.0);
+    let gr_w = (gr_dependence.abs() * 0.01).clamp(0.0, 1.0);
+    let total = (input_w + gr_w).max(1.0);
+    let input_w = input_w / total;
+    let gr_w = gr_w / total;
+
+    // Input dependence blends between `rel_input_fast_cached` and `release_coeff` (base).
+    let in_fast = if input_w > 0.0 {
+        coeffs.rel_input_fast_cached
+    } else {
+        base
+    };
+    let in_slow = base;
+
+    // GR dependence blends between `rel_fast_cached` and `rel_slow_cached`.
+    let gr_fast = if gr_w > 0.0 {
+        coeffs.rel_fast_cached.min(coeffs.rel_slow_cached)
+    } else {
+        base
+    };
+    let gr_slow = if gr_w > 0.0 {
+        coeffs.rel_fast_cached.max(coeffs.rel_slow_cached)
+    } else {
+        base
+    };
+
+    let fast_base = base + (in_fast - base) * input_w + (gr_fast - base) * gr_w;
+    let slow_base = base + (in_slow - base) * input_w + (gr_slow - base) * gr_w;
+
+    let p = EnvelopeParams {
+        input_rate_amount,
+        ..EnvelopeParams::default()
+    };
+    let max_delta = 2.0 * p.rate_change_sensitivity_db / (p.rate_change_threshold_modifier * 10.0);
+    let (fast_coeff, slow_coeff) = if input_rate_amount > 0.0 {
+        (coeffs.apply_input_rate(&p, fast_base, max_delta), slow_base)
+    } else if input_rate_amount < 0.0 {
+        (fast_base, coeffs.apply_input_rate(&p, slow_base, max_delta))
+    } else {
+        (fast_base, slow_base)
+    };
+
+    let fast_ratio = ((1.0 - fast_coeff) / base_step).clamp(1.0, MAX_RATIO);
+    let slow_ratio = ((1.0 - slow_coeff) / base_step).clamp(MIN_RATIO, 1.0);
+    (fast_ratio, slow_ratio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::defaults::{GR_BLEND_THRESHOLD_DB, GR_BLEND_THRESHOLD_KNEE_DB};
@@ -545,5 +609,27 @@ mod tests {
         let (fast, slow) = ReleaseCoeffs::gr_dependent_blend_weights(3.0, 6.0, 2.0, true);
         assert!((fast - 0.0).abs() < 1e-9);
         assert!((slow - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn release_speed_bounds_match_active_program_sources() {
+        assert_eq!(release_speed_bounds(100.0, 0.0, 0.0, 0.0), (1.0, 1.0));
+
+        // Input dependence speeds release up relative to base in both polarities.
+        let (in_pos_fast, in_pos_slow) = release_speed_bounds(100.0, 80.0, 0.0, 0.0);
+        let (in_neg_fast, in_neg_slow) = release_speed_bounds(100.0, -80.0, 0.0, 0.0);
+        assert!(in_pos_fast > 1.5 && (in_pos_slow - 1.0).abs() < 1e-9);
+        assert!((in_pos_fast - in_neg_fast).abs() < 1e-9);
+        assert!((in_pos_slow - in_neg_slow).abs() < 1e-9);
+
+        // GR dependence at 100 ms spans both faster and slower than base.
+        let (gr_fast, gr_slow) = release_speed_bounds(100.0, 0.0, 100.0, 0.0);
+        assert!(gr_fast > 2.0 && gr_slow < 0.5);
+
+        // Input slew is strictly one-sided per polarity.
+        let (slew_pos_fast, slew_pos_slow) = release_speed_bounds(100.0, 0.0, 0.0, 2.0);
+        assert!(slew_pos_fast > 1.5 && (slew_pos_slow - 1.0).abs() < 1e-9);
+        let (slew_neg_fast, slew_neg_slow) = release_speed_bounds(100.0, 0.0, 0.0, -2.0);
+        assert!((slew_neg_fast - 1.0).abs() < 1e-9 && slew_neg_slow < 0.8);
     }
 }

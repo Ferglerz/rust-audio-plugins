@@ -1,7 +1,8 @@
 //! Shared appearance store, painter construction, and compatibility re-exports.
 pub use super::controls_paint::{button, draw_control, value_rect, Control};
 pub(super) use super::controls_paint::{
-    draw_knob_activity, draw_knob_guide, harmonic_control_inactive, program_control_inactive,
+    draw_knob_activity, draw_knob_guide, draw_program_knob_cues, harmonic_control_inactive,
+    program_control_inactive, program_focus_for_name,
 };
 pub use super::layout::*;
 pub use super::render::{

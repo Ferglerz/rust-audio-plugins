@@ -86,6 +86,7 @@ pub struct ProcessingChain {
     block_input_rate_activity: f64,
     block_input_dependence_activity: f64,
     block_gr_dependence_activity: f64,
+    block_release_speed_activity: f64,
     block_gr_max_db: f64,
     curve_input_db: f64,
     listen_crossfade: f64,
@@ -134,6 +135,7 @@ impl ProcessingChain {
             block_input_rate_activity: 0.0,
             block_input_dependence_activity: 0.0,
             block_gr_dependence_activity: 0.0,
+            block_release_speed_activity: 0.0,
             block_gr_max_db: 0.0,
             curve_input_db: -20.0,
             listen_crossfade: 0.0,
@@ -356,6 +358,7 @@ impl ProcessingChain {
         self.block_input_rate_activity = 0.0;
         self.block_input_dependence_activity = 0.0;
         self.block_gr_dependence_activity = 0.0;
+        self.block_release_speed_activity = 0.0;
         self.block_gr_max_db = 0.0;
     }
 
@@ -377,6 +380,10 @@ impl ProcessingChain {
     }
     pub fn block_meter_gr_dependence_activity(&self) -> f64 {
         self.block_gr_dependence_activity
+    }
+
+    pub fn block_meter_release_speed_activity(&self) -> f64 {
+        self.block_release_speed_activity
     }
 
     pub fn block_meter_gr_db(&self) -> f64 {
@@ -430,6 +437,7 @@ impl ProcessingChain {
         self.block_input_rate_activity = 0.0;
         self.block_input_dependence_activity = 0.0;
         self.block_gr_dependence_activity = 0.0;
+        self.block_release_speed_activity = 0.0;
         self.block_gr_max_db = 0.0;
         self.denormal_quiet_i = 0;
         self.denormal_flush_done = false;
@@ -532,6 +540,7 @@ impl ProcessingChain {
             self.envelope.input_rate_activity = 0.0;
             self.envelope.input_dependence_activity = 0.0;
             self.envelope.gr_dependence_activity = 0.0;
+            self.envelope.release_speed_activity = 0.0;
             self.envelope.global_smoothed_gain_db = 0.0;
             self.envelope.global_smoothed_gain_db_before_strength = 0.0;
         } else {
@@ -555,6 +564,10 @@ impl ProcessingChain {
             if self.envelope.gr_dependence_activity.abs() > self.block_gr_dependence_activity.abs()
             {
                 self.block_gr_dependence_activity = self.envelope.gr_dependence_activity;
+            }
+            if self.envelope.release_speed_activity.abs() > self.block_release_speed_activity.abs()
+            {
+                self.block_release_speed_activity = self.envelope.release_speed_activity;
             }
         }
         self.envelope.prev_detector_db = detector_level_db;

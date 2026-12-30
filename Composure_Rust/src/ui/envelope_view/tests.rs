@@ -324,12 +324,26 @@ fn labels_sit_under_the_graph_without_overlap() {
     let hold = EnvelopeView::label_rect(EnvelopeHit::HoldLength).unwrap();
     let release = EnvelopeView::label_rect(EnvelopeHit::ReleaseLength).unwrap();
     assert!(attack.1 >= GRAPH.1 + GRAPH.3);
-    assert!(attack.0 + attack.2 <= hold.0 + 0.01);
-    assert!(hold.0 + hold.2 <= release.0 + 0.01);
-    assert!(release.0 + release.2 <= WIDTH);
+    assert!(attack.1 + attack.3 <= hold.1 + 0.01);
+    assert!(hold.1 + hold.3 <= release.1 + 0.01);
+    assert!(release.1 + release.3 <= HEIGHT);
+    assert!(GRAPH.3 <= 90.0, "envelope preview should stay compact");
+    let track = EnvelopeView::timing_track(EnvelopeHit::AttackLength);
+    let value = EnvelopeView::timing_value_rect(EnvelopeHit::AttackLength);
+    assert!(track.2 >= 180.0 && track.3 >= 20.0);
+    assert!(track.0 + track.2 < value.0);
+    assert!(value.0 + value.2 <= WIDTH - 10.0);
     assert_eq!(
         EnvelopeView::label_hit((attack.0 + 8.0, attack.1 + 8.0)),
         Some(EnvelopeHit::AttackLength)
+    );
+    assert_eq!(
+        EnvelopeView::label_hit((hold.0 + 8.0, hold.1 + 8.0)),
+        Some(EnvelopeHit::HoldLength)
+    );
+    assert_eq!(
+        EnvelopeView::label_hit((release.0 + 8.0, release.1 + 8.0)),
+        Some(EnvelopeHit::ReleaseLength)
     );
     assert_eq!(EnvelopeView::label_hit((0.0, 0.0)), None);
 }

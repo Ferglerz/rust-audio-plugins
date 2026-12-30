@@ -10,6 +10,7 @@ mod scalar_fields;
 mod utils;
 
 pub use orchestration::EnvelopeEngine;
+pub use release::release_speed_bounds;
 
 // Scalar fields: keep in sync with `envelope_scalar_fields!` in scalar_fields.rs.
 /// Runtime envelope parameters (subset of plugin params).
