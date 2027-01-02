@@ -254,6 +254,7 @@ pub enum Hit {
     Generator(usize),
     FilterExpand(usize),
     FilterDrivePlace(usize),
+    FilterChainMode(bool),
     OrbitPad,
     OrbitButton(usize),
     GalaxyPreset(usize),
@@ -835,21 +836,21 @@ pub fn knobs_for_view(
             engine_fields(selected, engines[selected], view.cloud[selected], &mut visit);
         }
         Page::Filters => {
-            let keys = ["Stereo", "Crossfeed", "Loop drive", "Loop curve", "Loop HP"];
-            let fields: [_; 5] = std::array::from_fn(|n| (PATHS + 1 + n, keys[n]));
-            let (bx, by, bw, bh) = FILTER_BUS_TRACKS;
-            let w = bw / 5.;
-            for (i, &(k, name)) in fields.iter().enumerate() {
-                visit(k, (bx + i as f32 * w, by, w - 6., bh), name);
+            visit(PATHS + 1, FILTER_BUS_STEREO, "Stereo");
+            let keys = ["Crossfeed", "Drive", "Curve", "HP"];
+            let (bx, by, bw, bh) = FILTER_BUS_LOOP;
+            let w = bw / 4.;
+            for (i, &name) in keys.iter().enumerate() {
+                visit(PATHS + 2 + i, (bx + i as f32 * w, by, w - 6., bh), name);
             }
         }
         Page::Paths => {
             stage(
                 &mut visit,
                 MIX,
-                (287., 144., 124., 95.),
-                (286., 248., 126., 112.),
-                "Pre-filter Drive",
+                (294., 146., 124., 94.),
+                (294., 246., 124., 116.),
+                "Drive",
             );
         }
         Page::Resonance(_) => {
@@ -1135,6 +1136,17 @@ pub fn hit_for_view(
         Page::Filters | Page::Paths | Page::Unison(_) | Page::OscMod(_) => {
             if matches!(page, Page::Filters) {
                 let exp = view.expanded_filter;
+                if over(FILTER_CHAIN_PARALLEL) {
+                    return Some(Hit::FilterChainMode(false));
+                }
+                if over(FILTER_CHAIN_SERIAL) {
+                    return Some(Hit::FilterChainMode(true));
+                }
+                for (link, key) in [(0, SERIES), (1, PATHS)] {
+                    if over(filter_serial_arrow(link, exp)) {
+                        return Some(Hit::Value(Value::Knob(key)));
+                    }
+                }
                 if over(FILTER_BLEND) {
                     return Some(Hit::Value(Value::Knob(BLEND_X)));
                 }
@@ -1186,7 +1198,7 @@ pub fn hit_for_view(
                         return Some(Hit::Oscillator(j));
                     }
                 }
-                if (0..FILTERS).any(|j| over(path_filter(j))) || over(PATH_SERIAL) {
+                if (0..FILTERS).any(|j| over(path_filter(j))) || over(PATH_MIX_NODE) {
                     return Some(Hit::Page(Page::Filters));
                 }
             }
@@ -1736,24 +1748,31 @@ pub fn frame_span(count: usize) -> (f32, f32) {
     (FRAME_POSITION.0 + step * 0.5, FRAME_POSITION.2 - step)
 }
 
-pub const FILTER_BUS: Rect = (16., 541., 858., 111.);
-pub const FILTER_BLEND: Rect = (218., 548., 136., 98.);
-pub const ORDER_MENU: Rect = (28., 549., 180., 26.);
-pub const FILTER_BUS_TRACKS: Rect = (368., 552., 496., 90.);
+pub const FILTER_BUS: Rect = (16., 537., 858., 115.);
+pub const FILTER_CHAIN_SWITCH: Rect = (28., 558., 182., 24.);
+pub const FILTER_CHAIN_PARALLEL: Rect = (28., 558., 91., 24.);
+pub const FILTER_CHAIN_SERIAL: Rect = (119., 558., 91., 24.);
+pub const FILTER_BLEND: Rect = (226., 560., 132., 88.);
+pub const FILTER_BUS_STEREO: Rect = (366., 562., 90., 82.);
+pub const FILTER_BUS_LOOP: Rect = (474., 562., 390., 82.);
 pub fn filter_row(j: usize, expanded: usize) -> Rect {
     let mut y = 64.;
     for i in 0..j {
-        y += if i == expanded { 334. } else { 61. } + 7.;
+        y += if i == expanded { 322. } else { 56. } + 16.;
     }
-    let h = if j == expanded { 334. } else { 61. };
+    let h = if j == expanded { 322. } else { 56. };
     (16., y, 858., h)
+}
+pub fn filter_serial_arrow(link: usize, expanded: usize) -> Rect {
+    let (_, y, _, h) = filter_row(link, expanded);
+    (28., y + h, 146., 16.)
 }
 pub fn filter_plot(j: usize, expanded: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, expanded);
     if j == expanded {
-        (28., y + 44., 424., 180.)
+        (28., y + 43., 424., 175.)
     } else {
-        (114., y + 8., 120., 45.)
+        (114., y + 7., 120., 42.)
     }
 }
 pub fn filter_mod_overlay(j: usize, expanded: usize, is_res: bool) -> Rect {
@@ -1764,61 +1783,62 @@ pub fn filter_mod_overlay(j: usize, expanded: usize, is_res: bool) -> Rect {
 }
 pub fn filter_response_pad(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (28., y + 232., 154., 92.)
+    (28., y + 224., 154., 92.)
 }
 pub fn filter_sends(j: usize, expanded: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, expanded);
     if j == expanded {
-        (114., y + 8., 338., 28.)
+        (114., y + 6., 338., 28.)
     } else {
-        (244., y + 16., 304., 28.)
+        (244., y + 14., 326., 28.)
     }
 }
 pub fn filter_spread_bar(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (476., y + 8., 154., 28.)
+    (476., y + 6., 154., 28.)
 }
 pub fn filter_spread_grid(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (638., y + 8., 222., 28.)
+    (638., y + 6., 222., 28.)
 }
 pub fn filter_drive_place(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (770., y + 196., 90., 30.)
+    (770., y + 202., 90., 28.)
 }
 pub fn filter_expand_btn(j: usize, expanded: usize) -> Rect {
     let (_, y, _, h) = filter_row(j, expanded);
     (776., y + (h - 28.) * 0.5, 84., 28.)
 }
 pub fn is_send(k: usize) -> bool {
-    (SEND..FX).contains(&k) || (SEND3..CHAIN_ORDER).contains(&k)
+    (SEND..FX).contains(&k) || (SEND3..SEND3 + 4).contains(&k)
 }
 /// Visit interactive filter controls for the current expanded filter plus all sends and bus controls.
 pub fn filter_bars_view(expanded: usize, mut visit: impl FnMut(usize, Rect, &'static str)) {
     for j in 0..FILTERS {
         let (left, top, width, height) = filter_sends(j, expanded);
-        let narrow = ((width - 110.) / 3.).floor();
+        let left = left + 22.;
+        let width = width - 22.;
+        let narrow = ((width - 104.) / 3.).floor();
         for (i, label) in ["A", "B", "C", "Feed"].into_iter().enumerate() {
             let x = left + narrow * i as f32;
-            let w = if i == 3 { width - narrow * 3. } else { narrow - 4. };
+            let w = if i == 3 { width - narrow * 3. } else { narrow - 3. };
             visit(FILTER_SENDS[j] + i, (x, top, w, height), label);
         }
     }
     let j = expanded;
     let y = filter_row(j, j).1;
-    visit(FILTER_TRACKS[j], (192., y + 240., 124., 78.), "Tracking");
-    visit(FILTER_MIX[j], (324., y + 240., 128., 78.), "Mix");
+    visit(FILTER_TRACKS[j], (192., y + 232., 124., 78.), "Tracking");
+    visit(FILTER_MIX[j], (324., y + 232., 128., 78.), "Mix");
     visit(FILTER_SPREAD[j], filter_spread_bar(j), "Spread");
     let t = FILTER_TONES[j];
-    visit(t + 2, (476., y + 178., 156., 66.), "Drive");
-    visit(t + 3, (640., y + 188., 122., 46.), "Shape");
-    visit(t + 4, (476., y + 252., 122., 72.), "Return");
-    visit(t + 5, (606., y + 252., 122., 72.), "Damp");
-    visit(t + 6, (736., y + 252., 124., 72.), "Delay");
+    visit(t + 2, (476., y + 186., 156., 46.), "Amount");
+    visit(t + 3, (640., y + 186., 122., 46.), "Shape");
+    visit(t + 4, (476., y + 256., 122., 60.), "Return");
+    visit(t + 5, (606., y + 256., 122., 60.), "Damp");
+    visit(t + 6, (736., y + 256., 124., 60.), "Delay");
 
-    visit(CHAIN_ORDER, ORDER_MENU, "Order");
-    visit(SERIES, (28., 582., 88., 62.), "F1 → F2");
-    visit(PATHS, (122., 582., 88., 62.), "F2 → F3");
+    visit(SERIES, (28., 587., 88., 59.), "F1 → F2");
+    visit(PATHS, (122., 587., 88., 59.), "F2 → F3");
 }
 
 pub const RACK_VISIBLE: usize = 7;
@@ -2255,7 +2275,7 @@ pub const LOAD_PARTS: [&str; 6] = [
 pub const LOAD_ALL: u8 = (1 << 6) - 1;
 pub fn core_pad(j: usize, expanded: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, expanded);
-    (602., y + 46., 132., 120.)
+    (602., y + 58., 132., 104.)
 }
 pub fn core_rect(j: usize, n: usize, expanded: usize) -> Rect {
     let (_, y, _, h) = core_pad(j, expanded);
@@ -2273,23 +2293,23 @@ pub const PATH_ROUTING: Rect = (16., 409., 858., 243.);
 pub const MOD_ROW_HEIGHT: f32 = 66.;
 pub const MATRIX_LEFT: f32 = 366.;
 pub const MATRIX_WIDTH: f32 = 165.;
-pub const PATH_AUX: Rect = (28., 78., 102., 30.);
-pub const PATH_MAIN: Rect = (138., 78., 110., 30.);
-pub const PATH_DIRECT: Rect = (276., 78., 118., 30.);
-pub const PATH_SERIAL: Rect = (435., 335., 126., 42.);
-pub const BODY_LINK: Rect = (597., 199., 104., 42.);
+pub const PATH_AUX: Rect = (28., 72., 104., 26.);
+pub const PATH_MAIN: Rect = (140., 72., 112., 26.);
+pub const PATH_DIRECT: Rect = (294., 72., 124., 26.);
+pub const PATH_MIX_NODE: Rect = (586., 210., 18., 20.);
+pub const BODY_LINK: Rect = (616., 197., 104., 46.);
 pub fn path_body(place: crate::studio::BodyPlace) -> Rect {
     match place {
         crate::studio::BodyPlace::PreFilters | crate::studio::BodyPlace::Parallel => {
-            (597., 335., 104., 42.)
+            (616., 326., 104., 46.)
         }
         crate::studio::BodyPlace::PostFilters => BODY_LINK,
     }
 }
-pub const DRIVE_PANEL: Rect = (286., 121., 126., 266.);
-pub const PATH_EXCITE: Rect = (594., 270., 110., 28.);
-pub const PATH_FX: Rect = (730., 199., 69., 42.);
-pub const PATH_OUT: Rect = (816., 199., 46., 42.);
+pub const DRIVE_PANEL: Rect = (294., 122., 124., 264.);
+pub const PATH_EXCITE: Rect = (616., 266., 104., 26.);
+pub const PATH_FX: Rect = (738., 197., 70., 46.);
+pub const PATH_OUT: Rect = (822., 197., 44., 46.);
 pub fn path_enabled(engines: [Kind; 3], key: usize) -> bool {
     if (SYNC_DEPTH..SYNC_DEPTH + 3).contains(&key) {
         return engines[key - SYNC_DEPTH].cyclic();
@@ -2312,14 +2332,14 @@ pub fn osc_mod_curve(i: usize) -> Rect {
     (684., osc_mod_row_y(i), 168., 50.)
 }
 pub fn path_preview(i: usize) -> Rect {
-    (28., 124. + 68. * i as f32, 162., 56.)
+    (28., 124. + 68. * i as f32, 156., 56.)
 }
 pub fn feed_level() -> Rect {
     let (x, y, w, h) = path_preview(3);
-    (x + 96., y, w - 96., h)
+    (x + 92., y, w - 92., h)
 }
 pub fn path_filter(j: usize) -> Rect {
-    (435., path_preview(j).1 + 7., 126., 42.)
+    (450., path_preview(j).1 + 7., 126., 42.)
 }
 pub fn path_controls(mut visit: impl FnMut(usize, Rect)) {
     for i in 0..3 {

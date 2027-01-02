@@ -832,6 +832,16 @@ impl Surface {
                 drop(d);
                 self.bank_edited(cx);
             }
+            Hit::FilterChainMode(serial) => {
+                let target = if serial { 1. } else { 0. };
+                let k = self.sound().knobs;
+                if (k[SERIES] - target).abs() > 1e-5 {
+                    Value::Knob(SERIES).once(self, cx, target);
+                }
+                if (k[PATHS] - target).abs() > 1e-5 {
+                    Value::Knob(PATHS).once(self, cx, target);
+                }
+            }
             Hit::OrbitButton(0) => {
                 self.selected = None;
                 self.orbit_latch = false;
@@ -2417,9 +2427,6 @@ impl Surface {
                     name[from], name[to]
                 );
             }
-            if i == CHAIN_ORDER {
-                return "Choose the order of the three filters.".into();
-            }
             if (175..=177).contains(&i) {
                 return "Choose the oscillator that resets this row’s phase when Sync is raised."
                     .into();
@@ -2436,7 +2443,7 @@ impl Surface {
                     format!("Used by {}.", paths.join(", "))
                 };
                 let help = match i {
-                    170 => "Crossfeed blends in the preceding filter’s delay tap in chain order. The last feeds the first.",
+                    170 => "Crossfeed blends in the preceding filter’s delay tap (F3 → F1, F1 → F2, F2 → F3).",
                     171 => "Loop drive shapes the feedback before it returns to each filter.",
                     172 => "Select the feedback shaper. Drawn uses the shared transfer curve.",
                     _ => "Loop HP removes low frequencies from the feedback.",
@@ -2494,19 +2501,19 @@ impl Surface {
                 }
                 1 | 6 |43 => "Drag or scroll to tune in semitones. Hold Shift to adjust in cents.",
                 3 | 8 |45|272 => "Point left or right to position the sound. The middle snaps to centre. Shift-drag vertically for fine changes.",
-                169=>"Spread the first input left and the last input right. The middle filter keeps its stereo input.",
+                169=>"Spread Filter 1 input left and Filter 3 input right. Filter 2 keeps its stereo input.",
                 216|372|397|278=>"Pull the circles apart for more stereo width. Drag toward the centre to narrow the field.",
                 4 | 9 |46 => "Set the level after the oscillator shaper and before the mix shaper.",
                 50|55|60=>"Offset stacked pitches symmetrically by up to 50 cents.",
                 51|56|61=>"Pull the circles apart to spread the unison voices. Use two or more voices to hear the difference.",
                 52|57|62=>"Stretch the upper harmonics while keeping the fundamental in tune.",
                 53|58|63=>"Bend the oscillator phase to reshape each cycle.",
-                SEND..=89 | SEND3..CHAIN_ORDER => "Drag horizontally to send this source to the filter. Turn all three sends down to silence the source.",
+                SEND..=89 | SEND3..=363 => "Drag horizontally to send this source to the filter. Turn all three sends down to silence the source.",
                 MODE | MODE2 | MODE3 => "Drag the LP / BP / HP triangle to blend low-pass, band-pass and high-pass responses.",
                 TRACK | 74 | TRACK3 => "At 100% the cutoff follows pitch by one octave per octave, centered on MIDI note 60.",
                 CUTOFF | RES | CUT2 | RES2 | CUT3 | RES3 => "Drag the graph handle for cutoff and resonance together, or drag a modulator onto the graph.",
                 WET | 78 | WET3 => "Blend the dry input with the filtered and shaped signal.",
-                SERIES | PATHS => "Divert this share of the first named filter into the next one. Set both links to zero for parallel or both to 100% for a full chain.",
+                SERIES | PATHS => "Divert this share of Filter 1 into Filter 2, or Filter 2 into Filter 3. Set both links to 0% for parallel or 100% for a full 1 → 2 → 3 chain.",
                 156 | 163 | 350 => "Drive this filter using the adjacent Shape setting and Pre / Post toggle.",
                 158 | 165 | 352 => "Feed the delayed output back into the filter. Crossfeed blends in another filter’s delay tap.",
                 159 | 166 | 353 => "Roll off high frequencies in the feedback loop.",
@@ -2633,6 +2640,8 @@ impl Surface {
             },
             Some(Hit::FilterExpand(_)) => "Expand this filter to edit its response, four-corner core pad, drive and feedback.",
             Some(Hit::FilterDrivePlace(_)) => "Switch this filter’s Drive stage between Pre-filter and Post-filter.",
+            Some(Hit::FilterChainMode(false)) => "Route all three filters in parallel (sets F1 → F2 and F2 → F3 to 0%).",
+            Some(Hit::FilterChainMode(true)) => "Route Filter 1 → Filter 2 → Filter 3 in series (sets F1 → F2 and F2 → F3 to 100%).",
             Some(Hit::Page(Page::Filters))=>"Open Filters to edit all three responses, core blends, input sends and feedback.",
             Some(Hit::Page(Page::Paths))=>"Trace oscillators, filter sends, Resonance and direct audio to Effects. Select a node to edit it.",
             Some(Hit::EqPoint(_))=>"Drag vertically for gain. Move the bell horizontally for frequency and scroll over it for Q.",

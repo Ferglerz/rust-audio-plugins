@@ -39,8 +39,7 @@ pub const TONE3: usize = CUT3 + 9;
 pub const PAD3: usize = TONE3 + 7;
 pub const SEND3: usize = PAD3 + 5;
 pub const BLEND_X: usize = PATHS + 6;
-pub const CHAIN_ORDER: usize = SEND3 + 4;
-pub const BLEND_Y: usize = CHAIN_ORDER + 1;
+pub const BLEND_Y: usize = SEND3 + 5;
 const EXT: usize = BLEND_Y + 1;
 pub const ORIGINAL_N: usize = EXT + 2 * 25;
 pub const IN_MAIN_GAIN: usize = INPUT_BASE;
@@ -356,40 +355,40 @@ pub const GROUPS: [(usize, &str); 49] = [
     (176, "Filter 3"),
     (187, "F3 · Cores"),
     (198, "Filter routing"),
-    (210, "Amp · Output"),
-    (217, "LFOs · Envelopes"),
-    (235, "Macros"),
-    (249, "Scene Orbit"),
-    (256, "Resonance"),
-    (271, "A · Drift"),
-    (278, "Waveshaper points"),
-    (287, "Cross modulation"),
-    (315, "Chorus"),
-    (322, "Phaser"),
-    (329, "Flanger"),
-    (336, "Delay"),
-    (343, "Reverb"),
-    (350, "EQ"),
-    (357, "Compressor"),
-    (364, "A · Intervals"),
-    (368, "B · Intervals"),
-    (374, "C · Intervals"),
-    (380, "B · Drift"),
-    (387, "C · Drift"),
-    (394, "Audio input"),
-    (403, "Sidechain comp"),
-    (410, "Vocoder"),
-    (417, "Spectral"),
-    (424, "Waveshaper"),
-    (431, "J Chorus"),
-    (438, "Stereoizer"),
-    (445, "A · Wave / tracking"),
-    (448, "B · Wave / tracking"),
-    (451, "C · Wave / tracking"),
-    (454, "Osc symmetry"),
-    (457, "Noise modulation"),
+    (209, "Amp · Output"),
+    (216, "LFOs · Envelopes"),
+    (234, "Macros"),
+    (248, "Scene Orbit"),
+    (255, "Resonance"),
+    (270, "A · Drift"),
+    (277, "Waveshaper points"),
+    (286, "Cross modulation"),
+    (314, "Chorus"),
+    (321, "Phaser"),
+    (328, "Flanger"),
+    (335, "Delay"),
+    (342, "Reverb"),
+    (349, "EQ"),
+    (356, "Compressor"),
+    (363, "A · Intervals"),
+    (367, "B · Intervals"),
+    (373, "C · Intervals"),
+    (379, "B · Drift"),
+    (386, "C · Drift"),
+    (393, "Audio input"),
+    (402, "Sidechain comp"),
+    (409, "Vocoder"),
+    (416, "Spectral"),
+    (423, "Waveshaper"),
+    (430, "J Chorus"),
+    (437, "Stereoizer"),
+    (444, "A · Wave / tracking"),
+    (447, "B · Wave / tracking"),
+    (450, "C · Wave / tracking"),
+    (453, "Osc symmetry"),
+    (456, "Noise modulation"),
 ];
-pub const DESTINATIONS: [usize; 477] = [
+pub const DESTINATIONS: [usize; 476] = [
     // Osc A
     0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
     // A · Sampler
@@ -423,7 +422,7 @@ pub const DESTINATIONS: [usize; 477] = [
     // F3 · Cores
     348, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359,
     // Filter routing
-    364, 81, 168, 169, 170, 171, 172, 173, 174, 365, 152, 153,
+    81, 168, 169, 170, 171, 172, 173, 174, 365, 152, 153,
     // Amp · Output
     13, 14, 15, 16, 31, 139, 241,
     // LFOs · Envelopes
@@ -852,7 +851,7 @@ pub const NAMES: [&str; N] = [
     "Osc B to F3",
     "Osc C to F3",
     "Feed to F3",
-    "Filter order",
+    "",
     "Filter blend Y",
     "B Cloud",
     "B grain position",
@@ -1099,7 +1098,7 @@ pub fn readout(i: usize, n: f32) -> String {
         ),
         CUTOFF | CUT2 | CUT3 if cutoff(n) >= 1000. => format!("{:.2} k", cutoff(n) / 1000.),
         CUTOFF | CUT2 | CUT3 => format!("{:.0} Hz", cutoff(n)),
-        RES3 | TRACK3 | WET3 | SEND3..CHAIN_ORDER => format!("{:.0}%", 100. * n),
+        RES3 | TRACK3 | WET3 | SEND3..=363 => format!("{:.0}%", 100. * n),
         MODE | MODE2 | MODE3 => {
             ["LP", "LP / BP", "BP", "BP / HP", "HP"][(n * 4.).round() as usize].into()
         }
@@ -1535,7 +1534,7 @@ impl Default for Patch {
                 0.,       // Osc B to F3
                 1.,       // Osc C to F3
                 0.,       // Aux to F3
-                0.,       // Filter order
+                0.,       // Filter order (retired)
                 1. / 3.,  // Filter blend Y
                 0.,       // B Cloud
                 0.1,      // B grain position

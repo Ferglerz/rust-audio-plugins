@@ -245,9 +245,7 @@ impl Availability {
             }
             if i == t + 6 {
                 // A filter's delay can also feed the next filter via Crossfeed.
-                let order = crate::filters::Chain::new(k).order;
-                let index = order.iter().position(|&id| id == j).unwrap();
-                let next = order[(index + 1) % FILTERS];
+                let next = (j + 1) % FILTERS;
                 if !(k[170] < 1. && feedback(k, j) || k[170] > 0. && feedback(k, next)) {
                     return Quiet("Raise Return or blend in a comb core on a path using this tap.");
                 }

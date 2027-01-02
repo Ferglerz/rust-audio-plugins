@@ -1167,7 +1167,6 @@ fn render_editor() {
         use nih_plug::prelude::FloatParam;
         let controls = Arc::get_mut(&mut ui.controls).unwrap();
         for (i, n) in [
-            (CHAIN_ORDER, 4. / 5.),
             (SERIES, 0.55),
             (PATHS, 0.28),
             (BLEND_X, 0.27),
@@ -3381,7 +3380,7 @@ fn left_sources_and_signal_path_links_work_across_the_compact_pages() {
             );
         }
     }
-    for link in [path_filter(0), path_filter(1), path_filter(2), PATH_SERIAL] {
+    for link in [path_filter(0), path_filter(1), path_filter(2), PATH_MIX_NODE] {
         ui.page = Page::Paths;
         tap(&mut ui, &mut ev, link);
         assert_eq!(ui.page, Page::Filters);
@@ -4320,9 +4319,9 @@ fn pad_gestures_route_each_axis_and_edit_solo_as_one_gesture() {
         }
     }
     ui.selected = None;
-    tap(&mut ui, &mut ev, ORDER_MENU);
-    choose(&mut ui, &mut ev, 5);
-    assert_eq!(ui.sound().knobs[CHAIN_ORDER], 1.);
+    tap(&mut ui, &mut ev, FILTER_CHAIN_SERIAL);
+    assert_eq!(ui.sound().knobs[SERIES], 1.);
+    assert_eq!(ui.sound().knobs[PATHS], 1.);
     let (x, y, w, _) = FILTER_BLEND;
     tap(&mut ui, &mut ev, (x + w / 2. - 2., y, 4., 4.));
     assert_eq!(ui.sound().knobs[BLEND_Y], 1.);
@@ -7100,3 +7099,138 @@ fn effects_header_tab_visual_modulation() {
     let _ = render_bytes(&mut gl, &ui, "12_stacked_loud_dark", false);
     let _ = render_bytes(&mut gl, &ui, "12_stacked_loud_light", true);
 }
+
+#[test]
+fn filters_chain_switch_serial_arrows_and_non_overlapping_bounds() {
+    let mut ui = view();
+    ui.page = Page::Filters;
+    let mut cx = Context::default();
+    let target = Element::new(&mut cx).entity();
+    let mut ev = EventContext::new_with_current(&mut cx, target);
+    let initial = ui.sound();
+    assert_eq!(initial.knobs[SERIES], 0.);
+    assert_eq!(initial.knobs[PATHS], 0.);
+
+    // No-op click on Parallel when already parallel should not push undo history.
+    tap(&mut ui, &mut ev, FILTER_CHAIN_PARALLEL);
+    assert!(ui.history.undo.is_empty());
+
+    // Serial sets both links to 100% in one undoable step; Parallel resets both to 0%.
+    tap(&mut ui, &mut ev, FILTER_CHAIN_SERIAL);
+    assert_eq!(ui.sound().knobs[SERIES], 1.);
+    assert_eq!(ui.sound().knobs[PATHS], 1.);
+    tap(&mut ui, &mut ev, FILTER_CHAIN_PARALLEL);
+    assert_eq!(ui.sound().knobs[SERIES], 0.);
+    assert_eq!(ui.sound().knobs[PATHS], 0.);
+    ui.history_step(&mut ev, false);
+    assert_eq!(ui.sound().knobs[SERIES], 1.);
+    assert_eq!(ui.sound().knobs[PATHS], 1.);
+    ui.history_step(&mut ev, false);
+    assert_eq!(ui.sound(), initial);
+
+    // Between-module serial arrows hit-test SERIES and PATHS across all expanded rows.
+    for exp in 0..FILTERS {
+        ui.expanded_filter = exp;
+        for (link, key) in [(0, SERIES), (1, PATHS)] {
+            let r = filter_serial_arrow(link, exp);
+            assert_eq!(
+                ui.hit_at(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5),
+                Some(Hit::Value(Value::Knob(key))),
+                "exp={exp} link={link}"
+            );
+        }
+    }
+
+    // Verify bounds and zero collisions across Filters (all expanded rows) and Flow (all BodyPlace).
+    let inside = |outer: Rect, inner: Rect| {
+        inner.0 >= outer.0 - 0.1
+            && inner.1 >= outer.1 - 0.1
+            && inner.0 + inner.2 <= outer.0 + outer.2 + 0.1
+            && inner.1 + inner.3 <= outer.1 + outer.3 + 0.1
+    };
+    let overlaps = |a: Rect, b: Rect| {
+        a.0 < b.0 + b.2 - 0.5
+            && a.0 + a.2 > b.0 + 0.5
+            && a.1 < b.1 + b.3 - 0.5
+            && a.1 + a.3 > b.1 + 0.5
+    };
+    let canvas: Rect = (16., 64., 858., 588.);
+    for exp in 0..FILTERS {
+        let mut rects: Vec<(&str, Rect)> = vec![
+            ("FILTER_CHAIN_PARALLEL", FILTER_CHAIN_PARALLEL),
+            ("FILTER_CHAIN_SERIAL", FILTER_CHAIN_SERIAL),
+            ("FILTER_BLEND", FILTER_BLEND),
+            ("filter_plot", filter_plot(exp, exp)),
+            ("filter_response_pad", filter_response_pad(exp)),
+            ("filter_spread_grid", filter_spread_grid(exp)),
+            ("filter_drive_place", filter_drive_place(exp)),
+            ("core_pad", core_pad(exp, exp)),
+            ("serial_arrow_0", filter_serial_arrow(0, exp)),
+            ("serial_arrow_1", filter_serial_arrow(1, exp)),
+        ];
+        for n in 0..4 {
+            rects.push(("core_rect", core_rect(exp, n, exp)));
+        }
+        filter_bars_view(exp, |_, r, lbl| rects.push((lbl, r)));
+        knobs_for_view(
+            Page::Filters,
+            [Kind::Table; 3],
+            ViewState {
+                expanded_filter: exp,
+                ..ViewState::default()
+            },
+            |_, r, lbl| rects.push((lbl, r)),
+        );
+        for (name, r) in &rects {
+            assert!(inside(canvas, *r), "Filters exp={exp} {name} out of bounds: {r:?}");
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !overlaps(rects[i].1, rects[j].1),
+                    "Filters exp={exp} overlap: {} {:?} vs {} {:?}",
+                    rects[i].0,
+                    rects[i].1,
+                    rects[j].0,
+                    rects[j].1
+                );
+            }
+        }
+    }
+
+    for place in crate::studio::BodyPlace::ALL {
+        let mut rects: Vec<(&str, Rect)> = vec![
+            ("PATH_AUX", PATH_AUX),
+            ("PATH_MAIN", PATH_MAIN),
+            ("PATH_DIRECT", PATH_DIRECT),
+            ("DRIVE_PANEL", DRIVE_PANEL),
+            ("PATH_MIX_NODE", PATH_MIX_NODE),
+            ("path_body", path_body(place)),
+            ("PATH_FX", PATH_FX),
+            ("PATH_OUT", PATH_OUT),
+            ("PATH_ROUTING", PATH_ROUTING),
+        ];
+        for i in 0..4 {
+            rects.push(("path_preview", path_preview(i)));
+        }
+        for j in 0..FILTERS {
+            rects.push(("path_filter", path_filter(j)));
+        }
+        for (name, r) in &rects {
+            assert!(inside(canvas, *r), "Flow {place:?} {name} out of bounds: {r:?}");
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !overlaps(rects[i].1, rects[j].1),
+                    "Flow {place:?} overlap: {} {:?} vs {} {:?}",
+                    rects[i].0,
+                    rects[i].1,
+                    rects[j].0,
+                    rects[j].1
+                );
+            }
+        }
+    }
+}
+
