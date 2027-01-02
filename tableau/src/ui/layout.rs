@@ -288,6 +288,7 @@ pub enum Hit {
     FilterBypass(usize),
     FilterDrivePlace(usize),
     FilterLoopToggle,
+    FilterChainMode(bool),
     OrbitPad,
     OrbitButton(usize),
     OrbitLock(OrbitLockKind),
@@ -884,7 +885,7 @@ pub fn knobs_for_view(
             engine_fields(selected, engines[selected], view.cloud[selected], &mut visit);
         }
         Page::Filters => {
-            visit(PATHS + 1, FILTER_STEREO_TRACK, "Stereo spread");
+            visit(PATHS + 1, FILTER_BUS_STEREO, "Stereo");
             if view.loop_open {
                 let keys = ["Share", "Drive", "Shape", "Low cut"];
                 let (bx, by, bw, bh) = FILTER_LOOP_TRACKS;
@@ -900,7 +901,7 @@ pub fn knobs_for_view(
                 MIX,
                 (251., 144., 120., 95.),
                 (250., 248., 122., 112.),
-                "Pre-filter Drive",
+                "Drive",
             );
             for (slot, bus) in [EqBus::PreFx, EqBus::PostFx].into_iter().enumerate() {
                 let base = eq_base(bus);
@@ -1211,6 +1212,17 @@ pub fn hit_for_view(
                         return Some(Hit::Reveal(Value::Knob(tone + 4)));
                     }
                 }
+                if over(FILTER_CHAIN_PARALLEL) {
+                    return Some(Hit::FilterChainMode(false));
+                }
+                if over(FILTER_CHAIN_SERIAL) {
+                    return Some(Hit::FilterChainMode(true));
+                }
+                for (link, key) in [(0, SERIES), (1, PATHS)] {
+                    if over(filter_serial_arrow(link, exp)) {
+                        return Some(Hit::Value(Value::Knob(key)));
+                    }
+                }
                 if over(FILTER_BLEND) {
                     return Some(Hit::Value(Value::Knob(BLEND_X)));
                 }
@@ -1272,7 +1284,7 @@ pub fn hit_for_view(
                         return Some(Hit::Oscillator(j));
                     }
                 }
-                if (0..FILTERS).any(|j| over(path_filter(j))) || over(PATH_SERIAL) {
+                if (0..FILTERS).any(|j| over(path_filter(j))) || over(PATH_MIX_NODE) {
                     return Some(Hit::Page(Page::Filters));
                 }
             }
@@ -1838,15 +1850,17 @@ pub fn frame_span(count: usize) -> (f32, f32) {
     (FRAME_POSITION.0 + step * 0.5, FRAME_POSITION.2 - step)
 }
 
-pub const FILTER_BUS: Rect = (16., 541., 858., 111.);
-pub const FILTER_BLEND: Rect = (271., 565., 112., 83.);
-pub const ORDER_MENU: Rect = (112., 549., 142., 26.);
-pub const FILTER_STEREO_TRACK: Rect = (388., 549., 108., 93.);
-pub const FILTER_LOOP_DIVIDER_X: f32 = 505.;
-pub const FILTER_LOOP_TOGGLE: Rect = (517., 549., 160., 26.);
-pub const FILTER_LOOP_TRACKS: Rect = (513., 580., 358., 65.);
+pub const FILTER_BUS: Rect = (16., 537., 858., 115.);
+pub const FILTER_CHAIN_SWITCH: Rect = (28., 558., 182., 24.);
+pub const FILTER_CHAIN_PARALLEL: Rect = (28., 558., 91., 24.);
+pub const FILTER_CHAIN_SERIAL: Rect = (119., 558., 91., 24.);
+pub const FILTER_BLEND: Rect = (226., 560., 132., 88.);
+pub const FILTER_BUS_STEREO: Rect = (366., 562., 90., 82.);
+pub const FILTER_LOOP_DIVIDER_X: f32 = 464.;
+pub const FILTER_LOOP_TOGGLE: Rect = (474., 546., 160., 26.);
+pub const FILTER_LOOP_TRACKS: Rect = (474., 580., 390., 65.);
 pub fn filter_return_link(j: usize) -> Rect {
-    (517. + j as f32 * 117., 585., 110., 54.)
+    (476. + j as f32 * 130., 585., 122., 54.)
 }
 pub fn filter_power(j: usize, expanded: usize) -> Rect {
     let (_, y, ..) = filter_row(j, expanded);
@@ -1855,17 +1869,21 @@ pub fn filter_power(j: usize, expanded: usize) -> Rect {
 pub fn filter_row(j: usize, expanded: usize) -> Rect {
     let mut y = 64.;
     for i in 0..j {
-        y += if i == expanded { 334. } else { 61. } + 7.;
+        y += if i == expanded { 322. } else { 56. } + 16.;
     }
-    let h = if j == expanded { 334. } else { 61. };
+    let h = if j == expanded { 322. } else { 56. };
     (16., y, 858., h)
+}
+pub fn filter_serial_arrow(link: usize, expanded: usize) -> Rect {
+    let (_, y, _, h) = filter_row(link, expanded);
+    (28., y + h, 146., 16.)
 }
 pub fn filter_plot(j: usize, expanded: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, expanded);
     if j == expanded {
-        (28., y + 44., 424., 180.)
+        (28., y + 43., 424., 175.)
     } else {
-        (114., y + 8., 120., 45.)
+        (114., y + 7., 120., 42.)
     }
 }
 pub fn filter_mod_overlay(j: usize, expanded: usize, is_res: bool) -> Rect {
@@ -1876,57 +1894,62 @@ pub fn filter_mod_overlay(j: usize, expanded: usize, is_res: bool) -> Rect {
 }
 pub fn filter_response_pad(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (28., y + 232., 154., 92.)
+    (28., y + 224., 154., 92.)
 }
 pub fn filter_sends(j: usize, expanded: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, expanded);
     if j == expanded {
-        (114., y + 8., 338., 28.)
+        (114., y + 6., 338., 28.)
     } else {
-        (244., y + 16., 304., 28.)
+        (244., y + 14., 326., 28.)
     }
 }
 pub fn filter_spread_bar(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (476., y + 8., 154., 28.)
+    (476., y + 6., 154., 28.)
 }
 pub fn filter_spread_grid(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (638., y + 8., 222., 28.)
+    (638., y + 6., 222., 28.)
 }
 pub fn filter_drive_place(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (736., y + 193., 124., 30.)
+    (770., y + 202., 90., 28.)
+}
+pub fn filter_expand_btn(j: usize, expanded: usize) -> Rect {
+    let (_, y, _, h) = filter_row(j, expanded);
+    (776., y + (h - 28.) * 0.5, 84., 28.)
 }
 pub fn is_send(k: usize) -> bool {
-    (SEND..FX).contains(&k) || (SEND3..CHAIN_ORDER).contains(&k)
+    (SEND..FX).contains(&k) || (SEND3..SEND3 + 4).contains(&k)
 }
 /// Visit interactive filter controls for the current expanded filter plus all sends and bus controls.
 pub fn filter_bars_view(expanded: usize, mut visit: impl FnMut(usize, Rect, &'static str)) {
     for j in 0..FILTERS {
         let (left, top, width, height) = filter_sends(j, expanded);
-        let narrow = ((width - 110.) / 3.).floor();
+        let left = left + 22.;
+        let width = width - 22.;
+        let narrow = ((width - 104.) / 3.).floor();
         for (i, label) in ["A", "B", "C", "Feed"].into_iter().enumerate() {
             let x = left + narrow * i as f32;
-            let w = if i == 3 { width - narrow * 3. } else { narrow - 4. };
+            let w = if i == 3 { width - narrow * 3. } else { narrow - 3. };
             visit(FILTER_SENDS[j] + i, (x, top, w, height), label);
         }
     }
     let j = expanded;
     let y = filter_row(j, j).1;
-    visit(FILTER_TRACKS[j], (192., y + 246., 124., 78.), "Tracking");
-    visit(FILTER_MIX[j], (324., y + 246., 128., 78.), "Mix");
+    visit(FILTER_TRACKS[j], (192., y + 232., 124., 78.), "Tracking");
+    visit(FILTER_MIX[j], (324., y + 232., 128., 78.), "Mix");
     visit(FILTER_SPREAD[j], filter_spread_bar(j), "Spread");
     let t = FILTER_TONES[j];
-    visit(t + 2, (476., y + 172., 122., 62.), "Drive");
-    visit(t + 3, (606., y + 172., 122., 62.), "Shape");
-    visit(t + 4, (476., y + 255., 122., 70.), "Return");
-    visit(t + 5, (606., y + 255., 122., 70.), "Damp");
-    visit(t + 6, (736., y + 255., 124., 70.), "Delay");
+    visit(t + 2, (476., y + 186., 156., 46.), "Amount");
+    visit(t + 3, (640., y + 186., 122., 46.), "Shape");
+    visit(t + 4, (476., y + 256., 122., 60.), "Return");
+    visit(t + 5, (606., y + 256., 122., 60.), "Damp");
+    visit(t + 6, (736., y + 256., 124., 60.), "Delay");
 
-    visit(CHAIN_ORDER, ORDER_MENU, "Order");
-    visit(SERIES, (24., 581., 114., 64.), "F1 → F2");
-    visit(PATHS, (142., 581., 114., 64.), "F2 → F3");
+    visit(SERIES, (28., 587., 88., 59.), "F1 → F2");
+    visit(PATHS, (122., 587., 88., 59.), "F2 → F3");
 }
 
 pub const RACK_VISIBLE: usize = 7;
@@ -2682,7 +2705,7 @@ pub const LOAD_PARTS: [&str; 6] = [
 pub const LOAD_ALL: u8 = (1 << 6) - 1;
 pub fn core_pad(j: usize, expanded: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, expanded);
-    (602., y + 46., 132., 120.)
+    (602., y + 58., 132., 104.)
 }
 pub fn core_rect(j: usize, n: usize, expanded: usize) -> Rect {
     let (_, y, _, h) = core_pad(j, expanded);
@@ -2713,21 +2736,21 @@ pub fn flow_eq_knob(slot: usize, col: usize) -> Rect {
 pub const MOD_ROW_HEIGHT: f32 = 66.;
 pub const MATRIX_LEFT: f32 = 366.;
 pub const MATRIX_WIDTH: f32 = 165.;
-pub const PATH_AUX: Rect = (26., 78., 96., 30.);
-pub const PATH_MAIN: Rect = (130., 78., 104., 30.);
-pub const PATH_DIRECT: Rect = (250., 78., 122., 30.);
-pub const PATH_SERIAL: Rect = (394., 335., 118., 42.);
+pub const PATH_AUX: Rect = (26., 72., 96., 26.);
+pub const PATH_MAIN: Rect = (130., 72., 104., 26.);
+pub const PATH_DIRECT: Rect = (250., 72., 122., 26.);
+pub const PATH_MIX_NODE: Rect = (510., 210., 18., 20.);
 pub const BODY_LINK: Rect = (532., 199., 84., 42.);
 pub fn path_body(place: crate::studio::BodyPlace) -> Rect {
     match place {
         crate::studio::BodyPlace::PreFilters | crate::studio::BodyPlace::Parallel => {
-            (532., 335., 84., 42.)
+            (532., 326., 84., 42.)
         }
         crate::studio::BodyPlace::PostFilters => BODY_LINK,
     }
 }
-pub const DRIVE_PANEL: Rect = (250., 121., 122., 266.);
-pub const PATH_EXCITE: Rect = (528., 270., 92., 28.);
+pub const DRIVE_PANEL: Rect = (250., 122., 122., 264.);
+pub const PATH_EXCITE: Rect = (528., 266., 92., 26.);
 pub const PATH_PRE_EQ: Rect = (632., 199., 54., 42.);
 pub const PATH_FX: Rect = (700., 199., 58., 42.);
 pub const PATH_POST_EQ: Rect = (772., 199., 54., 42.);
@@ -2758,10 +2781,10 @@ pub fn path_preview(i: usize) -> Rect {
 }
 pub fn feed_level() -> Rect {
     let (x, y, w, h) = path_preview(3);
-    (x + 90., y, w - 90., h)
+    (x + 92., y, w - 92., h)
 }
 pub fn path_filter(j: usize) -> Rect {
-    (394., path_preview(j).1 + 7., 118., 42.)
+    (392., path_preview(j).1 + 7., 114., 42.)
 }
 pub fn path_controls(mut visit: impl FnMut(usize, Rect)) {
     for i in 0..3 {

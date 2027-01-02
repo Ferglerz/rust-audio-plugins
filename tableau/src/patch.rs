@@ -39,8 +39,7 @@ pub const TONE3: usize = CUT3 + 9;
 pub const PAD3: usize = TONE3 + 7;
 pub const SEND3: usize = PAD3 + 5;
 pub const BLEND_X: usize = PATHS + 6;
-pub const CHAIN_ORDER: usize = SEND3 + 4;
-pub const BLEND_Y: usize = CHAIN_ORDER + 1;
+pub const BLEND_Y: usize = SEND3 + 5;
 const EXT: usize = BLEND_Y + 1;
 pub const ORIGINAL_N: usize = EXT + 2 * 25;
 pub const IN_MAIN_GAIN: usize = INPUT_BASE;
@@ -427,47 +426,47 @@ pub const GROUPS: [(usize, &str); 56] = [
     (176, "Filter 3"),
     (187, "F3 · Cores"),
     (198, "Filter routing"),
-    (210, "Amp · Output"),
-    (217, "LFOs · Envelopes"),
-    (235, "Macros"),
-    (249, "Scene Orbit"),
-    (255, "Resonance"),
-    (274, "A · Drift"),
-    (281, "Waveshaper points"),
-    (290, "Cross modulation"),
-    (318, "Chorus"),
-    (325, "Phaser"),
-    (332, "Flanger"),
-    (339, "Delay"),
-    (346, "Reverb"),
-    (353, "Compressor"),
-    (360, "A · Intervals"),
-    (364, "B · Intervals"),
-    (370, "C · Intervals"),
-    (376, "B · Drift"),
-    (383, "C · Drift"),
-    (390, "Audio input"),
-    (399, "Sidechain comp"),
-    (406, "Vocoder"),
-    (413, "Spectral"),
-    (420, "Waveshaper"),
-    (427, "Stereoizer"),
-    (434, "Pad Halo"),
-    (441, "Vintage"),
-    (448, "Sympathy"),
-    (455, "Sustainer"),
-    (462, "A · Wave / tracking"),
-    (465, "B · Wave / tracking"),
-    (468, "C · Wave / tracking"),
-    (471, "Osc symmetry"),
-    (474, "Noise modulation"),
-    (495, "Pre-FX EQ"),
-    (502, "Post-FX EQ"),
-    (509, "Delay Pre EQ"),
-    (516, "Reverb Pre EQ"),
-    (523, "Amp envelope link"),
+    (209, "Amp · Output"),
+    (216, "LFOs · Envelopes"),
+    (234, "Macros"),
+    (248, "Scene Orbit"),
+    (254, "Resonance"),
+    (273, "A · Drift"),
+    (280, "Waveshaper points"),
+    (289, "Cross modulation"),
+    (317, "Chorus"),
+    (324, "Phaser"),
+    (331, "Flanger"),
+    (338, "Delay"),
+    (345, "Reverb"),
+    (352, "Compressor"),
+    (359, "A · Intervals"),
+    (363, "B · Intervals"),
+    (369, "C · Intervals"),
+    (375, "B · Drift"),
+    (382, "C · Drift"),
+    (389, "Audio input"),
+    (398, "Sidechain comp"),
+    (405, "Vocoder"),
+    (412, "Spectral"),
+    (419, "Waveshaper"),
+    (426, "Stereoizer"),
+    (433, "Pad Halo"),
+    (440, "Vintage"),
+    (447, "Sympathy"),
+    (454, "Sustainer"),
+    (461, "A · Wave / tracking"),
+    (464, "B · Wave / tracking"),
+    (467, "C · Wave / tracking"),
+    (470, "Osc symmetry"),
+    (473, "Noise modulation"),
+    (494, "Pre-FX EQ"),
+    (501, "Post-FX EQ"),
+    (508, "Delay Pre EQ"),
+    (515, "Reverb Pre EQ"),
+    (522, "Amp envelope link"),
 ];
-pub const DESTINATIONS: [usize; 528] = [
+pub const DESTINATIONS: [usize; 527] = [
     // Osc A
     0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
     // A · Sampler
@@ -501,7 +500,7 @@ pub const DESTINATIONS: [usize; 528] = [
     // F3 · Cores
     348, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359,
     // Filter routing
-    364, 81, 168, 169, 170, 171, 172, 173, 174, 365, 152, 153,
+    81, 168, 169, 170, 171, 172, 173, 174, 365, 152, 153,
     // Amp · Output
     13, 14, 15, 16, 31, 139, 241,
     // LFOs · Envelopes
@@ -950,7 +949,7 @@ pub const NAMES: [&str; N] = [
     "Osc B to F3",
     "Osc C to F3",
     "Feed to F3",
-    "Filter order",
+    "",
     "Filter blend Y",
     "B Cloud",
     "B grain position",
@@ -1266,7 +1265,7 @@ pub fn readout(i: usize, n: f32) -> String {
         ),
         CUTOFF | CUT2 | CUT3 if cutoff(n) >= 1000. => format!("{:.2} k", cutoff(n) / 1000.),
         CUTOFF | CUT2 | CUT3 => format!("{:.0} Hz", cutoff(n)),
-        RES3 | TRACK3 | WET3 | SEND3..CHAIN_ORDER => format!("{:.0}%", 100. * n),
+        RES3 | TRACK3 | WET3 | SEND3..=363 => format!("{:.0}%", 100. * n),
         MODE | MODE2 | MODE3 => {
             ["LP", "LP / BP", "BP", "BP / HP", "HP"][(n * 4.).round() as usize].into()
         }
@@ -1702,7 +1701,7 @@ impl Default for Patch {
                 0.,       // Osc B to F3
                 1.,       // Osc C to F3
                 0.,       // Aux to F3
-                0.,       // Filter order
+                0.,       // Filter order (retired)
                 1. / 3.,  // Filter blend Y
                 0.,       // B Cloud
                 0.1,      // B grain position

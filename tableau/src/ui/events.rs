@@ -1107,6 +1107,16 @@ impl Surface {
                 drop(d);
                 self.bank_edited(cx);
             }
+            Hit::FilterChainMode(serial) => {
+                let target = if serial { 1. } else { 0. };
+                let k = self.sound().knobs;
+                if (k[SERIES] - target).abs() > 1e-5 {
+                    Value::Knob(SERIES).once(self, cx, target);
+                }
+                if (k[PATHS] - target).abs() > 1e-5 {
+                    Value::Knob(PATHS).once(self, cx, target);
+                }
+            }
             Hit::OrbitButton(0) => {
                 self.selected = None;
                 self.set_orbit_latch(false);
@@ -3199,20 +3209,6 @@ impl Surface {
                     name[from], name[to]
                 );
             }
-            if i == CHAIN_ORDER {
-                return "Choose which filter comes first, second and last. Raise a send below to pass sound from one to the next.".into();
-            }
-            if matches!(i, SERIES | PATHS) {
-                let chain = crate::filters::Chain::new(&self.monitor.frame.read().values);
-                let j = usize::from(i == PATHS);
-                let sent = (chain.links[j] * 100.).round() as i32;
-                return format!("Filter {} sends {sent}% to Filter {}. The other {}% goes to Output mix. At 100% all of it goes through the next filter.",
-                    chain.order[j] + 1, chain.order[j + 1] + 1, 100 - sent);
-            }
-            if i == PATHS + 1 {
-                let [a, b, c] = crate::filters::Chain::new(&self.monitor.frame.read().values).order;
-                return format!("Spread the inputs apart. Filter {} moves left and Filter {} moves right. Filter {} stays unchanged.", a + 1, c + 1, b + 1);
-            }
             if (175..=177).contains(&i) {
                 return "Choose the oscillator that resets this row’s phase when Sync is raised."
                     .into();
@@ -3354,17 +3350,19 @@ impl Surface {
                 }
                 1 | 6 |43 => "Drag or scroll to tune in semitones. Hold Shift to adjust in cents.",
                 3 | 8 |45|272 => "Point left or right to position the sound. The middle snaps to centre. Shift-drag vertically for fine changes.",
+                169 => "Spread Filter 1 input left and Filter 3 input right. Filter 2 stays unchanged.",
                 216|372|397|278=>"Pull the circles apart for more stereo width. Drag toward the centre to narrow the field.",
                 4 | 9 |46 => "Set the level after the oscillator shaper and before the mix shaper.",
                 50|55|60=>"Offset stacked pitches symmetrically by up to 50 cents.",
                 51|56|61=>"Pull the circles apart to spread the unison voices. Use two or more voices to hear the difference.",
                 52|57|62=>"Stretch the upper harmonics while keeping the fundamental in tune.",
                 53|58|63=>"Bend the oscillator phase to reshape each cycle.",
-                SEND..=89 | SEND3..CHAIN_ORDER => "Drag horizontally to send this source to the filter. Turn all three sends down to silence the source.",
+                SEND..=89 | SEND3..=363 => "Drag horizontally to send this source to the filter. Turn all three sends down to silence the source.",
                 MODE | MODE2 | MODE3 => "Drag the LP / BP / HP triangle to blend low-pass, band-pass and high-pass responses.",
                 TRACK | 74 | TRACK3 => "Higher notes move the cutoff up. At 100% it follows the notes you play, starting from middle C.",
                 CUTOFF | RES | CUT2 | RES2 | CUT3 | RES3 => "Drag the graph handle for cutoff and resonance together, or drag a modulator onto the graph.",
                 WET | 78 | WET3 => "At 0% you hear the input. At 100% you hear the filtered sound.",
+                SERIES | PATHS => "Divert this share of Filter 1 into Filter 2, or Filter 2 into Filter 3. Set both links to 0% for parallel or 100% for a full 1 → 2 → 3 chain.",
                 156 | 163 | 350 => "Raise Drive to add grit. Pre shapes sound before the filter. Post shapes it afterward.",
                 158 | 165 | 352 => "Send some sound back through this filter. Raise it for stronger ringing or repeats.",
                 159 | 166 | 353 => "Soften the high frequencies each time the sound repeats.",
@@ -3513,6 +3511,8 @@ impl Surface {
             Some(Hit::FilterBypass(j)) if self.controls.design.read().bypass.filters[j] => "Turn this filter back on with its saved settings. Applies to all scenes.",
             Some(Hit::FilterBypass(_)) => "Bypass this filter in every scene. Sound still passes through to the mix and the next filter.",
             Some(Hit::FilterDrivePlace(_)) => "Switch this filter’s Drive stage between Pre-filter and Post-filter.",
+            Some(Hit::FilterChainMode(false)) => "Route all three filters in parallel (sets F1 → F2 and F2 → F3 to 0%).",
+            Some(Hit::FilterChainMode(true)) => "Route Filter 1 → Filter 2 → Filter 3 in series (sets F1 → F2 and F2 → F3 to 100%).",
             Some(Hit::Page(Page::Filters))=>"Open Filters to edit all three responses, core blends, input sends and feedback.",
             Some(Hit::Page(Page::Paths))=>"Trace oscillators, filter sends, Resonance, Pre/Post-FX EQs and direct audio to Out. Select a node to edit it.",
             Some(Hit::EqPoint(..))=>"Drag vertically for gain. Move the bell horizontally for frequency and scroll over it for Q.",

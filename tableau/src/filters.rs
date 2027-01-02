@@ -167,11 +167,9 @@ impl Section {
     }
 }
 
-/// Link gains are indexed by chain position. Output gains, buses and filter
-/// state are indexed by filter identity, even when the order changes.
+/// Fixed F1 → F2 → F3 chain link and blend gains.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Chain {
-    pub order: [usize; FILTERS],
     pub links: [f32; 2],
     pub gains: [f32; FILTERS],
 }
@@ -179,21 +177,14 @@ pub(crate) struct Chain {
 impl Chain {
     /// Gains reaching the mix after the links divert part of each output.
     pub fn output_gains(self) -> [f32; FILTERS] {
-        let mut output = self.gains;
-        output[self.order[0]] *= 1. - self.links[0];
-        output[self.order[1]] *= 1. - self.links[1];
-        output
+        [
+            self.gains[0] * (1. - self.links[0]),
+            self.gains[1] * (1. - self.links[1]),
+            self.gains[2],
+        ]
     }
 
     pub fn new(k: &[f32; N]) -> Self {
-        let order = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ][crate::studio::pick(k[CHAIN_ORDER], 6)];
         let links = [k[SERIES], k[PATHS]];
         let (x, y) = (k[BLEND_X], k[BLEND_Y]);
         let gains = if x == 0.5 && y == 1. / 3. {
@@ -204,11 +195,7 @@ impl Chain {
             let peak = weights.into_iter().fold(0., f32::max);
             weights.map(|w| w / peak)
         };
-        Self {
-            order,
-            links,
-            gains,
-        }
+        Self { links, gains }
     }
 }
 
@@ -291,12 +278,11 @@ fn filter_needs_extended(k: &[f32; N], j: usize) -> bool {
         w > 0. && crate::studio::pick(k[id], crate::studio::CORES.len()) > crate::studio::CORE_BELL
     })
 }
-fn extended_path(k: &[f32; N], chain: Chain) -> bool {
+fn extended_path(k: &[f32; N]) -> bool {
     (0..FILTERS).any(|j| filter_needs_extended(k, j))
         || k[PATHS..PATHS + 6].iter().any(|&x| x != 0.)
         || k[BLEND_X] != 0.5
         || k[BLEND_Y] != 1. / 3.
-        || (k[SERIES] != 0. && chain.order != [0, 1, 2])
 }
 impl Rack {
     pub fn set_bypass(&mut self, bypass: [bool; FILTERS]) {
@@ -324,9 +310,9 @@ impl Rack {
         self.note = note;
         self.rate = rate;
         self.chain = Chain::new(k);
-        self.extra = extended_path(k, self.chain);
+        self.extra = extended_path(k);
         self.second_active |= self.extra;
-        let third = k[SEND3..CHAIN_ORDER] != [0.; 4];
+        let third = k[SEND3..SEND3 + 4] != [0.; 4];
         // Keep an activated path running for its cutoff and feedback tails.
         self.third_active |= third || self.extra;
         self.split = third || k[SEND..SEND + 4] != [1.; 4] || k[SEND + 4..FX] != [0.; 4];
@@ -627,7 +613,7 @@ mod tests {
             rack.prepare_fast(&k);
             for ch in 0..2 {
                 reference.filters = std::array::from_fn(|j| Section::new(&k, j, 60., 96000.));
-                reference.extra = extended_path(&k, reference.chain);
+                reference.extra = extended_path(&k);
                 if reference.extra {
                     for j in 0..FILTERS {
                         reference.tones[j].prepare(&k, j, 60., 96000.);
@@ -680,7 +666,6 @@ mod tests {
             for block in 0..120 {
                 // Switch among all core types and cross the lookback
                 // boundary repeatedly while the feedback rings are live.
-                k[CHAIN_ORDER] = (block % 6) as f32 / 5.;
                 k[BLEND_Y] = (block % 11) as f32 / 10.;
                 k[PATHS] = if block % 8 < 4 { 0. } else { 0.19 };
                 k[CUTOFF] = if block % 5 == 0 { 0.94 } else { 0.71 };
@@ -730,7 +715,6 @@ mod tests {
                 if extended {
                     params[FILTER_TONES[j] + 2] = 0.9;
                     params[FILTER_TONES[j] + 4] = 0.8;
-                    params[CHAIN_ORDER] = 1.;
                 }
                 let mut rack = Rack::default();
                 rack.set_bypass(std::array::from_fn(|i| i == j));
@@ -747,62 +731,47 @@ mod tests {
                 assert_ne!(rack.process_sample(&params, input.map(|v| [v; 2]), 0, &mut mem), signal[j]);
             }
         }
-        for order in 0..6 {
-            k[CHAIN_ORDER] = order as f32 / 5.;
-            k[SERIES] = 0.4;
-            k[PATHS] = 0.7;
-            let mut rack = Rack::default();
-            rack.set_bypass([true; FILTERS]);
-            rack.prepare(&k, &k, 60., RATE);
-            let mut mem = Memory::default();
-            let out = rack.process_sample(&k, signal.map(|x| [x; 2]), 0, &mut mem);
-            assert!((out - signal.iter().sum::<f32>()).abs() < 1e-6);
-        }
+        k[SERIES] = 0.4;
+        k[PATHS] = 0.7;
+        let mut rack = Rack::default();
+        rack.set_bypass([true; FILTERS]);
+        rack.prepare(&k, &k, 60., RATE);
+        let mut mem = Memory::default();
+        let out = rack.process_sample(&k, signal.map(|x| [x; 2]), 0, &mut mem);
+        assert!((out - signal.iter().sum::<f32>()).abs() < 1e-6);
     }
 
     #[test]
-    fn three_filter_orders_and_blend_match_individual_outputs() {
+    fn three_filter_chain_and_blend_match_individual_outputs() {
         let mut k = Patch::default().knobs;
         k[MIX] = 0.;
         k[CUT2] = 0.38;
         k[CUT3] = 0.74;
         let input = [0.1, -0.2, 0.3];
         let mut memory = Memory::default();
-        let orders = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        for (ix, [i, j, l]) in orders.into_iter().enumerate() {
-            k[CHAIN_ORDER] = ix as f32 / 5.;
-            for (ab, bc) in [(0., 0.), (0.37, 0.63), (1., 1.)] {
-                k[SERIES] = ab;
-                k[PATHS] = bc;
-                for (x, y, gains) in [
-                    (0., 0., [1., 0., 0.]),
-                    (1., 0., [0., 1., 0.]),
-                    (0.5, 1., [0., 0., 1.]),
-                    (0.5, 1. / 3., [1.; 3]),
-                ] {
-                    k[BLEND_X] = x;
-                    k[BLEND_Y] = y;
-                    let mut rack = Rack::default();
-                    rack.prepare(&k, &k, 60., RATE);
-                    let stage = |n: usize, v| rack.filters[n].tick(&mut [State::default(); 2], v);
-                    let a = stage(i, input[i]);
-                    let b = stage(j, input[j] + ab * a);
-                    let c = stage(l, input[l] + bc * b);
-                    let expected =
-                        a * (1. - ab) * gains[i] + b * (1. - bc) * gains[j] + c * gains[l];
-                    let actual = rack.process_sample(&k, input.map(|v| [v; 2]), 0, &mut memory);
-                    assert!(
-                        (actual - expected).abs() < 1e-6,
-                        "order {ix} links {ab}/{bc} pad {x}/{y} got {actual} vs {expected}"
-                    );
-                }
+        for (ab, bc) in [(0., 0.), (0.37, 0.63), (1., 1.)] {
+            k[SERIES] = ab;
+            k[PATHS] = bc;
+            for (x, y, gains) in [
+                (0., 0., [1., 0., 0.]),
+                (1., 0., [0., 1., 0.]),
+                (0.5, 1., [0., 0., 1.]),
+                (0.5, 1. / 3., [1.; 3]),
+            ] {
+                k[BLEND_X] = x;
+                k[BLEND_Y] = y;
+                let mut rack = Rack::default();
+                rack.prepare(&k, &k, 60., RATE);
+                let stage = |n: usize, v| rack.filters[n].tick(&mut [State::default(); 2], v);
+                let a = stage(0, input[0]);
+                let b = stage(1, input[1] + ab * a);
+                let c = stage(2, input[2] + bc * b);
+                let expected = a * (1. - ab) * gains[0] + b * (1. - bc) * gains[1] + c * gains[2];
+                let actual = rack.process_sample(&k, input.map(|v| [v; 2]), 0, &mut memory);
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "links {ab}/{bc} pad {x}/{y} got {actual} vs {expected}"
+                );
             }
         }
     }
@@ -1174,7 +1143,7 @@ impl Rack {
     // The modulated controls are common to both channels of this voice.
     // Stereo LFOs have independent voices and therefore independent racks.
     pub fn prepare_fast(&mut self, k: &[f32; N]) {
-        self.extra = extended_path(k, self.chain);
+        self.extra = extended_path(k);
         self.filters[0] = Section::new(k, 0, self.note, self.rate);
         // Once activated, a path stays active through its feedback tail.
         if self.extra || self.second_active {
@@ -1225,12 +1194,8 @@ impl Rack {
             }
         });
         let chain = self.chain;
-        let [first, middle, last] = chain.order;
-        let mut upstream = [0; 3];
-        upstream[first] = last;
-        upstream[middle] = first;
-        upstream[last] = middle;
-        let stereo = [first, last];
+        let upstream = [2, 0, 1];
+        let stereo = [0, 2];
         let mut run = |j: usize, bus: &mut [f32; LEN], feed: &[f32; LEN], gain: f32| {
             let t = FILTER_TONES[j];
             let key = FILTER_KEYS[j];
@@ -1339,20 +1304,20 @@ impl Rack {
         };
         let mut buses = [*a, *b, *c];
         let [ab, bc] = chain.links;
-        run(first, &mut buses[first], &[0.; LEN], 0.);
-        let feed = buses[first];
-        run(middle, &mut buses[middle], &feed, ab);
+        run(0, &mut buses[0], &[0.; LEN], 0.);
+        let feed = buses[0];
+        run(1, &mut buses[1], &feed, ab);
         if self.third_active {
-            let feed = buses[middle];
-            run(last, &mut buses[last], &feed, bc);
+            let feed = buses[1];
+            run(2, &mut buses[2], &feed, bc);
         } else {
-            buses[last].fill(0.);
+            buses[2].fill(0.);
         }
         // A link diverts that share of the output before the blend. Always
         // sum by filter ID, preserving the original pair's operation order.
         for i in 0..LEN {
-            buses[first][i] *= 1. - ab;
-            buses[middle][i] *= 1. - bc;
+            buses[0][i] *= 1. - ab;
+            buses[1][i] *= 1. - bc;
             a[i] = buses[0][i] * chain.gains[0]
                 + buses[1][i] * chain.gains[1]
                 + buses[2][i] * chain.gains[2];

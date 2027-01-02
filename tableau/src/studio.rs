@@ -60,14 +60,6 @@ pub fn pick(n: f32, len: usize) -> usize {
 }
 pub fn choices(i: usize) -> Option<&'static [&'static str]> {
     Some(match i {
-        CHAIN_ORDER => &[
-            "F1 → F2 → F3",
-            "F1 → F3 → F2",
-            "F2 → F1 → F3",
-            "F2 → F3 → F1",
-            "F3 → F1 → F2",
-            "F3 → F2 → F1",
-        ],
         154 | 161 | TONE3 => &CORES,
         CORE_PAD..CUT3 if (i - CORE_PAD) % 5 < 3 => &CORES,
         PAD3..SEND3 if i - PAD3 < 3 => &CORES,

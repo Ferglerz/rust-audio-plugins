@@ -142,7 +142,6 @@ fn host_ids_are_unique_and_scenes_round_trip_including_names() {
     }
     edit.knobs[RELEASE] = 0.17;
     edit.knobs[CUT3] = 0.37;
-    edit.knobs[CHAIN_ORDER] = 1.;
     edit.depth[0][BLEND_X] = 0.15;
     edit.depth[1][BLEND_Y] = -0.3;
     edit.depth[20][core_axes(2)[1]] = -0.53;
@@ -956,7 +955,7 @@ fn oscillator_sends_and_filter_scene_moves_are_independent() {
     }
     p.depth.fill([0.; N]);
     p.knobs[SEND..FX].fill(0.);
-    p.knobs[SEND3..CHAIN_ORDER].fill(0.);
+    p.knobs[SEND3..SEND3 + 4].fill(0.);
     for key in POSITIONS {
         p.knobs[key + 4] = 0.6;
     }

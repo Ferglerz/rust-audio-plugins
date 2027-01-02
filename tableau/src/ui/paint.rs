@@ -165,7 +165,7 @@ pub(super) fn color(i: usize) -> Ink {
     }
     match i {
         AUX | NOISE_PM..NOISE_END => LFO_COLORS[3],
-        CHAIN_ORDER | BLEND_X | BLEND_Y => GOLD,
+        BLEND_X | BLEND_Y => GOLD,
         CUT3.. => LIME,
         238..=248 => unison::color(i),
         154..=160 => APRICOT,

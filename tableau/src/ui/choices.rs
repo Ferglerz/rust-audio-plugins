@@ -332,7 +332,7 @@ impl Surface {
             Hit::Engine(j) => osc_engine(j),
             Hit::Value(Value::Knob(i)) => {
                 let (_, r) = self.locate(i)?;
-                if r.3 == 90. {
+                if r.3 >= 80. {
                     choice_button(r)
                 } else {
                     r
