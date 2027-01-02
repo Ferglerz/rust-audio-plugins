@@ -2,6 +2,12 @@
 
 Keep the performance controls in place while the sound changes. A musician should be able to see what can be selected, which inputs are active and what will be saved before making an edit.
 
+## Orbit workspace
+
+The live page uses borderless performance controls. The names cue, the arcs blend and the planets solo. Solo lowers the camera, brings the selected scene forward and shows a single **Biosphere** choice. The sound generates the rest. The [planet mapping](PLANET-PATCHES.md) covers the factory inventory, assignment rules and saved data.
+
+The [Orbit review guide](ORBIT-PREVIEW.md) covers both the live editor checks and the earlier interactive experiments. Use the live renders to assess the controls and the separate study to compare alternatives.
+
 ## Audio workflow in 0.33
 
 Keep Inputs beside Output on every page. Each bus shows its own signal, feature and destinations. Keep voice triggering independent from the direct Main send. Flow shows a live trace in each oscillator, then the three filters in signal order with source sends, wet mix, serial links and output gains. Each value links to its editor. Back retraces the route. Instructions stay in the bottom tooltip.
@@ -24,7 +30,7 @@ For a session with musicians, try two tasks without coaching. Ask them to set a 
 
 | Area | What belongs together | What to try next |
 | --- | --- | --- |
-| Oscillators | Oscillators opens with A, B and C visible together. Select a title, waveform or card background to open the engine on the right. The oscillator colour outlines the card and its editor. Keep modulation targets fixed during a drag. Modulators keeps four linked ADSRs visible with one shortcut to the shared editor. | Check that players can follow the three default oscillator sends and find the four source envelopes. |
+| Oscillators | Oscillators opens with A, B and C visible together. Select a title, waveform or card background to open the engine on the right. The oscillator colour outlines the card and its editor. Keep modulation targets fixed during a drag. Modulators shows four amp envelopes. The chain blends their independent shapes with a shared ADSR. Unused macros, LFOs and envelopes dim until hovered or selected. | Check that players can follow the three default oscillator sends and find the four source envelopes. |
 | Oscillator details | Sampler unifies stereo WAV playback, trim markers, Cloud blend and progressive granular reveal. Noise offers White/Pink/Brown/Crackle plus tilt, width and density. Additive shows partials. Resynthesis separates the frequency plot and waveform. | Preview the grain window and scatter range over the sample. |
 | Shaping | Per-oscillator Drive and its equilateral Soft/Clip/Fold triangle sit at the top of Osc Modulation alongside Sync. Each oscillator header holds Voices (1–16), Detune, Spread, Rate (1×/2×/4×), Retrigger, Symmetry and Tracking. Each Filter has unified Drive + Shape with a Pre/Post toggle. | Highlight which stages use the drawn curve when editing it. |
 | Effects | The rack keeps insert order visible while editing EQ, Vocoder and Waveshaper. The Waveshaper graph exposes nine modulation targets. | Check whether players can find the expansion and place the bell accurately at laptop scale. |
@@ -34,11 +40,11 @@ For a session with musicians, try two tasks without coaching. Ask them to set a 
 | Oscillators · Sub & Drift | Sub and Upper layers sit above per-oscillator Pitch/Pan/Level spread (Note + Stack) and Analog drift (Drift, Rate, Scatter, Free phase). Amp timing spread lives in Source envelopes and Cutoff spread lives on Filters. | Verify that Note and Stack offset lanes stay crisp across oscillators. |
 | Oscillators · Noise | Source, gridless preview or input meters, circular Level knob, filter sends and a jump button to Osc Modulation. | Keep all noise modulation amounts in Osc Modulation. |
 | Oscillators · Osc Modulation | Each receiving row has twelve matrix amounts across Phase, FM and Ring visible together. The rows above hold per-oscillator Drive + Curve triangle, Sync source and Sync. The Noise row links to its editor. Audio rate sits with each LFO’s speed controls and on each input bus. | Make the wires editable sends if they can be selected independently where they cross. |
-| Scenes · Orbit | Record, Play/Pause, mouse latch and Expand sit above the graph. Expanded Orbit keeps Scenes on the right. The knobs on the left of the five scene rows track the Orbit point. The percentage replaces the name only during an adjustment. The menu holds Playback, Speed, Jitter, Note offset and Reset. Cue fade stays visible. | Check whether players can locate X and Y when dragging a source and adjust the depth of either axis independently. |
+| Scenes · Orbit | The Orbit tab opens Solar or Galaxy. The header preset name toggles the browser. The floating transport records paths. The sound editor owns scene capture. Latch and playback have locks. Jump Speed always stays with the project. | Check solo switching, cueing, arc dragging, clearing the sky and keyboard audition in both themes. |
 | Oscillators · Resonance | The rightmost vertical tab opens the resonator. The Flow node opens it and highlights Mix. | Check whether the active material and mix fit in the Resonance tab. |
 | Keyboard and Orbit | The stereo spectrum aligns with the 88 keys. An envelope-driven bracket under the keys shows the chord span and distinct pitch count. Faint output waveforms sit behind the Orbit path. | Check that peaks match natural and black keys, and that the path stays readable during sustained chords. |
 | Settings | The panel beside the preset list combines saved voicing and playback overrides with Glide, tuning, expression, MIDI assignment and channel takeover. | Show the last note and retained expression in the tooltip for each MPE channel. |
-| Presets | Filters and load options slide over the left rail from the left. The logo and cog toggle the same searchable browser. | Preserve the last scroll position per bank. |
+| Presets | The Orbit browser provides search, favourites, load options and saving. | Preserve the scroll position per galaxy. |
 | Inspector, Modulators and Scenes | The left tabs share space and preserve the pinned target. Drag across Inspector to continue a route. Keep all five morph destinations on the right. | Review the Back action after tracing several inputs. |
 
 ## 1. Make the inspector useful for tracing a sound
@@ -57,11 +63,11 @@ Start with a cutoff moved by both a scene and an envelope scaled by a macro. Cli
 
 Prototype these on the relevant pages first. Keep each axis available for drag routing, Tab, the inspector and scene recording. A corner should reproduce its existing sound. Use menus for choices such as generator algorithms, input sources and tempo divisions where intermediate values have no musical meaning.
 
-## 3. Make larger banks easier to audition
+## 3. Make larger galaxies easier to audition
 
-Add a search field spanning both banks, category filters for factory sounds and keyboard audition. Keep the selected sound and both scroll positions when closing the browser. Highlight partial-load mode beside the sound name until Full patch is restored. Add a reversible A/B comparison that preserves unsaved work and instance quality.
+Add a search field spanning all galaxies, category filters for factory sounds and keyboard audition. Keep the selected sound and both scroll positions when closing the browser. Highlight partial-load mode beside the sound name until Full patch is restored. Add a reversible A/B comparison that preserves unsaved work and instance quality.
 
-**Check** with at least 100 user sounds, repeated names across banks, long names and an empty filter result. Verify selection, favourite and tag changes after scrolling.
+**Check** with at least 100 user sounds, repeated names across galaxies, long names and an empty filter result. Verify selection, favourite and tag changes after scrolling.
 
 ## 4. Make compact windows and motion predictable
 

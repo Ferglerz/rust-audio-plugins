@@ -590,8 +590,8 @@ impl Default for Voice {
             sources: [0.; SOURCES.len()],
             values: [0.; N],
             velocity: 0.,
-            speed: [[0.; 3]; 4],
-            envelope_times: [[-1.; 3]; 4],
+            speed: [[0.; 3]; CONTOURS.len()],
+            envelope_times: [[-1.; 3]; CONTOURS.len()],
             taps: Default::default(),
             fast: Default::default(),
             oscillators: Default::default(),
@@ -653,8 +653,8 @@ pub struct Voice {
     pub sources: [f32; SOURCES.len()],
     pub values: [f32; N],
     velocity: f32,
-    speed: [[f32; 3]; 4],
-    envelope_times: [[f32; 3]; 4],
+    speed: [[f32; 3]; CONTOURS.len()],
+    envelope_times: [[f32; 3]; CONTOURS.len()],
     taps: [Tap; 4],
     pub fast: crate::audio_rate::Fast,
     oscillators: [Oscillator; 3],
@@ -760,7 +760,7 @@ impl Voice {
         self.oscillators[0].count == 0
     }
     pub fn gated(&self) -> bool {
-        self.active && !matches!(self.envelopes[0].stage, Stage::Release)
+        self.active && !matches!(self.envelopes[0].own.stage, Stage::Release)
     }
     pub fn note_velocity(&self) -> f32 {
         self.velocity
@@ -1061,7 +1061,7 @@ impl Voice {
                         color[res] = (color[res] + res_off).clamp(0., 1.);
                     }
                     let env_off = coupling.vintage_env_var * w * 0.07 * hash_signed(4);
-                    for a in ADSR {
+                    for a in CONTOURS {
                         color[a + 1] = (color[a + 1] + env_off).clamp(0., 1.);
                     }
                     vintage_phase_loose =
@@ -1196,7 +1196,7 @@ impl Voice {
         // Use the smoothed times after per-voice timing offsets. Sustain is
         // read separately on every sample and doesn't affect these speeds.
         if fresh || rate_changed || vc.has_drift || has_adsr_dest || structural_dirty || coupling_dirty {
-            for (i, a) in ADSR.into_iter().enumerate() {
+            for (i, a) in CONTOURS.into_iter().enumerate() {
                 let times = [k[a], k[a + 1], k[a + 3]];
                 if rate_changed || self.envelope_times[i] != times {
                     self.envelope_times[i] = times;
@@ -1210,6 +1210,7 @@ impl Voice {
             vc.last_hz_key = hz_key;
             self.hz = (440. * ((self.effective - 69.) / 12.).exp2()).min(rate_hz * 0.22);
         }
+        self.rack.set_bypass(settings.design.bypass.filters);
         self.rack.post_drive = settings.design.filter_post_drive;
         self.rack.extra_drive = if coupling.active_mask & crate::effects::SUSTAINER_BIT != 0 {
             coupling.sustainer_drive.min(0.35)
@@ -1303,7 +1304,7 @@ impl Voice {
         let mut levels = [0.; LEN];
         let mut weights = [[0.; LEN]; 4];
         for (frame, level) in levels.iter_mut().enumerate() {
-            if !advance_envelopes(&mut envelopes, &self.speed, k) {
+            if !advance_envelopes(&mut envelopes, &self.speed, k, self.rate.recip()) {
                 return false;
             }
             gate = (gate + step).clamp(0., 1.);
@@ -1733,7 +1734,7 @@ impl Voice {
     ) -> [f32; 2] {
         use crate::performance::AmpMode;
         self.amp_gate = (self.amp_gate + self.gate_step()).clamp(0., 1.);
-        let alive = advance_envelopes(&mut self.envelopes, &self.speed, &self.values)
+        let alive = advance_envelopes(&mut self.envelopes, &self.speed, &self.values, self.rate.recip())
             || (self.amp_gate > 0.
                 && settings.design.amp_routing.targets != crate::modulation::AmpTarget::ALL);
         let touch_alive =
@@ -1889,16 +1890,71 @@ impl Voice {
     }
 }
 
+/// Both contours keep running, even at a blend endpoint. Each row has its
+/// own gate so a legato hold or retrigger also affects its linked contour.
 #[derive(Default, Clone, Copy)]
 pub struct Envelope {
     pub level: f32,
+    own: Contour,
+    linked: Contour,
+    mix: Option<f32>,
+}
+
+impl Envelope {
+    pub fn release(&mut self) {
+        self.own.release();
+        self.linked.release();
+    }
+
+    pub fn retrigger_soft(&mut self, strength: f32) {
+        self.own.retrigger_soft(strength);
+        self.linked.retrigger_soft(strength);
+    }
+
+    pub fn advance(
+        &mut self,
+        row: usize,
+        speed: &[[f32; 3]; CONTOURS.len()],
+        k: &[f32; N],
+        dt: f32,
+    ) -> bool {
+        let own = self.own.advance(speed[row], k[ADSR[row] + 2]);
+        let linked = self.linked.advance(speed[ADSR.len()], k[LINK_ADSR + 2]);
+        // Start a new note at the requested blend. Smooth subsequent control
+        // ticks at audio rate, including when the two sustains are far apart.
+        let target = k[AMP_LINK];
+        let mix = self.mix.get_or_insert(target);
+        let delta = target - *mix;
+        *mix = if delta.abs() < 1e-5 {
+            target
+        } else {
+            *mix + delta * (dt * 500.).min(1.)
+        };
+        self.level = self.own.level * (1. - *mix) + self.linked.level * *mix;
+        (own && *mix < 1.) || (linked && *mix > 0.)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Contour {
+    level: f32,
     stage: Stage,
     release_start: f32,
 }
-fn advance_envelopes(env: &mut [Envelope; 4], speed: &[[f32; 3]; 4], k: &[f32; N]) -> bool {
+
+pub(crate) fn contour_speeds(k: &[f32; N], dt: f32) -> [[f32; 3]; CONTOURS.len()] {
+    CONTOURS.map(|a| [a, a + 1, a + 3].map(|i| dt / seconds(k[i])))
+}
+
+fn advance_envelopes(
+    env: &mut [Envelope; 4],
+    speed: &[[f32; 3]; CONTOURS.len()],
+    k: &[f32; N],
+    dt: f32,
+) -> bool {
     let mut alive = false;
-    for j in 0..4 {
-        alive |= env[j].advance(speed[j], k[ADSR[j] + 2]);
+    for (j, e) in env.iter_mut().enumerate() {
+        alive |= e.advance(j, speed, k, dt);
     }
     alive
 }
@@ -1926,20 +1982,20 @@ fn source_gains(
     )
 }
 
-impl Envelope {
-    pub fn release(&mut self) {
+impl Contour {
+    fn release(&mut self) {
         if !matches!(self.stage, Stage::Release) {
             self.stage = Stage::Release;
             self.release_start = self.level;
         }
     }
 
-    pub fn retrigger_soft(&mut self, _strength: f32) {
+    fn retrigger_soft(&mut self, _strength: f32) {
         // Keep current level continuous so re-excitation swells cleanly without a 1-sample step click.
         self.stage = Stage::Attack;
     }
 
-    pub fn advance(&mut self, speed: [f32; 3], sustain: f32) -> bool {
+    fn advance(&mut self, speed: [f32; 3], sustain: f32) -> bool {
         match self.stage {
             Stage::Attack => {
                 self.level += speed[0];
@@ -1965,6 +2021,32 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn envelope_link_keeps_both_attacks_running_and_smooths_steps() {
+        let mut k = Patch::default().knobs;
+        k[ATTACK] = 0.;
+        k[LINK_ADSR] = 0.7;
+        k[SUSTAIN] = 1.;
+        let dt = 1. / 48000.;
+        let speeds = contour_speeds(&k, dt);
+        let mut env = Envelope::default();
+        for _ in 0..2400 {
+            env.advance(0, &speeds, &k, dt);
+        }
+        assert_eq!(env.level, 1.);
+        assert!(env.linked.level > 0. && env.linked.level < 0.5);
+        for target in [1., 0., 0.5] {
+            k[AMP_LINK] = target;
+            for _ in 0..1536 {
+                let previous = env.level;
+                env.advance(0, &speeds, &k, dt);
+                assert!((env.level - previous).abs() < 0.012);
+            }
+            let expected = env.own.level * (1. - target) + env.linked.level * target;
+            assert!((env.level - expected).abs() < 1e-5);
+        }
+    }
+
     #[test]
     fn envelope_speeds_follow_smoothed_times_card_offsets_and_rate() {
         let mut voice = Voice::start(60, 0.8, 0, None, 1);
@@ -1993,7 +2075,7 @@ mod tests {
                 voice.age,
                 16. / rate,
             );
-            for (i, a) in ADSR.into_iter().enumerate() {
+            for (i, a) in CONTOURS.into_iter().enumerate() {
                 let expected = [a, a + 1, a + 3].map(|j| (seconds(effective[j]) * rate).recip());
                 assert_eq!(voice.speed[i], expected);
             }

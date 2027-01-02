@@ -516,8 +516,10 @@ fn dynamics_routing_and_layout_geometry() {
             28.0 + pleasant_ui::value_edit::SLIDER_SPACING_EXTRA
         )
     );
-    assert_eq!(THEME_BUTTON, (32.0, FOOTER_BTN_Y, 88.0, 28.0));
-    assert_eq!(PROCESS_BUTTON.0, 128.0);
+    assert!(THEME_BUTTON.0 + THEME_BUTTON.2 < FULLSCREEN.0);
+    assert_eq!(FULLSCREEN.0 + FULLSCREEN.2, UI_W - 32.);
+    assert!(FULLSCREEN.1 + FULLSCREEN.3 <= HEADER_H);
+    assert_eq!(PROCESS_BUTTON.0, 32.0);
     let thresh_val = view.global_value_rect(GlobalControl::Compression);
     assert_eq!(thresh_val, view.global_rect(GlobalControl::Compression));
     assert!(thresh_val.1 + thresh_val.3 <= FOOTER_LINE_Y);

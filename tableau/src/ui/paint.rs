@@ -25,6 +25,53 @@ use pleasant_ui::{
 };
 pub(super) use rack::RackMotion;
 
+fn draw_star_icon(d: &mut Draw, cx: f32, cy: f32, outer_r: f32, filled: bool, ink: Ink) {
+    let inner_r = outer_r * 0.46;
+    let points: [(f32, f32); 10] = std::array::from_fn(|i| {
+        let angle = i as f32 * std::f32::consts::TAU / 10.;
+        let r = if i % 2 == 0 { outer_r } else { inner_r };
+        (cx + r * angle.sin(), cy - r * angle.cos())
+    });
+    if filled {
+        d.fill_rounded_poly(&points, 0.5, ink);
+    } else {
+        d.stroke_rounded_poly(&points, 0.5, ink, 1.25);
+    }
+}
+
+// Return the right edge available for the preset name and tags.
+fn damage_marker(
+    d: &mut Draw,
+    row: Rect,
+    star: Rect,
+    browser: &library::Browser,
+    entry: &library::PresetEntry,
+) -> f32 {
+    let Some(r) = damage_rect(row, star) else {
+        return star.0;
+    };
+    let marked = browser.is_damaged(entry);
+    let hover = d.is_hovered(r);
+    let (x, y) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
+    let red = if d.light { rgb(196, 32, 42) } else { rgb(255, 84, 88) };
+    d.with_raw_colors(|d| {
+        if hover {
+            d.circle(x, y, 11., tint(red, 0.18), true);
+        }
+        if marked {
+            d.circle(x, y, 8.5, red, true);
+        }
+        let ink = if marked {
+            rgb(255, 255, 255)
+        } else {
+            tint(red, if hover { 1. } else { 0.72 })
+        };
+        d.rounded_rect(x - 1.1, y - 5.5, 2.2, 7., 1., ink);
+        d.circle(x, y + 4.2, 1.25, ink, true);
+    });
+    r.0
+}
+
 pub(super) fn pressure_label<'a>(d: &Draw, name: &'a str, width: f32, size: f32) -> &'a str {
     if name == SOURCES[PRESSURE] && d.text_width(name, size) > width {
         SHORT[PRESSURE]
@@ -82,7 +129,19 @@ pub(super) const SOURCE: [Ink; SOURCES.len()] = [
 ];
 const STAGE: [Ink; 5] = [AQUA, IRIS, GOLD, APRICOT, SKY];
 
+fn selection_outline(ink: Ink) -> Ink {
+    tint(ink, 0.5)
+}
+
 pub(super) fn color(i: usize) -> Ink {
+    if let Some((slot, _)) = eq_parameter(i) {
+        return match slot {
+            EqBus::PreFx => LIME,
+            EqBus::PostFx => SKY,
+            EqBus::DelayPre => SKY,
+            EqBus::ReverbPre => APRICOT,
+        };
+    }
     if let Some(row) = env_index(i) {
         return SOURCE[AMP_SOURCES[row]];
     }
@@ -138,6 +197,328 @@ fn lerp_ink(a: Ink, b: Ink, t: f32) -> Ink {
         b: a.b + (b.b - a.b) * t,
         a: a.a + (b.a - a.a) * t,
     }
+}
+
+fn draw_solar_icon(d: &mut Draw, cx: f32, cy: f32, ink: Ink) {
+    // Tilted orbital ellipse + orbiting planet + central star
+    let mut ring = [(0., 0.); 25];
+    let tilt = -0.35_f32;
+    let (st, ct) = tilt.sin_cos();
+    for (i, pt) in ring.iter_mut().enumerate() {
+        let a = (i as f32 / 24.) * std::f32::consts::TAU;
+        let ex = a.cos() * 7.2;
+        let ey = a.sin() * 3.1;
+        *pt = (cx + ex * ct - ey * st, cy + ex * st + ey * ct);
+    }
+    d.poly(&ring, tint(ink, 0.78), 1.15);
+    d.circle(cx, cy, 2.3, ink, true);
+    let px = cx + 6.4 * ct - 1.1 * st;
+    let py = cy + 6.4 * st + 1.1 * ct;
+    d.circle(px, py, 1.5, ink, true);
+}
+
+fn draw_galaxy_icon(d: &mut Draw, cx: f32, cy: f32, ink: Ink) {
+    // Twin logarithmic spiral arms + luminous galactic core
+    for arm in 0..2 {
+        let base = arm as f32 * std::f32::consts::PI;
+        let mut pts = [(0., 0.); 14];
+        for (i, pt) in pts.iter_mut().enumerate() {
+            let t = i as f32 / 13.;
+            let r = 1.4 + t * 6.0;
+            let a = base + t * 2.55;
+            *pt = (cx + a.cos() * r, cy + a.sin() * r * 0.74);
+        }
+        d.poly(&pts, tint(ink, 0.85), 1.2);
+    }
+    d.circle(cx, cy, 1.8, ink, true);
+}
+
+fn draw_clear_sky_icon(d: &mut Draw, cx: f32, cy: f32, any_open: bool, ink: Ink) {
+    // Framing reticle corners: outward when panels open (clear sky), inward when hidden (restore)
+    for sx in [-1., 1.] {
+        for sy in [-1., 1.] {
+            if any_open {
+                let bx = cx + sx * 5.2;
+                let by = cy + sy * 4.5;
+                d.poly(
+                    &[(bx - sx * 3., by), (bx, by), (bx, by - sy * 2.8)],
+                    ink,
+                    1.25,
+                );
+            } else {
+                let bx = cx + sx * 2.0;
+                let by = cy + sy * 1.8;
+                d.poly(
+                    &[(bx + sx * 3.2, by), (bx, by), (bx, by + sy * 2.8)],
+                    ink,
+                    1.25,
+                );
+            }
+        }
+    }
+}
+
+/// Spectral Jump Speed color: warm yellow at normal speeds, vibrant blue at Lightspeed,
+/// curving through luminous aqua/cyan in between so it never passes through neutral gray.
+pub(super) fn jump_speed_color(fade: f32, light: bool) -> Ink {
+    let speed = (1. - fade).clamp(0., 1.);
+    let lightspeed = fade_ms(fade) < 0.5;
+    let normal_yellow = if light {
+        rgb(198, 146, 24)
+    } else {
+        GOLD
+    };
+    let mid_cyan = if light {
+        rgb(24, 158, 174)
+    } else {
+        rgb(96, 236, 214)
+    };
+    let lightspeed_blue = if light {
+        rgb(32, 118, 224)
+    } else {
+        rgb(86, 178, 255)
+    };
+    if lightspeed {
+        lightspeed_blue
+    } else if speed <= 0.45 {
+        normal_yellow
+    } else if speed <= 0.78 {
+        lerp_ink(normal_yellow, mid_cyan, (speed - 0.45) / 0.33)
+    } else {
+        lerp_ink(mid_cyan, lightspeed_blue, ((speed - 0.78) / 0.22).clamp(0., 1.))
+    }
+}
+
+/// Space-themed Jump Speed dial with reversed direction:
+/// leftmost = 4.00 s slow drift, clockwise = faster, final stop = Lightspeed (instant).
+fn jump_speed_dial(d: &mut Draw, r: Rect, fade: f32) {
+    use std::f32::consts::FRAC_PI_2;
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    let speed = (1. - fade).clamp(0., 1.);
+    let lightspeed = fade_ms(fade) < 0.5;
+    let warp_blue = if d.light {
+        rgb(32, 118, 224)
+    } else {
+        rgb(86, 178, 255)
+    };
+    let accent = jump_speed_color(fade, d.light);
+
+    if hover {
+        d.rounded_rect(x, y, w, h, 6., tint(accent, 0.08));
+    }
+
+    let radius = (h * 0.5 - 5.).clamp(12., 17.);
+    let cx = x + radius + 6.;
+    let cy = y + h * 0.5 + 0.5;
+
+    // Luminous aura at Lightspeed or on hover
+    if lightspeed {
+        d.soft_circle(
+            cx,
+            cy,
+            radius + 8.,
+            tint(warp_blue, if d.light { 0.24 } else { 0.36 }),
+        );
+    } else if hover {
+        d.soft_circle(cx, cy, radius + 5., tint(accent, 0.22));
+    }
+
+    // Dial housing cap
+    let cap = pleasant_ui::theme::KNOB_CAP;
+    d.circle(cx, cy, radius - 2.5, cap, true);
+    d.circle(
+        cx,
+        cy,
+        radius - 2.5,
+        if lightspeed {
+            tint(warp_blue, 0.45)
+        } else {
+            tint(SKY, if d.light { 0.20 } else { 0.18 })
+        },
+        false,
+    );
+
+    // Subtle rim ticks around the 270° sweep; final stop (1.0) gets a glowing Lightspeed diamond
+    for i in 0..=8 {
+        let t = i as f32 / 8.;
+        let (sa, ca) = ((1.5 + 3. * t) * FRAC_PI_2).sin_cos();
+        let inner = radius + 1.2;
+        let outer = radius
+            + if i == 8 {
+                4.2
+            } else if i == 0 || i == 4 {
+                3.2
+            } else {
+                2.3
+            };
+        let col = if i == 8 {
+            if lightspeed {
+                warp_blue
+            } else {
+                tint(warp_blue, 0.72)
+            }
+        } else if t <= speed + 0.01 {
+            tint(accent, 0.62)
+        } else {
+            tint(MUTED, 0.42)
+        };
+        d.line(
+            cx + ca * inner,
+            cy + sa * inner,
+            cx + ca * outer,
+            cy + sa * outer,
+            col,
+            if i == 8 { 1.6 } else { 1.0 },
+        );
+    }
+
+    // Track arc + active speed arc (leftmost 4.00 s -> clockwise -> rightmost Lightspeed)
+    plots::range(d, (cx, cy), radius, 0., 1., tint(LINE, 0.95));
+    if speed > 0.002 {
+        plots::dial(d, (cx, cy), radius, 0., speed, accent);
+    }
+
+    // Last-stop Lightspeed jewel dot at 4:30
+    let (ls_s, ls_c) = (4.5 * FRAC_PI_2).sin_cos();
+    d.circle(
+        cx + ls_c * (radius + 4.4),
+        cy + ls_s * (radius + 4.4),
+        if lightspeed { 2.1 } else { 1.4 },
+        if lightspeed {
+            warp_blue
+        } else {
+            tint(warp_blue, 0.68)
+        },
+        true,
+    );
+
+    // Crisp radial pointer needle
+    let (sy, sx) = ((1.5 + 3. * speed) * FRAC_PI_2).sin_cos();
+    d.line(
+        cx + sx * 2.5,
+        cy + sy * 2.5,
+        cx + sx * (radius - 2.2),
+        cy + sy * (radius - 2.2),
+        if lightspeed {
+            rgb(235, 250, 255)
+        } else {
+            accent
+        },
+        2.0,
+    );
+    d.circle(cx, cy, 2.2, accent, true);
+
+    // Text column on the right of the dial
+    let tx = cx + radius + 11.;
+    let avail = (x + w - tx - 8.).max(40.);
+    let label_y = y + h * 0.5 - 3.5;
+    let value_y = y + h * 0.5 + 11.5;
+    d.with_label_font(|d| {
+        d.text(tx, label_y, "Jump Speed", 11.5, MUTED);
+    });
+    let readout = fade_label(fade);
+    let fitted = d.fit_text(&readout, avail, 12.).into_owned();
+    let val_col = if lightspeed { warp_blue } else { accent };
+    d.text(tx, value_y, &fitted, 12., val_col);
+
+    // Tiny subtle warp-streak chevrons when engaged at Lightspeed
+    if lightspeed && x + w - (tx + d.text_width(&fitted, 12.)) >= 18. {
+        let wx = x + w - 12.;
+        let wy = value_y - 4.;
+        for dx in [-4.5, 0.] {
+            d.poly(
+                &[(wx + dx - 2.5, wy - 3.), (wx + dx + 1., wy), (wx + dx - 2.5, wy + 3.)],
+                tint(val_col, 0.85),
+                1.2,
+            );
+        }
+    }
+}
+
+fn lock_button(d: &mut Draw, r: Rect, locked: bool) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    let accent = if locked { GOLD } else { MUTED };
+    if locked || hover {
+        d.rounded_rect(x, y, w, h, 5., tint(accent, if locked { 0.18 } else { 0.10 }));
+        d.outline_rounded(
+            x + 0.5,
+            y + 0.5,
+            w - 1.,
+            h - 1.,
+            4.5,
+            tint(accent, if hover { 0.90 } else { 0.65 }),
+            1.,
+        );
+    } else {
+        d.rounded_rect(x, y, w, h, 5., tint(PANEL, 0.72));
+        d.outline_rounded(x + 0.5, y + 0.5, w - 1., h - 1., 4.5, LINE, 1.);
+    }
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5 + 1.5;
+    let ink = if locked {
+        GOLD
+    } else if hover {
+        TEXT
+    } else {
+        MUTED
+    };
+    // Padlock body
+    d.rounded_rect(cx - 4.5, cy - 1., 9., 7., 1.8, if locked { ink } else { tint(ink, 0.25) });
+    d.outline_rounded(cx - 4.5, cy - 1., 9., 7., 1.8, ink, 1.2);
+    // Shackle (closed when locked, lifted slightly open when unlocked)
+    let lift = if locked { 0. } else { -1.6 };
+    let pts: [(f32, f32); 7] = std::array::from_fn(|i| {
+        let a = std::f32::consts::PI * (1. + i as f32 / 6.);
+        let sx = cx + a.cos() * 3.1 + if !locked && i >= 5 { 1.1 } else { 0. };
+        let sy = cy - 1.2 + lift + a.sin() * 3.8;
+        (sx, sy)
+    });
+    d.poly(&pts, ink, 1.3);
+}
+
+fn chip_pill(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    let rad = (h * 0.5).min(12.);
+    d.rounded_rect(
+        x,
+        y,
+        w,
+        h,
+        rad,
+        if on {
+            tint(c, 0.22)
+        } else if hover {
+            tint(c, 0.11)
+        } else {
+            tint(BG, 0.55)
+        },
+    );
+    d.outline_rounded(
+        x + 0.5,
+        y + 0.5,
+        w - 1.,
+        h - 1.,
+        rad - 0.5,
+        if on || hover {
+            tint(c, if hover { 0.9 } else { 0.65 })
+        } else {
+            LINE
+        },
+        1.,
+    );
+    d.with_label_font(|d| {
+        let fitted = d.fit_text(label, (w - 10.).max(8.), 10.5);
+        d.text_centered(
+            x + w * 0.5,
+            y + h * 0.5 + 3.5,
+            &fitted,
+            10.5,
+            if on || hover { TEXT } else { MUTED },
+        );
+    });
 }
 
 /// Fades a panel's background decoration from solid `PANEL` (`glass = 0`) into a
@@ -329,10 +710,21 @@ pub(super) fn slider_fill(
     end: f32,
     ink: Ink,
 ) {
+    d.square_rect(x, cy - height * 0.5, w, height, LINE);
+    meter_fill(d, (x, cy, w), height, start, end, ink);
+}
+
+fn meter_fill(
+    d: &mut Draw,
+    (x, cy, w): (f32, f32, f32),
+    height: f32,
+    start: f32,
+    end: f32,
+    ink: Ink,
+) {
     let y = cy - height * 0.5;
     let a = start.clamp(0., 1.);
     let b = end.clamp(0., 1.);
-    d.square_rect(x, y, w, height, LINE);
     if a != b {
         d.square_rect(x + w * a.min(b), y, w * (b - a).abs(), height, ink);
     }
@@ -407,7 +799,8 @@ fn depth_knob(d: &mut Draw, layout: &KnobLayout, label: &str, s: usize, depth: f
     labeled_dial(d, layout, label, &value, 0.5, 0.5 + 0.5 * depth, ink);
 }
 
-fn envelope_link(d: &mut Draw, r: Rect, linked: bool) {
+fn envelope_link(d: &mut Draw, r: Rect, amount: f32) {
+    let linked = amount > 0.;
     let (cx, cy) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
     let ink = if linked || d.is_hovered(r) {
         SKY
@@ -415,13 +808,13 @@ fn envelope_link(d: &mut Draw, r: Rect, linked: bool) {
         MUTED
     };
     if linked || d.is_hovered(r) {
-        d.panel_fill(r, tint(SKY, if linked { 0.17 } else { 0.08 }));
+        d.panel_fill(r, tint(SKY, 0.08 + amount * 0.09));
     }
     // Two opposing open links, rotated together about the button centre.
     let scale = std::f32::consts::FRAC_1_SQRT_2;
     let point = |u: f32, v: f32| (cx + (u + v) * scale, cy + (v - u) * scale);
     for side in [-1., 1.] {
-        let gap = if linked { 0.5 } else { 2.5 };
+        let gap = 2.5 - 2. * amount;
         let mut half = [point(side * gap, -3.); 13];
         for (i, p) in half[1..12].iter_mut().enumerate() {
             let angle = (i as f32 / 10. - 0.5) * std::f32::consts::PI;
@@ -431,7 +824,7 @@ fn envelope_link(d: &mut Draw, r: Rect, linked: bool) {
         d.poly(&half, ink, 1.65);
     }
     if linked {
-        d.poly(&[point(-4., 0.), point(4., 0.)], ink, 1.65);
+        d.poly(&[point(-4., 0.), point(4., 0.)], tint(ink, amount), 1.65);
     }
 }
 
@@ -492,29 +885,77 @@ impl Surface {
     }
 
     fn header(&self, d: &mut Draw, p: &Patch, f: &Frame, appearance: &str) {
-        if self.page == Page::Library || d.is_hovered(PRESET) {
+        let preset_open = self.page == Page::Library
+            || (self.orbit_expanded && self.orbit_panels.presets);
+        let preset_hover = d.is_hovered(PRESET);
+        if preset_open || preset_hover {
             d.panel_fill(PRESET, PANEL);
         }
         d.offset_x = -LEFT;
         plots::logo(d);
         self.title(d, 58., 28., "TABLEAU", 19., TEXT);
+        // Distinct clickable preset pill under the title so opening the browser is unmistakable.
+        let chip = (55., 31.5, 152., 20.);
+        d.rounded_rect(
+            chip.0,
+            chip.1,
+            chip.2,
+            chip.3,
+            5.,
+            tint(
+                AQUA,
+                if preset_open {
+                    0.18
+                } else if preset_hover {
+                    0.14
+                } else {
+                    0.075
+                },
+            ),
+        );
+        d.outline_rounded(
+            chip.0 + 0.5,
+            chip.1 + 0.5,
+            chip.2 - 1.,
+            chip.3 - 1.,
+            4.5,
+            tint(
+                AQUA,
+                if preset_open || preset_hover {
+                    0.68
+                } else {
+                    0.30
+                },
+            ),
+            1.,
+        );
         {
             let setup = self.controls.setup.read();
             d.with_label_font(|d| {
-                let preset = d.fit_text(&setup.name, 132., 13.);
-                d.text(59., 45., &preset, 13., AQUA);
+                let preset = d.fit_text(&setup.name, 124., 12.5);
+                d.text(62., 45., &preset, 12.5, AQUA);
             });
         }
-        d.poly(&[(195., 39.), (199., 43.), (203., 39.)], AQUA, 1.5);
+        let cy = 41.5;
+        if preset_open {
+            d.poly(&[(194., cy + 2.), (198., cy - 2.), (202., cy + 2.)], AQUA, 1.5);
+        } else {
+            d.poly(&[(194., cy - 2.), (198., cy + 2.), (202., cy - 2.)], AQUA, 1.5);
+        }
         d.offset_x = 0.;
-        for (i, (page, name)) in TABS.into_iter().enumerate() {
+        let tabs = TABS.into_iter().map(|(page, name)| (Some(page), name));
+        for (i, (page, name)) in tabs.chain([(None, "Inputs")]).enumerate() {
             let r = tab(i);
-            let on = self.page.section_index() == Some(i);
+            let on = if page.is_some() {
+                self.page.section_index() == Some(i)
+            } else {
+                self.page.inputs()
+            };
             let mid = r.0 + r.2 * 0.5;
             if d.is_hovered(r) {
                 d.panel_fill(r, PANEL);
             }
-            if page == Page::Effects {
+            if page == Some(Page::Effects) {
                 self.effects_tab(d, r, f, name, on);
                 continue;
             }
@@ -533,69 +974,56 @@ impl Surface {
                 d.rounded_rect(mid - 14., cy + 11., 28., 2., 1., AQUA);
             }
         }
-        self.inputs_shortcut(d, f);
         if let Some(s) = self.source() {
             let name = match s {
                 GLIDE_VELOCITY => "Glide",
                 GAIN_REDUCTION => "Gain red",
                 _ => SOURCES[s],
             };
+            let pulse = 0.5 + 0.5 * (self.started.elapsed().as_secs_f32() * 3.8).sin();
             button(d, ROUTING, &format!("{name}   ×"), SOURCE[s], true);
-            for (ch, &peak) in f.peak.iter().enumerate() {
-                inputs::meter(
-                    d,
-                    ROUTING.0 + 2.,
-                    46. + ch as f32 * 7.,
-                    ROUTING.2 - 4.,
-                    peak,
-                    AQUA,
-                );
-            }
+            d.outline_rounded(
+                ROUTING.0 - 1.,
+                ROUTING.1 - 1.,
+                ROUTING.2 + 2.,
+                ROUTING.3 + 2.,
+                5.5,
+                tint(SOURCE[s], 0.35 + 0.55 * pulse),
+                1.4 + 0.8 * pulse,
+            );
         } else {
-            d.text_right(768., 34., &format!("{:02}", f.voices), 12., MUTED);
-            for (i, peak) in f.peak.iter().enumerate() {
-                let y = 21. + 9. * i as f32;
-                let n = (1. + peak.max(0.0001).log10() / 2.4).clamp(0., 1.);
-                for j in 0..23 {
-                    let c = if j < 18 {
-                        AQUA
-                    } else if j < 21 {
-                        GOLD
-                    } else {
-                        ROSE
-                    };
-                    d.rounded_rect(
-                        777. + j as f32 * 2.8,
-                        y,
-                        2.,
-                        5.,
-                        1.,
-                        if (j as f32) < n * 23. { c } else { LINE },
-                    );
-                }
+            let (x, y, w, h) = OUTPUT_SCOPE;
+            let cy = y + h * 0.5;
+            d.rounded_rect(x, y, w, h, 7., tint(PANEL, 0.64));
+            d.line(x + 6., cy, x + w - 6., cy, tint(AQUA, 0.36), 1.);
+            for i in 1..8 {
+                let tx = x + 6. + (w - 12.) * i as f32 / 8.;
+                let tick = if i == 4 { 11. } else { 3. };
+                d.line(tx, cy - tick, tx, cy + tick, tint(MUTED, 0.32), 1.);
             }
+            self.stereo_wave(d, (x + 5., y + 2., w - 10., h - 4.), 0.94);
         }
-        if let Some(s) = self.source() {
-            let amount = p.depth[s][OUT];
-            bar(
-                d,
-                OUTPUT,
-                "Output depth",
-                &format!("{:+.0}%", 100. * amount),
-                0.5 + amount * 0.5,
-                SOURCE[s],
-            );
+        let (x, y, w, h) = OUTPUT;
+        let center = (x + w - 22., y + h * 0.5);
+        let (label, text, value, ink) = if let Some(s) = self.source() {
+            let depth = p.depth[s][OUT];
+            ("Out depth", format!("{:+.0}%", 100. * depth), 0.5 + depth * 0.5, SOURCE[s])
         } else {
-            bar(
-                d,
-                OUTPUT,
-                "Output",
-                &readout(OUT, p.knobs[OUT]),
-                p.knobs[OUT],
-                GOLD,
-            );
+            ("Output", readout(OUT, p.knobs[OUT]), p.knobs[OUT], GOLD)
+        };
+        if d.is_hovered(OUTPUT) {
+            d.rounded_rect(x, y, w, h, 7., tint(ink, 0.10));
+        }
+        d.with_label_font(|d| d.text_centered(x + 36., y + 17., label, 13., TEXT));
+        d.text_centered(x + 36., y + 34., &text, 12., ink);
+        if self.source().is_some() {
+            plots::dial(d, center, 17., 0.5, value, ink);
+            d.circle(center.0, center.1 - 12., 1.5, ink, true);
+        } else {
+            plots::amount_dial(d, center, 17., value, ink);
         }
         d.appearance_button(THEME, appearance);
+        d.fullscreen_button(FULLSCREEN, &self.controls.editor);
     }
 
     fn transfer_curve(&self, d: &mut Draw, p: &Patch, f: &Frame) {
@@ -617,7 +1045,7 @@ impl Surface {
         } else if source.is_some() {
             "Point depths".into()
         } else if p.knobs[effect(crate::effects::SHAPER) + crate::effects::POWER] == 0. {
-            "Bypassed".into()
+            String::new()
         } else {
             "Stereo insert".into()
         };
@@ -758,7 +1186,24 @@ impl Surface {
             || (0..SLOTS.len()).any(|i| self.route(s, i).depth != 0.)
     }
 
-    fn draw_group_header(&self, d: &mut Draw, group: ModGroup, linked: bool) {
+    fn draw_envelope_link(&self, d: &mut Draw, r: Rect, p: &Patch, f: &Frame) {
+        let (x, y, w, h) = r;
+        let level = f.values[AMP_LINK];
+        envelope_link(d, r, level);
+        let source = self.source().or_else(|| p.depth.iter().position(|row| row[AMP_LINK].abs() > 1e-5));
+        if let Some(s) = source {
+            let base = p.knobs[AMP_LINK];
+            let end = (base + p.depth[s][AMP_LINK]).clamp(0., 1.);
+            let pos = |n: f32| x + 3. + (w - 6.) * n;
+            d.line(pos(base), y + h - 2., pos(end), y + h - 2., SOURCE[s], 2.);
+            d.circle(pos(level), y + h - 2., 1.8, TEXT, true);
+            if self.source().is_some() {
+                d.outline_rounded(x, y, w, h, 5., tint(SOURCE[s], 0.8), 1.);
+            }
+        }
+    }
+
+    fn draw_group_header(&self, d: &mut Draw, group: ModGroup, p: &Patch, f: &Frame) {
         let r = group.header_rect();
         let active_source = match self.page {
             Page::Motion(s) if ModGroup::for_source(s) == Some(group) => Some(s),
@@ -775,46 +1220,88 @@ impl Surface {
             },
             |s| SOURCE[s],
         );
-        if active || hover {
-            d.panel_fill(r, tint(accent, if active { 0.13 } else { 0.075 }));
-        }
         let text_ink = if active || hover { accent } else { TEXT };
         let cy = r.1 + r.3 * 0.5;
         if group == ModGroup::AmpEnvs {
-            envelope_link(d, ENV_LINK, linked);
-            let label = if linked { "Amp Env 1–4" } else { "Env 1–4" };
-            d.with_label_font(|d| d.text(r.0 + 6., cy + 4., label, 12., text_ink));
+            self.draw_envelope_link(d, ENV_LINK, p, f);
+            d.with_label_font(|d| d.text(r.0 + 6., cy + 4., "Amp envelopes", 12., text_ink));
+            let link = f.values[AMP_LINK];
+            if (link > 0. && link < 1.)
+                || d.is_hovered(ENV_LINK)
+                || (active && d.is_hovered(ENV_PAGE_LINK))
+            {
+                d.text_right(r.0 + r.2 - 6., cy + 4., &format!("{:.0}%", link * 100.), 11., SKY);
+            }
         } else if group == ModGroup::Random {
             random_dice(d, r.0 + 8., cy, text_ink);
             d.with_label_font(|d| d.text(r.0 + 20., cy + 4., group.title(), 12., text_ink));
         } else {
-            d.with_label_font(|d| d.text(r.0 + 4., cy + 4., group.title(), 12., text_ink));
+            let label = match group {
+                ModGroup::Lfos => "LFOs",
+                ModGroup::ModEnvs => "Envelopes",
+                _ => group.title(),
+            };
+            d.with_label_font(|d| d.text(r.0 + 4., cy + 4., label, 12., text_ink));
         }
-        chevron(
-            d,
-            r,
-            if active || hover {
-                accent
-            } else {
-                tint(MUTED, 0.78)
-            },
-        );
+        if hover && group != ModGroup::AmpEnvs {
+            chevron(d, r, accent);
+        }
+    }
+
+    // Assignment dots mark explicit routes. Brightness also counts indirect
+    // uses (Via, math, formulas, audio-rate routes and active amp gates).
+    pub(super) fn rail_usage(&self, p: &Patch, design: &crate::modulation::Design) -> (u64, u64) {
+        let mut assigned = 0;
+        let mut used = 0;
+        for (s, row) in p.depth.iter().enumerate() {
+            let mut route = |code: u8| {
+                assigned |= 1u64 << s;
+                if code & crate::modulation::MUTE == 0 {
+                    used |= 1u64 << s;
+                    if (1..=SOURCES.len() as u8).contains(&code) {
+                        used |= 1u64 << (code - 1);
+                    }
+                }
+            };
+            for (i, &amount) in row.iter().enumerate() {
+                if amount.abs() > 1e-5 && !retired(i) {
+                    route(design.modifiers.get(s, i));
+                }
+            }
+            for slot in 0..SLOTS.len() {
+                let r = self.route(s, slot);
+                if r.depth != 0. {
+                    route(if r.bypass { crate::modulation::MUTE } else { design.scene_via[s][slot] });
+                }
+            }
+        }
+        if self.controls.setup.read().amp_mode != crate::performance::AmpMode::Touch {
+            let bypass = design.bypass.sources(self.controls.library.read().bypass);
+            for (s, target) in AMP_SOURCES.into_iter().zip(design.amp_routing.targets) {
+                if target.audible(p, bypass) {
+                    used |= 1u64 << s;
+                }
+            }
+        }
+        let used = crate::modulation::ModCache::source_dependencies(design, &p.knobs, used, |key| {
+            p.depth.iter().any(|row| row[key].abs() > 1e-5)
+        });
+        (assigned, used)
     }
 
     fn sources(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let design = self.controls.view_design();
-        let linked = !design.split_envelopes;
+        let linked = editing_linked(&p.knobs);
         if linked {
             let top = ENV_LINK.1 - 1.;
             let (_, last, _, height) = source(AMP_SOURCES[3]);
             d.panel_fill(
-                (MOD_STRIP.0 + 3., top, RAIL_WIDTH - 6., last + height - top + 2.),
+                (RAIL_IN_X - 3., top, RAIL_IN_W + 6., last + height - top + 2.),
                 tint(SKY, 0.06),
             );
         }
-        d.panel_fill(RANDOM_PANEL, tint(TEXT, 0.055));
         for (i, &y) in RAIL_DIVIDERS.iter().enumerate() {
-            if matches!(i, 3 | 4) || (linked && matches!(i, 1 | 2)) {
+            if linked && matches!(i, 1 | 2) {
                 continue;
             }
             d.line(
@@ -827,11 +1314,12 @@ impl Surface {
             );
         }
         for group in ModGroup::ALL {
-            self.draw_group_header(d, group, linked);
+            self.draw_group_header(d, group, p, f);
         }
         for (r, page, label) in ROUTE_LINKS {
             button(d, r, label, AQUA, self.page == page);
         }
+        let (routes, used) = self.rail_usage(p, &design);
         for (s, &c) in SOURCE.iter().enumerate() {
             if matches!(
                 s,
@@ -846,15 +1334,40 @@ impl Surface {
             let hover = d.is_hovered(r)
                 && !(manual && d.is_hovered(macro_dial(s - 9)))
                 && !(random && d.is_hovered(motion_bar(RANDOM + s - 7)));
-            let on = self.source() == Some(s) || self.page == Page::Motion(s);
-            let assigned = self.source_assigned(p, s);
-            if on || hover {
+            let mod_active = self.source() == Some(s);
+            let on = mod_active || self.page == Page::Motion(s);
+            let assigned = routes & (1 << s) != 0;
+            if mod_active {
+                let pulse = 0.5 + 0.5 * (self.started.elapsed().as_secs_f32() * 3.8).sin();
+                d.panel_fill(r, tint(c, 0.14 + 0.16 * pulse));
+                d.outline_rounded(
+                    x - 1.,
+                    y - 1.,
+                    w + 2.,
+                    h + 2.,
+                    6.,
+                    tint(c, 0.16 + 0.24 * pulse),
+                    3.2 + 1.4 * pulse,
+                );
+                d.outline_rounded(
+                    x + 0.5,
+                    y + 0.5,
+                    w - 1.,
+                    h - 1.,
+                    5.,
+                    tint(c, 0.56 + 0.42 * pulse),
+                    1.3 + 0.6 * pulse,
+                );
+            } else if on || hover {
                 d.panel_fill(r, tint(c, if on { 0.15 } else { 0.075 }));
             }
             let envelope = AMP_SOURCES.iter().position(|&id| id == s);
             let mod_env = (17..=20).contains(&s);
             let numbered = manual || is_lfo(s) || envelope.is_some() || mod_env;
-            let ink = if on || hover || numbered {
+            let idle = numbered && !on && !d.is_hovered(r) && used & (1 << s) == 0;
+            let ink = if idle {
+                MUTED
+            } else if on || hover || numbered {
                 c
             } else if assigned {
                 TEXT
@@ -880,7 +1393,7 @@ impl Surface {
                 if d.is_hovered(dr) {
                     d.soft_circle(center.0, center.1, 20., tint(c, 0.27));
                 }
-                plots::amount_dial(d, center, 13., n, c);
+                plots::amount_dial(d, center, 13., n, if idle { tint(c, 0.75) } else { c });
                 let global = self.global(s);
                 let live = if f.voices == 0 {
                     0.
@@ -892,9 +1405,10 @@ impl Surface {
                 if f.voices > 0 && (live - n).abs() > 0.002 {
                     plots::range(d, center, 16.5, n, live, TEXT);
                 }
-                d.text_centered(center.0, dr.1 + dr.3 - 3., &value, 10.5, c);
+                d.text_centered(center.0, dr.1 + dr.3 - 3., &value, 10.5, ink);
                 continue;
             }
+            let curve_ink = if idle { tint(c, 0.72) } else { c };
             if let Some(row) = envelope {
                 let cy = y + h * 0.5;
                 if assigned {
@@ -903,7 +1417,7 @@ impl Surface {
                 let label = amp_label(row, design.amp_routing.targets[row]);
                 d.with_label_font(|d| d.text(x + 9., cy + 4., label, 11.5, ink));
                 let stages = env_stages(row, &p.knobs);
-                plots::env_preview(d, stages, p.knobs[ADSR[row] + 2], ink);
+                plots::env_preview(d, stages, p.knobs[env_edit_key(&p.knobs, ADSR[row]) + 2], curve_ink);
                 continue;
             }
             if is_lfo(s) {
@@ -922,11 +1436,7 @@ impl Surface {
                     s,
                     rail_preview(r),
                     f,
-                    if on || hover || assigned {
-                        c
-                    } else {
-                        tint(c, 0.68)
-                    },
+                    curve_ink,
                     self.global(s),
                     lfo,
                 );
@@ -944,11 +1454,7 @@ impl Surface {
                     s,
                     rail_preview(r),
                     f,
-                    if on || hover || assigned {
-                        c
-                    } else {
-                        tint(c, 0.62)
-                    },
+                    curve_ink,
                     self.global(s),
                     lfo,
                 );
@@ -1003,11 +1509,28 @@ impl Surface {
                 slider_fill(d, (left, top + bh * 0.5, width), 5., zero, value, bar_ink);
                 continue;
             }
+            let input_feature_name = |bus: usize, prefix: &str| {
+                let feat = match design.input.buses[bus].feature {
+                    crate::input::FeatureMode::Envelope => "Env",
+                    crate::input::FeatureMode::Transient => "Trans",
+                    crate::input::FeatureMode::Brightness => "Bright",
+                    crate::input::FeatureMode::Pitch => "Pitch",
+                    crate::input::FeatureMode::Width => "Width",
+                };
+                format!("{prefix} {feat}")
+            };
+            let dynamic_name;
             let name = match s {
                 KEY_SOURCE => "Key",
                 STRIKE_SOURCE => "Strike",
-                MAIN_MOD => "Main",
-                AUX_MOD => "Aux",
+                MAIN_MOD => {
+                    dynamic_name = input_feature_name(0, "Main");
+                    &dynamic_name
+                }
+                AUX_MOD => {
+                    dynamic_name = input_feature_name(1, "Aux");
+                    &dynamic_name
+                }
                 GAIN_REDUCTION => "Gain red",
                 GLIDE_VELOCITY => "Glide",
                 _ => SOURCES[s],
@@ -1018,17 +1541,14 @@ impl Surface {
             d.with_label_font(|d| {
                 let available = w - 12.;
                 let label = pressure_label(d, name, available, 11.5);
-                d.text(x + 9., y + 12., label, 11.5, ink);
+                let fitted = d.fit_text(label, available, 11.5);
+                d.text(x + 9., y + 12., &fitted, 11.5, ink);
             });
             let (left, width, cy) = (x + 8., w - 14., y + h - 3.);
             if bipolar_source(s) {
-                slider_fill(d, (left, cy, width), 2.8, 0.5, 0.5 + 0.5 * live, c);
-                d.square_rect(left + 0.5 * width - 0.5, cy - 2.2, 1., 4.4, MUTED);
+                meter_fill(d, (left, cy, width), 2.8, 0.5, 0.5 + 0.5 * live, c);
             } else {
-                d.rounded_rect(left, cy - 1.4, width, 2.8, 1.4, LINE);
-                if live > 0. {
-                    d.rounded_rect(left, cy - 1.4, width * live, 2.8, 1.4, c);
-                }
+                meter_fill(d, (left, cy, width), 2.8, 0., live, c);
             }
         }
     }
@@ -1105,6 +1625,7 @@ impl Surface {
                 layout.label_y = r.1 + 14.;
                 layout.value_y = r.1 + 82.;
                 let c = color(key);
+                let key = env_edit_key(&p.knobs, key);
                 let n = p.knobs[key];
                 let paired = owner.is_some() && self.source().is_none();
                 if paired {
@@ -1297,7 +1818,7 @@ impl Surface {
         let (x, y, _, _) = r;
         let cy = y + r.3 * 0.5;
         if !snap.occupied {
-            let px = morph(i).0 + 24.;
+            let px = scene_name(i).0 + 6.;
             d.line(px - 6., cy, px + 6., cy, MUTED, 1.6);
             d.line(px, cy - 6., px, cy + 6., MUTED, 1.6);
             return;
@@ -1309,24 +1830,14 @@ impl Surface {
         let (nx, _, _, _) = scene_name(i);
         let prev = d.font;
         d.font = self.bold.get();
-        d.text(nx, cy + 4., fitted_name, 13., TEXT);
+        d.text(nx, cy + 4., fitted_name, 13., c);
         d.font = prev;
 
         let record = arm(i);
-        d.circle(record.0 + record.2 * 0.5, cy, 4., ROSE, true);
+        d.circle(record.0 + record.2 * 0.5, cy, 4., MUTED, false);
         quiet(d, solo(i), "S", GOLD, snap.solo);
 
-        let mr = morph(i);
-        let mut knob = KnobLayout::new(mr);
-        knob.cx = mr.0 + 24.;
-        knob.cy = cy;
-        knob.radius = 15.5;
-        let center = (knob.cx, knob.cy);
         if snap.isolated {
-            plots::dial(d, center, knob.radius, 0., snap.amount, MUTED);
-            for bx in [knob.cx - 3., knob.cx + 3.] {
-                d.line(bx, knob.cy - 4., bx, knob.cy + 4., MUTED, 2.5);
-            }
             return;
         }
         let mut dot = 0.;
@@ -1340,9 +1851,10 @@ impl Surface {
             );
             dot += 3.5;
         }
-        plots::amount_dial(d, center, knob.radius, snap.amount, c);
+        let track = (nx, cy + 16., scene_name(i).2);
+        meter_fill(d, track, 2., 0., snap.amount, c);
         if let Some((low, high, ink)) = snap.range {
-            plots::range(d, center, 20., low, high, ink);
+            meter_fill(d, (nx, cy + 19., track.2), 1.5, low, high, ink);
         }
     }
 
@@ -1377,7 +1889,7 @@ impl Surface {
                 d.panel_fill(r, tint(c, 0.07));
             }
             let ink = if hover { c } else { MUTED };
-            let px = morph(i).0 + 24.;
+            let px = scene_name(i).0 + 6.;
             d.line(px - 6., cy, px + 6., cy, ink, 1.6);
             d.line(px, cy - 6., px, cy + 6., ink, 1.6);
             return;
@@ -1417,27 +1929,28 @@ impl Surface {
         } else {
             let prev = d.font;
             d.font = self.bold.get();
-            match adjusting {
-                Some(Value::Morph(slot)) if slot == i => {
-                    let amount = match self.drag {
-                        Some(Drag::Adjust { n, .. }) => n,
-                        _ => self.controls.morph[i].amount.value(),
-                    };
-                    d.text(nx, cy + 4., &format!("{:.0}%", amount * 100.), 13., c);
-                }
-                Some(key @ Value::SceneDepth(s, slot)) if slot == i => {
-                    let depth = inspector::dragged_depth(self, key)
-                        .unwrap_or_else(|| self.route(s, i).depth);
-                    d.text(nx, cy + 4., &format!("{:+.1}%", depth * 100.), 13., SOURCE[s]);
-                }
-                _ => {
-                    if let Some(title) = fitted_name {
-                        d.text(nx, cy + 4., title, 13., TEXT);
-                    } else {
-                        let title = d.fit_text(name, width, 13.);
-                        d.text(nx, cy + 4., &title, 13., TEXT);
-                    }
-                }
+            let readout = if let Some(s) = self.source().filter(|_| !empty && isolated.is_none()) {
+                let depth = inspector::dragged_depth(self, Value::SceneDepth(s, i))
+                    .unwrap_or_else(|| self.route(s, i).depth);
+                Some((format!("{:+.1}%", depth * 100.), SOURCE[s]))
+            } else if adjusting == Some(Value::Morph(i)) {
+                let amount = match self.drag {
+                    Some(Drag::Adjust { n, .. }) => n,
+                    _ => self.controls.morph[i].amount.value(),
+                };
+                Some((format!("{:.0}%", amount * 100.), c))
+            } else {
+                None
+            };
+            if let Some((value, ink)) = readout {
+                let title = d.fit_text(name, width - 62., 13.);
+                d.text(nx, cy + 4., &title, 13., c);
+                d.text_right(nx + width, cy + 4., &value, 12., ink);
+            } else if let Some(title) = fitted_name {
+                d.text(nx, cy + 4., title, 13., c);
+            } else {
+                let title = d.fit_text(name, width, 13.);
+                d.text(nx, cy + 4., &title, 13., c);
             }
             d.font = prev;
         }
@@ -1470,8 +1983,8 @@ impl Surface {
                 record.0 + record.2 * 0.5,
                 cy,
                 if hover { 5. } else { 4. },
-                ROSE,
-                true,
+                if hover { ROSE } else { MUTED },
+                hover,
             );
             if self.armed.is_none() {
                 quiet(d, solo(i), "S", GOLD, isolated == Some(i));
@@ -1480,17 +1993,7 @@ impl Surface {
         if empty {
             return;
         }
-        let mr = morph(i);
-        let mut knob = KnobLayout::new(mr);
-        knob.cx = mr.0 + 24.;
-        knob.cy = cy;
-        knob.radius = 15.5;
-        let center = (knob.cx, knob.cy);
-        if isolated.is_some() {
-            plots::dial(d, center, knob.radius, 0., current, MUTED);
-            for bx in [knob.cx - 3., knob.cx + 3.] {
-                d.line(bx, knob.cy - 4., bx, knob.cy + 4., MUTED, 2.5);
-            }
+        if isolated.is_some() || self.rename.as_ref().is_some_and(|r| r.slot == i) {
             return;
         }
         let mut shown = None;
@@ -1520,20 +2023,12 @@ impl Surface {
         if let Some(Drag::Route(s)) = self.drag {
             let preview =
                 matches!(self.preview(),Some(Preview::Scene(src,slot,_)) if (src,slot)==(s,i));
-            d.outline(mr, tint(SOURCE[s], if preview { 1. } else { 0.48 }));
-            if preview {
-                d.soft_circle(knob.cx, knob.cy, 30., tint(SOURCE[s], 0.38));
-            }
+            d.outline_rounded(x + 1., y + 1., r.2 - 2., r.3 - 2., 5.,
+                tint(SOURCE[s], if preview { 1. } else { 0.32 }), if preview { 2. } else { 1. });
         }
-        if let Some(s) = editing {
-            let hover = d.is_hovered(mr);
-            let depth = self.route(s, i).depth;
-            let visible = depth.abs() > 1e-5 || hover;
-            let ink = if visible { SOURCE[s] } else { MUTED };
-            plots::dial(d, center, knob.radius, 0.5, 0.5 + depth * 0.5, ink);
-        } else {
-            plots::amount_dial(d, center, knob.radius, current, c);
-        }
+        let track = (nx, cy + 16., width);
+        meter_fill(d, track, 2., 0., current, c);
+        let range = (nx, cy + 19., width);
         if let Some(s) = editing.or(shown) {
             let r = self.route(s, i);
             if r.active() {
@@ -1542,7 +2037,7 @@ impl Surface {
                 } else {
                     weights[i]
                 };
-                plots::range(d, center, 20., low, weights[i] + r.depth, SOURCE[s]);
+                meter_fill(d, range, 1.5, low, weights[i] + r.depth, SOURCE[s]);
             }
         }
         if moving && shown.is_some() {
@@ -1552,9 +2047,9 @@ impl Surface {
                     .fold((current, current), |(lo, hi), voice| {
                         (lo.min(voice[i]), hi.max(voice[i]))
                     });
-                plots::range(d, center, 20., lo, hi, tint(c, 0.8));
+                meter_fill(d, track, 2., lo, hi, tint(c, 0.8));
             }
-            plots::range(d, center, 20., weights[i], current, TEXT);
+            meter_fill(d, track, 2., weights[i], current, TEXT);
         }
     }
 
@@ -1592,6 +2087,21 @@ impl Surface {
                 );
             }
             button(d, CANCEL, "Cancel", MUTED, false);
+        } else if self.browsing_galaxy() {
+            let setup = self.controls.setup.read();
+            let galaxy = self.galaxy.borrow();
+            let prev = d.font;
+            d.font = self.bold.get();
+            let name = d.fit_text(&setup.name, 154., 15.);
+            d.text(901., 82., &name, 15., AQUA);
+            d.font = prev;
+            let (label, color) = self.source().map_or_else(
+                || (galaxy.patch_bank.as_ref().map_or("Current patch", library::PresetBank::label), MUTED),
+                |s| ("DEPTH", SOURCE[s]),
+            );
+            let origin = d.fit_text(label, 154., 12.);
+            d.text(901., 98., &origin, 12., color);
+            button(d, CANCEL, "Live", AQUA, cue == LIVE);
         } else {
             self.title(d, 901., 91., "Scenes", 16., TEXT);
             button(d, LIVE_BUTTON, "Live", AQUA, cue == LIVE);
@@ -1671,7 +2181,7 @@ impl Surface {
         }
         self.orbit(d, p, &bank, amounts, f);
         let fade = self.controls.fade.value();
-        bar(d, FADE, "Cue fade", &time_label(fade_ms(fade)), fade, GOLD);
+        jump_speed_dial(d, FADE, fade);
     }
 
     fn orbit_setting(&self, d: &mut Draw, p: &Patch, key: usize, label: &str, c: Ink) {
@@ -1704,10 +2214,10 @@ impl Surface {
         });
     }
 
-    fn orbit_motion_chips(&self, d: &mut Draw, p: &Patch, f: &Frame, expanded: bool) {
+    fn orbit_motion_chips(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         const LABELS: [&str; 6] = ["Speed", "Accel", "Dir X", "Dir Y", "Curve", "Prox"];
         for (i, (&s, &label)) in ORBIT_MOTION_SOURCES.iter().zip(&LABELS).enumerate() {
-            let r = orbit_motion_chip(i, expanded);
+            let r = orbit_motion_chip(i, false);
             let (x, y, w, h) = r;
             let c = SOURCE[s];
             let on = self.source() == Some(s);
@@ -1718,9 +2228,31 @@ impl Surface {
             } else {
                 f.sources[s]
             };
-            d.panel(r, PANEL, if on { c } else if hover { tint(c, 0.7) } else { LINE });
-            if on || hover {
-                d.panel_fill(r, tint(c, if on { 0.16 } else { 0.08 }));
+            let pulse = 0.5 + 0.5 * (self.started.elapsed().as_secs_f32() * 3.8).sin();
+            d.panel(
+                r,
+                PANEL,
+                if on {
+                    tint(c, 0.55 + 0.45 * pulse)
+                } else if hover {
+                    tint(c, 0.7)
+                } else {
+                    LINE
+                },
+            );
+            if on {
+                d.panel_fill(r, tint(c, 0.14 + 0.15 * pulse));
+                d.outline_rounded(
+                    x - 0.5,
+                    y - 0.5,
+                    w + 1.,
+                    h + 1.,
+                    5.5,
+                    tint(c, 0.35 + 0.55 * pulse),
+                    1.5 + 0.7 * pulse,
+                );
+            } else if hover {
+                d.panel_fill(r, tint(c, 0.08));
             }
             if assigned {
                 d.circle(x + 6., y + 9., 1.8, c, true);
@@ -1736,7 +2268,14 @@ impl Surface {
             });
             let (left, bw, cy) = (x + 6., w - 12., y + h - 4.5);
             if bipolar_source(s) {
-                slider_fill(d, (left, cy, bw), 2.4, 0.5, 0.5 + 0.5 * live.clamp(-1., 1.), c);
+                slider_fill(
+                    d,
+                    (left, cy, bw),
+                    2.4,
+                    0.5,
+                    0.5 + 0.5 * live.clamp(-1., 1.),
+                    c,
+                );
                 d.square_rect(left + 0.5 * bw - 0.5, cy - 2., 1., 4., MUTED);
             } else {
                 d.rounded_rect(left, cy - 1.2, bw, 2.4, 1.2, LINE);
@@ -1751,15 +2290,19 @@ impl Surface {
     fn orbit_options(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let c = color(ORBIT);
         let pad = self.controls.design.read().pad;
+        let locks = *self.controls.orbit_locks.read();
         let (x, y, w, h) = ORBIT_MENU;
         d.panel_fill((x - 3., y - 2., w + 6., h + 7.), tint(BG, 0.60));
         d.panel(ORBIT_MENU, PANEL, LINE);
         self.title(d, x + 14., y + 30., "Orbit", 15., c);
+        lock_button(d, ORBIT_MENU_LATCH_LOCK, locks.mouse_latch);
+        lock_button(d, ORBIT_MENU_LOCK, locks.orbit_playback);
         self.state(Hit::OrbitButton(3))
             .draw(d, |d| button(d, panel_button(3), "Reset", ROSE, false));
-        for (key, label) in ORBIT_OPTIONS
-            .into_iter()
-            .zip(["Playback", "Speed", "Jitter", "Note offset"])
+        for (key, label) in
+            ORBIT_OPTIONS
+                .into_iter()
+                .zip(["Playback", "Speed", "Jitter", "Note offset"])
         {
             self.orbit_setting(d, p, key, label, c);
         }
@@ -1769,7 +2312,7 @@ impl Surface {
         self.state(Hit::OrbitButton(6)).draw(d, |d| {
             button(d, panel_button(8), "Close loop", c, pad.closed);
         });
-        self.orbit_motion_chips(d, p, f, false);
+        self.orbit_motion_chips(d, p, f);
     }
 
     fn orbit(
@@ -1783,10 +2326,31 @@ impl Surface {
         let c = color(ORBIT);
         let pad = self.controls.design.read().pad;
         self.title(d, 901., 353., "Orbit", 14., c);
+        let recording = matches!(self.drag, Some(Drag::Graph(9)));
+        let rec_pulse = 0.55 + 0.45 * (self.started.elapsed().as_secs_f32() * 5.2).sin();
         self.state(Hit::OrbitButton(0)).draw(d, |d| {
             let r = panel_button(0);
+            let cx = r.0 + r.2 * 0.5;
+            let cy = r.1 + r.3 * 0.5;
             button(d, r, "", ROSE, self.record_path);
-            d.circle(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5, 4.5, ROSE, true);
+            if self.record_path {
+                if recording {
+                    d.soft_circle(cx, cy, 9.5, tint(ROSE, 0.55));
+                } else {
+                    d.circle(cx, cy, 7.2, tint(ROSE, 0.45 + 0.5 * rec_pulse), false);
+                }
+            }
+            d.circle(
+                cx,
+                cy,
+                4.2,
+                if self.record_path && !recording {
+                    tint(ROSE, 0.55 + 0.45 * rec_pulse)
+                } else {
+                    ROSE
+                },
+                true,
+            );
         });
         self.state(Hit::OrbitButton(1)).draw(d, |d| {
             let r = panel_button(1);
@@ -1822,48 +2386,20 @@ impl Surface {
                 d.circle(pts[12].0, pts[12].1, 1.5, ink, true);
             }
         });
+        let latch = self.orbit_latch();
+        let locks = *self.controls.orbit_locks.read();
         self.state(Hit::OrbitButton(4)).draw(d, |d| {
             let r = panel_button(4);
-            button(d, r, "", c, self.orbit_latch);
+            button(d, r, "", c, latch);
             d.touch_icon(
                 r.0 + r.2 * 0.5,
                 r.1 + r.3 * 0.5,
-                if self.orbit_latch { c } else { TEXT },
+                if latch { c } else { TEXT },
             );
+            if locks.mouse_latch {
+                d.circle(r.0 + r.2 - 4., r.1 + 4., 2.2, GOLD, true);
+            }
         });
-        let r = panel_button(5);
-        button(d, r, "", c, self.orbit_expanded);
-        for i in [-1., 1.] {
-            for j in [-1., 1.] {
-                let x = r.0 + r.2 * 0.5 + i * if self.orbit_expanded { 2. } else { 6. };
-                let y = r.1 + r.3 * 0.5 + j * if self.orbit_expanded { 2. } else { 6. };
-                let len = if self.orbit_expanded { 4.5 } else { -4.5 };
-                d.poly(
-                    &[(x + i * len, y), (x, y), (x, y + j * len)],
-                    if self.orbit_expanded { c } else { TEXT },
-                    1.5,
-                );
-            }
-        }
-        if self.orbit_expanded {
-            for (key, label) in ORBIT_OPTIONS
-                .into_iter()
-                .zip(["Playback", "Speed", "Jitter", "Note offset"])
-            {
-                self.orbit_setting(d, p, key, label, c);
-            }
-            self.state(Hit::OrbitButton(7)).draw(d, |d| {
-                button_sized(d, WIDE_PER_VOICE, "Per voice", c, pad.per_voice, 11.5);
-            });
-            self.state(Hit::OrbitButton(6)).draw(d, |d| {
-                button_sized(d, WIDE_CLOSE_LOOP, "Close loop", c, pad.closed, 11.5);
-            });
-            self.state(Hit::OrbitButton(3)).draw(d, |d| {
-                button_sized(d, WIDE_RESET, "Reset", ROSE, false, 11.5);
-            });
-            self.orbit_motion_chips(d, p, f, true);
-            return;
-        }
         let r = panel_button(2);
         button(d, r, "", c, self.orbit_menu);
         for dx in [-5., 0., 5.] {
@@ -1875,7 +2411,56 @@ impl Surface {
                 true,
             );
         }
+        if locks.orbit_playback {
+            d.circle(r.0 + r.2 - 4., r.1 + 4., 2.2, GOLD, true);
+        }
         self.orbit_plot(d, p, bank, amounts, f, ORBIT_HIT, ORBIT_GRAPH);
+    }
+
+    fn orbit_cockpit(&self, d: &mut Draw, p: &Patch, f: &Frame) {
+        #[cfg(all(test, target_os = "macos"))]
+        if self.orbit_study == Some(galaxy::study::View::Design) {
+            return;
+        }
+        galaxy::workspace::controls(self, d, p, f);
+    }
+
+    fn draw_galaxy_drag_orb(&self, d: &mut Draw) {
+        let Some(Drag::GalaxyToKey {
+            bank_index,
+            start,
+            dragged: true,
+            ..
+        }) = self.drag
+        else {
+            return;
+        };
+        let Some((hx, hy)) = self.hover else {
+            return;
+        };
+        let Some(bank) = self.browser.banks.get(bank_index) else {
+            return;
+        };
+        let galaxy_ref = self.galaxy.borrow();
+        let Some(prof) = galaxy_ref.galaxy_profile(bank) else {
+            return;
+        };
+        let col = prof.primary_hue;
+        let mid = ((start.0 + hx) * 0.5, (start.1 + hy) * 0.5 - 24.);
+        let pts = [start, mid, (hx, hy)];
+        d.poly(&pts, tint(col, 0.45), 1.6);
+        galaxy::draw_procedural_galaxy_orb(
+            d,
+            hx,
+            hy,
+            24.,
+            prof,
+            self.started.elapsed().as_secs_f32(),
+            d.light,
+            0.95,
+            true,
+            true,
+        );
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1891,10 +2476,15 @@ impl Surface {
         pointer: Option<(f32, f32)>,
     ) {
         let c = color(ORBIT);
-        let bounds = WIDE_ORBIT;
+        let browsing = self.browsing_galaxy();
+        let bounds = self.orbit_panels.sky_bounds(browsing);
         let expanded_visible = fraction > 1e-4;
-        let show_axes =
-            expanded_visible && self.source().is_some() && wide_graph() == self.orbit_graph();
+        let show_axes = expanded_visible
+            && self.source().is_some()
+            && wide_graph() == self.orbit_graph()
+            && !self.orbit_panels.atlas
+            && !self.orbit_panels.clear
+            && self.controls.solo().is_none();
         let gravity = self.controls.weights();
         let design = self.controls.design.read().pad;
         let live_xy = if f.voices > 0 || f.moving {
@@ -1905,47 +2495,149 @@ impl Surface {
         let preset_name = self.controls.setup.read().name.clone();
         let (preset_tags, _) = self.browser.meta_for(&preset_name);
         let orbit_state = self.state(Hit::OrbitPad);
-        let (hovered_neighbor, hovered_planet) = if expanded_visible {
+        let (hovered_neighbor, hovered_planet, hovered_atlas) = if expanded_visible {
             self.ensure_galaxy_neighbors();
-            let interactive_hover = if orbit_state.blocked() { None } else { d.hover };
-            let hovered_neighbor = if self.source().is_none() && !self.record_path {
-                interactive_hover.and_then(|(hx, hy)| {
-                    point_in_rect(hx, hy, bounds)
-                        .then(|| self.galaxy.borrow().hit_neighbor(bounds, hx, hy))
-                        .flatten()
-                })
+            let interactive_hover = if orbit_state.blocked() && !browsing { None } else { d.hover };
+            let in_open_sky = interactive_hover
+                .filter(|&(x, y)| point_in_rect(x, y, bounds))
+                .and_then(|(x, y)| Some((x, y, self.hit_at(x, y)?)))
+                .filter(|&(_, _, hit)| matches!(hit,
+                    Hit::AtlasGalaxy(_) | Hit::Solo(_) | Hit::GalaxyPreset(_)
+                        | Hit::OrbitPad | Hit::GalaxySpace
+                ));
+            if self.orbit_panels.atlas {
+                let ha = match in_open_sky {
+                    Some((_, _, Hit::AtlasGalaxy(i))) => Some(i),
+                    _ => None,
+                };
+                (None, None, ha)
             } else {
-                None
-            };
-            let hovered_planet = if hovered_neighbor.is_none() {
-                interactive_hover.and_then(|(hx, hy)| {
-                    point_in_rect(hx, hy, bounds)
-                        .then(|| {
-                            self.galaxy.borrow().near_planet_3d(
-                                bounds, &design, bank, &gravity, &amounts, hx, hy,
-                            )
-                        })
-                        .flatten()
-                })
-            } else {
-                None
-            };
-            (hovered_neighbor, hovered_planet)
+                let hovered_neighbor = match in_open_sky {
+                    Some((_, _, Hit::GalaxyPreset(i))) => Some((i, 1.)),
+                    Some((x, y, Hit::OrbitPad | Hit::GalaxySpace))
+                        if browsing || self.source().is_none() && !self.record_path =>
+                    {
+                        self.galaxy.borrow().neighbor_hover(bounds, x, y)
+                            .filter(|&(_, k)| k < 1.)
+                    }
+                    _ => None,
+                };
+                let hovered_planet = if !browsing && hovered_neighbor.is_none() {
+                    in_open_sky.and_then(|(hx, hy, _)| {
+                        if self.controls.solo().is_some() {
+                            match self.galaxy.borrow().targets.hit(hx, hy, false) {
+                                Some(Hit::Solo(i)) => Some(i),
+                                _ => None,
+                            }
+                        } else {
+                            self.galaxy
+                                .borrow()
+                                .near_planet_3d(bounds, &design, bank, &gravity, &amounts, hx, hy)
+                        }
+                    })
+                } else {
+                    None
+                };
+                (hovered_neighbor, hovered_planet, None)
+            }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let locked = self.orbit_expanded
             && (self.orbit_tracking || matches!(self.drag, Some(Drag::GalaxyCamera { .. })));
         let axes_rects = show_axes.then(|| [self.orbit_field(196), self.orbit_field(197)]);
         let scope = self.scope.borrow();
         let mut galaxy_state = self.galaxy.borrow_mut();
+        if galaxy_state.step_camera_anim() {
+            self.animating.set(true);
+        }
         galaxy_state.update_parallax(window, pointer, locked);
         let mut invader = self.invader.borrow_mut();
+        let solo = self.controls.solo_in(bank);
+        let render_planets = expanded_visible && !self.orbit_panels.atlas;
+        #[cfg(all(test, target_os = "macos"))]
+        let render_planets = render_planets && self.orbit_study.is_none();
+        // Keep lightweight planet overview skins warm for the small Orbit editor plot too.
+        let update_skins = render_planets || (!expanded_visible && !self.orbit_panels.atlas);
+        #[cfg(all(test, target_os = "macos"))]
+        let update_skins = update_skins && self.orbit_study.is_none();
+        if update_skins {
+            let active_key = self
+                .browser
+                .selected
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.controls.setup.read().name.clone());
+            let acoustic = self.browser.acoustic_for(&active_key);
+            galaxy_state.update_planets(d, bank, &self.controls, solo, acoustic);
+        }
+        let adjusting = match self.drag {
+            Some(Drag::Adjust {
+                key: Value::Morph(i) | Value::SceneDepth(_, i),
+                ..
+            }) => Some(i),
+            _ => d
+                .hover
+                .and_then(|(x, y)| match galaxy_state.targets.hit(x, y, true) {
+                    Some(Hit::Cue(c)) if c >= FIRST => Some(c - FIRST),
+                    _ => None,
+                }),
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        let adjusting = if self.orbit_study == Some(galaxy::study::View::Morph) {
+            Some(1)
+        } else {
+            adjusting
+        };
+        let record_state = if matches!(self.drag, Some(Drag::Graph(9))) {
+            Some(galaxy::RecordVisual::Recording(
+                self.record_start.map_or(0., |s| s.elapsed().as_secs_f32()),
+            ))
+        } else if self.record_path {
+            Some(galaxy::RecordVisual::Armed)
+        } else {
+            None
+        };
+        let hover_orbit_uv = if matches!(record_state, Some(galaxy::RecordVisual::Armed)) {
+            pointer
+                .and_then(|(hx, hy)| galaxy_state.active_camera().unproject_ecliptic(bounds, hx, hy))
+                .map(|uv| [uv[0].clamp(0., 1.), uv[1].clamp(0., 1.)])
+        } else {
+            None
+        };
+        let ghost_orbit_xy = if design.is_path_playing(&p.knobs) && !design.paused {
+            let orbit_head = design.xy(&p.knobs, f.orbit, f.note as u8);
+            let sep = (orbit_head[0] - live_xy[0]).hypot(orbit_head[1] - live_xy[1]);
+            (self.orbit_manual_override || sep > 0.025).then_some(orbit_head)
+        } else {
+            None
+        };
         let render_input = galaxy::GalaxyRenderInput {
+            #[cfg(all(test, target_os = "macos"))]
+            study: self.orbit_study,
             canvas: window,
             bounds,
+            hud: galaxy::workspace::Hud {
+                panels: self.orbit_panels,
+                cue: self.cue(),
+                adjusting,
+            },
+            solo,
             galaxy_alpha: fraction.clamp(0., 1.),
-            solar_alpha: orbit_state.alpha(),
+            browsing: galaxy_state.outside_bank,
+            solar_alpha: if browsing { 1. } else { orbit_state.alpha() },
+            atlas_mode: self.orbit_panels.atlas,
+            active_bank: &self.browser.bank,
+            hovered_atlas,
+            dragging_bank: match self.drag {
+                Some(Drag::GalaxyToKey {
+                    bank_index,
+                    dragged: true,
+                    source: events::GalaxyDragSource::Atlas,
+                    ..
+                }) => Some(bank_index),
+                _ => None,
+            },
             patch: p,
             bank,
             pad: design,
@@ -1962,7 +2654,12 @@ impl Surface {
             scope_wave: &scope.wave,
             scope_opacity: scope.opacity,
             bold_font: self.bold.get(),
+            record_state,
+            hover_orbit_uv,
+            ghost_orbit_xy,
         };
+        #[cfg(all(test, target_os = "macos"))]
+        let render_input = galaxy::study::freeze(render_input);
         galaxy::draw_expanded_galaxy(d, &mut galaxy_state, &mut invader, &render_input, |d| {
             self.effects_backdrop(d, f);
         });
@@ -1991,8 +2688,37 @@ impl Surface {
         let c = color(ORBIT);
         let screen = |v| orbit_screen(graph, v);
         let pad = bounds;
-        d.panel_fill(pad, BG);
-        self.orbit_wave(d, pad);
+        // Cosmic shorthand backdrop matching the expanded Orbit aesthetic.
+        let (sx, sy) = (d.ox + (pad.0 + d.offset_x) * d.s, d.oy + pad.1 * d.s);
+        let (sw, sh) = (pad.2 * d.s, pad.3 * d.s);
+        let mut bg_path = nih_plug_vizia::vizia::vg::Path::new();
+        bg_path.rounded_rect(sx, sy, sw, sh, 6. * d.s);
+        let bg_paint = if d.light {
+            nih_plug_vizia::vizia::vg::Paint::radial_gradient_stops(
+                sx + sw * 0.5,
+                sy + sh * 0.5,
+                sw * 0.08,
+                sw * 0.72,
+                [
+                    (0., d.raw_color(rgb(236, 240, 248))),
+                    (1., d.raw_color(rgb(220, 226, 238))),
+                ],
+            )
+        } else {
+            nih_plug_vizia::vizia::vg::Paint::radial_gradient_stops(
+                sx + sw * 0.5,
+                sy + sh * 0.5,
+                sw * 0.06,
+                sw * 0.74,
+                [
+                    (0., d.raw_color(rgb(14, 20, 38))),
+                    (0.58, d.raw_color(rgb(8, 12, 24))),
+                    (1., d.raw_color(rgb(4, 6, 14))),
+                ],
+            )
+        };
+        d.c.fill_path(&bg_path, &bg_paint);
+        self.stereo_wave(d, pad, 0.15);
         let show_axes = self.source().is_some() && graph == self.orbit_graph();
         let gravity = self.controls.weights();
         self.state(Hit::OrbitPad).draw(d, |d| {
@@ -2000,19 +2726,65 @@ impl Surface {
             let (cx, cy) = screen([0.5, 0.5]);
             let nodes = design.nodes.map(screen);
             d.scissor(pad.0, pad.1, pad.2, pad.3);
-            // Subtle rest-origin marker and radial 2D gravity wells around each planet.
-            d.line(cx - 7., cy, cx + 7., cy, tint(MUTED, 0.32), 1.);
-            d.line(cx, cy - 7., cx, cy + 7., tint(MUTED, 0.32), 1.);
-            d.circle(cx, cy, 4., MUTED, false);
+            // Subtle deep-sky specks and astrolabe ecliptic ring.
+            let star_col = if d.light {
+                rgb(78, 96, 128)
+            } else {
+                rgb(168, 204, 246)
+            };
+            for i in 0..18u32 {
+                let fx = ((i.wrapping_mul(73) ^ 19) % 100) as f32 / 100.;
+                let fy = ((i.wrapping_mul(41) ^ 53) % 100) as f32 / 100.;
+                let sr = if i % 5 == 0 { 1.15 } else { 0.7 };
+                d.circle(
+                    pad.0 + 8. + fx * (pad.2 - 16.),
+                    pad.1 + 8. + fy * (pad.3 - 16.),
+                    sr,
+                    tint(star_col, if d.light { 0.16 } else { 0.24 }),
+                    true,
+                );
+            }
+            let astro_r = graph.2 * 0.48;
+            let grid_ink = if d.light {
+                rgb(92, 108, 134)
+            } else {
+                rgb(120, 174, 224)
+            };
+            d.circle(cx, cy, astro_r, tint(grid_ink, 0.18), false);
+            d.circle(cx, cy, astro_r * 0.52, tint(grid_ink, 0.10), false);
+            for k in 0..12 {
+                let a = (k as f32 / 12.) * std::f32::consts::TAU;
+                let major = k % 3 == 0;
+                let r0 = astro_r - if major { 4. } else { 2. };
+                let r1 = astro_r + if major { 3.5 } else { 2. };
+                d.line(
+                    cx + a.cos() * r0,
+                    cy + a.sin() * r0,
+                    cx + a.cos() * r1,
+                    cy + a.sin() * r1,
+                    tint(grid_ink, if major { 0.34 } else { 0.18 }),
+                    1.,
+                );
+            }
+            // Central star beacon (rest origin).
+            d.soft_circle(cx, cy, 10., tint(GOLD, if d.light { 0.16 } else { 0.26 }));
+            d.circle(cx, cy, 3.6, tint(GOLD, 0.45), false);
+            d.circle(cx, cy, 1.7, if d.light { GOLD } else { rgb(255, 248, 224) }, true);
+
             let field_r = crate::studio::GRAVITY_RADIUS * graph.2;
             for (i, scene) in bank.slots.iter().enumerate() {
                 if scene.is_some() && !design.disabled[i] {
                     let (x, y) = nodes[i];
                     let g = gravity[i];
-                    let alpha = 0.09 + 0.16 * g + 0.12 * amounts[i];
+                    let alpha = 0.08 + 0.16 * g + 0.12 * amounts[i];
                     d.circle(x, y, field_r, tint(SCENE[i], alpha), false);
-                    if g > 0.01 {
-                        d.circle(x, y, field_r * (0.35 + 0.65 * g), tint(SCENE[i], 0.05 + 0.08 * g), true);
+                    if g > 0.01 || amounts[i] > 0.02 {
+                        d.soft_circle(
+                            x,
+                            y,
+                            field_r * (0.34 + 0.44 * g.max(amounts[i])),
+                            tint(SCENE[i], 0.07 + 0.10 * g.max(amounts[i])),
+                        );
                     }
                 }
             }
@@ -2026,24 +2798,58 @@ impl Surface {
                     }
                 }
                 curve.push(screen(design.eval_segment(segs - 1, 1.)));
-                d.poly(&curve, tint(c, 0.78), 1.6);
+                d.poly(&curve, tint(c, 0.24), 4.2);
+                d.poly(&curve, tint(c, 0.88), 1.65);
                 for v in design.path.iter().take(design.count as usize) {
                     let (x, y) = screen(*v);
-                    d.circle(x, y, 1.8, c, true);
+                    d.circle(x, y, 1.6, c, true);
                 }
             }
             let axes = show_axes.then(|| [self.orbit_field(196), self.orbit_field(197)]);
             let mut labels = orbit::Labels::new(pad, nodes, axes);
             let font = d.font;
             d.font = self.bold.get();
-            let size = if bounds == WIDE_ORBIT { 16. } else { 14. };
+            let size = if bounds == WIDE_ORBIT { 16. } else { 13.5 };
+            let galaxy_ref = self.galaxy.borrow();
             for (i, scene) in bank.slots.iter().enumerate() {
                 let (x, y) = nodes[i];
                 let enabled = scene.is_some() && !design.disabled[i];
                 let ink = if enabled { SCENE[i] } else { MUTED };
-                d.circle(x, y, 8. + amounts[i] * 7., tint(ink, 0.22), true);
-                d.circle(x, y, 4., ink, enabled);
+                let r = if enabled { 5.8 + amounts[i] * 3.8 } else { 4.2 };
+                if enabled {
+                    d.soft_circle(x, y, r * 2.4, tint(ink, 0.24 + 0.24 * amounts[i]));
+                    if let Some((img, _)) = galaxy_ref.planet_overview(i) {
+                        let (px, py) = (d.ox + (x + d.offset_x) * d.s, d.oy + y * d.s);
+                        let sr = r * d.s;
+                        let mut pth = nih_plug_vizia::vizia::vg::Path::new();
+                        pth.circle(px, py, sr);
+                        d.c.fill_path(
+                            &pth,
+                            &nih_plug_vizia::vizia::vg::Paint::image(
+                                img,
+                                px - sr,
+                                py - sr,
+                                sr * 2.,
+                                sr * 2.,
+                                0.,
+                                d.alpha_mul,
+                            ),
+                        );
+                        d.circle(x, y, r, tint(ink, 0.55), false);
+                    } else {
+                        d.circle(x, y, r, ink, true);
+                        d.circle(x - r * 0.28, y - r * 0.28, r * 0.42, tint(rgb(255, 255, 255), 0.45), true);
+                    }
+                } else {
+                    d.circle(x, y, r, tint(MUTED, 0.16), true);
+                    d.circle(x, y, r, tint(MUTED, 0.55), false);
+                }
                 if let Some(slot) = scene {
+                    if let Some(Preview::Scene(s, target, _)) = self.preview() {
+                        if target == i {
+                            d.circle(x, y, r + 3., SOURCE[s], false);
+                        }
+                    }
                     let width = d.text_width(&slot.name, size);
                     let (left, top, w, h) = labels.place(i, width, size);
                     if width <= w {
@@ -2054,11 +2860,13 @@ impl Surface {
                     }
                 }
             }
+            drop(galaxy_ref);
             d.font = font;
             if f.voices > 1 && (design.per_voice || p.knobs[201] > 0.) {
                 for &vxy in &f.orbit_dots[..f.voices] {
                     let (vx, vy) = screen(vxy);
-                    d.circle(vx, vy, 3.2, tint(c, 0.65), true);
+                    d.soft_circle(vx, vy, 6., tint(c, 0.32));
+                    d.circle(vx, vy, 2.8, tint(c, 0.85), true);
                 }
             }
             let live_xy = if f.voices > 0 || f.moving {
@@ -2066,9 +2874,62 @@ impl Surface {
             } else {
                 design.xy(&p.knobs, f.orbit, f.note as u8)
             };
+            if design.is_path_playing(&p.knobs) && !design.paused {
+                let orbit_head = design.xy(&p.knobs, f.orbit, f.note as u8);
+                let sep = (orbit_head[0] - live_xy[0]).hypot(orbit_head[1] - live_xy[1]);
+                if self.orbit_manual_override || sep > 0.025 {
+                    let (gx, gy) = screen(orbit_head);
+                    let (lx, ly) = screen(live_xy);
+                    d.line(lx, ly, gx, gy, tint(c, 0.36), 1.1);
+                    d.circle(gx, gy, 5.5, tint(c, 0.68), false);
+                    d.circle(gx, gy, 2., tint(c, 0.8), true);
+                }
+            }
+            // Luminous listener probe matching expanded Orbit.
             let (x, y) = screen(live_xy);
-            d.circle(x, y, 7., tint(TEXT, 0.6), false);
-            d.circle(x, y, 3.5, TEXT, true);
+            d.soft_circle(x, y, 11., tint(AQUA, if d.light { 0.20 } else { 0.38 }));
+            d.circle(x, y, 6.8, tint(TEXT, 0.65), false);
+            d.circle(x, y, 3.2, TEXT, true);
+            if self.record_path || matches!(self.drag, Some(Drag::Graph(9))) {
+                let recording = matches!(self.drag, Some(Drag::Graph(9)));
+                let pulse = 0.55 + 0.45 * (self.started.elapsed().as_secs_f32() * 5.2).sin();
+                let a = if recording { 0.90 } else { 0.36 + 0.44 * pulse };
+                d.outline_rounded(
+                    pad.0 + 1.,
+                    pad.1 + 1.,
+                    pad.2 - 2.,
+                    pad.3 - 2.,
+                    5.,
+                    tint(ROSE, a),
+                    1.5,
+                );
+                let badge = if recording {
+                    let secs = self
+                        .record_start
+                        .map_or(0., |s| s.elapsed().as_secs_f32());
+                    format!("REC {secs:.1}s")
+                } else {
+                    "REC ARM".to_owned()
+                };
+                let bw = d.text_width(&badge, 10.) + 18.;
+                let (bx, by, bh) = (pad.0 + 6., pad.1 + 6., 18.);
+                d.rounded_rect(bx, by, bw, bh, 9., tint(BG, 0.88));
+                d.outline_rounded(bx, by, bw, bh, 9., tint(ROSE, a), 1.);
+                d.circle(
+                    bx + 8.,
+                    by + bh * 0.5,
+                    2.8,
+                    tint(ROSE, if recording { 1. } else { 0.35 + 0.65 * pulse }),
+                    true,
+                );
+                d.text_middle(bx + 14., by + bh * 0.5, &badge, 10., ROSE);
+                if !recording {
+                    if let Some((hx, hy)) = self.hover.filter(|&(hx, hy)| point_in_rect(hx, hy, pad)) {
+                        d.circle(hx, hy, 8., tint(ROSE, 0.45 + 0.35 * pulse), false);
+                        d.circle(hx, hy, 2., ROSE, true);
+                    }
+                }
+            }
             let active_planets =
                 std::array::from_fn(|i| bank.slots[i].is_some() && !design.disabled[i]);
             let mut invader = self.invader.borrow_mut();
@@ -2086,8 +2947,12 @@ impl Surface {
         let (Some(Drag::Route(s)), Some((x, y))) = (self.drag, self.hover) else {
             return;
         };
-        let (sx, sy, w, h) = if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
+        let (sx, sy, w, h) = if let Some(r) = self.input_cable.filter(|_| self.page.inputs()) {
+            r
+        } else if matches!(s, MOD_WHEEL | PITCH_WHEEL | CHORD_SIZE | CHORD_SPAN) {
             source(s)
+        } else if (ORBIT_SPEED..=ORBIT_PROXIMITY).contains(&s) {
+            orbit_motion_chip(s - ORBIT_SPEED, !self.compact_orbit())
         } else if self.page == Page::Library {
             PRESET
         } else if self.inspector.open {
@@ -2102,10 +2967,37 @@ impl Surface {
         } else {
             (x, y)
         };
-        let reach = if x > sx { 1. } else { -1. };
-        let start = (if reach > 0. { sx + w - 5. } else { sx + 5. }, sy + h / 2.);
-        let bend = reach * (0.4 * (x - start.0).abs()).clamp(40., 190.);
-        let curve = CubicBezier([start, (start.0 + bend, start.1), (x - bend, y), (x, y)]);
+        // Always originate cleanly from the right edge of the source item.
+        let start = (sx + w - 4., sy + h * 0.5);
+        let dx = x - start.0;
+        let dy = y - start.1;
+        let (c1, c2) = if dx >= 0. {
+            // Forward S-curve to targets to the right of the source's right edge.
+            let bend = if dx < 44. {
+                (0.42 * dx.hypot(dy)).clamp(16., 64.)
+            } else {
+                (0.42 * dx).clamp(32., 185.)
+            };
+            ((start.0 + bend, start.1), (x - bend, y))
+        } else {
+            // Cursor is to the left of the source's right edge (e.g. just below & left):
+            // exit to the right, arc smoothly around outside the source item, and approach
+            // the cursor horizontally from the right with zero self-overlap.
+            let out = (24. + (-dx) * 0.14).clamp(24., 66.);
+            let clear_y = if dy.abs() < h * 0.65 {
+                if dy >= 0. {
+                    sy + h + 14.
+                } else {
+                    sy - 14.
+                }
+            } else {
+                y
+            };
+            let turn_x = start.0 + out;
+            let approach_x = (x + out * 0.55).min(turn_x);
+            ((turn_x, start.1), (approach_x, clear_y))
+        };
+        let curve = CubicBezier([start, c1, c2, (x, y)]);
         d.stroke_cubic(curve, tint(SOURCE[s], 0.2), 7., false);
         d.stroke_cubic(curve, SOURCE[s], 2., false);
         d.circle(x, y, 5., SOURCE[s], true);
@@ -2140,6 +3032,7 @@ impl Surface {
                 self.settings_panel(d, p, f);
             }
             Page::Effects => self.effects(d, p, f),
+            Page::Orbit => return,
             Page::Motion(s) => self.motion(d, p, f, s),
             Page::Active => self.active_routes(d, p),
             Page::Matrix => self.draw_matrix(d, p, f),
@@ -2182,6 +3075,7 @@ impl Surface {
             self.orbit_galaxy_backdrop(d, p, &bank, amounts, f, fraction, window, pointer);
         }
         self.header(d, p, f, appearance);
+        let docked = self.browsing_galaxy() && !self.orbit_panels.clear;
         if fraction < 1. {
             let prev_alpha = d.alpha_mul;
             d.alpha_mul = prev_alpha * (1. - fraction).clamp(0., 1.);
@@ -2205,9 +3099,20 @@ impl Surface {
                 self.pane(d, p, f, self.page);
             }
             self.rail(d, p, f);
+            if !docked {
+                self.scenes(d, p, f, fraction);
+            }
             d.alpha_mul = prev_alpha;
         }
-        self.scenes(d, p, f, fraction);
+        if docked {
+            self.scenes(d, p, f, fraction * 0.65);
+        }
+        if fraction > 1e-4 {
+            let prev_alpha = d.alpha_mul;
+            d.alpha_mul = prev_alpha * fraction.clamp(0., 1.);
+            self.orbit_cockpit(d, p, f);
+            d.alpha_mul = prev_alpha;
+        }
         if self.orbit_menu {
             d.hover = menu_hover;
             self.orbit_options(d, p, f);
@@ -2245,10 +3150,13 @@ impl Surface {
         if let Some(Drag::Route(s)) = self.drag {
             d.outline(OUTPUT, tint(SOURCE[s], 0.48));
         }
-        self.performance_wheels(d, p, f);
+        if !self.orbit_expanded {
+            self.performance_wheels(d, p, f);
+        }
         self.keyboard_with_spectrum(d, p, f.rate);
         self.chord_bracket(d, f.chord);
         self.cable(d);
+        self.draw_galaxy_drag_orb(d);
         self.state(Hit::History(false))
             .draw(d, |d| button(d, UNDO, "Undo", AQUA, false));
         self.state(Hit::History(true))
@@ -2276,9 +3184,13 @@ impl Surface {
             button(d, BACK, "‹  Back", AQUA, false);
             BACK.0
         };
+        let tooltip = self.tooltip();
+        #[cfg(all(test, target_os = "macos"))]
+        let tooltip = self.orbit_study.filter(|v| v.is_mockup())
+            .map_or(tooltip, |v| v.help().to_owned());
         d.bottom_tooltip(
             (20. - LEFT, 724., end - 25. + LEFT, 40.),
-            &self.tooltip(),
+            &tooltip,
             MUTED,
         );
         if let Some(menu) = &self.menu {
@@ -2455,6 +3367,18 @@ impl Surface {
                 k if k == PATHS + 5 => Some((Track::CutLow, false, false)),
                 _ => None,
             },
+            Page::Paths => {
+                let (_, col) = eq_parameter(key)?;
+                match col {
+                    0 => Some((Track::Level, true, false)),
+                    1 => Some((Track::Frequency, false, false)),
+                    2 => Some((Track::Level, true, false)),
+                    3 => Some((Track::Q, false, false)),
+                    4 => Some((Track::Level, true, false)),
+                    5 => Some((Track::Mix, false, false)),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

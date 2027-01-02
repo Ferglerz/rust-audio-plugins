@@ -126,6 +126,8 @@ pub(crate) struct WindowModel {
     pub last_inner_window_size: AtomicCell<(u32, u32)>,
     pub accepted_scale: f64,
     pub pending_resize: Option<Instant>,
+    #[cfg(not(target_os = "macos"))]
+    pub maximized: bool,
 }
 
 impl Model for ParamModel {
@@ -150,6 +152,28 @@ impl Model for ParamModel {
 #[derive(Clone, Copy)]
 pub(crate) struct ResizeTick;
 
+impl WindowModel {
+    fn fit_host(&mut self, cx: &mut EventContext, width: f64, height: f64) {
+        let Some(mut scale) = self.vizia_state.fit_scale(width, height) else { return };
+        let full = self.vizia_state.is_fullscreen();
+        if !full {
+            scale = self.vizia_state.windowed_scale(scale);
+        }
+        let (width, height) = self.vizia_state.inner_logical_size();
+        self.last_inner_window_size.store((width, height));
+        self.accepted_scale = scale;
+        cx.set_window_size(WindowSize { width, height });
+        cx.set_user_scale_factor(scale);
+        // Full-screen bounds must never leak into a host resize, the next
+        // instance's default or the current project's saved window size.
+        if !full {
+            self.vizia_state.scale_factor.store(scale);
+            self.vizia_state.remember_scale(scale);
+            self.pending_resize = Some(Instant::now());
+        }
+    }
+}
+
 impl Model for WindowModel {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|gui_context_event, meta| match gui_context_event {
@@ -163,7 +187,40 @@ impl Model for WindowModel {
             }
         });
 
+        event.map(|bounds: &vizia_baseview::HostBounds, _| {
+            self.vizia_state.host_size.store(None);
+            self.fit_host(cx, bounds.0, bounds.1);
+        });
+
         event.map(|_: &ResizeTick, _| {
+            // Only AppKit supports taking the embedded view full-screen directly.
+            // Other hosts can negotiate a work-area resize without reparenting.
+            #[cfg(not(target_os = "macos"))]
+            if self.maximized != self.vizia_state.is_fullscreen() {
+                let state = &self.vizia_state;
+                let scale = if self.maximized {
+                    Some(state.user_scale_factor())
+                } else {
+                    state.screen_scale()
+                };
+                if let Some(scale) = scale.filter(|_| self.context.request_resize()) {
+                    self.maximized = state.is_fullscreen();
+                    self.accepted_scale = scale;
+                    state.host_size.store(None);
+                    cx.set_user_scale_factor(scale);
+                } else {
+                    state.fullscreen.set(self.maximized);
+                }
+            }
+            if self.vizia_state.is_fullscreen() {
+                self.pending_resize = None;
+                return;
+            }
+            if let Some((w, h)) = self.vizia_state.host_size.swap(None) {
+                if (w, h) != self.vizia_state.scaled_logical_size() {
+                    self.fit_host(cx, w as f64, h as f64);
+                }
+            }
             if self
                 .pending_resize
                 .is_some_and(|at| at.elapsed() >= Duration::from_millis(120))
@@ -203,28 +260,7 @@ impl Model for WindowModel {
                     return;
                 }
 
-                // Host-driven: inner size moved away from both the last
-                // accepted size and ViziaState. Scale-only changes are the
-                // resize handle and still need a debounced request_resize.
-                let expected = self.vizia_state.inner_logical_size();
-                if logical_size != last && logical_size != expected {
-                    if let Some(fit) =
-                        crate::editor_scale::scale_from_host_resize(expected, logical_size, scale)
-                    {
-                        // Fit on this frame, not after the user stops dragging. Both
-                        // drawing and pointer coordinates use the same Vizia scale.
-                        self.last_inner_window_size.store(expected);
-                        self.accepted_scale = fit;
-                        self.vizia_state.scale_factor.store(fit);
-                        cx.set_window_size(WindowSize {
-                            width: expected.0,
-                            height: expected.1,
-                        });
-                        cx.set_user_scale_factor(fit);
-                        self.vizia_state.remember_scale(fit);
-                        // Disk persistence alone is debounced, avoiding writes per frame.
-                        self.pending_resize = Some(Instant::now());
-                    }
+                if self.vizia_state.is_fullscreen() {
                     return;
                 }
 

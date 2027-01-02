@@ -5,7 +5,7 @@
 use super::helpers::*;
 use crate::{
     assets::{Clip, Custom, Drawing, NoiseColor, Source::*},
-    effects::{CHORUS, COMP, DELAY, FLANGER, J_CHORUS, PHASER, REVERB, SHAPER, STEREOIZER},
+    effects::{ChorusMode, CHORUS, COMP, DELAY, FLANGER, PHASER, REVERB, SHAPER, STEREOIZER},
     patch::*,
     performance::{GlideCurve, GlideMode, Mode},
     program::{Program, ShippedPreset},
@@ -1565,7 +1565,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[SLIDE][POS_C] = 0.48;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.28;
             set_earth_orbit(p, i, 36.);
-            set_fx(&mut p.live.knobs, J_CHORUS, [0.5, 0.42, 0.54, 0.94, 0.10, 0.38]);
+            p.design.chorus_mode = ChorusMode::AnalogII;
+            set_fx(&mut p.live.knobs, CHORUS, [0.42, 0.54, 0.75, 0.94, 0.10, 0.38]);
             set_fx(&mut p.live.knobs, REVERB, [0.92, 0.90, 0.48, 0.95, 0.20, 0.46]);
         }
     }
@@ -1588,7 +1589,6 @@ pub(super) fn build(p: &mut Program, i: usize) {
         p.live.depth[12][effect(REVERB) + 5] = 0.28;
     }
     if p.live.knobs[effect(CHORUS) + 6] == 0.
-        && p.live.knobs[effect(J_CHORUS) + 6] == 0.
         && p.live.knobs[effect(SHAPER) + 6] == 0.
         && matches!(i, 4 | 15 | 26 | 33 | 39)
     {

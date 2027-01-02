@@ -71,6 +71,7 @@ impl FlatteryView {
                 BYPASS_BUTTON,
                 "Bypass processing and keep input spectrum visible.",
             ),
+            (FULLSCREEN, pleasant_ui::editor::FULLSCREEN_HELP),
             (
                 THEME_BUTTON,
                 "Cycle through Dark, Light, and Auto appearance.",

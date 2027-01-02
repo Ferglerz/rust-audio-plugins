@@ -164,6 +164,11 @@ impl ScdEditorView {
             cx.needs_redraw();
         }
 
+        if pleasant_ui::point_in_rect(x, y, FULLSCREEN) {
+            self.params.editor_state.toggle_fullscreen();
+            consume_redraw(cx, window_event, meta);
+            return true;
+        }
         if Self::hit(x, y, CC_INVERT.0, CC_INVERT.1, CC_INVERT.2, CC_INVERT.3) {
             self.cc_menu_open = false;
             self.close_preset_menus();

@@ -22,7 +22,10 @@ use voicing::{Part, Voicing};
 
 pleasant_ui::appearance_store!("Stage 73");
 
-const THEME: (f32, f32, f32, f32) = (578., 11., 80., 30.);
+const WINDOW_BUTTONS: (pleasant_ui::layout::Rect, pleasant_ui::layout::Rect) =
+    pleasant_ui::layout::window_buttons(SIZE.0 - 22., 11., 72., 30.);
+const THEME: pleasant_ui::layout::Rect = WINDOW_BUTTONS.0;
+const FULLSCREEN: pleasant_ui::layout::Rect = WINDOW_BUTTONS.1;
 const TREMOLO: (f32, f32, f32, f32) = (306., 290., 149., 27.);
 const KEYS: (f32, f32, f32, f32) = (22.0, 440.0, 636.0, 60.0);
 const PIANO: Piano = Piano::new(KEYS, crate::engine::LOW, crate::engine::HIGH);
@@ -53,7 +56,7 @@ fn era_rect(i: usize) -> (f32, f32, f32, f32) {
     if i == 0 {
         (152., 11., 80., 30.)
     } else {
-        (235. + 67. * (i - 1) as f32, 11., 64., 30.)
+        (235. + 61. * (i - 1) as f32, 11., 58., 30.)
     }
 }
 fn era_at(x: f32, y: f32) -> Option<Era> {
@@ -208,6 +211,7 @@ impl View73 {
         d.square_rect(0., 50., SIZE.0, 1., LINE);
         d.text(22.0, 35.0, "STAGE 73", 25.0, GOLD);
         d.appearance_button(THEME, appearance.label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
         let era = self.params.era.value();
         for (i, label) in ERA_LABELS.iter().enumerate() {
             d.button(era_rect(i), label, Era::ALL[i] == era, GOLD);
@@ -274,6 +278,8 @@ impl View73 {
         self.keyboard.draw(d, PIANO);
         let help = if let Some(target) = target {
             target.help(era)
+        } else if d.is_hovered(FULLSCREEN) {
+            pleasant_ui::editor::FULLSCREEN_HELP
         } else if d.is_hovered(THEME) {
             "Cycle Dark, Light and Auto. Auto follows the system appearance."
         } else if spark && d.is_hovered(TREMOLO) {
@@ -305,7 +311,9 @@ impl View for View73 {
             match e {
                 WindowEvent::MouseDown(MouseButton::Left) => {
                     self.end(cx);
-                    if point_in_rect(x, y, THEME) {
+                    if point_in_rect(x, y, FULLSCREEN) {
+                        self.params.editor_state.toggle_fullscreen();
+                    } else if point_in_rect(x, y, THEME) {
                         prefs().toggle();
                     } else if self.params.era.value() == Era::Sparkletop
                         && point_in_rect(x, y, TREMOLO)

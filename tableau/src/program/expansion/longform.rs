@@ -4,7 +4,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, DELAY, J_CHORUS, PHASER, REVERB, STEREOIZER},
+    effects::{ChorusMode, CHORUS, DELAY, PHASER, REVERB, STEREOIZER},
     patch::*,
     program::{Program, ShippedPreset},
     studio::{
@@ -407,7 +407,12 @@ pub(super) fn build(p: &mut Program, i: usize) {
     }
     p.live.depth[10][effect(REVERB) + 5] = 0.26;
 
-    set_fx(&mut p.live.knobs, if i == 26 { J_CHORUS } else { CHORUS }, if i == 26 { [0.5, 0.42, 0.58, 0.94, 0.1, 0.48] } else { [0.14, 0.32, 0.52, 0.90, 0.12, 0.30] });
+    if i == 26 {
+        p.design.chorus_mode = ChorusMode::AnalogII;
+        set_fx(&mut p.live.knobs, CHORUS, [0.42, 0.58, 0.75, 0.94, 0.1, 0.48]);
+    } else {
+        set_fx(&mut p.live.knobs, CHORUS, [0.14, 0.32, 0.52, 0.90, 0.12, 0.30]);
+    }
     if i == 23 {
         set_fx(&mut p.live.knobs, PHASER, [0.09, 0.64, 0.46, 0.78, 0.56, 0.42]);
     }

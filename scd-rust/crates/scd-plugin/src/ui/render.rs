@@ -72,6 +72,9 @@ impl ScdEditorView {
         }
 
         self.draw_cc_header(&mut draw);
+        draw.hover = Some(self.mouse);
+        draw.fullscreen_button(FULLSCREEN, &self.params.editor_state);
+        draw.hover = None;
 
         self.draw_mixer(&mut draw, &kit_vu);
 

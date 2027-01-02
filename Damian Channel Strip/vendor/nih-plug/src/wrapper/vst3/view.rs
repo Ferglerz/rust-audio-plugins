@@ -380,11 +380,14 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
     unsafe fn on_size(&self, new_size: *mut ViewRect) -> tresult {
         check_null_ptr!(new_size);
 
-        // The host already resized the platform view. Rejecting a mismatch
-        // against Editor::size() made DAWs fight the OpenGL surface.
         let width = (*new_size).right - (*new_size).left;
         let height = (*new_size).bottom - (*new_size).top;
         if width >= 200 && height >= 120 {
+            let dpi = self.scaling_factor.load(Ordering::Relaxed);
+            self.editor.lock().set_size(
+                (width as f32 / dpi).round() as u32,
+                (height as f32 / dpi).round() as u32,
+            );
             kResultOk
         } else {
             kResultFalse
@@ -429,11 +432,15 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
     unsafe fn check_size_constraint(&self, rect: *mut ViewRect) -> tresult {
         check_null_ptr!(rect);
 
-        if (*rect).right - (*rect).left >= 200 && (*rect).bottom - (*rect).top >= 120 {
-            kResultOk
-        } else {
-            kResultFalse
-        }
+        let r = &mut *rect;
+        let dpi = self.scaling_factor.load(Ordering::Relaxed);
+        let (w, h) = self.editor.lock().constrain_size(
+            ((r.right - r.left).max(200) as f32 / dpi).round() as u32,
+            ((r.bottom - r.top).max(120) as f32 / dpi).round() as u32,
+        );
+        r.right = r.left + ((w as f32 * dpi).round() as i32).max(200);
+        r.bottom = r.top + ((h as f32 * dpi).round() as i32).max(120);
+        kResultOk
     }
 }
 

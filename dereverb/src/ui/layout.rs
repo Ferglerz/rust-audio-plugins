@@ -8,7 +8,10 @@ use pleasant_ui::draw::KnobLayout;
 pub(super) type Rect = (f32, f32, f32, f32);
 pub(super) const SIZE: (f32, f32) = (800.0, 588.0 + pleasant_ui::draw::TOOLTIP_HEIGHT);
 pub(super) const KNOB: Rect = (600.0, 146.0, 160.0, 198.0);
-pub(super) const THEME: Rect = (688.0, 23.0, 76.0, 28.0);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(SIZE.0 - 20., 23., 72., 28.);
+pub(super) const THEME: Rect = WINDOW_BUTTONS.0;
+pub(super) const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
 pub(super) const LIVE: Rect = (478.0, 23.0, 62.0, 28.0);
 pub(super) const HIGH_QUALITY: Rect = (548.0, 23.0, 120.0, 28.0);
 #[cfg(not(feature = "vocal-preview"))]

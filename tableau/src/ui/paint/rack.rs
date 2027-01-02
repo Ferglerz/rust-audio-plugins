@@ -8,13 +8,11 @@ pub(super) const COLORS: [Ink; UNITS] = [
     ROSE,
     SKY,
     APRICOT,
-    LIME,
     GOLD,
     rgb(255, 130, 96),
     AQUA,
     IRIS,
     ROSE,
-    rgb(122, 204, 255),
     rgb(138, 232, 198),
     rgb(112, 224, 245),
     rgb(242, 184, 102),
@@ -29,81 +27,316 @@ pub(in crate::ui) struct RackMotion {
 }
 
 impl RackMotion {
-    fn new(order: Order, time: std::time::Instant) -> Self {
+    fn new(layout: &RackLayout, time: std::time::Instant) -> Self {
         let mut y = [0.; UNITS];
-        for (slot, u) in order.ids().into_iter().enumerate() {
-            y[u] = insert_row(slot).1;
+        for e in &layout.entries {
+            y[e.unit] = e.y;
         }
         Self { y, time }
     }
 
-    // Animation is tracked in chain coordinates. Only the displacement from
-    // the target travels with a row when it is painted in the viewport.
-    fn offset(&self, u: usize, slot: usize) -> f32 {
-        self.y[u] - insert_row(slot).1
+    fn offset(&self, u: usize, target_y: f32) -> f32 {
+        self.y[u] - target_y
+    }
+}
+
+fn disclosure_chevron(d: &mut Draw, r: Rect, open: bool, ink: Ink) {
+    let cx = r.0 + r.2 * 0.5;
+    let cy = r.1 + r.3 * 0.5;
+    if open {
+        d.poly(&[(cx - 3.5, cy - 2.), (cx, cy + 2.5), (cx + 3.5, cy - 2.)], ink, 1.45);
+    } else {
+        d.poly(&[(cx - 2., cy - 3.5), (cx + 2.5, cy), (cx - 2., cy + 3.5)], ink, 1.45);
+    }
+}
+
+fn thin_grip(d: &mut Draw, x: f32, y: f32, c: Ink) {
+    for j in 0..2 {
+        for i in 0..2 {
+            d.circle(x + i as f32 * 4., y + j as f32 * 4.5, 1.05, c, true);
+        }
     }
 }
 
 impl Surface {
+    fn draw_pre_eq_mini_btn(&self, d: &mut Draw, r: Rect, bus: EqBus, f: &Frame, accent: Ink) {
+        let base = eq_base(bus);
+        let row = &f.values[base..];
+        let enabled = row[POWER] > 0.001;
+        let wet = enabled && row[5] > 0.001;
+        let hover = d.is_hovered(r);
+        let (x, y, w, h) = r;
+        let ink = if enabled { accent } else { MUTED };
+        d.panel_fill(
+            r,
+            if hover {
+                tint(accent, 0.16)
+            } else if wet {
+                tint(accent, 0.08)
+            } else {
+                BG
+            },
+        );
+        d.outline(
+            r,
+            if hover {
+                tint(accent, 0.92)
+            } else if wet {
+                tint(accent, 0.52)
+            } else {
+                LINE
+            },
+        );
+        d.with_label_font(|d| {
+            d.text(x + 4., y + 11.5, "Pre EQ", 9.5, if enabled || hover { TEXT } else { MUTED });
+        });
+        chevron(d, (x + w - 14., y + 1., 14., 14.), if hover || wet { accent } else { MUTED });
+        let gx = x + 3.;
+        let gy = y + 15.;
+        let gw = w - 6.;
+        let gh = h - 18.;
+        let mid = gy + gh * 0.5;
+        d.line(gx, mid, gx + gw, mid, tint(LINE, 0.85), 1.);
+        let response = EqResponse::new(row, f.rate);
+        let pts: [_; 33] = std::array::from_fn(|i| {
+            let t = i as f32 / 32.;
+            let gain = response.magnitude(25. * 720f32.powf(t), row[5] * if enabled { row[POWER] } else { 1. });
+            (
+                gx + gw * t,
+                (mid - (gh * 0.44) * gain.max(1e-5).log10().clamp(-1., 1.)).clamp(gy + 1., gy + gh - 1.),
+            )
+        });
+        d.poly(&pts, ink, if wet { 1.5 } else { 1.1 });
+    }
+
+    fn draw_pre_eq_row(
+        &self,
+        d: &mut Draw,
+        p: &Patch,
+        f: &Frame,
+        bus: EqBus,
+        title: &str,
+        accent: Ink,
+    ) {
+        let row = insert_row(EQ_ROW);
+        let (_, top, _, _) = row;
+        let y = top + 7.;
+        let base = eq_base(bus);
+        let key_pow = base + POWER;
+        let power = f.values[key_pow];
+        let dimmed = d.dimmed;
+        d.dimmed = dimmed || power <= 0.001;
+        let wet = power * f.values[base + 5] > 1e-6;
+        let c = if d.dimmed { TEXT } else { accent };
+        let power_rect = insert_control_in(top, true, POWER);
+        let ink = if power > 0.001 || d.is_hovered(power_rect) {
+            c
+        } else {
+            TEXT
+        };
+        d.panel_fill(row, PANEL);
+        let source = self.source();
+        let ring = source.map_or(ink, |s| SOURCE[s]);
+        let mod_pulse = 0.5 + 0.5 * (self.started.elapsed().as_secs_f32() * 3.8).sin();
+        if let Some(s) = source {
+            let prev_dim = d.dimmed;
+            d.dimmed = dimmed;
+            d.outline_rounded(
+                power_rect.0 + 0.5,
+                power_rect.1 + 0.5,
+                power_rect.2 - 1.,
+                power_rect.3 - 1.,
+                4.,
+                tint(SOURCE[s], 0.45 + 0.48 * mod_pulse),
+                1.1 + 0.5 * mod_pulse,
+            );
+            d.dimmed = prev_dim;
+            d.text_centered(
+                power_rect.0 + power_rect.2 * 0.5,
+                y + 33.,
+                &format!("{:+.0}", 100. * p.depth[s][key_pow]),
+                11.,
+                ring,
+            );
+        } else {
+            if d.is_hovered(power_rect) {
+                d.outline(power_rect, tint(ring, 0.68));
+            }
+            let pcx = power_rect.0 + power_rect.2 * 0.5;
+            let cy = y + 29.;
+            d.circle(pcx, cy, 10., tint(ink, 0.12 + 0.11 * power), true);
+            let arc: [_; 25] = std::array::from_fn(|i| {
+                let a = TAU * (0.84 + 0.82 * i as f32 / 24.);
+                (pcx + a.cos() * 7., cy + a.sin() * 7.)
+            });
+            d.poly(&arc, ink, 1.6);
+            d.line(pcx, cy - 9., pcx, cy, ink, 1.8);
+            if let Some(s) = p.depth.iter().position(|r| r[key_pow].abs() > 1e-5) {
+                d.circle(pcx + 10., cy - 11., 2., SOURCE[s], true);
+            }
+        }
+        self.title(
+            d,
+            76.,
+            y + 24.,
+            title,
+            13.5,
+            if wet || d.dimmed { TEXT } else { MUTED },
+        );
+        d.with_label_font(|d| d.text(76., y + 43., "Wet input EQ", 11., accent));
+        let divider = insert_control_in(top, true, 5).0 - 9.;
+        d.line(divider, y + 6., divider, y + 52., LINE, 1.);
+        for (i, name) in EQ_LABELS.iter().enumerate() {
+            let key = base + i;
+            let r = insert_control_in(top, true, i);
+            let (x, ry, w, h) = r;
+            let n = p.knobs[key];
+            let (value, pos, col) = if let Some(s) = source {
+                let depth = p.depth[s][key];
+                let prev_dim = d.dimmed;
+                d.dimmed = dimmed;
+                d.outline_rounded(
+                    r.0 + 0.5,
+                    r.1 + 0.5,
+                    r.2 - 1.,
+                    r.3 - 1.,
+                    4.,
+                    tint(
+                        SOURCE[s],
+                        if d.is_hovered(r) {
+                            0.92
+                        } else {
+                            0.30 + 0.38 * mod_pulse
+                        },
+                    ),
+                    if d.is_hovered(r) {
+                        1.4
+                    } else {
+                        1.0 + 0.4 * mod_pulse
+                    },
+                );
+                d.dimmed = prev_dim;
+                (
+                    format!("{:+.0}%", depth * 100.),
+                    0.5 + depth * 0.5,
+                    SOURCE[s],
+                )
+            } else {
+                (
+                    crate::effects::eq_readout(i, n),
+                    n,
+                    if wet || i == 5 || d.is_hovered(r) {
+                        c
+                    } else {
+                        tint(c, if d.dimmed { 0.82 } else { 0.68 })
+                    },
+                )
+            };
+            let center = x + w * 0.5;
+            if d.is_hovered(r) {
+                d.panel_fill(r, tint(col, 0.09));
+            }
+            let text = if d.is_hovered(r) {
+                c
+            } else if d.dimmed || wet || i == 5 {
+                TEXT
+            } else {
+                MUTED
+            };
+            d.with_label_font(|d| d.text_centered(center, ry + 14., name, 12.5, text));
+            d.text_centered(center, ry + h - 6., &value, 12., col);
+            let left = x + 6.;
+            let span = w - 12.;
+            let start = if source.is_some() || bipolar(key) {
+                center
+            } else {
+                left
+            };
+            let end = left + span * pos;
+            let cy = ry + 26.;
+            tracks::draw(d, EQ_TRACKS[i], (left, cy, span), start, end, col);
+            if source.is_none() {
+                if (f.values[key] - n).abs() > 0.002 {
+                    let px = left + span * f.values[key];
+                    d.line(px, cy - 5., px, cy + 5., TEXT, 1.7);
+                }
+                let mut dot = left;
+                for (s, &route_ink) in SOURCE.iter().enumerate() {
+                    if p.depth[s][key].abs() > 1e-5 {
+                        d.circle(dot, cy + 7., 1.6, route_ink, true);
+                        dot += span / SOURCE.len() as f32;
+                    }
+                }
+            }
+        }
+        d.dimmed = dimmed;
+    }
+
     pub(super) fn effects(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let design = self.controls.view_design();
         let mut order = design.order;
-        // Dim only the painted effect. Bypassed inserts remain fully editable.
+        let open_flags = self.effective_rack_open();
         let dimmed = d.dimmed;
         let bypassed = |u| dimmed || f.values[effect(u) + POWER] <= 0.001;
-        d.dimmed = bypassed(EQ);
-        button(
-            d,
-            EQ_TOGGLE,
-            if self.eq_expanded { "Close EQ" } else { "EQ" },
-            COLORS[EQ],
-            self.eq_expanded,
-        );
+        let vocoder_open = self.rack_detail == Some(RackDetail::Vocoder);
+        let shaper_open = self.rack_detail == Some(RackDetail::Shaper);
+        let pre_eq_open = self.pre_eq_expanded();
         d.dimmed = bypassed(VOCODER);
         button(
             d,
             VOC_TOGGLE,
-            if self.vocoder_expanded {
-                "Close Voc"
-            } else {
-                "Vocoder"
-            },
+            if vocoder_open { "Close Voc" } else { "Vocoder" },
             COLORS[VOCODER],
-            self.vocoder_expanded,
+            vocoder_open,
         );
         d.dimmed = dimmed;
+        if let Some(bus) = pre_eq_open {
+            let (label, accent) = match bus {
+                EqBus::DelayPre => ("Close Delay Pre EQ", COLORS[DELAY]),
+                _ => ("Close Reverb Pre EQ", COLORS[REVERB]),
+            };
+            button(d, PRE_EQ_CLOSE_BTN, label, accent, true);
+        }
+
+        let base_layout = RackLayout::build(order, open_flags);
+        let scroll = base_layout.clamp_scroll(self.rack_scroll);
         let mut dragged = None;
         let mut pointer_y = 0.;
-        let first = self.rack_first.min(UNITS.saturating_sub(RACK_VISIBLE));
-        if let Some(Drag::Insert(from, grab)) = self.drag {
+        if let Some(Drag::Insert {
+            slot: from,
+            grab,
+            moved: true,
+            ..
+        }) = self.drag
+        {
             if let Some((x, y)) = self.hover {
-                let to = insert_slot(first, x, y).unwrap_or(from);
+                let to = base_layout.drop_slot(scroll, x, y).unwrap_or(from);
                 dragged = Some(order.ids()[from]);
-                pointer_y = (y - grab).clamp(insert_row(0).1, insert_row(RACK_VISIBLE - 1).1)
-                    + (insert_row(first).1 - insert_row(0).1);
+                let drag_h = base_layout.entries[from].h;
+                pointer_y = (y - grab - RACK_TRACK.1 + scroll)
+                    .clamp(0., (base_layout.total_height - drag_h).max(0.));
                 order.move_to(from, to);
-                d.dimmed = bypassed(order.ids()[to]);
-                d.panel_fill(insert_row(to - first), tint(COLORS[order.ids()[to]], 0.065));
-                d.dimmed = dimmed;
             }
         }
+        let layout = RackLayout::build(order, open_flags);
+
         let now = std::time::Instant::now();
         let mut motion = self
             .rack_motion
             .get()
-            .unwrap_or_else(|| RackMotion::new(design.order, now));
+            .unwrap_or_else(|| RackMotion::new(&layout, now));
         let amount = 1. - (-24. * (now - motion.time).as_secs_f32().min(0.05)).exp();
         motion.time = now;
         let mut moving = false;
-        for (slot, u) in order.ids().into_iter().enumerate() {
-            let target = insert_row(slot).1;
-            let dy = target - motion.y[u];
-            if dragged == Some(u) {
-                motion.y[u] = pointer_y;
+        for e in &layout.entries {
+            let target = e.y;
+            let dy = target - motion.y[e.unit];
+            if dragged == Some(e.unit) {
+                motion.y[e.unit] = pointer_y;
             } else if dy.abs() < 0.3 {
-                motion.y[u] = target;
+                motion.y[e.unit] = target;
             } else {
-                motion.y[u] += dy * amount;
+                motion.y[e.unit] += dy * amount;
                 moving = true;
             }
         }
@@ -125,64 +358,111 @@ impl Surface {
                 self.animating.set(true);
             }
         }
-        if self.eq_expanded {
-            d.dimmed = bypassed(EQ);
+        if let Some(bus) = pre_eq_open {
+            let (title, accent) = match bus {
+                EqBus::DelayPre => ("Delay Pre EQ", COLORS[DELAY]),
+                _ => ("Reverb Pre EQ", COLORS[REVERB]),
+            };
+            let base = eq_base(bus);
+            d.dimmed = dimmed || f.values[base + POWER] <= 0.001;
             if d.dimmed {
-                self.eq_graph(d, f);
+                self.draw_eq_graph(d, f, bus, Some((16., 104., 840., 466.)), EQ_GRAPH, accent, false);
             } else {
-                self.knob_state(effect(EQ)).draw(d, |d| self.eq_graph(d, f));
+                self.knob_state(base).draw(d, |d| {
+                    self.draw_eq_graph(
+                        d,
+                        f,
+                        bus,
+                        Some((16., 104., 840., 466.)),
+                        EQ_GRAPH,
+                        accent,
+                        false,
+                    )
+                });
             }
-        } else if self.vocoder_expanded {
+            d.dimmed = dimmed;
+            self.draw_pre_eq_row(d, p, f, bus, title, accent);
+            d.oy = origin;
+            d.hover = hover;
+            d.alpha_mul = alpha;
+            return;
+        } else if vocoder_open {
             self.vocoder_graph(d, f, &design.input, design.eco);
-        } else if self.shaper_expanded {
+        } else if shaper_open {
             self.transfer_curve(d, p, f);
         } else {
-            scroll::List::Rack.draw(d, self.rack_first, UNITS, RACK_VISIBLE);
+            scroll::List::Rack.draw(
+                d,
+                scroll.round() as usize,
+                layout.total_height.ceil() as usize,
+                RACK_TRACK.3.round() as usize,
+            );
         }
-        // Paint the lifted card last. Its grab point stays under the cursor
-        // while the other modules ease into the available slots.
-        let ids = order.ids();
+
         let expanded = self.rack_expanded();
-        let visible_range = if expanded {
-            0..UNITS
-        } else {
-            first..(first + RACK_VISIBLE).min(UNITS)
-        };
-        for slot in visible_range
-            .clone()
-            .filter(|&i| Some(ids[i]) != dragged)
-            .chain(visible_range.filter(|&i| Some(ids[i]) == dragged))
+        if !expanded {
+            d.scissor(14., RACK_TRACK.1 - 2., 844., RACK_TRACK.3 + 4.);
+            if let Some(drag_u) = dragged {
+                if let Some(e) = layout.entries.iter().find(|e| e.unit == drag_u) {
+                    let drop_rect = layout.row_rect(e.slot, scroll);
+                    d.dimmed = bypassed(drag_u);
+                    d.panel_fill(drop_rect, tint(COLORS[drag_u], 0.065));
+                    d.dimmed = dimmed;
+                }
+            }
+        }
+
+        // Paint lifted card last so its grab point stays cleanly on top while others slide.
+        for slot in (0..UNITS)
+            .filter(|&i| Some(layout.entries[i].unit) != dragged)
+            .chain((0..UNITS).filter(|&i| Some(layout.entries[i].unit) == dragged))
         {
-            let u = ids[slot];
-            if self.shaper_expanded && u != SHAPER {
+            let entry = layout.entries[slot];
+            let u = entry.unit;
+            if shaper_open && u != SHAPER {
                 continue;
             }
-            if self.eq_expanded && u != EQ {
+            if vocoder_open && u != VOCODER {
                 continue;
             }
-            if self.vocoder_expanded && u != VOCODER {
-                continue;
-            }
-            // The graph replaces the other cards. The original controls
-            // sit directly below it, independent of processing order.
-            let vis_slot = if expanded { EQ_ROW } else { slot - first };
-            let row = insert_row(vis_slot);
+
+            let row = if expanded {
+                insert_row(EQ_ROW)
+            } else {
+                layout.row_rect(slot, scroll)
+            };
             let lifted = dragged == Some(u);
+            let dy_anim = if expanded {
+                0.
+            } else {
+                motion.offset(u, entry.y)
+            };
             if !expanded {
-                d.oy = origin + motion.offset(u, slot) * d.s;
+                let vis_top = row.1 + dy_anim;
+                if !lifted
+                    && (vis_top + row.3 < RACK_TRACK.1 - 12.
+                        || vis_top > RACK_TRACK.1 + RACK_TRACK.3 + 12.)
+                {
+                    continue;
+                }
+                d.oy = origin + dy_anim * d.s;
             }
+
             let (_, top, _, h) = row;
-            let y = top + 7.;
             let base = effect(u);
             d.dimmed = bypassed(u);
             let power = f.values[base + POWER];
             let wet = power * f.values[base + 5] > 1e-6;
+            let modulated = Self::rack_unit_modulated(p, &design, u);
+            let can_expand = self.rack_unit_can_expand(p, &design, u);
             let c = if d.dimmed { TEXT } else { COLORS[u] };
-            let ink = if power > 0.001 || d.is_hovered(insert_control(vis_slot, POWER)) {
+            let power_rect = insert_control_in(top, expanded || entry.open, POWER);
+            let ink = if power > 0.001 || d.is_hovered(power_rect) {
                 c
             } else {
                 TEXT
             };
+
             if lifted {
                 for (offset, opacity) in [(7., 0.10), (4., 0.16), (2., 0.21)] {
                     d.panel_fill(
@@ -191,14 +471,189 @@ impl Surface {
                     );
                 }
             }
-            d.panel_fill(row, PANEL);
+            // Show row backgrounds only when enabled (or expanded/lifted) so bypassed rows
+            // stay transparent and clutter-free against the effects backdrop.
+            if !d.dimmed || lifted || expanded || entry.open {
+                d.panel_fill(row, PANEL);
+            }
             if lifted {
                 d.panel_fill(row, tint(c, 0.105));
             }
+
+            let key_pow = base + POWER;
+            let source = self.source();
+            let ring = source.map_or(ink, |s| SOURCE[s]);
+            let mod_pulse = 0.5 + 0.5 * (self.started.elapsed().as_secs_f32() * 3.8).sin();
+
+            // Collapsed thin row (28 px)
+            if !expanded && !entry.open {
+                let hover_row = d.is_hovered(row);
+                if hover_row && can_expand && !lifted {
+                    d.panel_fill(row, tint(COLORS[u], 0.05));
+                }
+                thin_grip(
+                    d,
+                    22.,
+                    top + 10.5,
+                    if lifted || hover_row { c } else { MUTED },
+                );
+                let r = power_rect;
+                if let Some(s) = source {
+                    let prev_dim = d.dimmed;
+                    d.dimmed = dimmed;
+                    d.outline_rounded(
+                        r.0 + 0.5,
+                        r.1 + 0.5,
+                        r.2 - 1.,
+                        r.3 - 1.,
+                        4.,
+                        tint(SOURCE[s], 0.45 + 0.48 * mod_pulse),
+                        1.1 + 0.5 * mod_pulse,
+                    );
+                    d.dimmed = prev_dim;
+                } else if d.is_hovered(r) {
+                    d.outline(r, tint(ring, 0.68));
+                }
+                let pcx = r.0 + r.2 * 0.5;
+                let pcy = top + h * 0.5;
+                if let Some(s) = source {
+                    d.text_centered(
+                        pcx,
+                        pcy + 4.,
+                        &format!("{:+.0}", 100. * p.depth[s][key_pow]),
+                        10.5,
+                        ring,
+                    );
+                } else {
+                    d.circle(pcx, pcy, 8., tint(ink, 0.12 + 0.12 * power), true);
+                    let arc: [_; 25] = std::array::from_fn(|i| {
+                        let a = TAU * (0.84 + 0.82 * i as f32 / 24.);
+                        (pcx + a.cos() * 5.6, pcy + a.sin() * 5.6)
+                    });
+                    d.poly(&arc, ink, 1.5);
+                    d.line(pcx, pcy - 7., pcx, pcy, ink, 1.6);
+                    if let Some(s) = p.depth.iter().position(|row| row[key_pow].abs() > 1e-5) {
+                        d.circle(pcx + 8.5, pcy - 7.5, 1.8, SOURCE[s], true);
+                    }
+                }
+                let tog_r = rack_toggle_in(top, false);
+                if can_expand {
+                    let tog_ink = if d.is_hovered(tog_r) || hover_row {
+                        COLORS[u]
+                    } else {
+                        MUTED
+                    };
+                    disclosure_chevron(d, tog_r, false, tog_ink);
+                }
+                self.title(
+                    d,
+                    91.,
+                    top + 18.5,
+                    TITLES[u],
+                    12.5,
+                    if wet || !d.dimmed { TEXT } else { MUTED },
+                );
+
+                // Quick graph / Pre EQ button on thin Vocoder / Waveshaper / Delay / Reverb rows
+                if matches!(u, VOCODER | SHAPER | DELAY | REVERB) {
+                    let gb = rack_thin_graph_btn(top);
+                    let prev_dim = d.dimmed;
+                    d.dimmed = dimmed;
+                    let pre_on = match u {
+                        DELAY => {
+                            f.values[DELAY_PRE_EQ + POWER] > 0.001
+                                && f.values[DELAY_PRE_EQ + 5] > 0.001
+                        }
+                        REVERB => {
+                            f.values[REVERB_PRE_EQ + POWER] > 0.001
+                                && f.values[REVERB_PRE_EQ + 5] > 0.001
+                        }
+                        _ => false,
+                    };
+                    button_sized(
+                        d,
+                        gb,
+                        match u {
+                            VOCODER => "Bands",
+                            SHAPER => "Curve",
+                            _ => "Pre EQ",
+                        },
+                        COLORS[u],
+                        pre_on,
+                        10.5,
+                    );
+                    d.dimmed = prev_dim;
+                }
+
+                // Compact live preview for active collapsed units
+                if !d.dimmed {
+                    display(
+                        d,
+                        (260., top + 4., 96., 20.),
+                        u,
+                        f,
+                        &design.input,
+                        design.chorus_mode,
+                        if wet { c } else { tint(c, 0.54) },
+                    );
+                }
+
+                // Show colored modulation route dots across parameters if modulated
+                if modulated {
+                    let prev_dim = d.dimmed;
+                    d.dimmed = dimmed;
+                    let mut dx = if !d.dimmed { 368. } else { 264. };
+                    let mut shown = 0usize;
+                    for s in 0..SOURCES.len() {
+                        let has = (0..STRIDE).any(|col| {
+                            p.depth[s][base + col].abs() > 1e-5
+                                && (design.modifiers.get(s, base + col) & crate::modulation::MUTE)
+                                    == 0
+                        }) || (u == SHAPER
+                            && (SHAPE..SHAPE + 9).any(|k| {
+                                p.depth[s][k].abs() > 1e-5
+                                    && (design.modifiers.get(s, k) & crate::modulation::MUTE) == 0
+                            }));
+                        if has && shown < 10 {
+                            d.circle(dx, top + h * 0.5, 2.4, SOURCE[s], true);
+                            dx += 7.;
+                            shown += 1;
+                        }
+                    }
+                    d.dimmed = prev_dim;
+                }
+
+                // Right-side compact status readout (Mix % when active, quiet Mod tag when bypassed & modulated).
+                let status_x = 844.;
+                if !d.dimmed {
+                    let mix_val = p.knobs[base + 5];
+                    let mix_txt = crate::effects::readout(base + 5, mix_val);
+                    d.with_label_font(|d| {
+                        d.text_right(
+                            status_x,
+                            top + 18.,
+                            &format!("Mix {mix_txt}"),
+                            11.,
+                            if wet { c } else { MUTED },
+                        );
+                    });
+                } else if modulated {
+                    let prev_dim = d.dimmed;
+                    d.dimmed = dimmed;
+                    d.with_label_font(|d| {
+                        d.text_right(status_x, top + 18., "Mod", 11., GOLD);
+                    });
+                    d.dimmed = prev_dim;
+                }
+                continue;
+            }
+
+            // Expanded full card (73 px)
+            let y = top + 7.;
             if !expanded {
                 grip(
                     d,
-                    26.,
+                    22.,
                     y + 25.,
                     if lifted || d.is_hovered((16., top, 270., h)) {
                         c
@@ -207,119 +662,193 @@ impl Surface {
                     },
                 );
             }
-            let slot = vis_slot;
-            let r = insert_control(slot, POWER);
-            let key = base + POWER;
-            let source = self.source();
-            let ring = source.map_or(ink, |s| SOURCE[s]);
-            if source.is_some() || d.is_hovered(r) {
+            let r = power_rect;
+            if let Some(s) = source {
+                let prev_dim = d.dimmed;
+                d.dimmed = dimmed;
+                d.outline_rounded(
+                    r.0 + 0.5,
+                    r.1 + 0.5,
+                    r.2 - 1.,
+                    r.3 - 1.,
+                    4.,
+                    tint(SOURCE[s], 0.45 + 0.48 * mod_pulse),
+                    1.1 + 0.5 * mod_pulse,
+                );
+                d.dimmed = prev_dim;
+            } else if d.is_hovered(r) {
                 d.outline(r, tint(ring, 0.68));
             }
+            let pcx = r.0 + r.2 * 0.5;
             if let Some(s) = source {
                 d.text_centered(
-                    56.,
+                    pcx,
                     y + 33.,
-                    &format!("{:+.0}", 100. * p.depth[s][key]),
+                    &format!("{:+.0}", 100. * p.depth[s][key_pow]),
                     11.,
                     ring,
                 );
             } else {
                 let cy = y + 29.;
-                d.circle(56., cy, 10., tint(ink, 0.12 + 0.11 * power), true);
+                d.circle(pcx, cy, 10., tint(ink, 0.12 + 0.11 * power), true);
                 let arc: [_; 25] = std::array::from_fn(|i| {
                     let a = TAU * (0.84 + 0.82 * i as f32 / 24.);
-                    (56. + a.cos() * 7., cy + a.sin() * 7.)
+                    (pcx + a.cos() * 7., cy + a.sin() * 7.)
                 });
                 d.poly(&arc, ink, 1.6);
-                d.line(56., cy - 9., 56., cy, ink, 1.8);
-                if let Some(s) = p.depth.iter().position(|r| r[key].abs() > 1e-5) {
-                    d.circle(66., cy - 11., 2., SOURCE[s], true);
+                d.line(pcx, cy - 9., pcx, cy, ink, 1.8);
+                if let Some(s) = p.depth.iter().position(|row| row[key_pow].abs() > 1e-5) {
+                    d.circle(pcx + 10., cy - 11., 2., SOURCE[s], true);
                 }
+            }
+            if !expanded {
+                let tog_r = rack_toggle_in(top, true);
+                let tog_ink = if d.is_hovered(tog_r) { COLORS[u] } else { MUTED };
+                disclosure_chevron(d, tog_r, true, tog_ink);
             }
             let has_routing = matches!(u, SC_COMP | SPECTRAL);
+            let is_chorus = u == CHORUS;
+            let pre_eq_bus = match u {
+                DELAY => Some(EqBus::DelayPre),
+                REVERB => Some(EqBus::ReverbPre),
+                _ => None,
+            };
+            let title_x = if expanded { 76. } else { 90. };
+            let title_max = if pre_eq_bus.is_some() {
+                60.
+            } else if has_routing {
+                80.
+            } else {
+                78.
+            };
+            let title_size = if expanded { 14. } else { 13. };
+            let fitted_title = {
+                let prev_font = d.font;
+                d.font = self.bold.get();
+                let s = d.fit_text(TITLES[u], title_max, title_size).into_owned();
+                d.font = prev_font;
+                s
+            };
             self.title(
                 d,
-                76.,
-                y + if has_routing { 17. } else { 34. },
-                TITLES[u],
-                // Reserve space for the disclosure chevron on the longest title.
-                if u == SHAPER && !expanded { 13. } else { 14. },
+                title_x,
+                y + if has_routing || is_chorus { 17. } else { 34. },
+                &fitted_title,
+                title_size,
                 if wet || d.dimmed { TEXT } else { MUTED },
             );
-            if self.eq_expanded {
-                self.title(d, EQ_MODEL.0 + 10., y + 34., "Pleasant EQ", 12., IRIS);
+            let preview = if has_routing {
+                (173., top + 7., 101., 24.)
+            } else if pre_eq_bus.is_some() {
+                insert_preview_with_pre_eq_in(top)
             } else {
-                let preview = if has_routing {
-                    (173., top + 7., 101., 24.)
+                insert_preview_in(top)
+            };
+            display(
+                d,
+                preview,
+                u,
+                f,
+                &design.input,
+                design.chorus_mode,
+                if d.dimmed {
+                    MUTED
+                } else if wet {
+                    c
                 } else {
-                    insert_preview(slot)
-                };
-                display(
-                    d,
-                    preview,
-                    u,
-                    f,
-                    &design.input,
-                    if d.dimmed {
-                        MUTED
-                    } else if wet {
-                        c
-                    } else {
-                        tint(c, 0.54)
-                    },
-                );
-                if !expanded && matches!(u, EQ | VOCODER | SHAPER) {
-                    chevron(d, (146., y + 8., 28., 42.), ink);
-                    if d.is_hovered(eq_link(slot)) {
-                        d.outline(preview, c);
-                    }
+                    tint(c, 0.54)
+                },
+            );
+            if !expanded && matches!(u, VOCODER | SHAPER) {
+                if d.is_hovered(eq_link_in(top)) {
+                    d.outline(preview, c);
                 }
-                if has_routing {
-                    let previous = d.dimmed;
+                chevron(d, (preview.0 + preview.2 - 18., preview.1, 18., 16.), ink);
+            }
+            if !expanded {
+                if let Some(bus) = pre_eq_bus {
+                    let prev_dim = d.dimmed;
                     d.dimmed = dimmed;
-                    choices::select(
-                        d,
-                        rack_mode_chip(slot),
-                        if u == SC_COMP {
-                            design.input.sc_source.label()
-                        } else {
-                            design.input.spectral_mode.label()
-                        },
-                        COLORS[u],
-                        false,
-                    );
-                    if u == SC_COMP {
-                        let listening = matches!(self.drag, Some(Drag::ScListen));
-                        button(
-                            d,
-                            rack_listen(slot),
-                            if listening { "Listening" } else { "Listen" },
-                            GOLD,
-                            listening,
-                        );
-                    } else {
-                        let aux = design.input.spectral_source == 0;
-                        choices::select(
-                            d,
-                            rack_source(slot),
-                            if aux { "Aux In" } else { "Main In" },
-                            SOURCE[if aux { AUX_MOD } else { MAIN_MOD }],
-                            true,
-                        );
-                    }
-                    d.dimmed = previous;
+                    self.draw_pre_eq_mini_btn(d, rack_pre_eq_btn_in(top), bus, f, COLORS[u]);
+                    d.dimmed = prev_dim;
                 }
             }
-            let divider = insert_control(slot, 5).0 - 9.;
+            if is_chorus {
+                let prev_dim = d.dimmed;
+                d.dimmed = dimmed;
+                choices::select(
+                    d,
+                    rack_chorus_chip_in(top),
+                    design.chorus_mode.label(),
+                    COLORS[CHORUS],
+                    design.chorus_mode != ChorusMode::Modern,
+                );
+                d.dimmed = prev_dim;
+            }
+            if has_routing {
+                let previous = d.dimmed;
+                d.dimmed = dimmed;
+                choices::select(
+                    d,
+                    rack_mode_chip_in(top),
+                    if u == SC_COMP {
+                        design.input.sc_source.label()
+                    } else {
+                        design.input.spectral_mode.label()
+                    },
+                    COLORS[u],
+                    false,
+                );
+                if u == SC_COMP {
+                    let listening = matches!(self.drag, Some(Drag::ScListen));
+                    button(
+                        d,
+                        rack_listen_in(top),
+                        if listening { "Listening" } else { "Listen" },
+                        GOLD,
+                        listening,
+                    );
+                } else {
+                    let aux = design.input.spectral_source == 0;
+                    choices::select(
+                        d,
+                        rack_source_in(top),
+                        if aux { "Aux In" } else { "Main In" },
+                        SOURCE[if aux { AUX_MOD } else { MAIN_MOD }],
+                        true,
+                    );
+                }
+                d.dimmed = previous;
+            }
+            let divider = insert_control_in(top, true, 5).0 - 9.;
             d.line(divider, y + 6., divider, y + 52., LINE, 1.);
-            for (i, name) in LABELS[u].iter().enumerate() {
+            for i in 0..6 {
+                let name = unit_label(u, i, design.chorus_mode);
                 let key = base + i;
-                let r = insert_control(slot, i);
+                let r = insert_control_in(top, true, i);
                 let (x, y, w, h) = r;
                 let n = p.knobs[key];
                 let (value, pos, col) = if let Some(s) = source {
                     let depth = p.depth[s][key];
-                    d.outline(r, tint(SOURCE[s], if d.is_hovered(r) { 0.9 } else { 0.42 }));
+                    let prev_dim = d.dimmed;
+                    d.dimmed = dimmed;
+                    d.outline_rounded(
+                        r.0 + 0.5,
+                        r.1 + 0.5,
+                        r.2 - 1.,
+                        r.3 - 1.,
+                        4.,
+                        tint(
+                            SOURCE[s],
+                            if d.is_hovered(r) {
+                                0.92
+                            } else {
+                                0.30 + 0.38 * mod_pulse
+                            },
+                        ),
+                        if d.is_hovered(r) { 1.4 } else { 1.0 + 0.4 * mod_pulse },
+                    );
+                    d.dimmed = prev_dim;
                     (
                         format!("{:+.0}%", depth * 100.),
                         0.5 + depth * 0.5,
@@ -327,7 +856,7 @@ impl Surface {
                     )
                 } else {
                     (
-                        crate::effects::readout(key, n),
+                        crate::effects::readout_with_mode(key, n, design.chorus_mode),
                         n,
                         if wet || i == 5 || d.is_hovered(r) {
                             c
@@ -348,28 +877,6 @@ impl Surface {
                     MUTED
                 };
                 d.with_label_font(|d| d.text_centered(center, y + 14., name, 12.5, text));
-                if key == J_MODE && source.is_none() {
-                    let manual = crate::studio::pick(n, J_MODES.len());
-                    let live = crate::studio::pick(f.values[key], J_MODES.len());
-                    let label = if manual != live {
-                        format!("{value} → {}", J_MODES[live])
-                    } else {
-                        value
-                    };
-                    choices::select(d, (x, y + 19., w, 26.), &label, col, manual != live);
-                    for (s, &accent) in SOURCE.iter().enumerate() {
-                        if p.depth[s][key].abs() > 1e-5 {
-                            d.circle(
-                                x + 5. + s as f32 * (w - 10.) / SOURCE.len() as f32,
-                                y + h - 3.,
-                                1.5,
-                                accent,
-                                true,
-                            );
-                        }
-                    }
-                    continue;
-                }
                 d.text_centered(center, y + h - 6., &value, 12., col);
                 let left = x + 6.;
                 let span = w - 12.;
@@ -383,7 +890,11 @@ impl Surface {
                 };
                 let end = left + span * pos;
                 let cy = y + 26.;
-                let style = TRACKS[u][i];
+                let style = if u == CHORUS && design.chorus_mode != ChorusMode::Modern {
+                    ANALOG_CHORUS_TRACKS[i]
+                } else {
+                    TRACKS[u][i]
+                };
                 let animated = matches!(style, tracks::Track::Stereo | tracks::Track::Phase);
                 let live = source.is_none() && (f.values[key] - n).abs() > 0.002;
                 let position = if animated && live && f.voices > 0 && !d.is_hovered(r) {
@@ -407,12 +918,25 @@ impl Surface {
                 }
             }
         }
+        if !expanded {
+            d.reset_scissor();
+        }
         d.dimmed = dimmed;
         d.oy = origin;
         d.hover = hover;
         d.alpha_mul = alpha;
     }
 }
+
+const EQ_TRACKS: [tracks::Track; 6] = {
+    use tracks::Track::*;
+    [Level, Frequency, Level, Q, Level, Mix]
+};
+
+const ANALOG_CHORUS_TRACKS: [tracks::Track; 6] = {
+    use tracks::Track::*;
+    [Rate, Depth, Frequency, Stereo, Level, Mix]
+};
 
 // Match the parameter order in effects::LABELS. Moving an insert never
 // changes its controls, and related parameters share the same visual scale.
@@ -424,13 +948,11 @@ const TRACKS: [[tracks::Track; 6]; UNITS] = {
         [Rate, Depth, Time, Phase, Feedback, Mix],
         [Time, Feedback, PingPong, CutLow, CutHigh, Mix],
         [Depth, Decay, CutHigh, Stereo, Time, Mix],
-        [Level, Frequency, Level, Q, Level, Mix],
         [Level, Ratio, Attack, Decay, Level, Mix],
         [Level, Ratio, Attack, Decay, Frequency, Mix],
         [Frequency, Attack, Decay, Depth, Depth, Mix],
         [Depth, Level, Attack, Decay, Depth, Mix],
         [Level, Level, Depth, Depth, Level, Mix],
-        [Level, Rate, Depth, Stereo, Level, Mix],
         [Time, CutLow, Stereo, Stereo, CutHigh, Mix],
         [Depth, Stereo, Depth, SpectralTilt, Stereo, Mix],
         [Depth, Depth, Level, Rate, CutHigh, Mix],
@@ -460,7 +982,15 @@ fn missing_bus(u: usize, f: &Frame, input: &crate::input::InputDesign) -> Option
     }
 }
 
-fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::InputDesign, c: Ink) {
+fn display(
+    d: &mut Draw,
+    r: Rect,
+    u: usize,
+    f: &Frame,
+    input: &crate::input::InputDesign,
+    chorus_mode: ChorusMode,
+    c: Ink,
+) {
     let (x, y, w, h) = r;
     let k = &f.values[effect(u)..];
     let mid = y + h / 2.;
@@ -500,25 +1030,6 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::Inp
                     )
                 });
                 d.poly(&pts, tint(c, 1. - side * 0.6), 1.5);
-            }
-        }
-        J_CHORUS => {
-            let mode = scale(u, 0, k[0]) as usize;
-            let depth = scale(u, 2, k[2]);
-            // Compress the time scale of the fast shared sweep so the two
-            // individual delay paths remain legible in the small preview.
-            let cycles = [1., 1.68, 3.][mode];
-            for side in [1, 0] {
-                let points: [_; 81] = std::array::from_fn(|i| {
-                    let t = i as f32 / 80.;
-                    let delays = j_sweep(mode, f.effects.j_phase + cycles * t, depth);
-                    let avg = 0.5 * (delays[0] + delays[1]);
-                    let v = avg + k[3] * (delays[side] - avg);
-                    let span = if mode == 2 { 1. } else { 7.5 };
-                    (x + 3. + (w - 6.) * t, mid - v * h / span)
-                });
-                d.poly(&points, tint(c, if side == 0 { 1. } else { 0.5 }), 1.55);
-                d.circle(points[0].0, points[0].1, 2., c, true);
             }
         }
         STEREOIZER => {
@@ -604,14 +1115,32 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::Inp
             d.circle(pts[35].0, pts[35].1, 2.3 + bloom * 1.5, c, true);
         }
         CHORUS => {
-            for side in [1., 0.] {
-                let pts: [_; 51] = std::array::from_fn(|i| {
-                    let t = i as f32 / 50.;
-                    let a = TAU * (t + f.effects.phases[u] + side * k[3] * 0.5);
-                    (x + 3. + (w - 6.) * t, mid - a.sin() * k[1] * (h * 0.42))
-                });
-                d.poly(&pts, tint(c, 1. - side * 0.53), 1.6);
-                d.circle(pts[0].0, pts[0].1, 2.2, c, true);
+            if let Some(mode) = chorus_mode.analog_index() {
+                let depth = scale_analog_chorus(1, k[1]);
+                let cycles = [1., 1.68, 3.][mode];
+                for side in [1, 0] {
+                    let points: [_; 81] = std::array::from_fn(|i| {
+                        let t = i as f32 / 80.;
+                        let delays =
+                            analog_chorus_sweep(mode, f.effects.analog_chorus_phase + cycles * t, depth);
+                        let avg = 0.5 * (delays[0] + delays[1]);
+                        let v = avg + k[3] * (delays[side] - avg);
+                        let span = if mode == 2 { 1. } else { 7.5 };
+                        (x + 3. + (w - 6.) * t, mid - v * h / span)
+                    });
+                    d.poly(&points, tint(c, if side == 0 { 1. } else { 0.5 }), 1.55);
+                    d.circle(points[0].0, points[0].1, 2., c, true);
+                }
+            } else {
+                for side in [1., 0.] {
+                    let pts: [_; 51] = std::array::from_fn(|i| {
+                        let t = i as f32 / 50.;
+                        let a = TAU * (t + f.effects.phases[u] + side * k[3] * 0.5);
+                        (x + 3. + (w - 6.) * t, mid - a.sin() * k[1] * (h * 0.42))
+                    });
+                    d.poly(&pts, tint(c, 1. - side * 0.53), 1.6);
+                    d.circle(pts[0].0, pts[0].1, 2.2, c, true);
+                }
             }
         }
         DELAY => {
@@ -648,18 +1177,6 @@ fn display(d: &mut Draw, r: Rect, u: usize, f: &Frame, input: &crate::input::Inp
                     1.3,
                 );
             }
-        }
-        EQ => {
-            let tone = crate::effects::EqResponse::new(k, f.rate);
-            let pts: [_; 65] = std::array::from_fn(|i| {
-                let t = i as f32 / 64.;
-                let gain = tone.magnitude(25. * 720f32.powf(t), k[5]);
-                (
-                    x + 2. + (w - 4.) * t,
-                    mid - 18. * gain.log10().clamp(-1., 1.),
-                )
-            });
-            plots::glow(d, &pts, c);
         }
         COMP | SC_COMP => {
             let reduction = if u == SC_COMP {
@@ -788,7 +1305,7 @@ impl Surface {
             d.text(x + 157., 552., "Frozen envelope", 11.5, TEXT);
         });
         let status = if f.values[effect(VOCODER) + POWER] <= 0.001 {
-            "Bypassed".into()
+            String::new()
         } else if f.values[effect(VOCODER) + 5] <= 0.001 {
             "Mix 0%".into()
         } else {

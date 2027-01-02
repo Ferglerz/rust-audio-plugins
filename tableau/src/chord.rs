@@ -3,7 +3,7 @@
 use crate::{
     engine::AUDITION,
     modulation::AmpRouting,
-    patch::{seconds, ADSR, AUX, N},
+    patch::{seconds, ADSR, AMP_LINK, AUX, LINK_ADSR, N},
     performance::Key,
     voice::{Envelope, Voice},
 };
@@ -198,13 +198,13 @@ impl Chord {
                 }
                 n.voice = None;
                 let speed = fallback.get_or_insert_with(|| {
-                    ADSR.map(|a| [a, a + 1, a + 3].map(|i| dt / seconds(knobs[i])))
+                    crate::voice::contour_speeds(knobs, dt)
                 });
                 let step = if n.state == State::Release { -dt } else { dt };
                 n.gate = (n.gate + 1000. * step).clamp(0., 1.);
                 let mut alive = false;
                 for (i, env) in n.envelopes.iter_mut().enumerate() {
-                    alive |= env.advance(speed[i], knobs[ADSR[i] + 2]);
+                    alive |= env.advance(i, speed, knobs, dt);
                 }
                 if !alive && n.gate == 0. {
                     return false;
@@ -249,6 +249,7 @@ impl Chord {
             let rate = rates[release].get_or_insert_with(|| {
                 let stage = 3 * release;
                 let mean = ADSR.iter().map(|a| seconds(knobs[a + stage])).sum::<f32>() * 0.25;
+                let mean = mean + (seconds(knobs[LINK_ADSR + stage]) - mean) * knobs[AMP_LINK];
                 1. - (-4.60517 * dt / mean).exp()
             });
             *v += (x - *v) * *rate;

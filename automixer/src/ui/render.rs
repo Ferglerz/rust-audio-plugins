@@ -343,6 +343,7 @@ impl AutomixerView {
         let p = &self.network.params;
         d.editor_header(SIZE.0, HEADER_H, "AUTOMIXER", MARGIN, true);
         d.appearance_button(THEME, prefs().label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
 
         let monitor = self.network.monitor(self.network.now_ms());
         let mut slots = [0usize; CAPACITY];
@@ -1204,6 +1205,9 @@ impl AutomixerView {
         }
         if inside(point, Self::module_cog(GAIN_MODULE)) {
             return "Open gain-sharing chorus and activity detection settings. These also apply when spectral processing is on.";
+        }
+        if inside(point, FULLSCREEN) {
+            return pleasant_ui::editor::FULLSCREEN_HELP;
         }
         if inside(point, THEME) {
             return "Cycle Dark, Light, and Auto appearance.";

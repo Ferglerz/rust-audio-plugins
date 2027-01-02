@@ -49,11 +49,14 @@ pleasant_ui::appearance_store!("Flattery");
 
 const HEADER_HEIGHT: f32 = 70.0;
 const PRESET_BUTTON: (f32, f32, f32, f32) = (196.0, 22.0, 176.0, 26.0);
-const THEME_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 72.0, 22.0, 72.0, 26.0);
-const BYPASS_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 154.0, 22.0, 72.0, 26.0);
-const DELTA_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 228.0, 22.0, 64.0, 26.0);
-const AUTO_GAIN_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 324.0, 22.0, 86.0, 26.0);
-const QUALITY_BUTTON: (f32, f32, f32, f32) = (WINDOW_W - EDGE_PAD - 418.0, 22.0, 84.0, 26.0);
+const WINDOW_BUTTONS: (pleasant_ui::layout::Rect, pleasant_ui::layout::Rect) =
+    pleasant_ui::layout::window_buttons(WINDOW_W - EDGE_PAD, 22., 72., 26.);
+const THEME_BUTTON: pleasant_ui::layout::Rect = WINDOW_BUTTONS.0;
+const FULLSCREEN: pleasant_ui::layout::Rect = WINDOW_BUTTONS.1;
+const BYPASS_BUTTON: (f32, f32, f32, f32) = (THEME_BUTTON.0 - 82.0, 22.0, 72.0, 26.0);
+const DELTA_BUTTON: (f32, f32, f32, f32) = (THEME_BUTTON.0 - 156.0, 22.0, 64.0, 26.0);
+const AUTO_GAIN_BUTTON: (f32, f32, f32, f32) = (THEME_BUTTON.0 - 252.0, 22.0, 86.0, 26.0);
+const QUALITY_BUTTON: (f32, f32, f32, f32) = (THEME_BUTTON.0 - 346.0, 22.0, 84.0, 26.0);
 const KNOB_SIZE: f32 = 104.0;
 const SIDE_BTN_H: f32 = 28.0;
 

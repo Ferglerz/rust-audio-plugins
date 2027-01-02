@@ -25,7 +25,7 @@ pub const CORE_RES_WARP: usize = 20;
 pub const CORES: [&str; 21] = [
     "SVF 12", "Cascade 24", "Notch", "Bell",
     "SEM", "Transistor", "IR3109", "CEM3320", "SSM2040", "OTA", "Diode", "K35",
-    "Comb +", "Comb −", "String", "Pipe", "Formant", "Bank", "Harmonic",
+    "Comb +", "Comb −", "String", "Pipe", "Formant", "Galaxy", "Harmonic",
     "Cut warp", "Res warp",
 ];
 pub const fn core_value(index: usize) -> f32 {
@@ -60,7 +60,6 @@ pub fn pick(n: f32, len: usize) -> usize {
 }
 pub fn choices(i: usize) -> Option<&'static [&'static str]> {
     Some(match i {
-        crate::effects::J_MODE => &crate::effects::J_MODES,
         CHAIN_ORDER => &[
             "F1 → F2 → F3",
             "F1 → F3 → F2",
@@ -220,6 +219,10 @@ fn default_orbit_points() -> [[f32; 2]; ORBIT_POINTS] {
     [[0.; 2]; ORBIT_POINTS]
 }
 
+fn default_orbit_times() -> [f32; ORBIT_POINTS] {
+    [0.; ORBIT_POINTS]
+}
+
 fn save_orbit_points<S: serde::Serializer>(
     points: &[[f32; 2]; ORBIT_POINTS],
     s: S,
@@ -239,6 +242,25 @@ fn load_orbit_points<'de, D: serde::Deserializer<'de>>(
     Ok(out)
 }
 
+fn save_orbit_times<S: serde::Serializer>(
+    times: &[f32; ORBIT_POINTS],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    times.as_slice().serialize(s)
+}
+
+fn load_orbit_times<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<[f32; ORBIT_POINTS], D::Error> {
+    let v = Vec::<f32>::deserialize(d)?;
+    if v.len() > ORBIT_POINTS {
+        return Err(serde::de::Error::custom("too many orbit times"));
+    }
+    let mut out = [0.; ORBIT_POINTS];
+    out[..v.len()].copy_from_slice(&v);
+    Ok(out)
+}
+
 #[inline]
 fn gravity_falloff(dist: f32, radius: f32) -> f32 {
     if dist >= radius || radius <= 1e-6 {
@@ -251,9 +273,11 @@ fn gravity_falloff(dist: f32, radius: f32) -> f32 {
 #[inline]
 fn clamp_bend(a: [f32; 2], b: [f32; 2], bend: [f32; 2]) -> [f32; 2] {
     let chord = (b[0] - a[0]).hypot(b[1] - a[1]);
-    let max_len = (0.75 * chord).max(0.08).min(0.6);
+    let max_len = (0.48 * chord).min(0.45);
     let len = bend[0].hypot(bend[1]);
-    if len > max_len && len > 1e-6 {
+    if max_len <= 1e-6 {
+        [0.; 2]
+    } else if len > max_len && len > 1e-6 {
         let s = max_len / len;
         [bend[0] * s, bend[1] * s]
     } else {
@@ -280,6 +304,12 @@ pub struct OrbitGlide {
     prev_target: [f32; 2],
     remaining: f32,
     initialized: bool,
+    was_manual: bool,
+    returning: bool,
+    return_start: [f32; 2],
+    return_t: f32,
+    return_elapsed: f32,
+    return_duration: f32,
 }
 
 impl OrbitGlide {
@@ -298,7 +328,7 @@ impl OrbitGlide {
     }
 
     pub fn is_gliding(&self) -> bool {
-        self.remaining > 0.
+        self.remaining > 0. || self.returning || self.was_manual
     }
 
     pub fn step(&mut self, target: [f32; 2], dt: f32, fade_s: f32) -> [f32; 2] {
@@ -324,6 +354,107 @@ impl OrbitGlide {
             self.current = target;
         }
         self.current
+    }
+
+    /// Step orbit position with optional live manual override.
+    /// Manual movement never stops orbit playback; releasing manual control
+    /// uses `fade_s` (Jump Speed) to pull from the release point onto the closest
+    /// point on the orbit and slide along the orbit into the current moving point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_orbit(
+        &mut self,
+        pad: &Pad,
+        k: &[f32; N],
+        phase: f32,
+        note: u8,
+        manual: Option<[f32; 2]>,
+        dt: f32,
+        fade_s: f32,
+    ) -> [f32; 2] {
+        let base_xy = pad.base_xy(k, phase, note);
+        if let Some(m_xy) = manual {
+            self.returning = false;
+            if !self.was_manual {
+                if self.initialized && fade_s > 0.001 {
+                    let jump = (m_xy[0] - self.current[0]).hypot(m_xy[1] - self.current[1]);
+                    if jump > ORBIT_JUMP_THRESHOLD {
+                        let duration = (fade_s * jump.clamp(0.15, 1.0)).max(dt);
+                        self.remaining = self.remaining.max(duration);
+                    }
+                }
+                self.was_manual = true;
+            }
+            return self.step(m_xy, dt, fade_s);
+        }
+
+        if self.was_manual {
+            self.was_manual = false;
+            if self.initialized && pad.is_path_playing(k) {
+                if fade_s > 0.001 {
+                    self.returning = true;
+                    self.return_start = self.current;
+                    self.return_t = pad.closest_t(k, self.current);
+                    self.return_elapsed = 0.;
+                    self.return_duration = fade_s.max(dt);
+                    self.remaining = 0.;
+                } else {
+                    self.returning = false;
+                    self.remaining = 0.;
+                    self.current = base_xy;
+                    self.prev_target = base_xy;
+                    return self.current;
+                }
+            }
+        }
+
+        if self.returning {
+            if !pad.is_path_playing(k) || self.return_duration <= 1e-4 {
+                self.returning = false;
+                self.current = base_xy;
+                self.prev_target = base_xy;
+                return self.current;
+            }
+            self.return_elapsed += dt;
+            if self.return_elapsed >= self.return_duration {
+                self.returning = false;
+                self.current = base_xy;
+                self.prev_target = base_xy;
+                return self.current;
+            }
+            let u = (self.return_elapsed / self.return_duration).clamp(0., 1.);
+            let rem = (self.return_duration - self.return_elapsed).max(dt);
+            if let Some(t_live) = pad.continuous_curve_t(k, phase, note) {
+                let mut delta = t_live - self.return_t;
+                if pad.closed {
+                    delta = (delta + 0.5).rem_euclid(1.0) - 0.5;
+                }
+                let step_frac = (dt / rem).min(1.0);
+                self.return_t += delta * step_frac;
+                if pad.closed {
+                    self.return_t = self.return_t.rem_euclid(1.0);
+                } else {
+                    self.return_t = self.return_t.clamp(0., 1.);
+                }
+                let orbit_pt = pad.eval_at_t(k, self.return_t);
+                // Ease-out pull rapidly draws the cursor onto the orbit track from the
+                // closest point while `return_t` sweeps it smoothly into the live orbit head.
+                let pull = 1. - (1. - u) * (1. - u);
+                self.current = [
+                    self.return_start[0] + pull * (orbit_pt[0] - self.return_start[0]),
+                    self.return_start[1] + pull * (orbit_pt[1] - self.return_start[1]),
+                ];
+            } else {
+                let s = u * u * (3. - 2. * u);
+                self.current = [
+                    self.return_start[0] + s * (base_xy[0] - self.return_start[0]),
+                    self.return_start[1] + s * (base_xy[1] - self.return_start[1]),
+                ];
+            }
+            self.prev_target = base_xy;
+            return self.current;
+        }
+
+        self.step(base_xy, dt, fade_s)
     }
 }
 
@@ -454,6 +585,14 @@ pub struct Pad {
         deserialize_with = "load_orbit_points"
     )]
     pub bends: [[f32; 2]; ORBIT_POINTS],
+    #[serde(
+        default = "default_orbit_times",
+        serialize_with = "save_orbit_times",
+        deserialize_with = "load_orbit_times"
+    )]
+    pub times: [f32; ORBIT_POINTS],
+    #[serde(default)]
+    pub recorded_secs: f32,
     pub count: u8,
     #[serde(default)]
     pub paused: bool,
@@ -476,6 +615,8 @@ impl Default for Pad {
             disabled: [false; SLOTS.len()],
             path: [[0.; 2]; ORBIT_POINTS],
             bends: [[0.; 2]; ORBIT_POINTS],
+            times: [0.; ORBIT_POINTS],
+            recorded_secs: 0.,
             count: 0,
             paused: false,
             closed: false,
@@ -523,6 +664,141 @@ impl Pad {
         self.count = 0;
         self.closed = false;
         self.bends = [[0.; 2]; ORBIT_POINTS];
+        self.times = [0.; ORBIT_POINTS];
+        self.recorded_secs = 0.;
+    }
+
+    pub fn has_recorded_timing(&self) -> bool {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        n >= 2 && self.times[n - 1] > 1e-4
+    }
+
+    pub fn is_path_playing(&self, k: &[f32; N]) -> bool {
+        pick(k[199], 6) != 0 && (self.count as usize).min(ORBIT_POINTS) >= 2
+    }
+
+    /// Commit a timestamped recorded drag (`(elapsed_s, [x, y])`) into the pad,
+    /// preserving exact speed variations, pauses/holds, and smooth curves.
+    pub fn record_timed_stroke(&mut self, raw: &[(f32, [f32; 2])]) {
+        self.clear_path();
+        if raw.len() < 2 {
+            if let Some(&(_, pt)) = raw.first() {
+                self.path[0] = pt;
+                self.count = 1;
+            }
+            return;
+        }
+        let Some(&(t_end, last_xy)) = raw.last() else {
+            return;
+        };
+        let t0 = raw[0].0;
+        let total = (t_end - t0).max(0.05);
+        // Collapse interior points of strictly stationary holds while preserving
+        // exact hold start and hold end timestamps.
+        let mut pts: Vec<(f32, [f32; 2], [f32; 2])> = Vec::with_capacity(raw.len());
+        for &(t, xy) in raw {
+            let tn = ((t - t0) / total).clamp(0., 1.);
+            if pts.len() >= 2 {
+                let prev = pts[pts.len() - 1];
+                let prev2 = pts[pts.len() - 2];
+                let d1 = (xy[0] - prev.1[0]).hypot(xy[1] - prev.1[1]);
+                let d0 = (prev.1[0] - prev2.1[0]).hypot(prev.1[1] - prev2.1[1]);
+                if d0 < 0.0015 && d1 < 0.0015 {
+                    if let Some(last_pt) = pts.last_mut() {
+                        last_pt.0 = tn;
+                    }
+                    continue;
+                }
+            }
+            pts.push((tn, xy, [0.; 2]));
+        }
+        if pts.len() < 2 {
+            pts.push((1.0, last_xy, [0.; 2]));
+        }
+        // Fit initial smooth bends on moving segments; keep stationary holds dead flat.
+        for i in 0..pts.len().saturating_sub(1) {
+            let a = pts[i].1;
+            let b = pts[i + 1].1;
+            if (b[0] - a[0]).hypot(b[1] - a[1]) < 0.004 {
+                pts[i].2 = [0.; 2];
+                continue;
+            }
+            let prev = if i > 0 { pts[i - 1].1 } else { a };
+            let next = if i + 2 < pts.len() { pts[i + 2].1 } else { b };
+            let t_in = [0.5 * (b[0] - prev[0]), 0.5 * (b[1] - prev[1])];
+            let t_out = [0.5 * (next[0] - a[0]), 0.5 * (next[1] - a[1])];
+            pts[i].2 = clamp_bend(a, b, [0.25 * (t_in[0] - t_out[0]), 0.25 * (t_in[1] - t_out[1])]);
+        }
+        // Spatiotemporal simplification: preserve timing and pauses faithfully while
+        // reducing dense mouse-move streams to fit within `ORBIT_POINTS`.
+        while pts.len() > ORBIT_POINTS {
+            let mut best_k = None;
+            let mut best_err = f32::INFINITY;
+            let mut best_bend = [0.; 2];
+            for k in 1..pts.len() - 1 {
+                let (ta, a, b0) = pts[k - 1];
+                let (tm, m, b1) = pts[k];
+                let (tb, b, _) = pts[k + 1];
+                let dt = (tb - ta).max(1e-6);
+                let um = ((tm - ta) / dt).clamp(0.02, 0.98);
+                let chord_m = [a[0] + um * (b[0] - a[0]), a[1] + um * (b[1] - a[1])];
+                let denom = (2. * um * (1. - um)).max(0.15);
+                let cand_bend = clamp_bend(
+                    a,
+                    b,
+                    [(m[0] - chord_m[0]) / denom, (m[1] - chord_m[1]) / denom],
+                );
+                let q1_old = eval_quad(a, m, b0, 0.5);
+                let q2_old = eval_quad(m, b, b1, 0.5);
+                let q1_new = eval_quad(a, b, cand_bend, 0.5 * um);
+                let q2_new = eval_quad(a, b, cand_bend, um + 0.5 * (1. - um));
+                let mid_new = eval_quad(a, b, cand_bend, um);
+                let e0 = (q1_old[0] - q1_new[0]).hypot(q1_old[1] - q1_new[1]);
+                let e1 = (q2_old[0] - q2_new[0]).hypot(q2_old[1] - q2_new[1]);
+                let em = (m[0] - mid_new[0]).hypot(m[1] - mid_new[1]);
+                let err = e0.max(e1).max(em);
+                if err < best_err {
+                    best_err = err;
+                    best_k = Some(k);
+                    best_bend = cand_bend;
+                }
+            }
+            let Some(k) = best_k else {
+                break;
+            };
+            pts[k - 1].2 = best_bend;
+            pts.remove(k);
+        }
+        let n = pts.len().min(ORBIT_POINTS);
+        for (i, &(tn, xy, bend)) in pts.iter().take(n).enumerate() {
+            self.path[i] = xy;
+            self.times[i] = tn;
+            self.bends[i] = if i + 1 < n { bend } else { [0.; 2] };
+        }
+        self.times[0] = 0.;
+        self.times[n - 1] = 1.;
+        for i in 1..n {
+            if self.times[i] < self.times[i - 1] {
+                self.times[i] = self.times[i - 1];
+            }
+        }
+        self.count = n as u8;
+        self.recorded_secs = total.clamp(0.05, 60.0);
+        // Auto-close recorded loops when the endpoint returns very close to the start
+        // after tracing a genuine path.
+        let mut travel = 0.0f32;
+        let mut max_span = 0.0f32;
+        for i in 1..n {
+            travel += (self.path[i][0] - self.path[i - 1][0])
+                .hypot(self.path[i][1] - self.path[i - 1][1]);
+            max_span = max_span.max(
+                (self.path[i][0] - self.path[0][0]).hypot(self.path[i][1] - self.path[0][1]),
+            );
+        }
+        let end_gap = (self.path[n - 1][0] - self.path[0][0])
+            .hypot(self.path[n - 1][1] - self.path[0][1]);
+        let auto_close = n >= 3 && travel >= 0.14 && max_span >= 0.09 && end_gap <= 0.085;
+        self.set_closed(auto_close);
     }
 
     /// Record a new drawn point. As older strokes accumulate, progressively
@@ -681,25 +957,152 @@ impl Pad {
         self.count = n as u8;
     }
 
+    /// Fraction of the loop period spent on the closing segment for timed closed loops,
+    /// proportional to the closing gap vs the recorded path length so playback speed stays uniform.
+    pub fn close_time_fraction(&self) -> f32 {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if !self.closed || n < 2 || !self.has_recorded_timing() {
+            return 0.;
+        }
+        let gap = (self.path[n - 1][0] - self.path[0][0])
+            .hypot(self.path[n - 1][1] - self.path[0][1]);
+        if gap < 0.005 {
+            return 0.001;
+        }
+        let mut path_len = 0.0f32;
+        for i in 1..n {
+            path_len += (self.path[i][0] - self.path[i - 1][0])
+                .hypot(self.path[i][1] - self.path[i - 1][1]);
+        }
+        if path_len <= 1e-4 {
+            return (1.0 / n as f32).clamp(0.02, 0.12);
+        }
+        (gap / (path_len + gap)).clamp(0.005, 0.28)
+    }
+
+    /// Full loop duration in seconds including the proportional closing segment when closed.
+    pub fn effective_recorded_secs(&self) -> f32 {
+        if self.recorded_secs <= 0. {
+            return 0.;
+        }
+        let close = self.close_time_fraction();
+        (self.recorded_secs / (1.0 - close).max(0.5)).clamp(0.05, 60.0)
+    }
+
+    pub fn eval_at_t(&self, k: &[f32; N], t: f32) -> [f32; 2] {
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if n < 2 {
+            return [k[196], k[197]];
+        }
+        let t = t.clamp(0., 1.);
+        let pt = if self.has_recorded_timing() {
+            if self.closed {
+                let close_frac = self.close_time_fraction();
+                let open_span = (1.0 - close_frac).max(1e-4);
+                if t >= open_span {
+                    let u = ((t - open_span) / close_frac.max(1e-4)).clamp(0., 1.);
+                    self.eval_segment(n - 1, u)
+                } else {
+                    self.eval_timed_open(n, (t / open_span).clamp(0., 1.))
+                }
+            } else {
+                self.eval_timed_open(n, t)
+            }
+        } else {
+            let segs = self.segment_count();
+            let p = t * segs as f32;
+            let seg = (p as usize).min(segs - 1);
+            let u = (p - seg as f32).clamp(0., 1.);
+            self.eval_segment(seg, u)
+        };
+        // Unrestricted 2D space: allow X/Y offset to translate freely without clamping.
+        [pt[0] + k[196] - 0.5, pt[1] + k[197] - 0.5]
+    }
+
+    fn eval_timed_open(&self, n: usize, t: f32) -> [f32; 2] {
+        let times = &self.times[..n];
+        if t <= times[0] {
+            return self.path[0];
+        }
+        if t >= times[n - 1] {
+            return self.path[n - 1];
+        }
+        let idx = times.partition_point(|&v| v <= t).saturating_sub(1).min(n - 2);
+        let t0 = times[idx];
+        let t1 = times[idx + 1];
+        let dt = t1 - t0;
+        let u = if dt > 1e-6 { ((t - t0) / dt).clamp(0., 1.) } else { 0. };
+        self.eval_segment(idx, u)
+    }
+
+    /// Curve parameter `t` in `[0, 1]` for continuous playback modes (`None` for Manual/Random).
+    pub fn continuous_curve_t(&self, k: &[f32; N], phase: f32, note: u8) -> Option<f32> {
+        let m = pick(k[199], 6);
+        let n = (self.count as usize).min(ORBIT_POINTS);
+        if m == 0 || m == 4 || n < 2 {
+            return None;
+        }
+        let p = (phase + k[201] * (note as f32 / 12.)).fract();
+        Some(match m {
+            2 => 1. - p,
+            3 => 1. - (2. * p - 1.).abs(),
+            _ => p,
+        })
+    }
+
+    /// Find the curve parameter `t` in `[0, 1]` of the closest point on the orbit to `target`.
+    pub fn closest_t(&self, k: &[f32; N], target: [f32; 2]) -> f32 {
+        let segs = self.segment_count();
+        if segs == 0 {
+            return 0.;
+        }
+        let samples = (segs * 8).clamp(48, 256);
+        let mut best_t = 0.0f32;
+        let mut best_d2 = f32::INFINITY;
+        for i in 0..=samples {
+            let t = i as f32 / samples as f32;
+            let pt = self.eval_at_t(k, t);
+            let dx = pt[0] - target[0];
+            let dy = pt[1] - target[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_t = t;
+            }
+        }
+        // Local golden-section / ternary refinement around the best coarse sample.
+        let step = 1.0 / samples as f32;
+        let mut lo = (best_t - step).max(0.);
+        let mut hi = (best_t + step).min(1.);
+        for _ in 0..6 {
+            let m1 = lo + (hi - lo) / 3.;
+            let m2 = hi - (hi - lo) / 3.;
+            let p1 = self.eval_at_t(k, m1);
+            let p2 = self.eval_at_t(k, m2);
+            let d1 = (p1[0] - target[0]).powi(2) + (p1[1] - target[1]).powi(2);
+            let d2 = (p2[0] - target[0]).powi(2) + (p2[1] - target[1]).powi(2);
+            if d1 < d2 {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
     pub fn pos(&self, k: &[f32; N], phase: f32) -> [f32; 2] {
         let m = pick(k[199], 6);
         let n = (self.count as usize).min(ORBIT_POINTS);
         if m == 0 || n < 2 {
             return [k[196], k[197]];
         }
-        let segs = self.segment_count();
         let t = match m {
             2 => 1. - phase,
             3 => 1. - (2. * phase - 1.).abs(),
             4 => ((phase * n as f32).floor() * 0.618034).fract(),
             _ => phase,
         };
-        let p = t * segs as f32;
-        let seg = (p as usize).min(segs - 1);
-        let u = (p - seg as f32).clamp(0., 1.);
-        let pt = self.eval_segment(seg, u);
-        // Unrestricted 2D space: allow X/Y offset to translate freely without clamping.
-        [pt[0] + k[196] - 0.5, pt[1] + k[197] - 0.5]
+        self.eval_at_t(k, t)
     }
 
     pub fn jitter_offset(phase: f32, note: u8, jitter: f32) -> [f32; 2] {
@@ -805,6 +1208,13 @@ pub fn pad_speed(n: f32, mode: f32, bpm: f32) -> f32 {
     } else {
         bpm / 60. / [32., 16., 8., 4., 2., 1., 0.5][pick(n, 7)]
     }
+}
+
+/// Inverse of `pad_speed` for Free mode (`mode == 5`), mapping a recorded loop
+/// duration in seconds to the exact `knobs[200]` speed value.
+pub fn free_orbit_speed_for_secs(secs: f32) -> f32 {
+    let hz = (1.0 / secs.max(0.05)).clamp(0.025, 6.4);
+    ((hz / 0.025).log2() / 8.0).clamp(0., 1.)
 }
 
 #[inline(always)]
@@ -3846,5 +4256,41 @@ pub fn modulator(i: usize, n: f32) -> usize {
         0 => (i + 1) % 3,
         4 => i,
         n => n - 1,
+    }
+}
+
+#[cfg(test)]
+mod orbit_loop_tests {
+    use super::*;
+
+    #[test]
+    fn orbit_auto_closes_when_endpoint_returns_near_start() {
+        let mut pad = Pad::default();
+        let mut closed_loop = Vec::new();
+        for i in 0..=24 {
+            let t = i as f32 * 0.1;
+            let a = (i as f32 / 24.) * std::f32::consts::TAU * 0.96;
+            closed_loop.push((t, [0.5 + 0.3 * a.cos(), 0.5 + 0.3 * a.sin()]));
+        }
+        pad.record_timed_stroke(&closed_loop);
+        assert!(pad.closed, "near-closed recorded stroke should auto-close");
+        let close_frac = pad.close_time_fraction();
+        assert!(
+            close_frac > 0. && close_frac < 0.12,
+            "proportional closing fraction should stay modest, got {close_frac}"
+        );
+
+        let open_line = vec![(0.0, [0.1, 0.2]), (0.5, [0.5, 0.5]), (1.0, [0.9, 0.8])];
+        pad.record_timed_stroke(&open_line);
+        assert!(!pad.closed, "open stroke should stay open");
+    }
+
+    #[test]
+    fn orbit_tiny_chord_bend_never_spikes() {
+        let b = clamp_bend([0.5, 0.5], [0.501, 0.5], [0.25, 0.25]);
+        assert!(
+            b[0].hypot(b[1]) <= 0.001,
+            "tiny chord bend must stay proportional to chord, got {b:?}"
+        );
     }
 }

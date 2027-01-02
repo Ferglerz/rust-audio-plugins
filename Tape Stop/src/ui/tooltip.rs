@@ -18,6 +18,7 @@ impl TapeStopView {
             if Self::inside(x, y, rect) { return text; }
         }
         for (rect, text) in [
+            (FULLSCREEN, pleasant_ui::editor::FULLSCREEN_HELP),
             (THEME_BUTTON, "Cycle Dark, Light, and Auto appearance."),
             (AFFECT_MIDI, "Apply the tape slowdown and pitch changes to MIDI output as well as audio."),
             (TIME_SYNC, "Switch Drop and Return times between free timing and tempo-synced divisions."),

@@ -37,6 +37,13 @@ pub struct Macro {
     pub amount: FloatParam,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OrbitLocks {
+    pub mouse_latch: bool,
+    pub orbit_playback: bool,
+}
+
 #[derive(Params)]
 pub struct Controls {
     // The two playback engines may have different snapshots after a patch
@@ -51,12 +58,16 @@ pub struct Controls {
     pub patch_revision: IntParam,
     #[persist = "t47_keep-patch-tails"]
     pub keep_patch_tails: RwLock<bool>,
+    #[persist = "t47_orbit-locks"]
+    pub orbit_locks: RwLock<OrbitLocks>,
+    #[persist = "t47_orbit-latch"]
+    pub orbit_latch: RwLock<bool>,
     // Instance-level performance choice. The loaded patch keeps its own mode.
     #[persist = "t47_voicing"]
     pub mode_override: RwLock<Option<crate::performance::Mode>>,
     #[persist = "t47_editor"]
     pub editor: Arc<ViziaState>,
-    #[persist = "t47_scenes"]
+    #[persist = "t48_scenes"]
     pub bank: RwLock<Bank>,
     #[persist = "t47_performance"]
     pub setup: RwLock<crate::performance::Setup>,
@@ -75,7 +86,7 @@ pub struct Controls {
     pub live: Box<[Destination]>,
     #[nested(array, group = "Scene routing")]
     pub connections: Box<[SceneRoute]>,
-    #[persist = "t47_modulators"]
+    #[persist = "t48_modulators"]
     pub design: RwLock<crate::modulation::Design>,
     #[nested(array, group = "Macros")]
     pub macros: [Macro; 4],
@@ -113,6 +124,8 @@ impl Default for Controls {
             )
             .hide(),
             keep_patch_tails: RwLock::new(true),
+            orbit_locks: RwLock::new(OrbitLocks::default()),
+            orbit_latch: RwLock::new(false),
             mode_override: RwLock::new(None),
             editor: ViziaState::new_screen_sized("Tableau", || {
                 (crate::ui::SIZE.0 as u32, crate::ui::SIZE.1 as u32)
@@ -133,8 +146,8 @@ impl Default for Controls {
                 LIVE => "Live".into(),
                 slot => SLOTS[slot - FIRST].into(),
             })),
-            fade: FloatParam::new("Cue fade", 0.16, UNIT)
-                .with_value_to_string(Arc::new(|v| time_label(fade_ms(v)))),
+            fade: FloatParam::new("Jump Speed", 0.16, UNIT)
+                .with_value_to_string(Arc::new(fade_label)),
             morph: array::from_fn(|i| Morph {
                 amount: FloatParam::new(format!("Gravity {}", SLOTS[i]), 0., UNIT)
                     .with_value_to_string(percent()),
@@ -419,6 +432,15 @@ impl Controls {
             parking_lot::MappedRwLockWriteGuard::map(t, |t| &mut t.order)
         } else {
             parking_lot::RwLockWriteGuard::map(self.design.write(), |d| &mut d.order)
+        }
+    }
+    pub fn edit_chorus_mode(
+        &self,
+    ) -> parking_lot::MappedRwLockWriteGuard<'_, crate::effects::ChorusMode> {
+        if let Some(t) = self.snapshot_mut() {
+            parking_lot::MappedRwLockWriteGuard::map(t, |t| &mut t.chorus_mode)
+        } else {
+            parking_lot::RwLockWriteGuard::map(self.design.write(), |d| &mut d.chorus_mode)
         }
     }
     pub fn edit_clip(

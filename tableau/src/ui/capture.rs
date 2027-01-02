@@ -197,7 +197,7 @@ impl Surface {
         } else {
             None
         };
-        self.history.staged = Some(Box::new(crate::program::Program::capture(&self.controls)));
+        self.history.staged = Some(crate::program::Edit::sound(&self.controls));
         self.dirty.set(false);
         if let Some(custom) = custom {
             if self.controls.solo().is_none() {

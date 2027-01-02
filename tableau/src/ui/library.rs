@@ -9,16 +9,131 @@ use nih_plug::prelude::FloatParam;
 use nih_plug_vizia::widgets::util::ModifiersExt;
 use pleasant_ui::param;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct PresetMeta {
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub fav: bool,
+    #[serde(default)]
+    pub brightness: Option<f32>,
+    #[serde(default)]
+    pub brightness_mtime: Option<u64>,
+    #[serde(default)]
+    pub last_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_scenes: Option<[Option<crate::biosphere::AcousticMetrics>; SLOTS.len()]>,
+}
+
+/// Vizia UI notification emitted by the frame timer when a background 24 kHz
+/// scene measurement completes so the preset browser and Orbit planets refresh.
+pub(super) struct MeasurementReady;
+
+pub(super) struct MeasuredPreset {
+    pub key: String,
+    pub mtime: Option<u64>,
+    pub measured: crate::biosphere::MeasuredProgram,
+}
+
+struct MeasureJob {
+    key: String,
+    mtime: Option<u64>,
+    program: Program,
+}
+
+/// Single low-priority background thread that renders saved presets at 24 kHz
+/// (1.0 s per occupied scene) without touching live playback or stalling the UI.
+pub(super) struct SceneMeasurer {
+    submit: Option<mpsc::Sender<MeasureJob>>,
+    done: mpsc::Receiver<MeasuredPreset>,
+    ready: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Default for SceneMeasurer {
+    fn default() -> Self {
+        let (_, done) = mpsc::channel();
+        Self {
+            submit: None,
+            done,
+            ready: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+}
+
+impl Drop for SceneMeasurer {
+    fn drop(&mut self) {
+        self.submit = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl SceneMeasurer {
+    pub(super) fn ready_flag(&self) -> Arc<AtomicBool> {
+        self.ready.clone()
+    }
+
+    fn ensure_started(&mut self) {
+        if self.submit.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<MeasureJob>();
+        let (res_tx, res_rx) = mpsc::channel::<MeasuredPreset>();
+        let ready = self.ready.clone();
+        if let Ok(handle) = thread::Builder::new()
+            .name("Tableau 24kHz measure".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let measured = crate::biosphere::measure_program_24khz(&job.program);
+                    if res_tx
+                        .send(MeasuredPreset {
+                            key: job.key,
+                            mtime: job.mtime,
+                            measured,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ready.store(true, Ordering::Release);
+                    thread::yield_now();
+                }
+            })
+        {
+            self.submit = Some(tx);
+            self.done = res_rx;
+            self.handle = Some(handle);
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, key: String, mtime: Option<u64>, program: Program) {
+        self.ensure_started();
+        if let Some(tx) = &self.submit {
+            let _ = tx.send(MeasureJob {
+                key,
+                mtime,
+                program,
+            });
+        }
+    }
+
+    pub(super) fn try_recv(&self) -> Option<MeasuredPreset> {
+        self.done.try_recv().ok()
+    }
 }
 
 #[derive(Clone)]
@@ -36,6 +151,8 @@ pub(super) struct PresetEntry {
     pub source: PresetSource,
     pub tags: u16,
     pub fav: bool,
+    pub brightness: f32,
+    pub last_used: Option<u64>,
 }
 
 pub(super) struct TagEditor {
@@ -43,22 +160,38 @@ pub(super) struct TagEditor {
     pub tags: u16,
 }
 
+// Keep the development review list independent of the scanned library. A
+// broken or temporarily missing file must still be listed for investigation.
+type DamagedPresets = BTreeMap<String, BTreeSet<String>>;
+const DAMAGED_FILE: &str = "Damaged presets.json";
+
+fn read_damaged(dir: &Path) -> std::io::Result<DamagedPresets> {
+    match fs::read(dir.join(DAMAGED_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) struct Browser {
     pub bank: PresetBank,
     pub banks: Vec<PresetBank>,
     pub creating_bank: bool,
-    loaded_bank: PresetBank,
+    loaded_bank: Option<PresetBank>,
     pub root: Option<PathBuf>,
     all: Vec<PresetEntry>,
+    pub catalog_revision: u64,
     pub load_parts: u8,
     pub selected: Option<String>,
     pub filter_tags: u16,
     pub fav_only: bool,
     pub match_all: bool,
+    pub sort_by_brightness: bool,
     pub query: String,
     pub searching: bool,
     pub target: usize,
     pub catalog: BTreeMap<String, PresetMeta>,
+    damaged: DamagedPresets,
     pub entries: Vec<PresetEntry>,
     pub total: usize,
     pub first: usize,
@@ -72,20 +205,23 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             bank: PresetBank::All,
-            banks: vec![PresetBank::All],
+            banks: vec![PresetBank::All, PresetBank::Recents, PresetBank::Favourites],
             creating_bank: false,
-            loaded_bank: PresetBank::User,
+            loaded_bank: None,
             root: program::directory(),
             all: Vec::new(),
+            catalog_revision: 0,
             load_parts: LOAD_ALL,
             selected: None,
             filter_tags: 0,
             fav_only: false,
             match_all: false,
+            sort_by_brightness: false,
             query: String::new(),
             searching: false,
             target: 0,
             catalog: BTreeMap::new(),
+            damaged: Default::default(),
             entries: Vec::new(),
             total: 0,
             first: 0,
@@ -97,7 +233,33 @@ impl Default for Browser {
     }
 }
 
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 impl Browser {
+    // A partial load moves the browser selection but leaves the patch in its
+    // original bank. On opening a project we only have the saved sound name.
+    pub(super) fn patch_bank(&self, name: &str) -> Option<&PresetBank> {
+        self.loaded_bank.as_ref().or_else(|| {
+            let mut matches = self.all.iter().filter(|e| !e.shadowed && e.name == name);
+            let first = matches.next()?;
+            matches.next().is_none().then_some(&first.bank)
+        })
+    }
+
     pub(super) fn all_entries(&self) -> &[PresetEntry] {
         &self.all
     }
@@ -117,6 +279,12 @@ impl Browser {
     }
 
     pub(super) fn refresh_in(&mut self, dir: Option<&Path>) {
+        if preset_review_enabled() {
+            match dir.map(read_damaged).transpose() {
+                Ok(list) => self.damaged = list.unwrap_or_default(),
+                Err(_) => self.status = Some("Cannot read damaged preset list"),
+            }
+        }
         if let Some(path) = dir {
             if let Ok(bytes) = fs::read(path.join(".tableau-index.json")) {
                 if let Ok(cat) = serde_json::from_slice::<BTreeMap<String, PresetMeta>>(&bytes) {
@@ -138,7 +306,14 @@ impl Browser {
                         if (2..=7).contains(&cat) {
                             tags.push(program::TAGS[cat - 2].to_owned());
                         }
-                        migrated.insert(stem, PresetMeta { tags, fav });
+                        migrated.insert(
+                            stem,
+                            PresetMeta {
+                                tags,
+                                fav,
+                                ..Default::default()
+                            },
+                        );
                     }
                     self.catalog = migrated;
                 }
@@ -147,7 +322,115 @@ impl Browser {
         let mut all = self.discover(dir);
         all.sort_by_cached_key(|e| e.name.to_lowercase());
         self.all = all;
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
         self.filter();
+    }
+
+    pub(super) fn cached_file_brightness(&mut self, key: &str, path: &Path) -> (f32, bool) {
+        let mtime = file_mtime_secs(path);
+        if let Some(meta) = self.catalog.get(key) {
+            if let Some(b) = meta.brightness {
+                if mtime.is_none() || meta.brightness_mtime == mtime {
+                    return (b.clamp(0., 1.), false);
+                }
+            }
+        }
+        let brightness = Program::load(path)
+            .map(|p| program::estimate_brightness(&p))
+            .unwrap_or(0.5);
+        let (tags, fav) = self.meta_for(key);
+        let entry = self
+            .catalog
+            .entry(key.to_owned())
+            .or_insert_with(|| PresetMeta {
+                tags: program::tags_from_mask(tags),
+                fav,
+                ..Default::default()
+            });
+        entry.brightness = Some(brightness);
+        entry.brightness_mtime = mtime;
+        (brightness, true)
+    }
+
+    pub(super) fn acoustic_for(
+        &self,
+        key: &str,
+    ) -> Option<&[Option<crate::biosphere::AcousticMetrics>; SLOTS.len()]> {
+        self.catalog.get(key)?.acoustic_scenes.as_ref()
+    }
+
+    pub(super) fn apply_measurement(&mut self, m: MeasuredPreset) {
+        let brightness = m.measured.brightness.clamp(0., 1.);
+        let (tags, fav) = self.meta_for(&m.key);
+        let entry = self
+            .catalog
+            .entry(m.key.clone())
+            .or_insert_with(|| PresetMeta {
+                tags: program::tags_from_mask(tags),
+                fav,
+                ..Default::default()
+            });
+        entry.brightness = Some(brightness);
+        if m.mtime.is_some() {
+            entry.brightness_mtime = m.mtime;
+        }
+        entry.acoustic_scenes = Some(m.measured.scenes);
+        for item in &mut self.all {
+            if item.key == m.key {
+                item.brightness = brightness;
+            }
+        }
+        for item in &mut self.entries {
+            if item.key == m.key {
+                item.brightness = brightness;
+            }
+        }
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        if let Some(dir) = self.root.clone() {
+            let _ = self.persist_index(&dir);
+        }
+        if self.sort_by_brightness {
+            self.filter();
+        }
+    }
+
+    pub(super) fn record_recent(&mut self, key: &str, brightness: Option<f32>) {
+        let now = unix_secs_now().max(1);
+        let max_prev = self
+            .catalog
+            .values()
+            .filter_map(|m| m.last_used)
+            .max()
+            .unwrap_or(0);
+        let stamp = now.max(max_prev.saturating_add(1));
+        let (tags, fav) = self.meta_for(key);
+        let entry = self
+            .catalog
+            .entry(key.to_owned())
+            .or_insert_with(|| PresetMeta {
+                tags: program::tags_from_mask(tags),
+                fav,
+                ..Default::default()
+            });
+        entry.last_used = Some(stamp);
+        if let Some(b) = brightness {
+            entry.brightness = Some(b.clamp(0., 1.));
+        }
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        for item in &mut self.all {
+            if item.key == key {
+                item.last_used = Some(stamp);
+                if let Some(b) = brightness {
+                    item.brightness = b.clamp(0., 1.);
+                }
+            }
+        }
+        if let Some(dir) = self.root.clone() {
+            let _ = self.persist_index(&dir);
+        }
+        if self.bank == PresetBank::Recents {
+            self.filter();
+        }
     }
 
     // Typing and switching banks never rescan a developer's folders.
@@ -158,12 +441,27 @@ impl Browser {
         let fav_only = self.fav_only;
         let match_all = self.match_all;
         let matches = |e: &&PresetEntry| {
-            if self.bank == PresetBank::All {
-                if e.shadowed {
-                    return false;
+            match &self.bank {
+                PresetBank::All => {
+                    if e.shadowed {
+                        return false;
+                    }
                 }
-            } else if e.bank != self.bank {
-                return false;
+                PresetBank::Recents => {
+                    if e.shadowed || e.last_used.is_none() {
+                        return false;
+                    }
+                }
+                PresetBank::Favourites => {
+                    if e.shadowed || !e.fav {
+                        return false;
+                    }
+                }
+                bank => {
+                    if &e.bank != bank {
+                        return false;
+                    }
+                }
             }
             if fav_only && !e.fav {
                 return false;
@@ -190,7 +488,23 @@ impl Browser {
             }
             true
         };
-        self.entries = self.all.iter().filter(matches).cloned().collect();
+        let mut entries: Vec<PresetEntry> = self.all.iter().filter(matches).cloned().collect();
+        if self.sort_by_brightness {
+            entries.sort_by(|a, b| {
+                a.brightness
+                    .total_cmp(&b.brightness)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        } else if self.bank == PresetBank::Recents {
+            entries.sort_by(|a, b| {
+                b.last_used
+                    .unwrap_or(0)
+                    .cmp(&a.last_used.unwrap_or(0))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            entries.truncate(48);
+        }
+        self.entries = entries;
         self.first = self
             .first
             .min(self.entries.len().saturating_sub(PRESET_ROWS));
@@ -211,6 +525,51 @@ impl Browser {
         }
     }
 
+    pub(super) fn is_damaged(&self, entry: &PresetEntry) -> bool {
+        !self.damaged.is_empty()
+            && self
+                .damaged
+                .get(&entry.bank.menu_label())
+                .is_some_and(|names| names.contains(&entry.name))
+    }
+
+    fn toggle_damaged(&mut self, row: usize) {
+        let Some(entry) = self.entries.get(self.first + row) else {
+            return;
+        };
+        let Some(dir) = self.root.as_deref() else {
+            self.status = Some("Preset folder unavailable");
+            return;
+        };
+        // Re-read before editing so two open editors keep each other's marks.
+        let Ok(mut list) = read_damaged(dir) else {
+            self.status = Some("Cannot read damaged preset list");
+            return;
+        };
+        let bank = entry.bank.menu_label();
+        let names = list.entry(bank.clone()).or_default();
+        if self.is_damaged(entry) {
+            names.remove(&entry.name);
+            if names.is_empty() {
+                list.remove(&bank);
+            }
+        } else {
+            names.insert(entry.name.clone());
+        }
+        let save = || -> std::io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let tmp = dir.join(".tableau-damaged.tmp");
+            fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
+            fs::rename(tmp, dir.join(DAMAGED_FILE))
+        };
+        if save().is_ok() {
+            self.damaged = list;
+            self.status = None;
+        } else {
+            self.status = Some("Cannot save damaged preset list");
+        }
+    }
+
     pub(super) fn toggle_fav_in(&mut self, dir: Option<&Path>, index: usize) {
         let Some(name) = self.entries.get(self.first + index).map(|e| e.key.clone()) else {
             return;
@@ -219,6 +578,7 @@ impl Browser {
         let entry = self.catalog.entry(name).or_insert_with(|| PresetMeta {
             tags: program::tags_from_mask(tags),
             fav,
+            ..Default::default()
         });
         entry.fav = !entry.fav;
         if let Some(d) = dir {
@@ -234,10 +594,15 @@ impl Browser {
         if old_tags == tags {
             return true;
         }
-        let before = self.catalog.insert(name.to_owned(), PresetMeta {
-            tags: program::tags_from_mask(tags),
-            fav,
-        });
+        let prev = self.catalog.get(name).cloned().unwrap_or_default();
+        let before = self.catalog.insert(
+            name.to_owned(),
+            PresetMeta {
+                tags: program::tags_from_mask(tags),
+                fav,
+                ..prev
+            },
+        );
         if dir.is_some_and(|d| !self.persist_index(d)) {
             if let Some(before) = before {
                 self.catalog.insert(name.to_owned(), before);
@@ -255,16 +620,34 @@ impl Surface {
     fn restore_program(
         &mut self,
         cx: &mut EventContext,
-        p: Program,
+        mut p: Program,
         preset_load: bool,
         swap_scenes: bool,
     ) {
         let outgoing_scenes = swap_scenes.then(|| self.capture_scene_rows());
         let incoming_occupied = std::array::from_fn(|i| p.bank.slots[i].is_some());
         let c = self.controls.clone();
+        let locks = *c.orbit_locks.read();
         let mut revision = c.patch_load.write();
         if preset_load {
+            self.orbit_menu = false;
+            self.orbit_panels.biospheres = false;
             c.set_solo(None);
+            if locks.orbit_playback {
+                let current_pad = c.design.read().pad;
+                p.design.pad = current_pad;
+                for key in ORBIT_CONTROLS {
+                    let dest = &c.live[CHANNEL[key]];
+                    p.live.knobs[key] = dest.knob.unmodulated_plain_value();
+                    for (s, route) in dest.routes.iter().enumerate() {
+                        p.live.depth[s][key] = route.amount.unmodulated_plain_value();
+                    }
+                }
+            }
+            if !locks.mouse_latch && crate::studio::pick(p.live.knobs[199], 6) != 0 {
+                *c.orbit_latch.write() = false;
+                self.orbit_tracking = false;
+            }
         }
         self.write_patch(cx, &p.live);
         let write = |cx: &mut EventContext, d: &FloatParam, n: f32| {
@@ -290,7 +673,6 @@ impl Surface {
         for (m, v) in c.macros.iter().zip(p.macros) {
             write(cx, &m.amount, v);
         }
-        write(cx, &c.fade, p.fade);
         if c.cue.unmodulated_plain_value() != p.cue as i32 {
             param::set_normalized_once(cx, c.cue.as_ptr(), c.cue.preview_normalized(p.cue as i32));
         }
@@ -329,9 +711,12 @@ impl Surface {
             Some(Edit::Sound(p)) => {
                 let patch_changed = p.setup.name != self.controls.setup.read().name;
                 if patch_changed {
-                    self.browser.loaded_bank = PresetBank::User;
+                    self.browser.loaded_bank = None;
                 }
                 self.restore_program(cx, *p, patch_changed, patch_changed);
+            }
+            Some(Edit::JumpSpeed(n)) => {
+                param::set_normalized_once(cx, self.controls.fade.as_ptr(), n);
             }
             Some(Edit::Voicing(mode)) => {
                 *self.controls.mode_override.write() = mode;
@@ -342,6 +727,7 @@ impl Surface {
     }
     pub(super) fn library_action(&mut self, cx: &mut EventContext, h: Hit) {
         match h {
+            Hit::Damaged(i) if preset_review_enabled() => self.browser.toggle_damaged(i),
             Hit::Fav(i) => {
                 let dir = self.browser.root.clone();
                 self.browser.toggle_fav_in(dir.as_deref(), i);
@@ -426,7 +812,11 @@ impl Surface {
     fn save_named(&mut self, cx: &mut EventContext, name: &str) {
         let trimmed = name.trim();
         let direct = self.browser.naming.is_none();
-        let destination = if direct { &self.browser.loaded_bank } else { &self.browser.bank };
+        let destination = if direct {
+            self.browser.loaded_bank.as_ref().unwrap_or(&PresetBank::User)
+        } else {
+            &self.browser.bank
+        };
         let bank = match destination {
             PresetBank::Folder(_) => destination.clone(),
             _ => PresetBank::User,
@@ -440,16 +830,23 @@ impl Surface {
             .and_then(|root| bank.destination(root))
             .and_then(|dir| program.save(&dir, trimmed))
         {
-            Ok(_) => {
+            Ok(saved_path) => {
                 {
                     let mut setup = self.controls.setup.write();
                     setup.name = trimmed.into();
                     setup.mode = program.setup.mode;
                 }
                 self.browser.naming = None;
-                self.browser.loaded_bank = bank.clone();
+                self.browser.loaded_bank = Some(bank.clone());
+                let saved_key = bank.key(trimmed);
+                let brightness = program::estimate_brightness(&program);
+                let mtime = file_mtime_secs(&saved_path);
+                self.browser.record_recent(&saved_key, Some(brightness));
                 self.browser.reveal_file(bank, trimmed);
                 self.browser.status = Some("Saved");
+                // Instant save UX: perform 24 kHz audio-aware scene measurement
+                // asynchronously on a dedicated low-priority background thread.
+                self.measurer.enqueue(saved_key, mtime, program);
                 self.bank_edited(cx);
             }
             Err(e) => self.browser.status = Some(e),
@@ -469,7 +866,7 @@ impl Surface {
                     self.browser.creating_bank = false;
                     self.browser.bank = bank;
                     self.browser.tag_target = None;
-                    self.browser.status = Some("Bank created");
+                    self.browser.status = Some("Galaxy created");
                     self.browser.first = 0;
                     self.browser.refresh();
                 }
@@ -505,7 +902,7 @@ impl Surface {
             Ok(Some((name, program))) => {
                 self.load_component(cx, program);
                 if self.browser.load_parts == LOAD_ALL {
-                    self.browser.loaded_bank = bank.clone();
+                    self.browser.loaded_bank = Some(bank.clone());
                 }
                 self.browser.reveal_file(bank, &name);
                 self.browser.status = Some("Imported");
@@ -558,6 +955,7 @@ impl Surface {
     // Host parameter changes arrive after the Vizia event. Keep a single
     // before-image per gesture and commit only when an edit actually occurs.
     pub(super) fn input(&mut self, cx: &mut EventContext, e: &WindowEvent, x: f32, y: f32) -> bool {
+        self.poll_measurements();
         self.track_orbit(cx, e, x, y);
         let was_editing =
             self.rename.is_some() || self.expression.is_some() || self.browser.naming.is_some();
@@ -591,6 +989,17 @@ impl Surface {
             self.menu_input(cx, e, x, y);
             return true;
         }
+        // Promote an armed source drag to an active routing cable only after genuine
+        // pointer movement so single-clicking a modulator never flashes a routing preview.
+        if let Some(events::Drag::RouteArm { source, start }) = self.drag {
+            if matches!(
+                e,
+                WindowEvent::MouseMove(..) | WindowEvent::MouseUp(MouseButton::Left)
+            ) && (x - start.0).hypot(y - start.1) >= 5.
+            {
+                self.drag = Some(events::Drag::Route(source));
+            }
+        }
         // A cable can cross the shared rail's tabs to reach Inspector
         // destinations and Via without releasing the source.
         if matches!(self.drag, Some(events::Drag::Route(_)))
@@ -602,7 +1011,9 @@ impl Surface {
                 self.inspector.show(open);
             }
         }
-        if matches!(self.drag, Some(events::Drag::Route(_))) && point_in_rect(x, y, panel_button(2))
+        if self.compact_orbit() && !self.orbit_panels.clear
+            && matches!(self.drag, Some(events::Drag::Route(_)))
+            && point_in_rect(x, y, panel_button(2))
         {
             self.orbit_menu = true;
         }
@@ -734,8 +1145,7 @@ impl Surface {
             && self.browser.naming.is_none()
             && !self.browser.searching
             && !(self.orbit_menu && point_in_rect(x, y, ORBIT_MENU))
-            && self.orbit_fraction() == 0.
-            && !self.orbit_expanded
+            && (!self.orbit_expanded || self.orbit_panels.presets)
             && self.scroll_event(cx, e, x, y)
         {
             return true;
@@ -764,7 +1174,10 @@ impl Surface {
                     self.browser.first = 0;
                     self.browser.filter();
                 }
-                WindowEvent::MouseDown(_) if !point_in_rect(x, y, SEARCH_BOX) => {
+                WindowEvent::MouseDown(_)
+                    if !point_in_rect(x, y, SEARCH_BOX)
+                        && !point_in_rect(x, y, ORBIT_SEARCH_BOX) =>
+                {
                     self.browser.searching = false;
                     return self.handle(cx, e, x, y);
                 }
@@ -789,6 +1202,8 @@ impl Surface {
                     self.browser.naming = None;
                     if hit == Some(Hit::Page(Page::Library)) {
                         self.open_page(Page::Library);
+                    } else if hit == Some(Hit::PresetHeader) {
+                        self.handle(cx, e, x, y);
                     }
                     return true;
                 }
@@ -797,7 +1212,11 @@ impl Surface {
             }
             return true;
         }
-        if !self.orbit_expanded && self.page == Page::Library && self.drag.is_none() && cx.modifiers().is_empty() {
+        if ((self.page == Page::Library && !self.orbit_expanded)
+            || (self.orbit_expanded && self.orbit_panels.presets))
+            && self.drag.is_none()
+            && cx.modifiers().is_empty()
+        {
             if let WindowEvent::KeyDown(key @ (Code::ArrowUp | Code::ArrowDown), _) = *e {
                 self.step_preset(cx, key == Code::ArrowDown);
                 return true;
@@ -842,6 +1261,7 @@ impl Surface {
                         | Hit::Page(_)
                         | Hit::Inputs
                         | Hit::Back
+                        | Hit::InputDestinations(_)
                         | Hit::InputLinks(..)
                         | Hit::CaptureLive(_)
                         | Hit::CaptureBody
@@ -853,9 +1273,19 @@ impl Surface {
                         | Hit::MotionExpand(_)
                         | Hit::FilterExpand(_)
                         | Hit::Oscillator(_)
-                        | Hit::OrbitButton(0 | 2 | 4 | 5)
+                        | Hit::OrbitButton(0 | 2 | 4)
+                        | Hit::OrbitLock(_)
+                        | Hit::OrbitTogglePanel(_)
+                        | Hit::OrbitClearSky
+                        | Hit::OrbitView(_)
+                        | Hit::OrbitPresetSort
+                        | Hit::PresetHeader
+                        | Hit::AtlasGalaxy(_)
                         | Hit::GalaxySpace
-                        | Hit::EqToggle
+                        | Hit::RackToggle(_)
+                        | Hit::PreEqToggle(_)
+                        | Hit::FilterLoopToggle
+                        | Hit::FlowEqFocus(_)
                         | Hit::VocToggle
                         | Hit::RackSlot(_)
                         | Hit::Reveal(_)
@@ -864,6 +1294,7 @@ impl Surface {
                         | Hit::InspectAxis(_)
                         | Hit::InspectScene(_)
                         | Hit::Theme
+                        | Hit::Fullscreen
                         | Hit::GroupMenu
                         | Hit::MorphJump
                         | Hit::FinishRouting
@@ -884,10 +1315,17 @@ impl Surface {
                         | Hit::Search
                         | Hit::ClearSearch
                         | Hit::Fav(_)
+                        | Hit::Damaged(_)
                 )
             ) && self.rename.is_none()
                 && self.expression.is_none();
-            self.history.staged = (!skip).then(|| Box::new(Program::capture(&self.controls)));
+            self.history.staged = (!skip).then(|| {
+                if hit == Some(Hit::Value(Value::Fade)) {
+                    Edit::JumpSpeed(self.controls.fade.unmodulated_normalized_value())
+                } else {
+                    Edit::sound(&self.controls)
+                }
+            });
         }
         self.dirty.set(false);
         let handled = self.handle(cx, e, x, y);
@@ -928,10 +1366,13 @@ impl Surface {
         }
     }
 
-    fn load_entry(&mut self, cx: &mut EventContext, index: usize) {
-        let Some(entry) = self.browser.entries.get(index).cloned() else {
-            return;
-        };
+    pub(super) fn load_preset_entry(
+        &mut self,
+        cx: &mut EventContext,
+        entry: library::PresetEntry,
+        warp: Option<([f32; 3], Ink)>,
+        scroll_index: Option<usize>,
+    ) {
         let loaded = match entry.source {
             PresetSource::Shipped(idx) => Ok(Program::shipped(idx)),
             PresetSource::File(path) => Program::load(&path).map(|mut p| {
@@ -946,18 +1387,39 @@ impl Surface {
                 if self.browser.load_parts == LOAD_ALL {
                     self.browser.tag_target = None;
                 }
+                let brightness = program::estimate_brightness(&p);
                 self.load_component(cx, p);
                 if self.browser.load_parts != 0 {
+                    self.browser.record_recent(&entry.key, Some(brightness));
                     self.browser.selected = Some(entry.key);
                     if self.browser.load_parts == LOAD_ALL {
-                        self.browser.loaded_bank = entry.bank;
+                        self.browser.loaded_bank = Some(entry.bank);
                     }
-                    let first = &mut self.browser.first;
-                    *first = (*first).clamp((index + 1).saturating_sub(PRESET_ROWS), index);
+                    if let Some(index) = scroll_index {
+                        let rows = if self.page == Page::Orbit {
+                            orbit_preset_rows(self.orbit_panels.load_parts)
+                        } else {
+                            PRESET_ROWS
+                        };
+                        let first = &mut self.browser.first;
+                        *first = (*first).clamp((index + 1).saturating_sub(rows), index);
+                    }
                 }
+                if let Some((pos, col)) = warp {
+                    self.galaxy.borrow_mut().start_warp(pos, col);
+                    self.animating.set(true);
+                }
+                self.ensure_galaxy_neighbors();
             }
             Err(error) => self.browser.status = Some(error),
         }
+    }
+
+    pub(super) fn load_entry(&mut self, cx: &mut EventContext, index: usize) {
+        let Some(entry) = self.browser.entries.get(index).cloned() else {
+            return;
+        };
+        self.load_preset_entry(cx, entry, None, Some(index));
     }
 
     pub(super) fn warp_to_galaxy_preset(&mut self, cx: &mut EventContext, index: usize) {
@@ -965,28 +1427,18 @@ impl Surface {
         let Some(star) = self.galaxy.borrow().neighbor(index).cloned() else {
             return;
         };
-        let loaded = match star.source {
-            PresetSource::Shipped(idx) => Ok(Program::shipped(idx)),
-            PresetSource::File(path) => Program::load(&path).map(|mut p| {
-                p.setup.name = star.name.clone();
-                p
-            }),
+        let entry = library::PresetEntry {
+            bank: star.bank,
+            key: star.key,
+            shadowed: false,
+            name: star.name,
+            source: star.source,
+            tags: star.tags,
+            fav: star.fav,
+            brightness: star.brightness,
+            last_used: None,
         };
-        if let Ok(p) = loaded {
-            if self.browser.load_parts == LOAD_ALL {
-                self.browser.tag_target = None;
-            }
-            self.load_component(cx, p);
-            if self.browser.load_parts != 0 {
-                self.browser.selected = Some(star.key);
-                if self.browser.load_parts == LOAD_ALL {
-                    self.browser.loaded_bank = star.bank;
-                }
-            }
-            self.galaxy.borrow_mut().start_warp(star.world_pos, star.color);
-            self.ensure_galaxy_neighbors();
-            self.animating.set(true);
-        }
+        self.load_preset_entry(cx, entry, Some((star.world_pos, star.color)), None);
     }
 
     fn step_preset(&mut self, cx: &mut EventContext, down: bool) {
@@ -1001,7 +1453,7 @@ impl Surface {
         };
         drop(current);
         if let Some(i) = index.filter(|&i| i < self.browser.entries.len()) {
-            self.history.staged = Some(Box::new(Program::capture(&self.controls)));
+            self.history.staged = Some(crate::program::Edit::sound(&self.controls));
             self.dirty.set(false);
             self.load_entry(cx, i);
             if self.dirty.get() {
@@ -1011,7 +1463,7 @@ impl Surface {
         }
     }
 
-    fn load_component(&mut self, cx: &mut EventContext, source: Program) {
+    pub(super) fn load_component(&mut self, cx: &mut EventContext, source: Program) {
         let mask = self.browser.load_parts;
         if mask == 0 {
             self.browser.status = Some("Enable a load part");
@@ -1029,11 +1481,11 @@ impl Surface {
                     || (INPUT_BASE..SYNC_DEPTH).contains(&i)
                     || i == IN_THRU_LEVEL
                     || (ORIGINAL_N..FX_EXT).contains(&i)
-                    || (FX_END..N).contains(&i)
+                    || (FX_END..EQ_END).contains(&i)
                     || (DRIFT..PLAYBACK).contains(&i)
                     || (NETWORK..=MATRIX_MIX).contains(&i)))
                 || (has(1) && (CHANNEL[CUTOFF]..CHANNEL[ATTACK]).contains(&channel))
-                || (has(2) && matches!(i, 13..=20 | 32..=41 | 182..=195 | 276..=279))
+                || (has(2) && matches!(i, 13..=20 | 32..=41 | 182..=195 | 276..=279 | AMP_LINK..))
                 || (has(3)
                     && (crate::effects::parameter(i).is_some() || (SHAPE..SHAPE + 9).contains(&i)))
                 || (has(4) && (ORBIT..GRAIN).contains(&i))
@@ -1064,9 +1516,9 @@ impl Surface {
         }
         if has(1) {
             p.design.filter_post_drive = source.design.filter_post_drive;
+            p.design.bypass.filters = source.design.bypass.filters;
         }
         if has(2) {
-            p.design.split_envelopes = source.design.split_envelopes;
             p.design.amp_routing = source.design.amp_routing;
             p.design.lfos = source.design.lfos;
             p.design.curves = source.design.curves;
@@ -1082,6 +1534,13 @@ impl Surface {
         }
         if has(3) {
             p.design.order = source.design.order;
+            p.design.chorus_mode = source.design.chorus_mode;
+            for i in EQ_BASE..EQ_END {
+                p.live.knobs[i] = source.live.knobs[i];
+                for s in 0..SOURCES.len() {
+                    p.live.depth[s][i] = source.live.depth[s][i];
+                }
+            }
         }
         if has(4) {
             p.bank = source.bank;
@@ -1092,7 +1551,6 @@ impl Surface {
             p.design.scene = source.design.scene;
             p.cue = source.cue;
             p.morph = source.morph;
-            p.fade = source.fade;
         } else {
             p.cue = LIVE;
             p.morph = [0.; SLOTS.len()];
@@ -1218,4 +1676,37 @@ fn preset_load_starts_staggered_scene_swap_with_previous_rows() {
         let active = swap.as_ref().expect("chained preset load keeps scene swap");
         assert_eq!(active.outgoing(0).name, first_name);
     }
+}
+
+#[test]
+fn background_24khz_scene_measurer_updates_browser_metadata_without_blocking() {
+    let mut measurer = SceneMeasurer::default();
+    let ready = measurer.ready_flag();
+    let mut browser = Browser::default();
+    browser.root = None;
+    let program = Program::shipped(0);
+    measurer.enqueue("TestMeasured".into(), Some(12345), program);
+
+    let start = std::time::Instant::now();
+    let mut result = None;
+    while start.elapsed() < std::time::Duration::from_secs(15) {
+        if let Some(m) = measurer.try_recv() {
+            result = Some(m);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let measured = result.expect("background 24 kHz measurement finished");
+    assert!(ready.load(Ordering::Acquire));
+    assert!(measured.measured.brightness.is_finite());
+    assert!((0. ..=1.).contains(&measured.measured.brightness));
+    assert!(measured.measured.scenes.iter().any(Option::is_some));
+
+    browser.apply_measurement(measured);
+    let meta = browser
+        .catalog
+        .get("TestMeasured")
+        .expect("measurement written to catalog");
+    assert!(meta.brightness.is_some());
+    assert!(meta.acoustic_scenes.is_some());
 }

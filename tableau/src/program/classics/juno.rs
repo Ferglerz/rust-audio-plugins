@@ -1,7 +1,11 @@
 //! One DCO register with separately switched saw and pulse, a square sub,
-//! shared contour and the J Chorus insert.
+//! shared contour and the unified Analog Chorus engine.
 use super::{envelope, finish, Program, ShippedPreset};
-use crate::{assets::Source::*, effects::J_CHORUS, patch::*};
+use crate::{
+    assets::Source::*,
+    effects::{ChorusMode, CHORUS},
+    patch::*,
+};
 
 const fn juno(
     name: &'static str,
@@ -44,7 +48,7 @@ const TRIM: [f32; PRESETS.len()] = [
     2.850, 1.007, 1.945, 2.850, 1.710, 2.246, 1.588, 0.924, 0.882, 3.040, 0.906, 1.774, 1.212,
     2.375, 0.735, 0.752, 0.940, 2.205, 0.800, 2.850,
 ];
-const CH: usize = effect(J_CHORUS);
+const CH: usize = effect(CHORUS);
 
 pub(super) fn build(p: &mut Program, i: usize) {
     // Saw, pulse and sub levels, width, LFO and envelope PWM, cutoff,
@@ -158,7 +162,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
     for a in ADSR {
         d[12][a + 3] = 0.19;
     }
-    k[CH..CH + 7].copy_from_slice(&[0., 0.5, 0.5, 1., 0., wet, 1.]);
+    p.design.chorus_mode = ChorusMode::AnalogI;
+    k[CH..CH + 7].copy_from_slice(&[0.5, 0.5, 0.75, 1., 0., wet, 1.]);
     finish(p, PRESETS[i], TRIM[i], |slot, scene| {
         let k = &mut scene.knobs;
         match slot {
@@ -167,16 +172,12 @@ pub(super) fn build(p: &mut Program, i: usize) {
                 k[CH + 6] = 0.;
             }
             2 => {
-                k[CH] = 0.5;
                 k[CH + 5] = 0.53;
             }
             3 => {
                 k[ATTACK] = (k[ATTACK] + 0.38).min(0.87);
                 k[RELEASE] = (k[RELEASE] + 0.18).min(1.);
                 k[CUTOFF] += 0.08;
-                if matches!(i, 2 | 8 | 9 | 10 | 19) {
-                    k[CH] = 1.; // I+II
-                }
             }
             _ => {
                 k[ATTACK..=RELEASE].copy_from_slice(&envelope([2., 356., 0., 105.]));
@@ -212,4 +213,15 @@ pub(super) fn build(p: &mut Program, i: usize) {
             _ => {}
         }
     });
+    // Per-scene Analog Chorus mode overrides for Chorus II and Bloom scenes.
+    p.library.store(2, &p.design);
+    if let Some(t) = p.library.snapshots[2].as_mut() {
+        std::sync::Arc::make_mut(t).chorus_mode = ChorusMode::AnalogII;
+    }
+    if matches!(i, 2 | 8 | 9 | 10 | 19) {
+        p.library.store(3, &p.design);
+        if let Some(t) = p.library.snapshots[3].as_mut() {
+            std::sync::Arc::make_mut(t).chorus_mode = ChorusMode::AnalogDual;
+        }
+    }
 }

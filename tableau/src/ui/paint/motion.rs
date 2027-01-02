@@ -131,7 +131,7 @@ impl Surface {
         let design = self.controls.design.read();
         let routing = design.amp_routing;
         let sections = design.bypass;
-        envelope_link(d, ENV_PAGE_LINK, !design.split_envelopes);
+        self.draw_envelope_link(d, ENV_PAGE_LINK, p, f);
         drop(design);
         self.draw_inline_spread(
             d,
@@ -183,7 +183,8 @@ impl Surface {
                 c,
                 mode != crate::performance::Retrigger::Follow,
             );
-            plots::env_graph(d, env_plot(row), f, ADSR[row], src, c, self.global(src));
+            let start = env_edit_key(&p.knobs, ADSR[row]);
+            plots::env_graph(d, env_plot(row), f, start, src, c, self.global(src));
         }
     }
 
@@ -423,7 +424,7 @@ impl Surface {
                 let rate_text = readout(key, p.knobs[key]);
                 self.draw_collapsed_frame(d, r, SOURCES[s], &rate_text, c, c);
                 let bar_y = r.1 + r.3 * 0.5;
-                slider_fill(d, (160., bar_y, 260.), 5., 0.5, 0.5 + 0.5 * level, c);
+                meter_fill(d, (160., bar_y, 260.), 5., 0.5, 0.5 + 0.5 * level, c);
                 d.square_rect(160. + 130. - 0.5, bar_y - 4., 1., 8., MUTED);
                 let summary = if let Some(src) = self.source() {
                     format!("Rate {:+.0}%", p.depth[src][key] * 100.)
@@ -483,7 +484,7 @@ impl Surface {
                     c,
                 );
                 let bar_y = r.1 + r.3 * 0.5;
-                slider_fill(d, (150., bar_y, 140.), 5., 0., level, c);
+                meter_fill(d, (150., bar_y, 140.), 5., 0., level, c);
                 let mut parts = Vec::new();
                 match g.mode {
                     ExpressionMode::Direct => parts.push(format!("{:.0}%", level * 100.)),

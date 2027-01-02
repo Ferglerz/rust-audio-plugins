@@ -176,19 +176,28 @@ pub fn build_harmonics_bypass(cx: &mut Context) {
     .height(Pixels(MODULE_HEADER_CTRL));
 }
 
-struct AppearanceSelector;
+struct AppearanceSelector(bool);
 
 impl View for AppearanceSelector {
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let _ = EditorData::appearance.get(cx);
-        let mut d = painter(cx, canvas, 108.0);
-        d.appearance_button((0.0, 0.0, 108.0, 28.0), store().label());
+        let width = if self.0 { WINDOW_BUTTONS.1.2 } else { WINDOW_BUTTONS.0.2 };
+        let mut d = painter(cx, canvas, width);
+        if self.0 {
+            d.fullscreen_button((0., 0., width, 28.), &EditorData::params.get(cx).editor_state);
+        } else {
+            d.appearance_button((0., 0., width, 28.), store().label());
+        }
     }
 
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|window_event, meta| {
             if matches!(window_event, WindowEvent::MouseDown(MouseButton::Left)) {
-                cx.emit(ToggleAppearance);
+                if self.0 {
+                    EditorData::params.get(cx).editor_state.toggle_fullscreen();
+                } else {
+                    cx.emit(ToggleAppearance);
+                }
                 meta.consume();
             }
         });
@@ -196,13 +205,14 @@ impl View for AppearanceSelector {
 }
 
 pub fn build_selector(cx: &mut Context) {
-    AppearanceSelector
-        .build(cx, |_| {})
-        .z_index(10)
-        .position_type(PositionType::SelfDirected)
-        .left(Stretch(1.0))
-        .right(Pixels(24.0))
-        .top(Pixels((HEADER_H - 28.0) * 0.5))
-        .width(Pixels(108.0))
-        .height(Pixels(28.0));
+    for (fullscreen, (x, y, w, h)) in [(false, WINDOW_BUTTONS.0), (true, WINDOW_BUTTONS.1)] {
+        AppearanceSelector(fullscreen)
+            .build(cx, |_| {})
+            .z_index(10)
+            .position_type(PositionType::SelfDirected)
+            .left(Pixels(x))
+            .top(Pixels(y))
+            .width(Pixels(w))
+            .height(Pixels(h));
+    }
 }

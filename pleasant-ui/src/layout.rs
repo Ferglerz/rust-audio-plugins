@@ -5,6 +5,12 @@
 
 pub type Rect = (f32, f32, f32, f32);
 
+/// Reserve the rightmost square for full screen, alongside Appearance.
+pub const fn window_buttons(right: f32, top: f32, width: f32, height: f32) -> (Rect, Rect) {
+    let x = right - height;
+    ((x - 6.0 - width, top, width, height), (x, top, height, height))
+}
+
 /// Shrink `r` symmetrically by `dx` horizontally and `dy` vertically.
 pub const fn inset(r: Rect, dx: f32, dy: f32) -> Rect {
     let w = r.2 - 2.0 * dx;

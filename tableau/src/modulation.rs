@@ -167,6 +167,19 @@ impl AmpTarget {
         self as u8 & (1 << source) != 0
     }
 
+    pub fn audible(self, patch: &Patch, bypass: [bool; 4]) -> bool {
+        let active = |key| patch.knobs[key] != 0. || patch.depth.iter().any(|d| d[key] != 0.);
+        [POS_A + 4, POS_B + 4, POS_C + 4, AUX]
+            .into_iter()
+            .enumerate()
+            .any(|(j, level)| {
+                !bypass[j]
+                    && self.includes(j)
+                    && (active(level) || (j < 3 && (active(LOWER[j][0]) || active(UPPER[j][0]))))
+                    && FILTER_SENDS.iter().any(|send| active(send + j))
+            })
+    }
+
     pub fn toggle(&mut self, source: usize) {
         use AmpTarget::*;
         const SETS: [AmpTarget; 16] = [
@@ -242,6 +255,8 @@ impl AmpRouting {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SectionBypass {
+    #[serde(default)]
+    pub filters: [bool; FILTERS],
     pub noise: bool,
     pub osc_mod: bool,
     pub resonance: bool,
@@ -277,7 +292,6 @@ pub struct Design {
     pub eco: bool,
     #[serde(default)]
     pub filter_post_drive: [bool; FILTERS],
-    pub split_envelopes: bool,
     pub midi: [u8; 4 + SLOTS.len()],
     pub pad: crate::studio::Pad,
     pub responses: crate::studio::Responses,
@@ -286,6 +300,8 @@ pub struct Design {
     pub modifiers: Modifiers,
     pub scene_via: SceneAssignments,
     pub order: crate::effects::Order,
+    #[serde(default)]
+    pub chorus_mode: crate::effects::ChorusMode,
     pub scene: SceneAssignments,
     #[serde(default)]
     pub prob_excite: crate::prob_excite::Config,
@@ -976,16 +992,25 @@ impl ModCache {
             }
             None => {}
         }
-        if base_knobs[AUDIO] > 0.0001 || routes.touches_key(AUDIO) {
+        Self::source_dependencies(d, base_knobs, mask, |key| routes.touches_key(key))
+    }
+
+    pub(crate) fn source_dependencies(
+        d: &Design,
+        base_knobs: &[f32; N],
+        mut mask: u64,
+        touches: impl Fn(usize) -> bool,
+    ) -> u64 {
+        if base_knobs[AUDIO] > 0.0001 || touches(AUDIO) {
             mask |= 1u64 << 0;
         }
-        if base_knobs[AUDIO + 1] > 0.0001 || routes.touches_key(AUDIO + 1) {
+        if base_knobs[AUDIO + 1] > 0.0001 || touches(AUDIO + 1) {
             mask |= 1u64 << 1;
         }
-        if base_knobs[AUDIO_EXT_MAIN] > 0.0001 || routes.touches_key(AUDIO_EXT_MAIN) {
+        if base_knobs[AUDIO_EXT_MAIN] > 0.0001 || touches(AUDIO_EXT_MAIN) {
             mask |= 1u64 << MAIN_MOD;
         }
-        if base_knobs[AUDIO_EXT_AUX] > 0.0001 || routes.touches_key(AUDIO_EXT_AUX) {
+        if base_knobs[AUDIO_EXT_AUX] > 0.0001 || touches(AUDIO_EXT_AUX) {
             mask |= 1u64 << AUX_MOD;
         }
         // Transitive closure across Math, Formula generators, and Gesture generators.
@@ -995,9 +1020,9 @@ impl ModCache {
                 if mask & (1u64 << (9 + j)) != 0 {
                     let base = MATH + j * 7;
                     let op_active = crate::studio::pick(base_knobs[base], crate::studio::OPS.len()) != 0
-                        || routes.touches_key(base);
+                        || touches(base);
                     if op_active {
-                        if routes.touches_key(base + 1) || routes.touches_key(base + 2) {
+                        if touches(base + 1) || touches(base + 2) {
                             return u64::MAX;
                         }
                         let a = crate::studio::pick(base_knobs[base + 1], SOURCES.len());

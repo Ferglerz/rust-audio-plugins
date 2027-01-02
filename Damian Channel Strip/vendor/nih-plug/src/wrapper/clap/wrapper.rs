@@ -2852,16 +2852,13 @@ impl<P: ClapPlugin> Wrapper<P> {
         let Some(editor) = editor.as_ref() else {
             return false;
         };
-        let (current_width, current_height) = editor.lock().size();
-        let current_width = current_width.max(1) as f64;
-        let current_height = current_height.max(1) as f64;
-        let mut w = (*width).max(200) as f64;
-        let mut h = (*height).max(120) as f64;
-        let scale = (w / current_width).max(h / current_height);
-        w = (current_width * scale).round();
-        h = (current_height * scale).round();
-        *width = w.max(200.0) as u32;
-        *height = h.max(120.0) as u32;
+        let dpi = wrapper.editor_scaling_factor.load(Ordering::Relaxed);
+        let (w, h) = editor.lock().constrain_size(
+            ((*width).max(200) as f32 / dpi).round() as u32,
+            ((*height).max(120) as f32 / dpi).round() as u32,
+        );
+        *width = ((w as f32 * dpi).round() as u32).max(200);
+        *height = ((h as f32 * dpi).round() as u32).max(120);
         true
     }
 
@@ -2870,10 +2867,19 @@ impl<P: ClapPlugin> Wrapper<P> {
         width: u32,
         height: u32,
     ) -> bool {
-        // Host already resized the platform view. Rejecting a mismatch
-        // against Editor::size() made CLAP hosts ignore plugin request_resize.
         check_null_ptr!(false, plugin, (*plugin).plugin_data);
-        width >= 200 && height >= 120
+        if width < 200 || height < 120 {
+            return false;
+        }
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+        let editor = wrapper.editor.borrow();
+        let Some(editor) = editor.as_ref() else { return false };
+        let dpi = wrapper.editor_scaling_factor.load(Ordering::Relaxed);
+        editor.lock().set_size(
+            (width as f32 / dpi).round() as u32,
+            (height as f32 / dpi).round() as u32,
+        );
+        true
     }
 
     unsafe extern "C" fn ext_gui_set_parent(

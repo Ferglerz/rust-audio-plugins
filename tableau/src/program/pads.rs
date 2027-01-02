@@ -299,7 +299,7 @@ mod tests {
     fn deep_pad_clocks_sweep_once_per_period() {
         for (i, seconds) in PERIOD.into_iter().enumerate() {
             let p = Program::shipped(PAD_START + i);
-            assert!(p.design.split_envelopes);
+            assert!(p.live.knobs[crate::patch::AMP_LINK] == 0.);
             assert!(p.bank.slots.iter().all(Option::is_some));
             let mut processor = crate::studio::Processor::default();
             let settings = Settings {

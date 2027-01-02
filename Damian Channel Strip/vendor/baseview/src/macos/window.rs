@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use cocoa::appkit::{
     NSApp, NSApplication, NSApplicationActivationPolicyRegular, NSBackingStoreBuffered,
-    NSPasteboard, NSView, NSWindow, NSWindowStyleMask,
+    NSFullScreenModeAllScreens, NSPasteboard, NSView, NSWindow, NSWindowStyleMask,
 };
 use cocoa::base::{id, nil, NO, YES};
 use cocoa::foundation::{NSAutoreleasePool, NSPoint, NSRect, NSSize, NSString};
@@ -63,6 +63,9 @@ pub(super) struct WindowInner {
     ns_window: Cell<Option<id>>,
     /// Our subclassed NSView
     pub(super) ns_view: id,
+    // AppKit takes this container full screen. The host window and its
+    // other views stay put, and the GL child can still fit its aspect ratio.
+    container: id,
 
     #[cfg(feature = "opengl")]
     pub(super) gl_context: Option<GlContext>,
@@ -74,6 +77,7 @@ impl WindowInner {
             self.open.set(false);
 
             unsafe {
+                self.set_fullscreen(false);
                 // Take back ownership of the NSView's Rc<WindowState>
                 let state_ptr: *const c_void = *(*self.ns_view).get_ivar(BASEVIEW_STATE_IVAR);
                 // Clear the ivar first so setFrameSize / backing-change
@@ -96,6 +100,10 @@ impl WindowInner {
                 // Ensure that the NSView is detached from the parent window
                 self.ns_view.removeFromSuperview();
                 let () = msg_send![self.ns_view as id, release];
+                if self.container != nil {
+                    self.container.removeFromSuperview();
+                    let () = msg_send![self.container, release];
+                }
 
                 // If in non-parented mode, we want to also quit the app altogether
                 let app = self.ns_app.take();
@@ -103,6 +111,38 @@ impl WindowInner {
                     app.stop_(app);
                 }
             }
+        }
+    }
+
+    fn set_fullscreen(&self, enabled: bool) -> bool {
+        if self.container == nil {
+            return false;
+        }
+        unsafe {
+            let active: cocoa::base::BOOL = msg_send![self.container, isInFullScreenMode];
+            if (active == YES) == enabled {
+                return enabled;
+            }
+            if enabled {
+                let window: id = msg_send![self.container, window];
+                let screen: id = msg_send![window, screen];
+                if screen == nil {
+                    return false;
+                }
+                let off: id = msg_send![objc::class!(NSNumber), numberWithBool: NO];
+                let options: id = msg_send![objc::class!(NSDictionary),
+                    dictionaryWithObject:off forKey:NSFullScreenModeAllScreens];
+                let ok: cocoa::base::BOOL = msg_send![self.container,
+                    enterFullScreenMode:screen withOptions:options];
+                if ok != YES {
+                    return false;
+                }
+            } else {
+                let () = msg_send![self.container, exitFullScreenModeWithOptions:nil];
+            }
+            let window: id = msg_send![self.ns_view, window];
+            let _: cocoa::base::BOOL = msg_send![window, makeFirstResponder:self.ns_view];
+            enabled
         }
     }
 
@@ -149,11 +189,18 @@ impl<'a> Window<'a> {
         };
 
         let ns_view = unsafe { create_view(&options) };
+        let container = unsafe {
+            let frame = NSView::bounds(ns_view);
+            let container = NSView::alloc(nil).initWithFrame_(frame);
+            container.addSubview_(ns_view);
+            container
+        };
 
         let window_inner = WindowInner {
             open: Cell::new(true),
             ns_app: Cell::new(None),
             ns_window: Cell::new(None),
+            container,
             ns_view,
 
             #[cfg(feature = "opengl")]
@@ -165,7 +212,7 @@ impl<'a> Window<'a> {
         let window_handle = Self::init(window_inner, window_info, build);
 
         unsafe {
-            let _: id = msg_send![handle.ns_view as *mut Object, addSubview: ns_view];
+            let () = msg_send![handle.ns_view as *mut Object, addSubview: container];
 
             let () = msg_send![pool, drain];
         }
@@ -229,6 +276,7 @@ impl<'a> Window<'a> {
             open: Cell::new(true),
             ns_app: Cell::new(Some(app)),
             ns_window: Cell::new(Some(ns_window)),
+            container: nil,
             ns_view,
 
             #[cfg(feature = "opengl")]
@@ -285,6 +333,10 @@ impl<'a> Window<'a> {
         self.inner.close();
     }
 
+    pub fn set_fullscreen(&mut self, enabled: bool) -> bool {
+        self.inner.set_fullscreen(enabled)
+    }
+
     pub fn resize(&mut self, size: Size) {
         if self.inner.open.get() {
             // NOTE: macOS gives you a personal rave if you pass in fractional pixels here. Even
@@ -305,14 +357,14 @@ impl<'a> Window<'a> {
                     let parent: id = msg_send![self.inner.ns_view, superview];
                     if parent != nil {
                         let bounds = NSView::bounds(parent);
-                        let flipped: cocoa::base::BOOL = msg_send![parent, isFlipped];
-                        let y = if flipped == YES {
-                            bounds.origin.y
+                        let full: cocoa::base::BOOL = msg_send![parent, isInFullScreenMode];
+                        let (x, y) = if full == YES {
+                            ((bounds.size.width - width) * 0.5, (bounds.size.height - height) * 0.5)
                         } else {
-                            bounds.origin.y + bounds.size.height - height
+                            (0.0, bounds.size.height - height)
                         };
                         let _: () = msg_send![self.inner.ns_view,
-                            setFrameOrigin: NSPoint::new(bounds.origin.x, y)];
+                            setFrameOrigin: NSPoint::new(x.round(), y.round())];
                     }
                 }
             }
@@ -358,7 +410,7 @@ pub(super) struct WindowState {
     pub window_info: Cell<WindowInfo>,
     pending_resize: Cell<Option<WindowInfo>>,
     /// Host space is independent of the smaller, aspect-fitted child view.
-    host_bounds: Cell<Option<(f64, f64)>>,
+    host_bounds: Cell<Option<(f64, f64, bool)>>,
 }
 
 impl WindowState {
@@ -460,12 +512,48 @@ impl WindowState {
             return;
         }
         unsafe {
-            let parent: id = msg_send![self.window_inner.ns_view, superview];
-            if parent == nil {
-                return;
+            let container = self.window_inner.container;
+            let full: cocoa::base::BOOL = msg_send![container, isInFullScreenMode];
+            if full != YES {
+                let parent: id = msg_send![container, superview];
+                if parent == nil {
+                    return;
+                }
+                // A host may leave the immediate parent at its old width
+                // while narrowing an ancestor's clipping rectangle.
+                let mut area = NSView::bounds(parent);
+                let mut ancestor: id = msg_send![parent, superview];
+                while ancestor != nil {
+                    // visibleRect may include the title bar and extend outside
+                    // a non-clipping NSView's own bounds on recent AppKit.
+                    let rect: NSRect = msg_send![parent,
+                        convertRect:NSView::bounds(ancestor) fromView:ancestor];
+                    let right = (area.origin.x + area.size.width).min(rect.origin.x + rect.size.width);
+                    let top = (area.origin.y + area.size.height).min(rect.origin.y + rect.size.height);
+                    area.origin.x = area.origin.x.max(rect.origin.x);
+                    area.origin.y = area.origin.y.max(rect.origin.y);
+                    area.size = NSSize::new(right - area.origin.x, top - area.origin.y);
+                    ancestor = msg_send![ancestor, superview];
+                }
+                if area.size.width < 1.0 || area.size.height < 1.0 {
+                    return;
+                }
+                let window: id = msg_send![parent, window];
+                let screen: id = msg_send![window, screen];
+                if screen != nil {
+                    let work: NSRect = msg_send![screen, visibleFrame];
+                    area.size.width = area.size.width.min(work.size.width);
+                    area.size.height = area.size.height.min(work.size.height);
+                }
+                let frame: NSRect = msg_send![container, frame];
+                if (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height)
+                    != (area.origin.x, area.origin.y, area.size.width, area.size.height)
+                {
+                    let () = msg_send![container, setFrame:area];
+                }
             }
-            let bounds = NSView::bounds(parent);
-            let size = (bounds.size.width, bounds.size.height);
+            let bounds = NSView::bounds(container);
+            let size = (bounds.size.width, bounds.size.height, full == YES);
             if !size.0.is_finite() || !size.1.is_finite() || size.0 < 1.0 || size.1 < 1.0 {
                 return;
             }

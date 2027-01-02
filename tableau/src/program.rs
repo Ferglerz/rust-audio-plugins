@@ -260,7 +260,6 @@ pub struct Program {
     pub library: Library,
     pub routes: Vec<Route>,
     pub cue: usize,
-    pub fade: f32,
     pub morph: crate::morph::Weights,
     pub macros: [f32; 4],
 }
@@ -291,14 +290,19 @@ impl Program {
             library: c.library.read().clone(),
             routes,
             cue: c.cue.unmodulated_plain_value() as usize,
-            fade: c.fade.unmodulated_plain_value(),
             morph: std::array::from_fn(|i| c.morph[i].amount.unmodulated_plain_value()),
             macros: std::array::from_fn(|i| c.macros[i].amount.unmodulated_plain_value()),
         }
     }
     pub fn shipped(index: usize) -> Self {
         let mut p = Self::build_shipped(index);
-        p.design.split_envelopes = envelopes::needs_split(&p);
+        envelopes::initialize_link(&mut p);
+        fit_scenes(
+            &mut p.bank,
+            &p.design,
+            &p.library,
+            Some(SHIPPED[index].name),
+        );
         p
     }
 
@@ -316,7 +320,6 @@ impl Program {
                 .map(|i| Route::initial(crate::morph::pair(i).0))
                 .collect(),
             cue: LIVE,
-            fade: 0.16,
             morph: [0.; SLOTS.len()],
             macros: [0.; 4],
         };
@@ -328,7 +331,6 @@ impl Program {
         }
         p.setup.zone = crate::performance::Zone::Lower;
         if SHIPPED[index].tags.contains(&"Pluck") {
-            p.fade = 0.04;
             p.routes[connection(4, 3)].depth = 1.;
         }
         if index >= PAD_START {
@@ -411,7 +413,7 @@ impl Program {
                     (RELEASE, 0.35),
                     (GLIDE, 0.2),
                     (MIX, 0.35),
-                    (138, 1.),
+                    (effect(crate::effects::COMP) + crate::effects::POWER, 1.),
                 ]
             }
             3 => {
@@ -763,7 +765,7 @@ impl Program {
     // Six families with individual oscillator voicings, articulation and motion.
     // Keep the original seven indices stable for automation and examples.
     fn voicing(&mut self, index: usize) {
-        use crate::effects::{CHORUS, DELAY, EQ, PHASER, POWER, REVERB};
+        use crate::effects::{CHORUS, DELAY, PHASER, POWER, REVERB};
         let family = index / 6;
         let color = index % 6;
         let (a, b, interval, resonance, lfo, movement) = [
@@ -869,12 +871,13 @@ impl Program {
             self.design.lfos[0].division = 2 + color;
             self.design.lfos[0].stereo = 2;
         }
-        for u in [EQ, DELAY, REVERB] {
+        for u in [DELAY, REVERB] {
             k[effect(u) + POWER] = 1.;
         }
-        k[effect(EQ)] = if family == 0 { 0.59 } else { 0.45 };
-        k[effect(EQ) + 2] = 0.42 + color as f32 * 0.03;
-        k[effect(EQ) + 4] = 0.54;
+        k[BUS_EQ_POST + POWER] = 1.;
+        k[BUS_EQ_POST] = if family == 0 { 0.59 } else { 0.45 };
+        k[BUS_EQ_POST + 2] = 0.42 + color as f32 * 0.03;
+        k[BUS_EQ_POST + 4] = 0.54;
         k[effect(DELAY)] = 0.39 + color as f32 * 0.06;
         k[effect(DELAY) + 5] = [0., 0.20, 0.13, 0.05, 0.22, 0.29][family];
         k[effect(REVERB) + 5] = [0.04, 0.18, 0.37, 0.19, 0.25, 0.34][family];
@@ -1064,17 +1067,17 @@ impl Program {
 
     fn extended_shipped(&mut self, n: usize) {
         use crate::assets::{Clip, Kind, Source::*};
-        use crate::effects::{CHORUS, COMP, DELAY, EQ, FLANGER, PHASER, POWER, REVERB};
+        use crate::effects::{CHORUS, COMP, DELAY, FLANGER, PHASER, POWER, REVERB};
         let family = n / 5;
         let idx = n % 5;
         let f = idx as f32;
         let k = &mut self.live.knobs;
 
-        // Shared mild EQ + compressor polish for most new patches
-        k[effect(EQ) + POWER] = 1.;
-        k[effect(EQ) + 5] = 0.5;
-        k[effect(EQ)] = 0.48 + 0.02 * f;
-        k[effect(EQ) + 4] = 0.52 + 0.015 * f;
+        // Shared mild Post-FX EQ + compressor polish for most new patches
+        k[BUS_EQ_POST + POWER] = 1.;
+        k[BUS_EQ_POST + 5] = 0.5;
+        k[BUS_EQ_POST] = 0.48 + 0.02 * f;
+        k[BUS_EQ_POST + 4] = 0.52 + 0.015 * f;
         k[effect(COMP) + POWER] = if idx % 2 == 0 { 1. } else { 0. };
         k[effect(COMP)] = 0.55;
         k[effect(COMP) + 1] = 0.35;
@@ -1630,25 +1633,11 @@ impl Program {
                 k[effect(REVERB) + POWER] = 1.;
                 k[effect(REVERB) + 5] = 0.38;
                 // Place SC Comp before Reverb
-                self.design.order = crate::effects::Order::from([
-                    0,
-                    crate::effects::J_CHORUS,
-                    1,
-                    2,
-                    3,
-                    SC_COMP,
-                    REVERB,
-                    5,
-                    6,
-                    VOCODER,
-                    SPECTRAL,
-                    crate::effects::SHAPER,
-                    crate::effects::STEREOIZER,
-                    crate::effects::PAD_HALO,
-                    crate::effects::VINTAGE,
-                    crate::effects::SYMPATHY,
-                    crate::effects::SUSTAINER,
-                ]);
+                let mut order = crate::effects::Order::default();
+                let sc_slot = order.slot(SC_COMP);
+                let rev_slot = order.slot(REVERB);
+                order.move_to(sc_slot, rev_slot);
+                self.design.order = order;
             }
             1 => {
                 // Stereo Vocoder: saw/organ chord carrier modulated by Aux
@@ -1757,6 +1746,14 @@ impl Program {
             .into_iter()
             .all(|x| (0.0..=1.0).contains(&x))
             && self.design.pad.count as usize <= crate::studio::ORBIT_POINTS
+            && self.design.pad.recorded_secs.is_finite()
+            && self.design.pad.recorded_secs >= 0.
+            && self
+                .design
+                .pad
+                .times
+                .iter()
+                .all(|t| t.is_finite() && (0. ..=1.).contains(t))
             && self
                 .design
                 .pad
@@ -1778,7 +1775,6 @@ impl Program {
                 .morph
                 .iter()
                 .chain(&self.macros)
-                .chain([&self.fade])
                 .all(|x| (0.0..=1.).contains(x))
             && valid_patch(&self.live)
             && self
@@ -1818,34 +1814,12 @@ impl Program {
         }
         fs::create_dir_all(folder).map_err(|_| "Preset folder unavailable")?;
         let path = folder.join(format!("{name}.tableau"));
-        let mut setup = self.setup.clone();
-        setup.name = name.into();
-        #[derive(Serialize)]
-        struct Borrowed<'a> {
-            setup: &'a Setup,
-            live: &'a Patch,
-            bank: &'a Bank,
-            design: &'a Design,
-            library: &'a Library,
-            routes: &'a [Route],
-            cue: usize,
-            fade: f32,
-            morph: &'a crate::morph::Weights,
-            macros: &'a [f32; 4],
-        }
-        let wire = Borrowed {
-            setup: &setup,
-            live: &self.live,
-            bank: &self.bank,
-            design: &self.design,
-            library: &self.library,
-            routes: &self.routes,
-            cue: self.cue,
-            fade: self.fade,
-            morph: &self.morph,
-            macros: &self.macros,
-        };
-        let data = serde_json::to_vec(&wire).map_err(|_| "Invalid preset")?;
+        // Save a concrete biosphere for each occupied scene. Use the same
+        // schema for disk and in-memory serialization.
+        let mut saved = self.clone();
+        saved.setup.name = name.into();
+        fit_scenes(&mut saved.bank, &saved.design, &saved.library, None);
+        let data = serde_json::to_vec(&saved).map_err(|_| "Invalid preset")?;
         if data.len() > 128 * 1024 * 1024 {
             return Err("Preset too large");
         }
@@ -1872,17 +1846,254 @@ impl Program {
     }
 }
 
+// Factory art direction lives with the sound builder. A user preset with
+// the same title never inherits a factory choice. Explicit choices always win.
+fn fit_scenes(bank: &mut Bank, design: &Design, library: &Library, factory: Option<&str>) {
+    use crate::biosphere::{self, Biosphere::*};
+    for (slot, entry) in bank.slots.iter_mut().enumerate() {
+        let Some(scene) = entry else { continue };
+        if scene.biosphere.is_some() {
+            continue;
+        }
+        let family = match factory {
+            Some("Frost canopy" | "Glacier mist")
+                if matches!(scene.name.as_str(), "Thaw" | "Melt") =>
+            {
+                Lagoon
+            }
+            Some(
+                "Frost canopy" | "Glacier mist" | "Frozen grain" | "Ice tunnel" | "Glacial Morph"
+                | "Frozen Cloud Drift" | "PPG Ice Cathedral" | "Ice Fracture",
+            ) => Glacier,
+            Some(
+                "Sand harp" | "Desert Duduk Pipe" | "Arrakis Sub Horn" | "Dust and Sunlight"
+                | "Sandstone Friction" | "Terracotta Udu Pot" | "Kiln Clay Marimba",
+            ) => Dune,
+            Some(
+                "Tidal air"
+                | "Tidal Waveguide"
+                | "Abyssal Tide"
+                | "Solaris Ocean"
+                | "Pacific Mist Keys"
+                | "Wet Slate Raindrop"
+                | "Hydro Droplet"
+                | "Limestone Cave Drip",
+            ) => Lagoon,
+            Some(
+                "Willow keys" | "Pine needles" | "Harmonic Ecosystem" | "Damp Loam Pad"
+                | "Glass Forest" | "Bamboo breath" | "Insect Swarm",
+            ) => Canopy,
+            Some(
+                "Bit crush storm"
+                | "Sub tectonic"
+                | "Tectonic Braaam"
+                | "Bedrock Seismic Sub"
+                | "Plasma Arc"
+                | "Density Reactor"
+                | "Basalt Lithophone",
+            ) => Caldera,
+            Some(
+                "Nebula Filaments" | "Radio Aurora" | "Neon thread" | "Radio stars" | "Violet bend"
+                | "Granular halo" | "Solar veil" | "Orbiting Moons",
+            ) => Aurora,
+            _ => biosphere::automatic(biosphere::for_scene(scene, slot, design, library)),
+        };
+        scene.biosphere = Some(family);
+    }
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && name.chars().count() <= 36
-        && !name.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
 }
 
 pub fn directory() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(|h| PathBuf::from(h).join("Music/Tableau/Presets"))
 }
+/// Fast deterministic spectral brightness estimate in `0.0..=1.0` derived from
+/// a program's active oscillators, filters, modulation, resonator, and effects.
+pub fn estimate_brightness(p: &Program) -> f32 {
+    use crate::assets::{Kind, NoiseColor};
+
+    let k = &p.live.knobs;
+    let mut osc_levels = [0.0f32; 4];
+    let mut osc_bright = [0.0f32; 4];
+
+    for j in 0..3 {
+        if p.library.bypass[j] {
+            continue;
+        }
+        let lvl = k[POSITIONS[j] + 4].clamp(0., 1.);
+        if lvl <= 0.005 {
+            continue;
+        }
+        osc_levels[j] = lvl;
+        let kind = p.library.engines[j];
+        let base = match kind {
+            Kind::Basic => {
+                let wx = k[WAVE_X[j]].clamp(0., 1.);
+                let wy = k[WAVE_Y[j]].clamp(0., 1.);
+                // Top: Sine (0.14) .. Triangle (0.38); Bottom: Saw (0.86) .. Pulse (0.82)
+                let top = 0.14 * (1. - wx) + 0.38 * wx;
+                let bot = 0.86 * (1. - wx) + 0.82 * wx;
+                top * (1. - wy) + bot * wy
+            }
+            Kind::Table => {
+                let pos = k[POSITIONS[j]].clamp(0., 1.);
+                let spec = k[stack(j) + 3].clamp(0., 1.);
+                (0.32 + 0.42 * pos + 0.22 * spec).clamp(0., 1.)
+            }
+            Kind::Dsf => {
+                let bright = k[stack(j) + 3].clamp(0., 1.);
+                let tilt = k[stack(j) + 4].clamp(0., 1.);
+                (0.18 + 0.62 * bright + 0.20 * tilt).clamp(0., 1.)
+            }
+            Kind::Additive => {
+                let a = additive(j);
+                let partials = k[a].clamp(0., 1.);
+                let stretch = k[a + 1].clamp(0., 1.);
+                let rolloff = k[a + 3].clamp(0., 1.);
+                (0.20 + 0.45 * partials + 0.15 * stretch + 0.25 * (1. - rolloff)).clamp(0., 1.)
+            }
+            Kind::Noise => {
+                let color = match p.library.noise_color[j] {
+                    NoiseColor::Brown => 0.20,
+                    NoiseColor::Pink => 0.48,
+                    NoiseColor::White => 0.86,
+                    NoiseColor::Crackle => 0.78,
+                };
+                let tilt = k[stack(j) + 3].clamp(0., 1.);
+                (color * 0.65 + tilt * 0.35).clamp(0., 1.)
+            }
+            Kind::Sample | Kind::LiveCloud => {
+                let cloud = k[grain(j)].clamp(0., 1.);
+                let grain_pitch = k[grain(j) + 10].clamp(0., 1.);
+                (0.42 + 0.18 * cloud + 0.22 * (grain_pitch - 0.5)).clamp(0., 1.)
+            }
+            Kind::Resynthesis => {
+                let tilt = k[scan(j)].clamp(0., 1.);
+                let harmonics = k[scan(j) + 4].clamp(0., 1.);
+                (0.32 + 0.40 * tilt + 0.24 * harmonics).clamp(0., 1.)
+            }
+            Kind::LiveIn => 0.50,
+        };
+        let pitch_shift = (k[POSITIONS[j] + 1].clamp(0., 1.) - 0.5) * 0.42;
+        let drive_boost = k[DRIVES[j]].clamp(0., 1.) * 0.20;
+        let sync_boost = k[SYNC_DEPTH + j].clamp(0., 1.) * 0.18;
+        let upper_boost = k[UPPER[j][0]].clamp(0., 1.) * 0.18;
+        let sub_darken = k[LOWER[j][0]].clamp(0., 1.) * 0.16;
+        osc_bright[j] = (base + pitch_shift + drive_boost + sync_boost + upper_boost - sub_darken)
+            .clamp(0., 1.);
+    }
+
+    if !p.design.bypass.noise && k[AUX] > 0.005 {
+        osc_levels[3] = k[AUX].clamp(0., 1.) * 0.65;
+        osc_bright[3] = 0.76;
+    }
+
+    let total_osc_w: f32 = osc_levels.iter().sum();
+    let mut source_score = if total_osc_w > 1e-4 {
+        osc_levels
+            .iter()
+            .zip(&osc_bright)
+            .map(|(w, b)| w * b)
+            .sum::<f32>()
+            / total_osc_w
+    } else {
+        0.45
+    };
+
+    // Osc modulation matrix (FM, Phase, Ring) injects upper sidebands.
+    if !p.design.bypass.osc_mod {
+        let mix = k[MATRIX_MIX].clamp(0., 1.);
+        if mix > 0.01 {
+            let energy: f32 = (NETWORK..MATRIX_MIX)
+                .map(|i| k[i].clamp(0., 1.))
+                .sum::<f32>();
+            source_score = (source_score + (energy * mix * 0.08).min(0.28)).clamp(0., 1.);
+        }
+    }
+
+    // Filter transmission across the three shared filters.
+    let mut filt_num = 0.0f32;
+    let mut filt_den = 0.0f32;
+    for j in 0..FILTERS {
+        let send_base = FILTER_SENDS[j];
+        let mut send_w = 0.0f32;
+        for src in 0..4 {
+            send_w += k[send_base + src].clamp(0., 1.) * osc_levels[src];
+        }
+        if send_w <= 0.005 {
+            continue;
+        }
+        let cutoff = k[FILTER_KEYS[j]].clamp(0., 1.);
+        let res = k[FILTER_KEYS[j] + 1].clamp(0., 1.);
+        let mode = k[FILTER_KEYS[j] + 2].clamp(0., 1.); // 0=LP, 0.5=BP, 1=HP
+        let wet = k[FILTER_MIX[j]].clamp(0., 1.);
+        let fdrive = k[FILTER_TONES[j] + 2].clamp(0., 1.);
+        let mode_tilt = mode * 0.34;
+        let filtered_pass = (cutoff * 0.84 + mode_tilt + res * 0.12 + fdrive * 0.14).clamp(0., 1.);
+        // Dry bypass preserves source harmonics cleanly.
+        let effective = filtered_pass * wet + (0.65 + 0.35 * source_score) * (1. - wet);
+        filt_num += effective * send_w;
+        filt_den += send_w;
+    }
+    let filter_score = if filt_den > 1e-4 {
+        (filt_num / filt_den).clamp(0., 1.)
+    } else {
+        0.5
+    };
+
+    // Resonator & FX brightness tilt.
+    let mut fx_score = 0.50f32;
+    if !p.design.bypass.resonance && k[BODY] > 0.02 {
+        let body_mix = k[BODY].clamp(0., 1.);
+        let mat_bright = match crate::studio::pick(k[BODY + 1], 7) {
+            0 => 0.36, // Wood
+            1 => 0.88, // Glass
+            2 => 0.84, // Metal
+            3 => 0.56, // String
+            4 => 0.32, // Membrane
+            5 => 0.72, // Ceramic
+            _ => 0.60,
+        };
+        let damp = k[BODY + 4].clamp(0., 1.);
+        let freq_damp = k[BODY_FREQ_DAMP].clamp(0., 1.);
+        let res_b = (mat_bright * (1. - 0.35 * damp) * (1. - 0.25 * freq_damp)).clamp(0., 1.);
+        fx_score = fx_score * (1. - body_mix * 0.55) + res_b * (body_mix * 0.55);
+    }
+    for eq in [BUS_EQ_PRE, BUS_EQ_POST] {
+        if k[eq + crate::effects::POWER] > 0.05 && k[eq + 5] > 0.05 {
+            let eq_w = (k[eq + crate::effects::POWER] * k[eq + 5]).clamp(0., 1.);
+            let bass = k[eq].clamp(0., 1.) - 0.5;
+            let treble = k[eq + 4].clamp(0., 1.) - 0.5;
+            fx_score = (fx_score + (treble - bass * 0.65) * eq_w * 0.45).clamp(0., 1.);
+        }
+    }
+    let shaper = effect(crate::effects::SHAPER);
+    if k[shaper] > 0.05 && k[shaper + 5] > 0.05 {
+        fx_score = (fx_score + k[shaper] * k[shaper + 5] * 0.16).clamp(0., 1.);
+    }
+
+    (filter_score * 0.48 + source_score * 0.36 + fx_score * 0.16).clamp(0., 1.)
+}
+
+/// Cached spectral brightness (`0.0..=1.0`) for each shipped preset, computed once on first use.
+pub fn shipped_brightness(index: usize) -> f32 {
+    static CACHE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let table = CACHE.get_or_init(|| {
+        (0..SHIPPED.len())
+            .map(|i| estimate_brightness(&Program::build_shipped(i)))
+            .collect()
+    });
+    table.get(index).copied().unwrap_or(0.5)
+}
+
 pub fn list(folder: &Path) -> Result<Vec<PathBuf>, &'static str> {
     let files = match fs::read_dir(folder) {
         Ok(f) => f,
@@ -1905,14 +2116,21 @@ pub fn list(folder: &Path) -> Result<Vec<PathBuf>, &'static str> {
 
 pub enum Edit {
     Sound(Box<Program>),
+    JumpSpeed(f32),
     Voicing(Option<Mode>),
+}
+
+impl Edit {
+    pub fn sound(controls: &Controls) -> Self {
+        Self::Sound(Box::new(Program::capture(controls)))
+    }
 }
 
 #[derive(Default)]
 pub struct History {
     pub undo: Vec<Edit>,
     pub redo: Vec<Edit>,
-    pub staged: Option<Box<Program>>,
+    pub staged: Option<Edit>,
 }
 impl History {
     pub fn record(&mut self, before: Edit) {
@@ -1924,7 +2142,7 @@ impl History {
     }
     pub fn commit(&mut self) {
         if let Some(before) = self.staged.take() {
-            self.record(Edit::Sound(before));
+            self.record(before);
         }
     }
     pub fn step(&mut self, redo: bool, controls: &Controls) -> Option<Edit> {
@@ -1935,7 +2153,8 @@ impl History {
         };
         let edit = src.pop()?;
         dest.push(match &edit {
-            Edit::Sound(_) => Edit::Sound(Box::new(Program::capture(controls))),
+            Edit::Sound(_) => Edit::sound(controls),
+            Edit::JumpSpeed(_) => Edit::JumpSpeed(controls.fade.unmodulated_normalized_value()),
             Edit::Voicing(_) => Edit::Voicing(*controls.mode_override.read()),
         });
         Some(edit)

@@ -185,6 +185,11 @@ impl TapeStopView {
                         return;
                     }
 
+                    if Self::inside(mouse_x, mouse_y, FULLSCREEN) {
+                        self.params.editor_state.toggle_fullscreen();
+                        cx.needs_redraw();
+                        return;
+                    }
                     if Self::inside(mouse_x, mouse_y, THEME_BUTTON) {
                         prefs().toggle();
                         cx.needs_redraw();

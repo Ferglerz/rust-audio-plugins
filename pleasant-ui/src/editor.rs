@@ -7,6 +7,11 @@ use nih_plug_vizia::vizia::{
     vg::FontId,
 };
 
+#[cfg(target_os = "macos")]
+pub const FULLSCREEN_HELP: &str = "Toggle full screen. Press Escape to return to the window.";
+#[cfg(not(target_os = "macos"))]
+pub const FULLSCREEN_HELP: &str = "Fit to the screen. Press Escape to restore the previous size.";
+
 /// Frame interval used by all editor redraw timers (about 60 fps).
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -69,4 +74,20 @@ impl UiFonts {
         );
         (mono, sans)
     }
+}
+
+#[test]
+fn editor_viewport_fits_width_and_height_independently() {
+    use nih_plug_vizia::{create_vizia_editor, ViziaState, ViziaTheming};
+
+    let state = ViziaState::new(|| (1436, 764));
+    let editor = create_vizia_editor(state.clone(), ViziaTheming::None, |_, _| {}).unwrap();
+    for bounds in [(718, 764), (1436, 382), (718, 382)] {
+        assert_eq!(editor.constrain_size(bounds.0, bounds.1), (718, 382));
+    }
+    let original = editor.size();
+    state.toggle_fullscreen();
+    assert!(state.is_fullscreen());
+    state.toggle_fullscreen();
+    assert_eq!(editor.size(), original);
 }

@@ -315,6 +315,8 @@ impl AutomixerView {
                             .params
                             .spectral_audition
                             .fetch_xor(true, Ordering::Relaxed);
+                    } else if inside(point, FULLSCREEN) {
+                        self.params.editor_state.toggle_fullscreen();
                     } else if inside(point, THEME) {
                         prefs().toggle();
                     } else if inside(point, Self::module_power(GAIN_MODULE)) {

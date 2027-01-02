@@ -229,7 +229,9 @@ pub struct Engine {
     rate: f32,
     tables: &'static Tables,
     decimator: Decimator<2>,
+    pre_eq: crate::effects::BusEq,
     effects: crate::effects::Rack,
+    post_eq: crate::effects::BusEq,
     coupling: crate::effects::VoiceCoupling,
     memory: Vec<[crate::filters::Memory; 2]>,
     voices: Box<[Voice]>,
@@ -268,6 +270,7 @@ pub struct Engine {
     active_targets: Box<[f32; N]>,
     shared: Box<Shared>,
     pub preview: Option<Preview>,
+    orbit_manual: Option<[f32; 2]>,
     pub settings: Settings,
     pub input: crate::input::InputBus,
     input_prepared: bool,
@@ -286,7 +289,9 @@ impl Engine {
             rate,
             cc_values: [None; 128],
             tables: waves::tables(),
+            pre_eq: Default::default(),
             effects: crate::effects::Rack::new(rate),
+            post_eq: Default::default(),
             coupling: Default::default(),
             decimator: Decimator::new(OVERSAMPLE, rate as f64, LATENCY),
             memory: (0..POLYPHONY).map(|_| Default::default()).collect(),
@@ -325,6 +330,7 @@ impl Engine {
             active_targets: Box::new([0.; N]),
             shared: Box::default(),
             preview: None,
+            orbit_manual: None,
             settings: Settings::default(),
             input: crate::input::InputBus::new(rate),
             input_prepared: false,
@@ -336,6 +342,21 @@ impl Engine {
         }
     }
 
+    pub fn set_orbit_manual(&mut self, xy: Option<[f32; 2]>) {
+        self.orbit_manual = xy;
+    }
+
+    pub fn reset_orbit_phase(&mut self) {
+        self.shared.orbit = 0.;
+        self.right_shared.orbit = 0.;
+        self.shared.orbit_glide.reset();
+        self.right_shared.orbit_glide.reset();
+        for v in self.voices.iter_mut().chain(&mut self.right) {
+            v.orbit = 0.;
+            v.orbit_glide.reset();
+        }
+    }
+
     pub fn set_io_caps(&mut self, has_main: bool, has_aux: bool) {
         self.input.has_main = has_main;
         self.input.has_aux = has_aux;
@@ -343,7 +364,9 @@ impl Engine {
 
     pub fn reset(&mut self) {
         self.decimator.reset();
+        self.pre_eq.reset();
         self.effects.reset();
+        self.post_eq.reset();
         self.coupling = Default::default();
         self.input.reset();
         self.input_prepared = false;
@@ -451,7 +474,7 @@ impl Engine {
         self.mixer.configure(
             bank,
             &self.scratch_live,
-            self.settings.design.pad.active(&self.scratch_live),
+            self.settings.design.pad.active(&self.scratch_live) || self.orbit_manual.is_some(),
             manual,
             routes,
         );
@@ -518,7 +541,7 @@ impl Engine {
         self.cue_only.set(&self.scratch_raw, duration);
         self.manual_mix.set(&self.scratch_mixed, duration);
         if orbit_jump > 0.06 && self.fade_s > 0.008 {
-            // Snap the raw X/Y knobs so OrbitGlide owns the full Cue-fade 2D interpolation.
+            // Snap the raw X/Y knobs so OrbitGlide owns the full Jump Speed interpolation.
             self.cue_only.current.knobs[196..198].copy_from_slice(&next_xy);
             self.manual_mix.current.knobs[196..198].copy_from_slice(&next_xy);
             let glide_s = self.fade_s * orbit_jump.clamp(0.15, 1.0);
@@ -881,7 +904,9 @@ impl Engine {
             }
         }
         if cc == 120 && !self.voices.iter().any(|v| v.active) {
+            self.pre_eq.reset();
             self.effects.reset();
+            self.post_eq.reset();
             self.decimator.reset();
             self.tail = 0;
         }
@@ -1142,12 +1167,15 @@ impl Engine {
             .max_by_key(|v| v.age)
             .map_or(&self.shared.drivers, |v| &v.values);
 
+        self.pre_eq.prepare(k, EqBus::PreFx, self.rate);
         self.effects.prepare(
             k,
             self.settings.design.order,
             &self.settings.design.input,
+            self.settings.design.chorus_mode,
             self.settings.design.eco,
         );
+        self.post_eq.prepare(k, EqBus::PostFx, self.rate);
     }
 
     fn update_input_usage(&mut self) {
@@ -1238,6 +1266,7 @@ impl Engine {
                 gate,
                 dt,
                 self.fade_s,
+                self.orbit_manual,
                 &self.settings,
                 true,
                 self.input.mod_right,
@@ -1250,6 +1279,7 @@ impl Engine {
             gate,
             dt,
             self.fade_s,
+            self.orbit_manual,
             &self.settings,
             false,
             self.input.mod_left,
@@ -1330,8 +1360,15 @@ impl Engine {
                 if !independent && voice.orbit_glide.position().is_none() {
                     voice.orbit_glide = shared.orbit_glide;
                 }
-                let base_xy = design.pad.base_xy(drivers, voice.orbit, voice.note);
-                let glide_xy = voice.orbit_glide.step(base_xy, dt, self.fade_s);
+                let glide_xy = voice.orbit_glide.step_orbit(
+                    &design.pad,
+                    drivers,
+                    voice.orbit,
+                    voice.note,
+                    self.orbit_manual,
+                    dt,
+                    self.fade_s,
+                );
                 let [jx, jy] =
                     crate::studio::Pad::jitter_offset(voice.orbit, voice.note, drivers[209]);
                 let xy = [glide_xy[0] + jx, glide_xy[1] + jy];
@@ -1861,7 +1898,12 @@ impl Engine {
             };
             [synth[0] + thru[0], synth[1] + thru[1]]
         };
-        let out = self.effects.tick(dry, main_in, aux_in);
+        let pre = self.pre_eq.tick(dry);
+        let fx_out = self.effects.tick(pre, main_in, aux_in);
+        let out = self.post_eq.tick(fx_out).map(|y| {
+            let excess = (y.abs() - 0.94).max(0.);
+            y.clamp(-0.94, 0.94) + y.signum() * 0.06 * excess / (0.06 + excess)
+        });
         for (p, y) in self.peak.iter_mut().zip(out) {
             *p = y.abs().max(*p * self.fall);
         }

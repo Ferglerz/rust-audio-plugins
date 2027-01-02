@@ -66,6 +66,7 @@ impl ChordboardView {
             d.text(readout.0, 66.0, &summary, TEXT_SMALL, MUTED);
         }
         d.appearance_button(APPEARANCE, appearance);
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
         d.font = self.ui_font.get();
         if !self.quick_midi.show {
             self.draw_page_navigation(&mut d);
@@ -304,6 +305,9 @@ impl ChordboardView {
             return Some(hint);
         }
         let (x, y) = self.hover_pointer()?;
+        if hit(FULLSCREEN, x, y) {
+            return Some(pleasant_ui::editor::FULLSCREEN_HELP.into());
+        }
         if self.panel == Some(Panel::Custom) && hit(CUSTOM_SURFACE, x, y) {
             const CUSTOM_HINTS: [&str; 6] = [
                 "Rotate the seven steps left",

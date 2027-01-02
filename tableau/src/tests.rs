@@ -1645,10 +1645,15 @@ fn portable_preset_and_saved_sources_round_trip() {
     );
     p.library.tables[1] = Some(Custom::try_from(Drawing::factory(1)).unwrap().into());
     let path = p.save(&folder, "My patch").unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(data.get("fade").is_none() && data.get("jump_speed").is_none());
     let mut updated = Box::new((*p).clone());
+    updated.bank.slots[3].as_mut().unwrap().biosphere = None;
     updated.live.knobs[CUTOFF] = 0.77;
     assert_eq!(updated.save(&folder, "My patch").unwrap(), path);
-    assert!((Program::load(&path).unwrap().live.knobs[CUTOFF] - 0.77).abs() < 1e-6);
+    let fitted = Program::load(&path).unwrap();
+    assert!((fitted.live.knobs[CUTOFF] - 0.77).abs() < 1e-6);
+    assert!(fitted.bank.slots[3].as_ref().unwrap().biosphere.is_some());
     assert_eq!(p.save(&folder, "My patch").unwrap(), path);
     assert!(p.save(&folder, "../patch").is_err());
     assert_eq!(list(&folder).unwrap(), vec![path.clone()]);
@@ -2239,6 +2244,39 @@ fn amp_routing_changes_audio_in_both_render_paths() {
 }
 
 #[test]
+fn envelope_link_blends_both_running_shapes_with_cc1_and_survives_reload() {
+    let mut p = crate::program::Program::shipped(0);
+    p.live.depth = [[0.; N]; SOURCES.len()];
+    p.live.knobs[AMP_LINK] = 0.;
+    p.live.knobs[LINK_ADSR..LINK_ADSR + 4].copy_from_slice(&[0., 0., 0.9, 0.4]);
+    for (i, a) in ADSR.into_iter().enumerate() {
+        p.live.knobs[a..a + 4].copy_from_slice(&[0., 0., 0.1 * (i + 1) as f32, 0.1]);
+    }
+    p.live.depth[MOD_WHEEL][AMP_LINK] = 1.;
+    let restored: crate::program::Program =
+        serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    assert_eq!(p.live, restored.live);
+    let mut engine = Engine::new(48000.);
+    engine.target(*restored.live, LIVE, 0.);
+    engine.note_on(0, 60, 1., None);
+    for wheel in [0., 0.5, 1., 0.25, 0.] {
+        engine.cc(0, 1, wheel);
+        for _ in 0..2048 {
+            assert!(engine.tick().into_iter().all(f32::is_finite));
+        }
+        let frame = engine.frame();
+        for (i, s) in AMP_SOURCES.into_iter().enumerate() {
+            let expected = 0.1 * (i + 1) as f32 * (1. - wheel) + 0.9 * wheel;
+            assert!(
+                (frame.sources[s] - expected).abs() < 0.001,
+                "wheel {wheel}, row {i}, got {}",
+                frame.sources[s],
+            );
+        }
+    }
+}
+
+#[test]
 fn source_envelopes_have_independent_releases_and_free_modulators_start_empty() {
     let initial = crate::program::Program::shipped(0);
     for src in 17..=20 {
@@ -2258,7 +2296,7 @@ fn source_envelopes_have_independent_releases_and_free_modulators_start_empty() 
         }
         p.knobs[AUX] = if j == 3 { 0.7 } else { 0. };
         p.knobs[a + 3] = 0.52;
-        engine.settings.design.split_envelopes = true;
+        p.knobs[AMP_LINK] = 0.;
         engine.target(p, LIVE, 0.);
         engine.note_on(0, 60, 1., None);
         for _ in 0..512 {
@@ -3551,15 +3589,16 @@ fn earlier_host_layout_resets_to_current_defaults() {
     use crate::Tableau;
     use nih_plug::prelude::{Plugin, PluginState};
     let mut state = PluginState {
-        version: "0.46.0".into(),
+        version: "0.47.0".into(),
         params: Default::default(),
         fields: Default::default(),
     };
     state.fields.insert("t47_scenes".into(), "obsolete".into());
     Tableau::filter_state(&mut state);
     assert_eq!(state.version, Tableau::VERSION);
-    assert_ne!(state.fields["t47_scenes"], "obsolete");
-    assert!(state.fields.contains_key("t47_scenes"));
+    assert!(!state.fields.contains_key("t47_scenes"));
+    assert!(state.fields.contains_key("t48_scenes"));
+    assert!(state.fields.contains_key("t48_modulators"));
     assert!(state
         .params
         .contains_key(&format!("t47_v_{}", CHANNEL[IN_THRU_LEVEL] + 1)));
@@ -4354,7 +4393,7 @@ fn orbit_cue_fade_interpolates_non_contiguous_jumps() {
     let mid_xy = engine.frame().orbit_xy;
     assert!(
         mid_xy[0] > 0.18 && mid_xy[0] < 0.72,
-        "expected Cue fade glide in progress after 40ms, got {mid_xy:?}"
+        "expected Jump Speed glide in progress after 40ms, got {mid_xy:?}"
     );
     // After full fade duration (~600ms total), should have landed cleanly at target.
     for _ in 0..32000 {
@@ -4391,6 +4430,122 @@ fn orbit_bezier_record_simplifies_past_shapes_and_closes_loop() {
     assert_eq!(pad.segment_count(), open_segs + 1);
     let last_end = pad.eval_segment(pad.segment_count() - 1, 1.0);
     assert!((last_end[0] - pad.path[0][0]).hypot(last_end[1] - pad.path[0][1]) < 1e-5);
+}
+
+#[test]
+fn orbit_timed_recording_preserves_pauses_and_speed_changes() {
+    let mut pad = crate::studio::Pad::default();
+    // Hold at [0.2, 0.2] for 0.6s, then quickly sweep to [0.8, 0.8] over 0.2s, then hold 0.2s.
+    let mut samples = vec![(0.0, [0.2, 0.2]), (0.584, [0.2, 0.2])];
+    for i in 1..=10 {
+        let f = i as f32 / 10.;
+        samples.push((0.6 + 0.2 * f, [0.2 + 0.6 * f, 0.2 + 0.6 * f]));
+    }
+    samples.push((1.0, [0.8, 0.8]));
+    pad.record_timed_stroke(&samples);
+
+    assert!(pad.has_recorded_timing());
+    assert!((pad.recorded_secs - 1.0).abs() < 0.02);
+
+    let mut live = Patch::default();
+    live.knobs[199] = 1.0; // Free
+    live.knobs[200] = crate::studio::free_orbit_speed_for_secs(pad.recorded_secs);
+    let hz = crate::studio::pad_speed(live.knobs[200], live.knobs[199], 120.);
+    assert!((hz - 1.0).abs() < 0.01, "expected 1.0 Hz for 1.0s stroke, got {hz}");
+
+    // At t = 0.30 (middle of first hold), position must still be right at [0.2, 0.2]!
+    let p_hold = pad.pos(&live.knobs, 0.30);
+    assert!(
+        (p_hold[0] - 0.2).abs() < 0.02 && (p_hold[1] - 0.2).abs() < 0.02,
+        "expected stationary hold at t=0.30, got {p_hold:?}"
+    );
+    // At t = 0.70 (mid-sweep), position should be near [0.5, 0.5].
+    let p_mid = pad.pos(&live.knobs, 0.70);
+    assert!(
+        (p_mid[0] - 0.5).abs() < 0.06 && (p_mid[1] - 0.5).abs() < 0.06,
+        "expected mid-sweep near (0.5, 0.5) at t=0.70, got {p_mid:?}"
+    );
+    // At t = 0.90 (end hold), position must stay at [0.8, 0.8].
+    let p_end = pad.pos(&live.knobs, 0.90);
+    assert!(
+        (p_end[0] - 0.8).abs() < 0.02 && (p_end[1] - 0.8).abs() < 0.02,
+        "expected end hold at t=0.90, got {p_end:?}"
+    );
+}
+
+#[test]
+fn orbit_manual_override_keeps_playback_running_and_cue_fade_returns_via_closest_point() {
+    let bank = Bank::default();
+    let mut engine = Engine::new(48000.);
+    let mut live = Patch::default();
+    live.knobs[199] = 0.2; // Loop
+    live.knobs[200] = 0.75; // 1/2
+    let pad = &mut engine.settings.design.pad;
+    pad.count = 4;
+    pad.path[0] = [0.2, 0.2];
+    pad.path[1] = [0.8, 0.2];
+    pad.path[2] = [0.8, 0.8];
+    pad.path[3] = [0.2, 0.8];
+    pad.set_closed(true);
+
+    let fade = 0.35; // 490 ms
+    engine.configure(
+        &bank,
+        live,
+        LIVE,
+        fade,
+        Default::default(),
+        [crate::morph::Route::default(); crate::morph::CONNECTIONS],
+    );
+    engine.note_on(0, 60, 0.8, None);
+    for _ in 0..2400 {
+        engine.tick();
+    }
+    let phase_before = engine.frame().orbit;
+
+    // Move manually near [0.1, 0.8] (closest to bottom-left corner of orbit) while playback runs.
+    engine.set_orbit_manual(Some([0.1, 0.8]));
+    for _ in 0..16000 {
+        engine.tick();
+    }
+    let held_frame = engine.frame();
+    assert!(
+        (held_frame.orbit - phase_before).abs() > 0.05,
+        "orbit phase must keep advancing during manual movement"
+    );
+    assert!(
+        (held_frame.orbit_xy[0] - 0.1).abs() < 0.03 && (held_frame.orbit_xy[1] - 0.8).abs() < 0.03,
+        "manual override should reach manual target, got {:?}",
+        held_frame.orbit_xy
+    );
+
+    // Release manual override -> Jump Speed returns via closest point on orbit and merges into live head.
+    engine.set_orbit_manual(None);
+    for _ in 0..4800 {
+        engine.tick();
+    }
+    let returning_frame = engine.frame();
+    assert!(returning_frame.moving, "Jump Speed return should report moving");
+    // After 100ms of a 490ms return, cursor has lifted smoothly off [0.1, 0.8] along the orbit pull.
+    let moved_from_release =
+        (returning_frame.orbit_xy[0] - 0.1).hypot(returning_frame.orbit_xy[1] - 0.8);
+    assert!(
+        moved_from_release > 0.03,
+        "expected return pull toward orbit, got {:?}",
+        returning_frame.orbit_xy
+    );
+
+    // After full fade duration (~600ms), cursor must lock seamlessly onto live moving orbit head.
+    for _ in 0..30000 {
+        engine.tick();
+    }
+    let landed = engine.frame();
+    let expected = engine.settings.design.pad.xy(&live.knobs, landed.orbit, 60);
+    assert!(
+        (landed.orbit_xy[0] - expected[0]).hypot(landed.orbit_xy[1] - expected[1]) < 0.03,
+        "expected landing on live orbit {expected:?}, got {:?}",
+        landed.orbit_xy
+    );
 }
 
 #[test]

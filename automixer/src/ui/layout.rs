@@ -17,8 +17,11 @@ pub(super) const SIZE: (f32, f32) = (1120.0, TOOLTIP_Y + pleasant_ui::draw::TOOL
 pub(super) const STATUS: Rect = (196.0, 12.0, 312.0, 40.0);
 pub(super) const LINK_GROUP: Rect = (524.0, 14.0, 296.0, 36.0);
 pub(super) const PAGE_PREV: Rect = (840.0, 18.0, 28.0, 28.0);
-pub(super) const PAGE_NEXT: Rect = (964.0, 18.0, 28.0, 28.0);
-pub(super) const THEME: Rect = (1016.0, 18.0, 80.0, 28.0);
+pub(super) const PAGE_NEXT: Rect = (940.0, 18.0, 28.0, 28.0);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(SIZE.0 - MARGIN, 18.0, 80.0, 28.0);
+pub(super) const THEME: Rect = WINDOW_BUTTONS.0;
+pub(super) const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
 
 pub(super) const GAIN_MODULE: Rect = (MARGIN, MODULE_Y, 528.0, MODULE_H);
 pub(super) const SPECTRAL_MODULE: Rect = (568.0, MODULE_Y, 528.0, MODULE_H);

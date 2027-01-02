@@ -73,7 +73,7 @@ impl Stereoizer {
 
 #[cfg(test)]
 mod tests {
-    use crate::effects::{Order, Rack, POWER, STEREOIZER};
+    use crate::effects::{ChorusMode, Order, Rack, POWER, STEREOIZER};
     use crate::input::InputDesign;
     use crate::patch::{effect, Patch};
     use std::f32::consts::TAU;
@@ -92,7 +92,13 @@ mod tests {
         let mut side_energy = 0f32;
         let mut mid_err = 0f32;
         pleasant_test::assert_no_allocations_or_frees(|| {
-            rack.prepare(&k, Order::default(), &InputDesign::default(), false);
+            rack.prepare(
+                &k,
+                Order::default(),
+                &InputDesign::default(),
+                ChorusMode::Modern,
+                false,
+            );
             for i in 0..4096 {
                 let s = (i as f32 * TAU * 660. / SR).sin() * 0.4;
                 let y = rack.tick([s, s], [0.; 2], [0.; 2]);

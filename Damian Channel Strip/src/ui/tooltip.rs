@@ -12,6 +12,7 @@ impl StripView {
             return "Hover a control for help · Drag to adjust · Click a value to type · Shift for fine adjustment";
         };
         for (rect, text) in [
+            (FULLSCREEN, pleasant_ui::editor::FULLSCREEN_HELP),
             (THEME_BUTTON, "Cycle Dark, Light, and Auto appearance."),
             (
                 PROCESS_BUTTON,

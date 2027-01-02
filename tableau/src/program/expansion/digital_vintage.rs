@@ -2,7 +2,7 @@
 use super::helpers::*;
 use crate::{
     assets::Source::*,
-    effects::{CHORUS, DELAY, J_CHORUS, PHASER, REVERB},
+    effects::{ChorusMode, CHORUS, DELAY, PHASER, REVERB},
     modulation::{AmpOp, AmpTarget},
     patch::*,
     performance::Mode,
@@ -320,7 +320,8 @@ fn build_fairlight(p: &mut Program, i: usize) {
     p.live.depth[11][POS_A] = 0.26;
     p.live.depth[12][RELEASE] = 0.22;
 
-    set_fx(&mut p.live.knobs, J_CHORUS, [0., 0.45, 0.52, 0.92, 0., 0.38]);
+    p.design.chorus_mode = ChorusMode::AnalogI;
+    set_fx(&mut p.live.knobs, CHORUS, [0.45, 0.52, 0.75, 0.92, 0., 0.38]);
     set_fx(&mut p.live.knobs, DELAY, [0.50, 0.42, 0.85, 0.38, 0.68, 0.22]);
     set_fx(&mut p.live.knobs, REVERB, [0.76, 0.74, 0.48, 0.94, 0.16, 0.34]);
 
@@ -337,7 +338,7 @@ fn build_fairlight(p: &mut Program, i: usize) {
             }
             3 => {
                 sk[effect(REVERB) + 5] = (sk[effect(REVERB) + 5] + 0.16).min(0.65);
-                sk[effect(J_CHORUS)] = 0.5;
+                sk[effect(CHORUS) + 5] = 0.5;
                 sk[POS_B + 1] = (sk[POS_B + 1] + 0.08 / 48.).min(1.);
             }
             _ => {

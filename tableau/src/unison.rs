@@ -101,7 +101,7 @@ impl Variation {
     ) -> [Response; 3] {
         let timing = k[241] * 0.12 * offsets.coeff(SpreadRow::AmpTiming, voice);
         if timing != 0. {
-            for a in ADSR {
+            for a in CONTOURS {
                 for key in [a, a + 1, a + 3] {
                     k[key] = (k[key] + timing).clamp(0., 1.);
                 }

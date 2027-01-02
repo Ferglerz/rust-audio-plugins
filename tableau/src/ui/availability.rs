@@ -156,6 +156,15 @@ impl Availability {
     }
     fn knob(&self, i: usize) -> State {
         let k = &self.k;
+        if let Some((slot, column)) = eq_parameter(i) {
+            let base = eq_base(slot);
+            return match column {
+                5 | crate::effects::POWER => Active,
+                _ if k[base + crate::effects::POWER] == 0. => BYPASS,
+                _ if k[base + 5] == 0. => DRY,
+                _ => Active,
+            };
+        }
         if let Some((unit, column)) = crate::effects::parameter(i) {
             let base = effect(unit);
             return match column {
@@ -280,10 +289,10 @@ impl Availability {
                     Active
                 }
             }
-            170..=173 if !(0..FILTERS).any(|j| feedback(k, j)) => {
+            170..=173 if !(0..FILTERS).any(|j| !self.design.bypass.filters[j] && feedback(k, j)) => {
                 Quiet("Raise a filter Return to hear the feedback loop.")
             }
-            172 if k[171] == 0. => Quiet("Raise Loop drive to hear the selected curve."),
+            172 if k[171] == 0. => Quiet("Raise Drive to hear the selected shape."),
             MATH..ORBIT => {
                 let start = i - (i - MATH) % 7;
                 let op = pick(k[start], crate::studio::OPS.len());
@@ -352,7 +361,7 @@ impl Availability {
                 INACTIVE
             }
             Hit::Value(v) | Hit::Response(v) | Hit::Via(v) | Hit::Silence(v) => self.value(v),
-            Hit::Wave(i) | Hit::EqPoint(i) => self.knob(i),
+            Hit::Wave(i) | Hit::EqPoint(_, i) => self.knob(i),
             Hit::Speed(j) if self.design.curves.shapes[j - 2].division != 0 => SYNC,
             Hit::Offset(crate::unison::SpreadRow::Osc { osc: j, stack: true, .. }, v) => {
                 let state = self.stack(j);
@@ -485,7 +494,7 @@ impl Surface {
             }
             Hit::OscRate(_)
             | Hit::Delete(Value::SceneDepth(..))
-            | Hit::EqPoint(_)
+            | Hit::EqPoint(..)
             | Hit::Wave(_)
             | Hit::Value(_)
             | Hit::Response(_)
@@ -530,6 +539,17 @@ impl Surface {
         }
     }
     pub(super) fn destination_name(&self, i: usize) -> &'static str {
+        if let Some((crate::effects::CHORUS, col @ 0..=4)) = crate::effects::parameter(i) {
+            if self.controls.view_design().chorus_mode != crate::effects::ChorusMode::Modern {
+                return [
+                    "Chorus rate",
+                    "Chorus depth",
+                    "Chorus color",
+                    "Chorus width",
+                    "Chorus noise",
+                ][col];
+            }
+        }
         if let Some((j, 4)) = engine_control(i) {
             if self.engines()[j] == Kind::LiveCloud {
                 return ["A lookback", "B lookback", "C lookback"][j];
@@ -573,6 +593,13 @@ impl Surface {
         }
         if i == 200 && self.free_orbit() {
             return format!("{:.2} Hz", crate::studio::pad_speed(n, 1., 120.));
+        }
+        if let Some((crate::effects::CHORUS, _)) = crate::effects::parameter(i) {
+            return crate::effects::readout_with_mode(
+                i,
+                n,
+                self.controls.view_design().chorus_mode,
+            );
         }
         let text = readout(i, n);
         if self.controls.design.read().eco {

@@ -356,6 +356,9 @@ extern "C" fn view_will_move_to_window(this: &Object, _self: Sel, new_window: id
 extern "C" fn update_tracking_areas(this: &Object, _self: Sel, _: id) {
     unsafe {
         let tracking_areas: *mut Object = msg_send![this, trackingAreas];
+        if NSArray::count(tracking_areas) == 0 {
+            return;
+        }
         let tracking_area = NSArray::objectAtIndex(tracking_areas, 0);
 
         reinit_tracking_area(this, tracking_area);

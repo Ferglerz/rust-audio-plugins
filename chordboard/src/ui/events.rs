@@ -779,6 +779,10 @@ impl ChordboardView {
                 if self.press_octaves(cx, x, y) {
                     return true;
                 }
+                if hit(FULLSCREEN, x, y) {
+                    self.params.editor_state.toggle_fullscreen();
+                    return true;
+                }
                 if hit(APPEARANCE, x, y) {
                     prefs().toggle();
                     return true;

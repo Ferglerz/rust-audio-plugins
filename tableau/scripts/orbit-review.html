@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tableau · Orbit mockups</title>
+<style>
+  * { box-sizing: border-box }
+  :root { color-scheme: dark; --accent: #ffe254; --muted: #9da5af }
+  body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-rows: auto minmax(0,1fr) auto;
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #edf0f4; background: #0b0d10 }
+  header, footer, nav, aside, strong { display: flex; align-items: center }
+  header, footer { justify-content: space-between; padding: 8px 16px; gap: 10px; background: #16191e }
+  strong { white-space: nowrap; gap: 9px; font-size: 14px }
+  svg { color: var(--accent) }
+  button { color: #bdc4ce; background: none; border: 0; border-radius: 5px; font: inherit;
+    padding: 7px 10px; white-space: nowrap; cursor: pointer; user-select: none; -webkit-user-select: none }
+  button:hover:enabled { color: white; background: #ffffff0c }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+  button:disabled { opacity: .45; cursor: default }
+  button[aria-pressed="true"], button[aria-pressed="true"]:hover { background: #ffe25412; color: var(--accent) }
+  nav { gap: 2px; overflow-x: auto; scrollbar-width: thin }
+  aside { gap: 4px }
+  #compare { touch-action: none; background: #272c34 }
+  kbd { color: #d6dbe2; font: 12px ui-monospace, monospace }
+  button kbd { color: inherit; margin-left: 6px; opacity: .8 }
+  main { display: flex; overflow: auto; min-width: 0 }
+  #frame { position: relative; flex: none; width: 100%; height: 100%; margin: auto }
+  img { display: block; width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-select: none }
+  #flight { position: absolute; inset: 0; pointer-events: none }
+  .native #frame, .native img:first-child { width: auto; height: auto }
+  /* The design controls and planet masks share the native camera's image coordinates. */
+  #viewport { z-index: 1; position: absolute; inset: 0; overflow: hidden; pointer-events: none }
+  #overlay { position: absolute; width: 1436px; height: 764px; transform-origin: 0 0 }
+  .orb { display: block; border-radius: 50%; background-repeat: no-repeat; background-image: var(--atlas) }
+  .orb.small { background-image: var(--atlas-map) }
+  #overrides .orb { position: absolute; isolation: isolate }
+  #designer {
+    --ink: #edf0f4; --secondary: #b0bac8; --faint: #ffffff30; --base: #090e18;
+    position: absolute; inset: 64px 0 114px; color: var(--ink); user-select: none; -webkit-user-select: none;
+    --wash: #060a12ad;
+  }
+  #designer::before {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(to right, var(--wash) 0 22%, transparent 40% 60%, var(--wash) 78% 100%);
+    mask-image: linear-gradient(transparent, black 18%, black 78%, transparent);
+  }
+  #designer.light {
+    --ink: #172234; --secondary: #465262; --faint: #12233c36; --base: #eef2f5; --accent: #966800;
+    --wash: #eef2f5bf;
+  }
+  #designer button { pointer-events: auto; color: var(--secondary); font-size: 15px; padding: 0 }
+  #designer button:hover { color: var(--ink); background: none }
+  #designer button[aria-pressed=true] { color: var(--accent); background: none; font-weight: 600 }
+  #designer h2 { font-size: 19px; margin: 0 0 16px; letter-spacing: -.3px }
+  #done { position: absolute; right: 54px; top: 10px; display: flex; gap: 10px; align-items: center; height: 36px }
+  #designer #done { color: var(--ink) }
+  #done:hover svg { transform: scale(1.25) }
+  #scene-title { position: absolute; width: 100%; top: 11px; text-align: center; text-shadow: 0 0 16px var(--base) }
+  #scene-title h1 { font-size: 29px; line-height: 36px; margin: 0; letter-spacing: -.5px }
+  #scene-title span { color: var(--secondary); font-size: 14px }
+  #palette-panel, #readings { position: absolute; width: 242px; top: 90px }
+  #palette-panel { left: 110px }
+  #palette button {
+    display: flex; justify-content: space-between; align-items: center; width: 100%;
+    height: 46px; position: relative;
+  }
+  #palette button[aria-pressed=true]::before {
+    content: ''; position: absolute; left: -22px; width: 5px; height: 10px;
+    border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg) translateY(-2px);
+  }
+  #palette button:first-child { border-radius: 0; border-bottom: 1px solid var(--faint); margin-bottom: 6px; height: 44px }
+  #palette button:first-child span { font-size: 13px }
+  .swatches { display: flex; gap: 4px }
+  .swatches i { width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1px #80808045 }
+  #palette button:hover .swatches { transform: scale(1.07) }
+  #readings { right: 110px }
+  #traits > div { display: grid; grid-template-columns: 1fr auto; align-content: center; height: 46px; gap: 7px }
+  #readings span { font-size: 15px; color: var(--secondary) }
+  #readings output { font: 13px ui-monospace, monospace; align-self: center }
+  #readings i { display: block; grid-column: 1/-1; height: 3px; border-radius: 2px;
+    background: linear-gradient(to right, var(--tone) var(--amount), var(--faint) var(--amount)) }
+  #seed { display: flex; align-items: center; justify-content: space-between; margin-top: 19px }
+  #seed output { letter-spacing: .65px; text-transform: uppercase }
+  #globe { position: absolute; left: 550px; top: 90px; width: 336px; height: 336px;
+    box-shadow: 0 0 75px -12px var(--glow), 0 0 14px -3px var(--glow) }
+  #globe { isolation: isolate }
+  #weather { display: block; width: 100%; height: 100%; border-radius: 50%; mix-blend-mode: screen }
+  #wind { position: absolute; top: -1px; right: 0; height: 31px; width: 35px; display: grid; place-content: center }
+  #wind::before { content: ''; width: 4px; height: 11px; border-inline: 3px solid currentColor }
+  #wind[aria-pressed="false"]::before { width: 0; height: 0; border: 6px solid transparent; border-left: 9px solid currentColor; margin-left: 6px }
+  #globe::before, #globe::after { content: ''; position: absolute; inset: -14px; border-radius: 50% }
+  #globe::before { border: 1px solid var(--faint) }
+  #globe::after { border: 2px solid var(--tone); clip-path: polygon(49% 0, 51% 0, 51% 49%, 100% 49%, 100% 51%, 51% 51%, 51% 100%, 49% 100%, 49% 51%, 0 51%, 0 49%, 49% 49%) }
+  #collection, #scene-list { position: absolute; display: flex; left: 50%; transform: translateX(-50%); align-items: center }
+  #collection { top: 448px; gap: 28px }
+  #collection button { font-size: 14px; height: 34px }
+  #scene-list { top: 486px }
+  #scene-list button { width: 122px; height: 94px; display: grid; justify-items: center; align-content: center; gap: 10px; font-size: 14px }
+  #scene-list .orb { width: 42px; height: 42px; box-shadow: 0 0 11px -2px var(--glow) }
+  #scene-list button[aria-pressed=true] .orb { outline: 1.5px solid currentColor; outline-offset: 4px }
+  #scene-list button:hover .orb { transform: scale(1.06) }
+  #scene-list span:last-child { max-width: 118px; overflow: hidden; text-overflow: ellipsis }
+  [hidden] { display: none }
+  #error { margin: auto; padding: 20px }
+  footer { color: var(--muted); font-size: 12px; min-height: 36px }
+  footer span:last-child { white-space: nowrap }
+  @media (max-width: 1120px) {
+    header { flex-wrap: wrap; gap: 4px 0; padding: 6px 10px }
+    nav { order: 1; flex: 0 0 100% }
+  }
+  @media (max-width: 720px) {
+    button { padding-inline: 7px }
+    footer { flex-wrap: wrap; gap: 2px }
+    footer span:last-child { white-space: normal }
+    footer small, button kbd { display: none }
+  }
+</style>
+<header>
+  <strong>
+    <svg width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+      <ellipse cx="12" cy="12" rx="12" ry="6" transform="rotate(-38 12 12)" fill="none" stroke="currentColor" stroke-width="1.4"/>
+      <circle cx="12" cy="12" r="3" fill="currentColor"/><circle cx="17.7" cy="3" r="2" fill="currentColor"/>
+    </svg>
+    Orbit mockups
+  </strong>
+  <nav aria-label="Preview state"></nav>
+  <aside aria-label="View controls">
+    <button id="compare" title="Hold to see the current layout">Hold to compare<kbd>C</kbd></button>
+    <button id="theme" title="Switch theme">Light<kbd>L</kbd></button>
+    <button id="scale" title="Switch between fit and native size">1:1<kbd>F</kbd></button>
+  </aside>
+</header>
+<main>
+  <div id="frame">
+    <img alt="" draggable="false">
+    <div id="viewport">
+      <div id="overlay">
+        <div id="overrides"></div>
+        <section id="designer" aria-label="Planet design" hidden>
+          <button id="done" title="Return to the previous view">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.6"/></svg>Done
+          </button>
+          <div id="scene-title" aria-live="polite"><h1></h1><span></span></div>
+          <section id="palette-panel" aria-labelledby="palette-title">
+            <h2 id="palette-title">Palette</h2>
+            <div id="palette"></div>
+          </section>
+          <div id="globe" class="orb" role="img"><canvas id="weather" width="192" height="192"></canvas></div>
+          <section id="readings" aria-labelledby="readings-title">
+            <h2 id="readings-title">Sound profile</h2>
+            <button id="wind" aria-label="Animate atmosphere" title="Pause weather"></button>
+            <div id="traits"></div>
+            <div id="seed"><span>Seed</span><output></output></div>
+          </section>
+          <div id="collection" role="group" aria-label="Scene source">
+            <button id="active-patch">Current patch</button><button id="examples">Factory examples</button>
+          </div>
+          <div id="scene-list" role="group" aria-label="Scene"></div>
+        </section>
+      </div>
+    </div>
+    <img id="flight" alt="" hidden>
+  </div>
+  <span id="error" hidden></span>
+</main>
+<footer>
+  <span id="caption" aria-live="polite"></span>
+  <span>Rendered preview without audio.<small> &nbsp; · &nbsp; <kbd>1–5</kbd> <span id="digit-action">Solo</span> &nbsp; · &nbsp; <kbd>← →</kbd> Browse &nbsp; · &nbsp; <kbd>R</kbd> Reload</small></span>
+</footer>
+<script src="planets.js"></script>
+<script>
+  const views = {
+    current: 'Current layout with both drawers and the performance dock open.',
+    orbit: 'Click a planet to solo it. Click the Air name to cue it or its arc to preview the blend.',
+    halo: 'Click a planet to solo it. The ring around Air previews its blend.',
+    solo: 'Choose Palette to design this planet. Click another planet to switch or press Escape to return.',
+    design: 'Choose a palette or use Auto to follow the sound. Changes stay in this preview.',
+    cue: 'Air is cued. The path stops and the listener returns to centre. Click Live to resume the comparison.',
+    morph: 'An active morph shows its value beside the scene being adjusted.',
+    motion: 'The transport expands to reveal path settings and modulation sources.',
+    record: 'Path recording highlights the trajectory and keeps elapsed time visible.',
+    browser: 'Opening the preset browser keeps the performance controls within reach.',
+    galaxy: 'Zoom out to explore the galaxies and their presets.',
+    clear: 'Clear sky hides the performance controls while the keyboard remains available.'
+  };
+  const planets = ['Keys', 'Air', 'Tine', 'Ripple', 'Strike'];
+  const soloName = i => 'solo-' + planets[i].toLowerCase();
+  const states = Object.keys(views);
+  const get = selector => document.querySelector(selector);
+  const stage = get('main'), image = get('img'), error = get('#error'), compare = get('#compare');
+  const frame = get('#frame'), flight = get('#flight');
+  const theme = get('#theme'), scale = get('#scale'), nav = get('nav');
+  const buttons = states.map((key, i) => {
+    const button = document.createElement('button');
+    button.textContent = key[0].toUpperCase() + key.slice(1);
+    button.onclick = () => select(i);
+    nav.append(button);
+    return button;
+  });
+  let selected, light, comparing = false, version = Date.now(), beforeClear = 'orbit';
+  let planet = 1, beforeSolo = 'orbit', revision = 0;
+  const slug = state => state === 'solo' ? soloName(planet) : state;
+
+  // The atlas stores palette variants in columns and scenes in rows. A choice
+  // belongs to the sound, so browsing the examples never recolours a live slot.
+  const designer = get('#designer'), overlay = get('#overlay'), globe = get('#globe');
+  const palette = get('#palette'), list = get('#scene-list'), overrides = get('#overrides');
+  const traits = ['Volatility', 'Texture', 'Moisture', 'Warmth', 'Relief', 'Brightness'];
+  let beforeDesign = 'orbit', scene = 1;
+  const choices = new Map();
+  function fitOverlay() {
+    const scale = Math.min(frame.clientWidth / 1436, frame.clientHeight / 764);
+    overlay.style.transform = 'translate(' + (frame.clientWidth - 1436*scale)/2 + 'px, ' +
+      (frame.clientHeight - 764*scale)/2 + 'px) scale(' + scale + ')';
+  }
+  new ResizeObserver(fitOverlay).observe(frame);
+  function paletteChoice(row, next) {
+    const {scenes, palettes} = window.worlds;
+    const s = scenes[row];
+    const key = ['Tableau.Orbit.preview', s.preset, s.name, s.seed].join('/');
+    if (next !== undefined) {
+      const name = palettes[next]?.name || '';
+      choices.set(key, name);
+      try { if (name) sessionStorage.setItem(key, name); else sessionStorage.removeItem(key); } catch {}
+    } else if (!choices.has(key)) {
+      try { choices.set(key, sessionStorage.getItem(key)); } catch { choices.set(key, ''); }
+    }
+    return palettes.findIndex(p => p.name === choices.get(key));
+  }
+  function paintOrb(el, row, diameter) {
+    const {scenes, palettes} = window.worlds;
+    const chosen = paletteChoice(row);
+    const col = chosen < 0 ? scenes[row].auto : chosen;
+    el.classList.toggle('small', diameter <= 48);
+    el.style.backgroundSize = palettes.length*100 + '% ' + scenes.length*100 + '%';
+    el.style.backgroundPosition = 100*col/(palettes.length-1) + '% ' + 100*row/(scenes.length-1) + '%';
+    el.style.setProperty('--glow', palettes[col].colors[2] + '88');
+    return palettes[col];
+  }
+  // The cloud frames are native projections of the scene's moving atmosphere.
+  // Only the enlarged view spends time animating them.
+  const weather = get('#weather').getContext('2d'), wind = get('#wind');
+  const vapour = new Image(), motion = matchMedia('(prefers-reduced-motion: reduce)');
+  let running = !motion.matches, tick = 0, phase = 0, lastTime = 0;
+  function updateWeather(now) {
+    cancelAnimationFrame(tick);
+    tick = 0;
+    wind.setAttribute('aria-pressed', running);
+    wind.title = running ? 'Pause weather' : 'Animate weather';
+    const inSolo = overrides.contains(weather.canvas);
+    if ((!inSolo && designer.hidden) || document.hidden || !vapour.naturalWidth || !window.worlds) return;
+    const row = inSolo ? planet : scene;
+    const n = vapour.naturalWidth / weather.canvas.width;
+    const intensity = window.worlds.scenes[row].volatility;
+    if (running && now && lastTime) {
+      phase = (phase + Math.min(now - lastTime, 100) * (0.00075 + 0.008 * intensity)) % n;
+    }
+    lastTime = now || 0;
+    const i = Math.floor(phase);
+    const draw = k => weather.drawImage(vapour, k*192, row*192, 192,192, 0,0,192,192);
+    weather.globalAlpha = 1;
+    draw(i);
+    weather.globalAlpha = phase - i;
+    draw((i+1)%n);
+    if (running) tick = requestAnimationFrame(updateWeather);
+  }
+  wind.onclick = () => { running = !running; updateWeather(); };
+  motion.onchange = () => { running = !motion.matches; updateWeather(); };
+  vapour.onload = () => updateWeather();
+  document.addEventListener('visibilitychange', () => updateWeather());
+  function initDesign() {
+    if (!window.worlds) return;
+    vapour.src = 'weather.png?v=' + version;
+    overlay.style.setProperty('--atlas', 'url("worlds.png?v=' + version + '")');
+    overlay.style.setProperty('--atlas-map', 'url("worlds-map.png?v=' + version + '")');
+    palette.replaceChildren();
+    list.replaceChildren();
+    get('#traits').replaceChildren();
+    for (const [i, p] of [{name: 'Auto'}, ...window.worlds.palettes].entries()) {
+      const button = document.createElement('button');
+      button.textContent = p.name;
+      const swatches = document.createElement('span');
+      if (p.colors) {
+        swatches.className = 'swatches';
+        for (const color of p.colors) {
+          const dot = document.createElement('i');
+          dot.style.backgroundColor = color;
+          swatches.append(dot);
+        }
+      }
+      button.append(swatches);
+      button.onclick = () => { paletteChoice(scene, i-1); showDesign(scene); };
+      palette.append(button);
+    }
+    for (const label of traits) {
+      const item = document.createElement('div');
+      item.innerHTML = '<span></span><output></output><i></i>';
+      item.firstChild.textContent = label;
+      get('#traits').append(item);
+    }
+    for (let i = 0; i < planets.length; ++i) {
+      const button = document.createElement('button');
+      button.innerHTML = '<span class="orb"></span><span></span>';
+      button.onclick = () => showDesign(scene - scene % 5 + i);
+      list.append(button);
+    }
+  }
+  function showDesign(row) {
+    if (!window.worlds) return;
+    if (scene !== row) phase = 0;
+    scene = row;
+    if (weather.canvas.parentElement !== globe) globe.append(weather.canvas);
+    updateWeather();
+    const {scenes, palettes} = window.worlds;
+    const s = scenes[row], examples = row >= 5;
+    if (!examples) planet = row;
+    designer.classList.toggle('light', light);
+    get('#scene-title h1').textContent = s.name;
+    get('#scene-title span').textContent = s.preset;
+    get('#active-patch').setAttribute('aria-pressed', !examples);
+    get('#examples').setAttribute('aria-pressed', examples);
+    const display = paintOrb(globe, row, 336);
+    globe.setAttribute('aria-label', s.name + ' in ' + display.name);
+    designer.style.setProperty('--tone', display.colors[light ? 1 : 3]);
+    palette.firstChild.lastChild.textContent = palettes[s.auto].name;
+    const choice = paletteChoice(row);
+    [...palette.children].forEach((b, i) => b.setAttribute('aria-pressed', choice === i - 1));
+    [...list.children].forEach((b, i) => {
+      const index = examples ? i + 5 : i;
+      b.lastChild.textContent = scenes[index].name;
+      b.title = scenes[index].preset + ' · ' + scenes[index].name;
+      b.setAttribute('aria-pressed', index === row);
+      paintOrb(b.firstChild, index, 42);
+    });
+    get('#seed output').textContent = s.seed;
+    [...get('#traits').children].forEach((item, i) => {
+      const value = Math.round(s[traits[i].toLowerCase()] * 100) + '%';
+      item.querySelector('output').textContent = value;
+      item.style.setProperty('--amount', value);
+    });
+  }
+  function drawPlanets(state) {
+    overrides.replaceChildren();
+    designer.hidden = state !== 'design' || !window.worlds;
+    get('#digit-action').textContent = state === 'design' ? 'Scene' : 'Solo';
+    if (!window.worlds) return;
+    if (state === 'design') return showDesign(scene);
+    applyChoices(slug(state));
+  }
+  function applyChoices(key) {
+    overrides.replaceChildren();
+    const positions = window.planetMap?.[key] || [];
+    positions.forEach(([x,y,,r], i) => {
+      const close = i === planet && key === soloName(planet) && flight.hidden;
+      if (!r || (!close && paletteChoice(i) < 0)) return;
+      const dot = document.createElement('div');
+      dot.className = 'orb';
+      dot.style.cssText = 'left:' + (x-r) + 'px;top:' + (y-r) + 'px;width:' + 2*r + 'px;height:' + 2*r + 'px';
+      paintOrb(dot, i, 2*r);
+      if (close) dot.append(weather.canvas);
+      overrides.append(dot);
+    });
+    updateWeather();
+  }
+  get('#active-patch').onclick = () => showDesign(planet);
+  get('#examples').onclick = () => showDesign(5 + scene % 5);
+  get('#done').onclick = () => select(states.indexOf(beforeDesign));
+  initDesign();
+
+  const links = [
+    [1334, 12, 1425, 48, 'theme', 'Switch theme'],
+    [1160, 70, 1284, 112, 'design', 'Design planet', ['solo']],
+    [1290, 66, 1418, 118, 'exit', 'Exit solo', ['solo']],
+    [1376, 66, 1422, 118, 'clear', 'Clear sky'],
+    [15, 5, 213, 56, 'browser', 'Preset browser'],
+    [22, 70, 182, 114, 'galaxy', 'All galaxies'],
+    [208, 70, 280, 114, 'orbit', 'Solar view'],
+    [295, 70, 390, 114, 'galaxy', 'Galaxy map'],
+    [950, 580, 1007, 636, 'motion', 'Motion settings'],
+    [751, 587, 792, 630, 'record', 'Record path'],
+    [1300, 70, 1375, 114, 'orbit', 'Live', ['cue']],
+    [978, 273, 1012, 318, 'cue', 'Cue Air', ['orbit', 'morph']],
+    [943, 273, 988, 318, 'cue', 'Cue Air', ['halo']],
+    [942, 273, 977, 318, 'morph', 'Adjust Air', ['orbit', 'morph']],
+    [846, 303, 909, 365, 'morph', 'Adjust Air', ['halo']]
+  ];
+  function hotspot(event) {
+    if (!image.naturalWidth || !image.naturalHeight) return;
+    const state = states[comparing ? 0 : selected];
+    const box = image.getBoundingClientRect();
+    const ratio = Math.min(box.width / image.naturalWidth, box.height / image.naturalHeight);
+    const x = (event.clientX - box.left - box.width / 2) / ratio + image.naturalWidth / 2;
+    const y = (event.clientY - box.top - box.height / 2) / ratio + image.naturalHeight / 2;
+    if (['orbit','halo','cue','morph','motion','browser','solo'].includes(state)) {
+      const positions = window.planetMap?.[slug(state)] || [];
+      const i = positions.findIndex(([cx,cy,r]) => Math.hypot(x-cx, y-cy) <= r);
+      if (i >= 0) return {planet: i, title: state === 'solo' && planet === i ? 'Exit solo' : 'Solo ' + planets[i]};
+    }
+    const link = links.find(([x0,y0,x1,y1,target,,only]) =>
+      x >= x0 && x <= x1 && y >= y0 && y <= y1 && (!only || only.includes(state)) &&
+      !(state === 'solo' && ['clear','motion','record'].includes(target)) &&
+      (target === 'theme' || (!['current','design'].includes(state) && (state !== 'clear' || target === 'clear'))));
+    if (link) return {target: link[4], title: state === link[4] ? 'Return to workspace' : link[5]};
+  }
+  image.onpointermove = event => {
+    const link = hotspot(event);
+    image.style.cursor = link ? 'pointer' : '';
+    image.title = link?.title || '';
+  };
+  image.onclick = event => {
+    const link = hotspot(event);
+    if (!link) return;
+    if (link.planet !== undefined) return toggleSolo(link.planet);
+    const target = link.target;
+    if (target === 'theme') return theme.click();
+    if (target === 'exit') return select(states.indexOf(beforeSolo));
+    const next = states[selected] === target ? (target === 'clear' ? beforeClear : 'orbit') : target;
+    select(states.indexOf(next));
+    image.onpointermove(event);
+  };
+  function toggleSolo(i) {
+    if (states[selected] === 'solo' && planet === i) return select(states.indexOf(beforeSolo));
+    planet = i;
+    select(states.indexOf('solo'));
+  }
+
+  // Leave the destination still in place beneath the camera move. Missing or
+  // superseded sequences fall through to the latest selected view.
+  async function moveCamera(reverse, tone, query, id) {
+    const shots = Array.from({length: 16}, (_, i) => {
+      const shot = new Image();
+      const n = String(reverse ? 16 - i : i + 1).padStart(2, '0');
+      shot.src = soloName(planet) + '-' + tone + '-' + n + '.jpg' + query;
+      return shot;
+    });
+    try {
+      await Promise.all(shots.map(shot => shot.decode()));
+      const start = performance.now();
+      for (const [i, shot] of shots.entries()) {
+        if (id !== revision) return;
+        flight.src = shot.src;
+        applyChoices(soloName(planet) + '-' + String(reverse ? 16 - i : i + 1).padStart(2, '0'));
+        await new Promise(done => setTimeout(done, start + (i + 1) * 1000 / 30 - performance.now()));
+      }
+    } catch {
+      // A single-view render may omit the intermediate frames.
+    } finally {
+      if (id === revision) {
+        flight.hidden = true;
+        applyChoices(slug(states[selected]));
+      }
+    }
+  }
+  const reference = new Image();
+  function render(previous) {
+    ++revision;
+    const index = comparing ? 0 : selected;
+    const state = states[index], tone = light ? 'light' : 'dark';
+    const file = slug(state) + '-' + tone + '.png';
+    const query = '?v=' + version;
+    const entering = state === 'solo' && ['orbit','halo'].includes(previous);
+    const leaving = previous === 'solo' && ['orbit','halo'].includes(state);
+    if ((entering || leaving) && flight.hidden && image.naturalWidth &&
+        !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      flight.src = image.src;
+      flight.hidden = false;
+      moveCamera(leaving, tone, query, revision);
+    } else flight.hidden = true;
+    reference.src = 'current-' + tone + '.png' + query;
+    image.style.cursor = image.title = '';
+    image.alt = 'Tableau Orbit · ' + slug(state) + ' · ' + tone;
+    frame.hidden = false;
+    error.hidden = true;
+    drawPlanets(state);
+    if (!flight.hidden) applyChoices(slug(previous));
+    image.onerror = () => {
+      frame.hidden = true;
+      error.textContent = file + ' is unavailable. Render this view and press R to reload.';
+      error.hidden = false;
+    };
+    image.src = file + query;
+    get('#caption').textContent = (state === 'solo' ? planets[planet] + ' solo. ' : '') + views[state];
+    buttons.forEach((b, i) => b.setAttribute('aria-pressed', i === index));
+    compare.disabled = selected === 0;
+    compare.setAttribute('aria-pressed', comparing);
+    theme.firstChild.nodeValue = light ? 'Dark' : 'Light';
+  }
+  function select(index, useLight = light) {
+    const previous = states[selected];
+    selected = (index + states.length) % states.length;
+    if (previous && previous !== 'clear' && states[selected] === 'clear') beforeClear = previous;
+    if (previous && previous !== 'design' && states[selected] === 'design') {
+      beforeDesign = previous;
+      if (previous === 'solo') scene = planet;
+    }
+    if (previous && !['solo', 'design'].includes(previous) && states[selected] === 'solo') beforeSolo = previous;
+    light = useLight;
+    comparing = false;
+    location.replace('#' + slug(states[selected]) + (light ? '-light' : '-dark'));
+    buttons[selected].scrollIntoView({block:'nearest', inline:'nearest'});
+    render(previous);
+  }
+  function hold(on) {
+    if (!selected || on === comparing) return;
+    comparing = on;
+    render();
+  }
+  function reloadPreview() {
+    version = Date.now();
+    const map = document.createElement('script');
+    map.src = 'planets.js?v=' + version;
+    map.onload = () => { map.remove(); initDesign(); drawPlanets(states[comparing ? 0 : selected]); };
+    map.onerror = () => map.remove();
+    document.head.append(map);
+    render();
+  }
+  compare.onpointerdown = e => {
+    if (e.button !== 0) return;
+    compare.setPointerCapture(e.pointerId);
+    hold(true);
+  };
+  compare.onlostpointercapture = window.onblur = () => hold(false);
+  theme.onclick = () => select(selected, !light);
+  scale.onclick = () => {
+    const native = stage.classList.toggle('native');
+    scale.firstChild.nodeValue = native ? 'Fit' : '1:1';
+    stage.scrollTo((stage.scrollWidth - stage.clientWidth)/2, (stage.scrollHeight - stage.clientHeight)/2);
+  };
+  const compareKey = e => e.code === 'KeyC' || (e.target === compare && ['Enter', 'Space'].includes(e.code));
+  window.onkeydown = e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (compareKey(e)) hold(true);
+    else if (e.code === 'Escape') select(states.indexOf(({solo: beforeSolo, design: beforeDesign})[states[selected]] || 'orbit'));
+    else if (e.code === 'ArrowRight') select(selected + 1);
+    else if (e.code === 'ArrowLeft') select(selected - 1);
+    else if (e.repeat) return;
+    else if (/^Digit[1-5]$/.test(e.code)) {
+      const i = Number(e.code.slice(-1)) - 1;
+      if (states[selected] === 'design') showDesign(scene - scene % 5 + i);
+      else toggleSolo(i);
+    }
+    else if (e.code === 'KeyL') theme.click();
+    else if (e.code === 'KeyF') scale.click();
+    else if (e.code === 'KeyR') reloadPreview();
+    else return;
+    e.preventDefault();
+  };
+  window.onkeyup = e => { if (compareKey(e)) hold(false); };
+  const [initial, second, third] = location.hash.slice(1).split('-');
+  const slot = planets.findIndex(name => name.toLowerCase() === second);
+  if (initial === 'solo' && slot >= 0) planet = slot;
+  select(states.includes(initial) ? states.indexOf(initial) : states.indexOf('orbit'), (third || second) === 'light');
+</script>
+</html>

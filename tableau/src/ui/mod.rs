@@ -44,7 +44,12 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub use layout::SIZE;
 pleasant_ui::appearance_store!("Tableau");
-const PIANO: Piano = Piano::new(KEYS, 21, 108);
+const fn piano(bounds: Rect) -> Piano {
+    Piano::new(bounds, 21, 108)
+}
+
+#[cfg(test)]
+const PIANO: Piano = piano(KEYS);
 
 pub(super) const MAX_SCENE_NAME: usize = 10;
 
@@ -197,6 +202,44 @@ impl SceneRename {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RackDetail {
+    Vocoder,
+    Shaper,
+    DelayPreEq,
+    ReverbPreEq,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OrbitPanels {
+    pub presets: bool,
+    pub motion: bool,
+    pub biospheres: bool,
+    pub clear: bool,
+    pub load_parts: bool,
+    pub atlas: bool,
+}
+
+impl OrbitPanels {
+    fn sky_bounds(self, browsing: bool) -> Rect {
+        if !browsing || self.clear {
+            return WIDE_ORBIT;
+        }
+        let left = if self.presets {
+            ORBIT_PRESET_DRAWER.0 + ORBIT_PRESET_DRAWER.2 + 12.
+        } else {
+            WIDE_ORBIT.0
+        };
+        (left, WIDE_ORBIT.1, SIDE.0 - 12. - left, WIDE_ORBIT.3)
+    }
+
+    fn clear_button(self, browsing: bool) -> Rect {
+        let (x, _, w, _) = self.sky_bounds(browsing);
+        let (_, y, width, height) = ORBIT_CLEAR_SKY_BTN;
+        (x + w - width, y, width, height)
+    }
+}
+
 struct Surface {
     controls: Arc<Controls>,
     monitor: Arc<Monitor>,
@@ -215,6 +258,9 @@ struct Surface {
     response: Option<response::Editor>,
     expression: Option<(usize, String)>,
     record_path: bool,
+    record_start: Option<std::time::Instant>,
+    record_samples: Vec<(f32, [f32; 2])>,
+    orbit_manual_override: bool,
     history: crate::program::History,
     capture: Option<capture::Take>,
     body_status: Option<&'static str>,
@@ -235,28 +281,33 @@ struct Surface {
     menu: Option<choices::Menu>,
     previous: Page,
     back: Vec<Page>,
-    input_pages: [usize; 2],
+    input_pages: [Option<usize>; 2],
+    input_cable: Option<Rect>,
     slide: Option<(Page, std::time::Instant)>,
     animating: Rc<Cell<bool>>,
     started: std::time::Instant,
     scene_swap: std::cell::RefCell<Option<paint::SceneSwap>>,
     scene_swap_seq: Cell<u64>,
     rack_motion: Cell<Option<paint::RackMotion>>,
-    rack_first: usize,
-    eq_expanded: bool,
-    vocoder_expanded: bool,
-    shaper_expanded: bool,
+    rack_scroll: f32,
+    rack_open: [bool; UNITS],
+    rack_detail: Option<RackDetail>,
     expanded_filter: usize,
+    filter_loop_open: Option<bool>,
     eq_transition: Option<std::time::Instant>,
+    measurer: library::SceneMeasurer,
     filtered: bool,
     orbit_menu: bool,
-    orbit_latch: bool,
     orbit_tracking: bool,
     orbit_expanded: bool,
+    orbit_panels: OrbitPanels,
+    #[cfg(all(test, target_os = "macos"))]
+    orbit_study: Option<paint::galaxy::study::View>,
     orbit_slide: Option<(f32, std::time::Instant)>,
     galaxy: std::cell::RefCell<paint::GalaxyState>,
     invader: Rc<std::cell::RefCell<paint::Invader>>,
     invader_chord: Rc<Cell<bool>>,
+    audition_until: Rc<Cell<Option<std::time::Instant>>>,
     group_menu: bool,
     tab_down: bool,
     alt_down: bool,
@@ -266,6 +317,7 @@ struct Surface {
     rename: Option<SceneRename>,
     hover: Option<(f32, f32)>,
     drag: Option<events::Drag>,
+    drag_axis: events::AxisLock,
 }
 
 impl Surface {
@@ -288,6 +340,9 @@ impl Surface {
             response: None,
             expression: None,
             record_path: false,
+            record_start: None,
+            record_samples: Vec::new(),
+            orbit_manual_override: false,
             history: Default::default(),
             capture: None,
             body_status: None,
@@ -308,28 +363,33 @@ impl Surface {
             menu: None,
             previous: Page::default(),
             back: Vec::new(),
-            input_pages: [0; 2],
+            input_pages: [None; 2],
+            input_cable: None,
             slide: None,
             animating: Default::default(),
             started: std::time::Instant::now(),
             scene_swap: Default::default(),
             scene_swap_seq: Cell::new(0),
             rack_motion: Default::default(),
-            rack_first: 0,
-            eq_expanded: false,
-            vocoder_expanded: false,
-            shaper_expanded: false,
+            rack_scroll: 0.,
+            rack_open: [false; UNITS],
+            rack_detail: None,
             expanded_filter: 0,
+            filter_loop_open: None,
             eq_transition: None,
+            measurer: Default::default(),
             filtered: false,
             orbit_menu: false,
-            orbit_latch: false,
             orbit_tracking: false,
             orbit_expanded: false,
+            orbit_panels: OrbitPanels::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            orbit_study: None,
             orbit_slide: None,
             galaxy: Default::default(),
             invader: Default::default(),
             invader_chord: Default::default(),
+            audition_until: Default::default(),
             group_menu: false,
             tab_down: false,
             alt_down: false,
@@ -339,6 +399,7 @@ impl Surface {
             rename: None,
             hover: None,
             drag: None,
+            drag_axis: events::AxisLock::default(),
         }
     }
     fn route(&self, s: usize, i: usize) -> Route {
@@ -350,10 +411,21 @@ impl Surface {
     fn cue(&self) -> usize {
         self.controls.cue.value() as usize
     }
+    fn filter_loop_visible(&self, p: &Patch) -> bool {
+        self.filter_loop_open.unwrap_or_else(|| self.filter_loop_needed(p))
+    }
+    fn filter_loop_needed(&self, p: &Patch) -> bool {
+        (0..FILTERS).any(|j| availability::feedback(&p.knobs, j))
+            || (0..FILTERS)
+                .any(|j| p.depth.iter().any(|row| row[FILTER_TONES[j] + 4].abs() > 1e-5))
+            || self.highlight.is_some()
+                && matches!(self.inspector.target, Value::Knob(170..=173))
+    }
     fn view_state(&self) -> ViewState {
         let p = self.sound();
         ViewState {
             expanded_filter: self.expanded_filter,
+            loop_open: self.filter_loop_visible(&p),
             cloud: std::array::from_fn(|j| {
                 p.knobs[grain(j)] > 0.001
                     || p.depth.iter().any(|row| row[grain(j)] != 0.)
@@ -366,8 +438,89 @@ impl Surface {
             }),
         }
     }
+    pub(super) fn pre_eq_expanded(&self) -> Option<EqBus> {
+        match self.rack_detail {
+            Some(RackDetail::DelayPreEq) => Some(EqBus::DelayPre),
+            Some(RackDetail::ReverbPreEq) => Some(EqBus::ReverbPre),
+            _ => None,
+        }
+    }
     fn rack_expanded(&self) -> bool {
-        self.eq_expanded || self.vocoder_expanded || self.shaper_expanded
+        self.rack_detail.is_some()
+    }
+    pub(super) fn poll_measurements(&mut self) -> bool {
+        let mut updated = false;
+        while let Some(measured) = self.measurer.try_recv() {
+            self.browser.apply_measurement(measured);
+            updated = true;
+        }
+        if updated {
+            self.ensure_galaxy_neighbors();
+        }
+        updated
+    }
+
+    pub(super) fn rack_unit_modulated(
+        p: &Patch,
+        design: &crate::modulation::Design,
+        u: usize,
+    ) -> bool {
+        let base = effect(u);
+        let active_mod = |key: usize| {
+            (0..SOURCES.len()).any(|s| {
+                p.depth[s][key].abs() > 1e-5
+                    && (design.modifiers.get(s, key) & crate::modulation::MUTE) == 0
+            })
+        };
+        if (0..STRIDE).any(|col| active_mod(base + col)) {
+            return true;
+        }
+        u == crate::effects::SHAPER && (SHAPE..SHAPE + 9).any(active_mod)
+    }
+
+    pub(super) fn rack_unit_can_expand(
+        &self,
+        p: &Patch,
+        design: &crate::modulation::Design,
+        u: usize,
+    ) -> bool {
+        let bypassed = p.knobs[effect(u) + crate::effects::POWER] <= 0.001;
+        !bypassed || Self::rack_unit_modulated(p, design, u)
+    }
+
+    pub(super) fn effective_rack_open(&self) -> [bool; UNITS] {
+        let p = self.sound();
+        let design = self.controls.view_design();
+        std::array::from_fn(|u| self.rack_open[u] && self.rack_unit_can_expand(&p, &design, u))
+    }
+
+    pub(super) fn rack_layout(&self) -> RackLayout {
+        RackLayout::build(self.controls.view_design().order, self.effective_rack_open())
+    }
+
+    pub(super) fn clamp_rack_scroll(&mut self) {
+        let layout = self.rack_layout();
+        self.rack_scroll = layout.clamp_scroll(self.rack_scroll);
+    }
+
+    pub(super) fn toggle_rack_unit(&mut self, unit: usize) {
+        let p = self.sound();
+        let design = self.controls.view_design();
+        if !self.rack_unit_can_expand(&p, &design, unit) {
+            self.rack_open[unit] = false;
+            self.clamp_rack_scroll();
+            return;
+        }
+        let next = !self.rack_open[unit];
+        self.rack_open[unit] = next;
+        self.rack_motion.set(None);
+        let layout = self.rack_layout();
+        if next {
+            let slot = design.order.slot(unit);
+            self.rack_scroll = layout.ensure_visible(self.rack_scroll, slot);
+        } else {
+            self.rack_scroll = layout.clamp_scroll(self.rack_scroll);
+        }
     }
 
     fn sound(&self) -> Patch {
@@ -424,6 +577,22 @@ impl Surface {
         std::array::from_fn(|i| pleasant_ui::page_slide::position(from[i], target[i], elapsed))
     }
 
+    pub(super) fn orbit_latch(&self) -> bool {
+        *self.controls.orbit_latch.read()
+    }
+
+    pub(super) fn set_orbit_latch(&self, on: bool) {
+        *self.controls.orbit_latch.write() = on;
+    }
+
+    fn key_bounds(&self) -> Rect {
+        if self.orbit_expanded {
+            (WIDE_ORBIT.0, KEYS.1, WIDE_ORBIT.2, KEYS.3)
+        } else {
+            KEYS
+        }
+    }
+
     fn orbit_fraction(&self) -> f32 {
         let target = self.orbit_expanded as u8 as f32;
         self.orbit_slide.map_or(target, |(from, start)| {
@@ -431,27 +600,121 @@ impl Surface {
         })
     }
     fn toggle_orbit(&mut self) {
-        self.orbit_slide = Some((self.orbit_fraction(), std::time::Instant::now()));
-        self.orbit_expanded = !self.orbit_expanded;
+        if self.orbit_expanded {
+            let target = if self.previous == Page::Orbit {
+                Page::Oscillators(self.last_osc)
+            } else {
+                self.previous
+            };
+            self.open_page(target);
+        } else {
+            self.open_page(Page::Orbit);
+        }
+    }
+    pub(super) fn enter_orbit(&mut self, open_presets: Option<bool>) {
+        if !self.orbit_expanded {
+            self.orbit_slide = Some((self.orbit_fraction(), std::time::Instant::now()));
+            self.orbit_expanded = true;
+        }
+        if self.controls.solo().is_some() {
+            self.set_atlas_mode(false);
+        }
+        if let Some(open) = open_presets {
+            self.orbit_panels.clear = false;
+            self.orbit_panels.presets = open;
+        }
         self.orbit_menu = false;
         self.highlight = None;
-        if self.orbit_expanded {
-            if self.browser.all_entries().is_empty() {
-                self.browser.refresh();
-            }
-            self.ensure_galaxy_neighbors();
+        if self.browser.all_entries().is_empty() {
+            self.browser.refresh();
         }
+        self.ensure_galaxy_neighbors();
         self.animating.set(true);
     }
+    pub(super) fn leave_orbit(&mut self) {
+        if self.orbit_expanded {
+            self.orbit_slide = Some((self.orbit_fraction(), std::time::Instant::now()));
+            self.orbit_expanded = false;
+            self.orbit_panels.biospheres = false;
+            self.orbit_panels.presets = false;
+            self.orbit_panels.motion = false;
+            self.orbit_panels.clear = false;
+            self.orbit_menu = false;
+            self.browser.searching = false;
+            self.browser.naming = None;
+            self.highlight = None;
+            self.animating.set(true);
+        }
+    }
+    pub(super) fn orbit_has_playback(&self) -> bool {
+        let pad = self.controls.design.read().pad;
+        pad.count >= 2 && crate::studio::pick(self.sound().knobs[199], 6) != 0
+    }
+
+    pub(super) fn set_orbit_manual(&self, xy: Option<[f32; 2]>) {
+        *self.monitor.orbit_manual.write() = xy;
+    }
+
+    pub(super) fn set_atlas_mode(&mut self, atlas: bool) {
+        self.orbit_menu = false;
+        if atlas {
+            self.controls.set_solo(None);
+            self.orbit_panels.biospheres = false;
+            self.orbit_panels.motion = false;
+        }
+        if self.orbit_panels.atlas != atlas {
+            self.orbit_panels.atlas = atlas;
+            self.galaxy.borrow_mut().start_atlas_transition(atlas);
+            self.ensure_galaxy_neighbors();
+            self.animating.set(true);
+        }
+    }
+
+    pub(super) fn active_bank_index(&self) -> usize {
+        self.browser
+            .banks
+            .iter()
+            .position(|b| *b == self.browser.bank)
+            .unwrap_or(0)
+    }
+
     pub(super) fn ensure_galaxy_neighbors(&self) {
-        let name = self.controls.setup.read().name.clone();
         self.galaxy
             .borrow_mut()
-            .ensure_neighbors(&name, self.browser.all_entries());
+            .ensure_catalog(&self.controls.setup.read().name, &self.browser);
     }
+
+    fn browsing_galaxy(&self) -> bool {
+        if !self.orbit_expanded
+            || self.orbit_panels.atlas
+            || self.browser.bank == library::PresetBank::All
+        {
+            return false;
+        }
+        self.ensure_galaxy_neighbors();
+        self.galaxy.borrow().outside_bank
+    }
+
+    fn compact_orbit(&self) -> bool {
+        !self.orbit_expanded || self.browsing_galaxy()
+    }
+
+    fn show_current_solar_system(&mut self) {
+        self.ensure_galaxy_neighbors();
+        let galaxy = self.galaxy.borrow();
+        if galaxy.outside_bank {
+            let home = galaxy.patch_bank.as_ref();
+            let index = self.browser.banks.iter().position(|b| Some(b) == home && *b != self.browser.bank);
+            self.browser.choose_bank(index.unwrap_or(0));
+        }
+        drop(galaxy);
+        self.set_atlas_mode(false);
+        self.ensure_galaxy_neighbors();
+    }
+
     #[cfg(test)]
     pub(super) fn orbit_point_screen(&self, v: [f32; 2]) -> (f32, f32) {
-        if self.orbit_expanded {
+        if !self.compact_orbit() {
             self.galaxy
                 .borrow()
                 .active_camera()
@@ -462,27 +725,32 @@ impl Surface {
         }
     }
     fn orbit_graph(&self) -> Rect {
-        if self.orbit_expanded {
+        if !self.compact_orbit() {
             wide_graph()
         } else {
             ORBIT_GRAPH
         }
     }
     fn orbit_field(&self, key: usize) -> Rect {
-        if !self.orbit_expanded {
+        if self.compact_orbit() {
             return orbit_control(key);
         }
-        if matches!(key, 196 | 197) {
-            let (x, y, w, h) = WIDE_ORBIT;
-            return (
-                x + w * 0.5 - 105. + 110. * (key - 196) as f32,
-                y + h * 0.5 - 18.,
-                100.,
-                36.,
-            );
+        match key {
+            196 | 197 => {
+                let (x, y, w, h) = WIDE_ORBIT;
+                (
+                    x + w * 0.5 - 105. + 110. * (key - 196) as f32,
+                    y + h * 0.5 - 18.,
+                    100.,
+                    36.,
+                )
+            }
+            199 => DOCK_PLAYBACK_SEL,
+            200 => DOCK_SPEED_SEL,
+            209 => DOCK_JITTER_BAR,
+            201 => DOCK_OFFSET_BAR,
+            _ => orbit_control(key),
         }
-        let row = ORBIT_OPTIONS.iter().position(|&i| i == key).unwrap();
-        (900., 368. + 32. * row as f32, 230., 28.)
     }
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.raw_hit_at(x, y).filter(|&h| !self.state(h).blocked())
@@ -497,54 +765,206 @@ impl Surface {
         if point_in_rect(x, y, INPUTS) {
             return Some(Hit::Inputs);
         }
-        if self.orbit_expanded {
-            if point_in_rect(x, y, WIDE_ORBIT) {
-                if self.orbit_fraction() < 1. {
-                    return None;
-                }
-                if self.source().is_some() {
-                    return (196..=197)
-                        .find(|&i| point_in_rect(x, y, self.orbit_field(i)))
-                        .map(|i| Hit::Value(Value::Knob(i)));
-                }
-                self.ensure_galaxy_neighbors();
-                if !self.record_path {
-                    if let Some(idx) = self.galaxy.borrow().hit_neighbor(WIDE_ORBIT, x, y) {
-                        return Some(Hit::GalaxyPreset(idx));
+        if self.orbit_expanded && y >= WIDE_ORBIT.1 + WIDE_ORBIT.3 && y <= KEYS.1 + KEYS.3 {
+            // Suppress the old wheel labels even in the gap above the wide keyboard.
+            return point_in_rect(x, y, self.key_bounds()).then_some(Hit::Piano);
+        }
+        let in_orbit = self.orbit_expanded && point_in_rect(x, y, WIDE_ORBIT);
+        if in_orbit && self.orbit_fraction() < 1. {
+            return None;
+        }
+        let browsing = in_orbit && self.browsing_galaxy();
+        // Let the docked patch use the editor's existing Scenes and Orbit targets.
+        let in_panel = browsing
+            && !self.orbit_panels.clear
+            && (point_in_rect(x, y, SIDE) || self.orbit_menu && point_in_rect(x, y, ORBIT_MENU));
+        if in_panel && self.armed.is_none() && self.controls.solo().is_none() && y < row(0).1 {
+            return point_in_rect(x, y, CANCEL).then_some(Hit::Cue(LIVE));
+        }
+        if in_orbit && !in_panel {
+            let panels = self.orbit_panels;
+            let solo = self.controls.solo();
+            if !panels.clear {
+                for (rect, target) in [
+                    (ORBIT_BANK_SELECTOR, Hit::PresetBank),
+                    (ORBIT_VIEW_SOLAR, Hit::OrbitView(false)),
+                    (ORBIT_VIEW_GALAXY, Hit::OrbitView(true)),
+                ] {
+                    if point_in_rect(x, y, rect) {
+                        return Some(target);
                     }
                 }
-                if self.record_path || self.galaxy.borrow().in_active_field(WIDE_ORBIT, x, y) {
-                    return Some(Hit::OrbitPad);
+                if point_in_rect(x, y, ORBIT_VIEW_HUD) {
+                    return None;
+                }
+            }
+            if solo.is_some() && !browsing {
+                if point_in_rect(x, y, ORBIT_EXIT_SOLO) {
+                    return Some(Hit::Cancel);
+                }
+                if point_in_rect(x, y, ORBIT_BIOSPHERES) {
+                    return Some(Hit::OrbitTogglePanel(OrbitPanel::Biospheres));
+                }
+                if panels.biospheres && point_in_rect(x, y, BIOSPHERE_LIST) {
+                    return crate::biosphere::Biosphere::ALL
+                        .into_iter()
+                        .enumerate()
+                        .find(|(i, _)| point_in_rect(x, y, biosphere_choice(*i)))
+                        .map(|(_, family)| Hit::Biosphere(family));
+                }
+            } else {
+                if point_in_rect(x, y, panels.clear_button(browsing)) {
+                    return Some(Hit::OrbitClearSky);
+                }
+                if !browsing && !panels.clear && point_in_rect(x, y, ORBIT_LIVE_BUTTON) {
+                    return Some(Hit::Cue(LIVE));
+                }
+            }
+            if self.orbit_panels.presets && point_in_rect(x, y, ORBIT_PRESET_DRAWER) {
+                if point_in_rect(x, y, ORBIT_PRESET_COLLAPSE) {
+                    return Some(Hit::OrbitTogglePanel(OrbitPanel::Presets));
+                }
+                if self.browser.naming.is_none() && point_in_rect(x, y, ORBIT_SAVE_DIRECT) {
+                    return Some(Hit::SaveDirect);
+                }
+                if point_in_rect(x, y, ORBIT_SAVE) {
+                    return Some(Hit::Save);
+                }
+                if !self.browser.query.is_empty() && point_in_rect(x, y, ORBIT_SEARCH_CLEAR) {
+                    return Some(Hit::ClearSearch);
+                }
+                if point_in_rect(x, y, ORBIT_SEARCH_BOX) {
+                    return Some(Hit::Search);
+                }
+                if point_in_rect(x, y, ORBIT_SORT_BRIGHT) {
+                    return Some(Hit::OrbitPresetSort);
+                }
+                if point_in_rect(x, y, ORBIT_LOAD_PARTS_BTN) {
+                    return Some(Hit::OrbitTogglePanel(OrbitPanel::LoadParts));
+                }
+                if point_in_rect(x, y, ORBIT_FILTER_FAV) {
+                    return Some(Hit::FilterFav);
+                }
+                let lp = self.orbit_panels.load_parts;
+                if lp {
+                    for i in 0..LOAD_PARTS.len() {
+                        if point_in_rect(x, y, orbit_load_part_chip(i)) {
+                            return Some(Hit::LoadPart(i));
+                        }
+                    }
+                    if point_in_rect(x, y, ORBIT_LOAD_ALL) {
+                        return Some(Hit::LoadAll);
+                    }
+                    if point_in_rect(x, y, ORBIT_KEEP_TAILS) {
+                        return Some(Hit::KeepPatchTails);
+                    }
+                    for (r, mode) in ORBIT_VOICING {
+                        if point_in_rect(x, y, r) {
+                            return Some(Hit::Voicing(mode));
+                        }
+                    }
+                }
+                let rows = orbit_preset_rows(lp);
+                for i in 0..rows {
+                    if self.browser.first + i >= self.browser.entries.len() {
+                        break;
+                    }
+                    let row = orbit_preset_row(i, lp);
+                    let star = orbit_preset_fav(i, lp);
+                    if damage_rect(row, star).is_some_and(|r| point_in_rect(x, y, r)) {
+                        return Some(Hit::Damaged(i));
+                    }
+                    if point_in_rect(x, y, star) {
+                        return Some(Hit::Fav(i));
+                    }
+                    if point_in_rect(x, y, row) {
+                        return Some(Hit::Preset(i));
+                    }
+                }
+                return None;
+            }
+            if browsing {
+                let sky = panels.sky_bounds(true);
+                let star = self.galaxy.borrow().hit_neighbor(sky, x, y);
+                return Some(star.map_or(Hit::GalaxySpace, Hit::GalaxyPreset));
+            }
+            if solo.is_none() && !panels.clear && !panels.atlas {
+                if panels.motion && point_in_rect(x, y, ORBIT_MOTION) {
+                    for (r, h) in [
+                        (DOCK_JITTER_BAR, Hit::Value(Value::Knob(209))),
+                        (DOCK_OFFSET_BAR, Hit::Value(Value::Knob(201))),
+                        (DOCK_PER_VOICE, Hit::OrbitButton(7)),
+                        (DOCK_CLOSE_LOOP, Hit::OrbitButton(6)),
+                        (DOCK_RESET, Hit::OrbitButton(3)),
+                    ] {
+                        if point_in_rect(x, y, r) {
+                            return Some(h);
+                        }
+                    }
+                    return (0..ORBIT_MOTION_SOURCES.len())
+                        .find(|&i| point_in_rect(x, y, orbit_motion_chip(i, true)))
+                        .map(|i| Hit::Source(ORBIT_MOTION_SOURCES[i]));
+                }
+                for (r, h) in [
+                    (DOCK_LATCH_BTN, Hit::OrbitButton(4)),
+                    (DOCK_LATCH_LOCK, Hit::OrbitLock(OrbitLockKind::MouseLatch)),
+                    (DOCK_FADE_BAR, Hit::Value(Value::Fade)),
+                    (DOCK_REC_BTN, Hit::OrbitButton(0)),
+                    (DOCK_PLAY_BTN, Hit::OrbitButton(1)),
+                    (DOCK_PLAYBACK_SEL, Hit::Value(Value::Knob(199))),
+                    (DOCK_SPEED_SEL, Hit::Value(Value::Knob(200))),
+                    (DOCK_MORE_BTN, Hit::OrbitTogglePanel(OrbitPanel::Motion)),
+                    (
+                        DOCK_ORBIT_LOCK,
+                        Hit::OrbitLock(OrbitLockKind::OrbitPlayback),
+                    ),
+                ] {
+                    if point_in_rect(x, y, r) {
+                        return Some(h);
+                    }
+                }
+                if point_in_rect(x, y, ORBIT_TRANSPORT) {
+                    return None;
+                }
+            }
+            // 5. Full-bleed 3D Galaxy Canvas (Atlas or Solar System)
+            self.ensure_galaxy_neighbors();
+            if self.orbit_panels.atlas {
+                if let Some(idx) = self.galaxy.borrow().hit_atlas_galaxy(WIDE_ORBIT, x, y) {
+                    return Some(Hit::AtlasGalaxy(idx));
                 }
                 return Some(Hit::GalaxySpace);
             }
-            if point_in_rect(x, y, ORBIT_HIT) {
-                if point_in_rect(x, y, WIDE_PER_VOICE) {
-                    return Some(Hit::OrbitButton(7));
-                }
-                if point_in_rect(x, y, WIDE_CLOSE_LOOP) {
-                    return Some(Hit::OrbitButton(6));
-                }
-                if point_in_rect(x, y, WIDE_RESET) {
-                    return Some(Hit::OrbitButton(3));
-                }
-                if let Some(i) =
-                    (0..ORBIT_MOTION_SOURCES.len()).find(|&i| point_in_rect(x, y, orbit_motion_chip(i, true)))
-                {
-                    return Some(Hit::Source(ORBIT_MOTION_SOURCES[i]));
-                }
-                return ORBIT_OPTIONS
-                    .into_iter()
-                    .find(|&i| point_in_rect(x, y, self.orbit_field(i)))
-                    .map(|i| Hit::Value(Value::Knob(i)));
+            if self.record_path && solo.is_none() {
+                return Some(Hit::OrbitPad);
             }
-            if point_in_rect(x, y, panel_button(2)) {
+            if self.source().is_some() && solo.is_none() {
+                if let Some(i) = (196..=197).find(|&i| point_in_rect(x, y, self.orbit_field(i))) {
+                    return Some(Hit::Value(Value::Knob(i)));
+                }
+            }
+            let galaxy = self.galaxy.borrow();
+            if let Some(hit) = galaxy.targets.hit(x, y, !panels.clear && solo.is_none()) {
+                return Some(hit);
+            }
+            if solo.is_some() || self.source().is_some() {
                 return None;
             }
-        } else if self.orbit_fraction() > 0. && point_in_rect(x, y, WIDE_ORBIT) {
-            return None;
+            if let Some(idx) = galaxy.hit_neighbor(WIDE_ORBIT, x, y) {
+                return Some(Hit::GalaxyPreset(idx));
+            }
+            if galaxy.in_active_field(WIDE_ORBIT, x, y) {
+                return Some(Hit::OrbitPad);
+            }
+            return Some(Hit::GalaxySpace);
         }
         if self.orbit_menu && point_in_rect(x, y, ORBIT_MENU) {
+            if point_in_rect(x, y, ORBIT_MENU_LOCK) {
+                return Some(Hit::OrbitLock(OrbitLockKind::OrbitPlayback));
+            }
+            if point_in_rect(x, y, ORBIT_MENU_LATCH_LOCK) {
+                return Some(Hit::OrbitLock(OrbitLockKind::MouseLatch));
+            }
             if point_in_rect(x, y, panel_button(3)) {
                 return Some(Hit::OrbitButton(3));
             }
@@ -564,10 +984,29 @@ impl Surface {
                 .find(|&i| point_in_rect(x, y, orbit_control(i)))
                 .map(|i| Hit::Value(Value::Knob(i)));
         }
+        if matches!(self.drag, Some(events::Drag::Route(_))) {
+            // During a cable drag the entire row, including its action buttons,
+            // belongs to the destination. Normal clicks retain their own actions.
+            if let Some(i) = (0..SLOTS.len()).find(|&i| point_in_rect(x, y, row(i))) {
+                return Some(Hit::Value(Value::Morph(i)));
+            }
+        }
         if self.source().is_some() && point_in_rect(x, y, ORBIT_HIT) {
-            return (196..=197)
-                .find(|&i| point_in_rect(x, y, orbit_control(i)))
-                .map(|i| Hit::Value(Value::Knob(i)));
+            if let Some(i) = (196..=197).find(|&i| point_in_rect(x, y, orbit_control(i))) {
+                return Some(Hit::Value(Value::Knob(i)));
+            }
+            // Moved planets may overlap. Target the closest occupied one.
+            let bank = self.controls.bank.read();
+            let pad = self.controls.design.read().pad;
+            return pad.nodes.iter().enumerate()
+                .filter(|(i, _)| bank.slots[*i].is_some())
+                .map(|(i, &v)| {
+                    let (px, py) = orbit_screen(ORBIT_GRAPH, v);
+                    (i, (x - px).hypot(y - py))
+                })
+                .filter(|&(_, distance)| distance <= 12.)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| Hit::Value(Value::Morph(i)));
         }
         if self.page != Page::Library && point_in_rect(x, y, MOD_STRIP) {
             for open in [false, true] {
@@ -613,11 +1052,13 @@ impl Surface {
             if point_in_rect(x, y, tab(i)) {
                 // A second click returns to the rack. Reopening Effects from
                 // another section keeps the expanded graph in place.
-                if home == Page::Effects && self.page == home && self.eq_expanded {
-                    return Some(Hit::EqToggle);
-                }
-                if home == Page::Effects && self.page == home && self.vocoder_expanded {
-                    return Some(Hit::VocToggle);
+                if home == Page::Effects && self.page == home && self.rack_expanded() {
+                    return Some(match self.rack_detail {
+                        Some(RackDetail::Vocoder) => Hit::VocToggle,
+                        Some(RackDetail::DelayPreEq) => Hit::PreEqToggle(EqBus::DelayPre),
+                        Some(RackDetail::ReverbPreEq) => Hit::PreEqToggle(EqBus::ReverbPre),
+                        _ => Hit::Page(Page::Effects),
+                    });
                 }
                 return Some(Hit::Page(if home == Page::Oscillators(0) {
                     self.page
@@ -635,19 +1076,19 @@ impl Surface {
             return self.matrix_hit(x, y);
         }
         if self.page == Page::Effects && point_in_rect(x, y, (16., 64., 858., 588.)) {
-            if point_in_rect(x, y, EQ_TOGGLE) {
-                return Some(Hit::EqToggle);
-            }
             if point_in_rect(x, y, VOC_TOGGLE) {
                 return Some(Hit::VocToggle);
             }
-            if self.eq_expanded {
+            if let Some(bus) = self.pre_eq_expanded() {
+                if point_in_rect(x, y, PRE_EQ_CLOSE_BTN) {
+                    return Some(Hit::PreEqToggle(bus));
+                }
                 return self
-                    .eq_point(x, y)
-                    .map(Hit::EqPoint)
-                    .or_else(|| insert_parameter(crate::effects::EQ, EQ_ROW, x, y));
+                    .eq_point_in(bus, EQ_GRAPH, x, y)
+                    .map(|k| Hit::EqPoint(bus, k))
+                    .or_else(|| eq_row_parameter(bus, EQ_ROW, x, y));
             }
-            if self.vocoder_expanded {
+            if self.rack_detail == Some(RackDetail::Vocoder) {
                 if point_in_rect(x, y, VOC_ROUTING_BTN) {
                     return Some(Hit::InputAction(InputControl::VocRouting));
                 }
@@ -656,16 +1097,23 @@ impl Surface {
                 }
                 return insert_parameter(crate::effects::VOCODER, EQ_ROW, x, y);
             }
-            if self.shaper_expanded {
+            if self.rack_detail == Some(RackDetail::Shaper) {
                 return insert_parameter(crate::effects::SHAPER, EQ_ROW, x, y)
                     .or_else(|| hit_for(self.page, self.engines(), self.armed, x, y));
             }
-            return insert_hit(self.controls.view_design().order, self.rack_first, x, y);
+            let layout = self.rack_layout();
+            let scroll = layout.clamp_scroll(self.rack_scroll);
+            return insert_hit_layout(&layout, scroll, x, y);
         }
         if self.page.inputs() && point_in_rect(x, y, MOTION_PANEL) {
             return self.audio_input_hit(x, y);
         }
         if self.page == Page::Paths && point_in_rect(x, y, PATH_SIGNAL) {
+            for (slot, bus) in [(0, EqBus::PreFx), (1, EqBus::PostFx)] {
+                if let Some(k) = self.eq_point_in(bus, flow_eq_graph(slot), x, y) {
+                    return Some(Hit::EqPoint(bus, k));
+                }
+            }
             if let Some(hit) = self.signal_hit(x, y) {
                 return Some(hit);
             }
@@ -734,7 +1182,7 @@ impl Surface {
             {
                 return None
             }
-            Some(Hit::Preset(i) | Hit::Fav(i))
+            Some(Hit::Preset(i) | Hit::Fav(i) | Hit::Damaged(i))
                 if self.browser.first + i >= self.browser.entries.len() =>
             {
                 return None
@@ -749,6 +1197,9 @@ impl Surface {
             }
         }
         if let Some(Hit::Value(Value::Knob(key))) = hit {
+            if env_index(key).is_some() {
+                return Some(Hit::Value(Value::Knob(env_edit_key(&self.sound().knobs, key))));
+            }
             if self.source().is_some() {
                 if let Some(pad) = pads::Pad::find(self.page, self.engines(), view, key) {
                     return Some(Hit::Value(Value::Knob(pad.axis(y))));
@@ -765,13 +1216,10 @@ impl Surface {
                 _ => None,
             };
             if let Some((start, r)) = env {
+                let knobs = self.sound().knobs;
                 let f = self.monitor.frame.read();
-                let values = if f.voices == 0 {
-                    self.sound().knobs
-                } else {
-                    f.values
-                };
-                if let Some(j) = plots::envelope_nodes(&values, start, r)
+                let values = if f.voices == 0 { &knobs } else { &f.values };
+                if let Some(j) = plots::envelope_nodes(values, env_edit_key(&knobs, start), r)
                     .iter()
                     .position(|&(a, b)| (x - a).hypot(y - b) < 9.)
                 {
@@ -943,6 +1391,7 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        self.poll_measurements();
         if matches!(self.drag, Some(events::Drag::Wheel(0))) {
             self.play_wheel(0, 0.5);
         }
@@ -968,6 +1417,11 @@ impl View for Surface {
         );
     }
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        event.map(|_: &library::MeasurementReady, _| {
+            if self.poll_measurements() {
+                cx.needs_redraw();
+            }
+        });
         event.map(|window: &WindowEvent, meta| {
             let b = cx.bounds();
             let Some(view) = EditorViewport::fit((b.x, b.y, b.w, b.h), SIZE) else {
@@ -1001,12 +1455,23 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<B
             surface.wake = Box::new(move || wheel_gui.request_process());
             let wheels = Cell::new([0.5, 0.]);
             let animating = surface.animating.clone();
+            let measurer_ready = surface.measurer.ready_flag();
             let invader = surface.invader.clone();
             let invader_chord = surface.invader_chord.clone();
+            let audition_until = surface.audition_until.clone();
             surface
                 .build(cx, |cx| {
                     Surface::listen_for_tab(cx);
                     start_frame_timer(cx, pleasant_ui::FRAME_INTERVAL, move |cx| {
+                        if measurer_ready.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            cx.emit(library::MeasurementReady);
+                        }
+                        if let Some(deadline) = audition_until.get() {
+                            if std::time::Instant::now() >= deadline {
+                                audition_until.set(None);
+                                shared.keyboard.audition(None);
+                            }
+                        }
                         let chord = cx
                             .modifiers()
                             .contains(Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO);

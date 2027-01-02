@@ -1,5 +1,6 @@
 mod assets;
 mod audio_rate;
+mod biosphere;
 mod chord;
 mod effects;
 mod engine;
@@ -35,6 +36,8 @@ use std::sync::Arc;
 struct Monitor {
     sc_listen: std::sync::atomic::AtomicBool,
     learn: std::sync::atomic::AtomicUsize,
+    orbit_phase_reset: std::sync::atomic::AtomicU64,
+    orbit_manual: RwLock<Option<[f32; 2]>>,
     histories: RwLock<[Option<Arc<input::CaptureHistory>>; 2]>,
     retired_library: Mutex<Option<assets::Library>>,
     keyboard: Arc<KeyboardLink>,
@@ -110,7 +113,7 @@ impl Plugin for Tableau {
 
     fn filter_state(state: &mut PluginState) {
         // Never apply an unrelated host layout, even on a reused instance.
-        if state.version != Self::VERSION || !state.fields.contains_key("t47_scenes") {
+        if state.version != Self::VERSION || !state.fields.contains_key("t48_scenes") {
             let clean = Controls::default();
             state.params.clear();
             for (id, ptr, _) in clean.param_map() {

@@ -98,6 +98,11 @@ impl<'a> Window<'a> {
         self.window.resize(size);
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn set_fullscreen(&mut self, enabled: bool) -> bool {
+        self.window.set_fullscreen(enabled)
+    }
+
     pub fn set_mouse_cursor(&mut self, cursor: MouseCursor) {
         self.window.set_mouse_cursor(cursor);
     }

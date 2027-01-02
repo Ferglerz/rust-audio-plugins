@@ -287,7 +287,7 @@ mod tests {
                     );
                 }
                 if (PLUCK_START..BRASS_START).contains(&i) {
-                    assert!(p.design.split_envelopes, "{name}");
+                    assert!(p.live.knobs[crate::patch::AMP_LINK] == 0., "{name}");
                     for a in ADSR {
                         assert_eq!(scene.knobs[a + 2], 0., "{name} sustains in {slot}");
                     }

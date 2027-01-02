@@ -95,6 +95,7 @@ impl StripView {
         let (comp_bypassed, is_pre) = self.render_dynamics_panels(&mut d);
         d.line(32.0, FOOTER_LINE_Y, UI_W - 32.0, FOOTER_LINE_Y, LINE, 1.0);
         d.appearance_button(THEME_BUTTON, preferences::label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
         d.button(
             PROCESS_BUTTON,
             &format!("{} ▾", config.mode.label()),
@@ -122,9 +123,9 @@ impl StripView {
         };
         if !status.is_empty() {
             let status_x = if config.mode == ProcessingMode::LinearPhase {
-                400.0
+                resolution_button_rect().0 + resolution_button_rect().2 + 8.0
             } else {
-                288.0
+                resolution_button_rect().0
             };
             d.text(status_x, FOOTER_BTN_Y + 18.0, &status, 10.0, MUTED);
         }
@@ -321,7 +322,7 @@ impl StripView {
 }
 
 fn draw_signature(d: &mut Draw, font: Option<FontId>) {
-    let shift = UI_W - 1120.0;
+    let shift = THEME_BUTTON.0 - 1120.0;
     let mut paint = Paint::linear_gradient(
         d.ox + (800.0 + shift) * d.s,
         d.oy + 13.0 * d.s,

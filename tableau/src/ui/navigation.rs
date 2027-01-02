@@ -4,47 +4,53 @@ use super::*;
 use pleasant_ui::with_alpha as tint;
 
 impl Surface {
-    pub(super) fn set_rack_view(&mut self, unit: Option<usize>) {
-        let eq = unit == Some(crate::effects::EQ);
-        let voc = unit == Some(crate::effects::VOCODER);
-        let shaper = unit == Some(crate::effects::SHAPER);
-        if (
-            self.eq_expanded,
-            self.vocoder_expanded,
-            self.shaper_expanded,
-        ) != (eq, voc, shaper)
-        {
-            self.shaper_expanded = shaper;
+    pub(super) fn set_rack_detail(&mut self, detail: Option<RackDetail>) {
+        if self.rack_detail != detail {
             self.eq_transition = (self.page == Page::Effects).then(std::time::Instant::now);
-            self.eq_expanded = eq;
-            self.vocoder_expanded = voc;
+            self.rack_detail = detail;
             self.rack_motion.set(None);
             self.highlight = None;
         }
     }
 
+    pub(super) fn set_rack_view(&mut self, unit: Option<usize>) {
+        let detail = match unit {
+            Some(crate::effects::VOCODER) => Some(RackDetail::Vocoder),
+            Some(crate::effects::SHAPER) => Some(RackDetail::Shaper),
+            _ => None,
+        };
+        self.set_rack_detail(detail);
+    }
+
     fn show_insert(&mut self, slot: usize, unit: usize) {
         self.set_rack_view(Some(unit));
         if !self.rack_expanded() {
-            self.rack_first = self
-                .rack_first
-                .clamp((slot + 1).saturating_sub(RACK_VISIBLE), slot);
+            let p = self.sound();
+            let design = self.controls.view_design();
+            if self.rack_unit_can_expand(&p, &design, unit) {
+                self.rack_open[unit] = true;
+            }
+            let layout = self.rack_layout();
+            self.rack_scroll = layout.ensure_visible(self.rack_scroll, slot);
         }
     }
 
     pub(super) fn focus_rack_slot(&mut self, slot: usize) {
         let unit = self.controls.view_design().order.ids()[slot];
         self.show_insert(slot, unit);
-        if self.vocoder_expanded {
+        if self.rack_detail == Some(RackDetail::Vocoder) {
             self.focus_control(Page::Effects, VOC_ROUTING_BTN);
-        } else if self.eq_expanded || self.shaper_expanded {
+        } else if self.rack_detail.is_some() {
             self.open_page(Page::Effects);
         } else {
-            let row = slot - self.rack_first;
+            let layout = self.rack_layout();
+            let scroll = layout.clamp_scroll(self.rack_scroll);
+            let row = layout.row_rect(slot, scroll);
+            let open = layout.entries[slot].open;
             let target = match unit {
-                crate::effects::SC_COMP if self.page.inputs() => rack_mode_chip(row),
-                crate::effects::SPECTRAL if self.page.inputs() => rack_source(row),
-                _ => insert_row(row),
+                crate::effects::SC_COMP if open && self.page.inputs() => rack_mode_chip_in(row.1),
+                crate::effects::SPECTRAL if open && self.page.inputs() => rack_source_in(row.1),
+                _ => row,
             };
             self.focus_control(Page::Effects, target);
         }
@@ -53,6 +59,13 @@ impl Surface {
     pub(super) fn focus_control(&mut self, page: Page, rect: Rect) {
         if self.page != page {
             self.open_page(page);
+        }
+        if page.inputs() {
+            for bus in 0..2 {
+                if rect == audio_bus_rate(bus) {
+                    self.input_pages[bus] = None;
+                }
+            }
         }
         self.highlight = Some((rect, std::time::Instant::now()));
         self.animating.set(true);
@@ -91,7 +104,7 @@ impl Surface {
                 self.inspector.set(Value::Morph(slot));
                 self.inspector.pinned = true;
                 self.inspector.show(true);
-                self.focus_control(self.page, morph(slot));
+                self.focus_control(self.page, row(slot));
                 return;
             }
             Value::Depth(_, i) => {
@@ -106,9 +119,19 @@ impl Surface {
         if (SHAPE..SHAPE + 9).contains(&i) {
             self.set_rack_view(Some(crate::effects::SHAPER));
         }
+        if let Some((slot, _)) = eq_parameter(i) {
+            match slot {
+                EqBus::DelayPre => self.set_rack_detail(Some(RackDetail::DelayPreEq)),
+                EqBus::ReverbPre => self.set_rack_detail(Some(RackDetail::ReverbPreEq)),
+                EqBus::PreFx | EqBus::PostFx => (),
+            }
+        }
         if let Some((unit, _)) = crate::effects::parameter(i) {
             let order = self.controls.view_design().order;
             self.show_insert(order.slot(unit), unit);
+        }
+        if (170..=173).contains(&i) {
+            self.filter_loop_open = Some(true);
         }
         if let Some(j) = Self::filter_owner(i) {
             self.expanded_filter = j;
@@ -192,23 +215,53 @@ impl Surface {
         }
         match i {
             OUT => return Some((self.page, OUTPUT)),
+            AMP_LINK => return Some((Page::Motion(2), ENV_PAGE_LINK)),
+            LINK_ADSR..N => return self.locate(ATTACK + i - LINK_ADSR),
             GLIDE => return Some((Page::Library, GLIDE_BAR)),
             AUDIO..TONE => return Some((Page::Motion(i - AUDIO), motion_bar(i))),
             RATE_1..=20 => return Some((Page::Motion((i - RATE_1) / 2), motion_bar(i))),
-            ORBIT..GRAIN if !retired(i) => return Some((self.page, orbit_control(i))),
+            ORBIT..GRAIN if !retired(i) => return Some((self.page, self.orbit_field(i))),
             RANDOM..=41 => return Some((self.page, motion_bar(i))),
+            EQ_BASE..EQ_END => {
+                let (bus, col) = eq_parameter(i)?;
+                return Some(match bus {
+                    EqBus::PreFx => (
+                        Page::Paths,
+                        if col == crate::effects::POWER {
+                            flow_eq_power(0)
+                        } else {
+                            flow_eq_knob(0, col)
+                        },
+                    ),
+                    EqBus::PostFx => (
+                        Page::Paths,
+                        if col == crate::effects::POWER {
+                            flow_eq_power(1)
+                        } else {
+                            flow_eq_knob(1, col)
+                        },
+                    ),
+                    EqBus::DelayPre | EqBus::ReverbPre => {
+                        (Page::Effects, insert_control(EQ_ROW, col))
+                    }
+                });
+            }
             FX..GLIDE | FX_EXT..FX_END => {
                 let (unit, param) = crate::effects::parameter(i)?;
-                let row = if matches!(
-                    unit,
-                    crate::effects::EQ | crate::effects::VOCODER | crate::effects::SHAPER
-                ) {
-                    EQ_ROW
+                if matches!(unit, crate::effects::VOCODER | crate::effects::SHAPER) {
+                    return Some((Page::Effects, insert_control(EQ_ROW, param)));
+                }
+                let slot = self.controls.view_design().order.slot(unit);
+                let layout = self.rack_layout();
+                let scroll = layout.clamp_scroll(self.rack_scroll);
+                let entry = layout.entries[slot];
+                let top = RACK_TRACK.1 + entry.y - scroll;
+                let rect = if entry.open || param == crate::effects::POWER {
+                    insert_control_in(top, entry.open, param)
                 } else {
-                    let slot = self.controls.view_design().order.slot(unit);
-                    slot.saturating_sub(self.rack_first).min(RACK_VISIBLE - 1)
+                    layout.row_rect(slot, scroll)
                 };
-                return Some((Page::Effects, insert_control(row, param)));
+                return Some((Page::Effects, rect));
             }
             IN_MAIN_GAIN => return Some((Page::Motion(MAIN_MOD), audio_bus_gain(0))),
             IN_MAIN_WIDTH => return Some((Page::Motion(MAIN_MOD), audio_bus_width(0))),
@@ -287,6 +340,7 @@ impl Surface {
         }
         let full_view = ViewState {
             expanded_filter: exp,
+            loop_open: true,
             cloud,
         };
         // Follow a visible shortcut without disturbing the selected engine.

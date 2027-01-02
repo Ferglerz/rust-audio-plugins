@@ -20,40 +20,57 @@ pub(super) fn design() -> Box<Design> {
     design
 }
 
-// Link changes editing only. A quiet layer can still be opened by a
-// modulation route, and another scene can introduce a different contour.
-pub(super) fn needs_split(p: &super::Program) -> bool {
+// A quiet layer can be opened by a modulation route. Only start linked
+// if all audible contours agree in every scene.
+pub(super) fn initialize_link(p: &mut super::Program) {
     let mut used = [false; 4];
     let sounds = || {
         std::iter::once(p.live.as_ref())
             .chain(p.bank.slots.iter().flatten().map(|slot| &slot.sound))
     };
     for patch in sounds() {
-        let active =
-            |key: usize| patch.knobs[key] != 0. || patch.depth.iter().any(|d| d[key] != 0.);
         for (row, target) in p.design.amp_routing.targets.iter().enumerate() {
-            used[row] |= [POS_A + 4, POS_B + 4, POS_C + 4, AUX]
-                .into_iter()
-                .enumerate()
-                .any(|(j, level)| {
-                    target.includes(j)
-                        && (active(level)
-                            || (j < 3 && (active(LOWER[j][0]) || active(UPPER[j][0]))))
-                        && FILTER_SENDS.iter().any(|send| active(send + j))
-                })
+            used[row] |= target.audible(patch, [false; 4])
                 || patch.depth[AMP_SOURCES[row]].iter().any(|&d| d != 0.);
         }
     }
-    let Some(first) = used.iter().position(|&v| v) else {
-        return false;
-    };
-    let start = ADSR[first];
-    sounds().any(|s| {
+    let start = ADSR[used.iter().position(|&v| v).unwrap_or(0)];
+    let split = sounds().any(|s| {
         ADSR.into_iter().enumerate().any(|(row, a)| {
             // Factory scene offsets can round a shared stage by one ULP.
-            used[row] && (0..4).any(|i| (s.knobs[a + i] - s.knobs[start + i]).abs() > f32::EPSILON)
+            if used[row] && (0..4).any(|i| {
+                (s.knobs[a + i] - s.knobs[start + i]).abs() > f32::EPSILON
+            }) {
+                return true;
+            }
+            // A common depth (e.g. Macro 4 on all Juno releases) belongs
+            // to both versions. Keep row-specific or conditioned routes split.
+            s.depth.iter().enumerate().any(|(src, route)| {
+                route[a..a + 4] != route[start..start + 4]
+                    || (a..a + 4).any(|key| {
+                        route[key] != 0.
+                            && (p.design.modifiers.get(src, key) != 0
+                                || p.design.map(src, key) != 0
+                                || p.design.timing.get(crate::timing::id(src, key)).is_some())
+                    })
+            })
         })
-    })
+    });
+    for patch in std::iter::once(p.live.as_mut())
+        .chain(p.bank.slots.iter_mut().flatten().map(|slot| &mut slot.sound))
+    {
+        patch.knobs.copy_within(start..start + 4, LINK_ADSR);
+        patch.knobs[AMP_LINK] = if split { 0. } else { 1. };
+        if !split {
+            for route in &mut patch.depth {
+                route.copy_within(start..start + 4, LINK_ADSR);
+            }
+            // Start all four layers together, including the silent ones.
+            for a in ADSR {
+                patch.knobs.copy_within(LINK_ADSR..LINK_ADSR + 4, a);
+            }
+        }
+    }
 }
 
 // Feed is silent. A second attack reinforces the paired string
@@ -122,7 +139,17 @@ mod tests {
                 name,
                 "Initial sound" | "Copper sampler" | "Six Voice Strings"
             ) {
-                assert!(!p.design.split_envelopes, "{name}");
+                assert!(editing_linked(&p.live.knobs), "{name}");
+            }
+            for sound in std::iter::once(p.live.as_ref())
+                .chain(p.bank.slots.iter().flatten().map(|slot| &slot.sound))
+            {
+                if editing_linked(&sound.knobs) {
+                    for a in ADSR {
+                        assert_eq!(sound.knobs[a..a + 4], sound.knobs[LINK_ADSR..], "{name}");
+                        assert!(sound.depth.iter().all(|d| d[a..a + 4] == d[LINK_ADSR..]), "{name}");
+                    }
+                }
             }
             let routing = p.design.amp_routing;
             for (source, target) in AmpTarget::ALL.into_iter().enumerate() {
@@ -165,13 +192,13 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                restored.design.split_envelopes, original.design.split_envelopes,
+                restored.live.knobs[AMP_LINK..], original.live.knobs[AMP_LINK..],
                 "{name}"
             );
             for slot in 0..SLOTS.len() {
                 let before = original.bank.scene(slot).unwrap();
                 let after = restored.bank.scene(slot).unwrap();
-                for start in ADSR {
+                for start in CONTOURS {
                     assert_eq!(
                         &before.knobs[start..start + 4],
                         &after.knobs[start..start + 4],

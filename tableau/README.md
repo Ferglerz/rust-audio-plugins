@@ -2,7 +2,17 @@
 
 Tableau is a 16-voice, three-oscillator instrument for CLAP and VST3. Each instance has a working sound called Live and five independent scene slots. The DAW saves them together.
 
-**Tableau 0.47 changes preset dimensions and host automation IDs.** Earlier presets cannot load. Earlier DAW states open at the initial sound. Reassign automation before playback. The two independent Gesture outputs and the three Fine parameters have been removed.
+**Tableau 0.48 changes the preset and project format.** Earlier presets cannot load. Earlier DAW states open at the initial sound. Existing parameter IDs are unchanged. The new amp envelope blend and its four shared stages have their own automation IDs.
+
+**Orbit preset format.** Every saved scene includes its biosphere. Jump Speed belongs to the plug-in instance. The host saves it with the project under the existing automation ID `t47_fade`. Loading a preset, including a partial load, leaves it alone. The preset reader rejects older `.tableau` files containing the removed top-level `fade` field.
+
+## Blending amp envelopes
+
+Start at **100% Link** and shape the shared ADSR on any of the four rows. Click the chain icon to switch to **0%** and edit each layer independently. Once the shapes differ, changing one version leaves the other intact. The settings travel with Live and each scene. Each row keeps its own targets, combination and retrigger settings.
+
+Click the chain to switch between the endpoints, or drag it for a continuous blend. Both sets of envelopes run throughout each note, so the blend works during attack, sustain and release. At intermediate settings the rows edit the independent version.
+
+For a wheel sweep, drag the **Mod** label above the modulation wheel onto the chain. At 0% the default route goes to 100% as the wheel rises. At 100% the route goes in the opposite direction. Adjust depth in the usual way. The chain follows the sounding blend while the edit target follows the manual setting.
 
 ## Expression and physical modelling
 
@@ -16,7 +26,17 @@ Tableau is a 16-voice, three-oscillator instrument for CLAP and VST3. Each insta
 
 ## Editor
 
-The 1436 × 764 editor has one row of tabs for **Oscillators**, **Filters**, **Flow** and **Effects**. Click **Oscillators** to return to the last detail view. Click it again to show the selected engine. The Scenes panel stays visible on the right, with Orbit below the five scene rows.
+Use the button beside the appearance selector for full screen on macOS. Click it again or press Escape to restore the window. Windowed resizing fits the whole editor to the available width and height.
+
+The 1436 × 764 editor has one row of tabs for **Orbit**, **Oscillators**, **Filters**, **Flow** and **Effects**. Click **Oscillators** to return to the last detail view. Click it again to show the selected engine. The Scenes panel stays visible on the right on editor pages, with Orbit below the five scene rows.
+
+Open **Orbit** for the 3D performance view. Click the **preset name** to toggle the browser. **Solar** shows the five scenes in the current sound. **Galaxy** shows the preset collections, including **Recents** and **Favourites**. Click a galaxy to enter it or drag its icon onto the piano to audition a preset. Low keys select darker sounds and high keys select brighter sounds.
+
+When the galaxy you enter doesn’t contain your current patch, its name, home galaxy, scenes and Orbit controls move to the right. You can keep playing and editing it while browsing. Click **Solar** to return without reloading, or click a star or its name to load a preset. A partial load keeps the current patch in its original galaxy.
+
+Click a planet to solo it. The camera turns down toward the orbital plane and brings that scene forward. Click another planet to switch, or click the foreground planet or **Exit solo** to return to the blend. Click **Biosphere** in solo to choose Dune, Glacier, Lagoon, Canopy, Caldera or Aurora. The scene’s sound determines the terrain, rings and weather. [How scenes become planets](PLANET-PATCHES.md) describes the sound mapping and factory choices.
+
+In Solar, click the **name** to cue a scene or drag its **arc** to blend. The red dot beside Play records a path. Use the Scenes panel on the sound editing pages to record, replace or clear scenes. The corners at the upper right toggle **Clear sky**. The locks beside **Latch** and Orbit playback preserve those settings across preset loads. The playback lock also preserves the recorded path and planet positions.
 
 | Section | Editors |
 | --- | --- |
@@ -26,7 +46,9 @@ The 1436 × 764 editor has one row of tabs for **Oscillators**, **Filters**, **F
 | Effects | Rack with expandable EQ, Vocoder and Waveshaper |
 | Modulators arrows | Motion editor for the selected source |
 | Bottom of Modulators | Mod routes opens assignments. Matrix opens the full routing grid. |
-| Preset name or Settings cog | Preset filters and load options on the left, results in the centre, and performance settings on the right |
+| Orbit | Solar and Galaxy views, solo and biospheres, path playback and motion sources |
+| Preset name | Preset browser, favourites, load options and saving |
+| Settings cog | Performance settings, tuning and MIDI Learn |
 
 Tableau opens on **Oscillators**. Osc A, B and C stack down the left of the editor. Each tab shows the engine and waveform above Level, Pan and Pitch. Drag across the pan arc to position a layer. Its smaller dots show the spread of unison voices. Select A, B or C to see its Retrigger, Symmetry, Tracking, Drive and shaping triangle in the editor on the right. Click the vertical **Unison** button at its right edge to expand the stack editor. The engine folds into a vertical button. While Unison is open, click an oscillator title, waveform or empty area of its card to switch stacks. Click the vertical **Osc A**, **Osc B** or **Osc C** button to return to the engine. The **Noise**, **Osc Modulation** and **Resonance** tabs sit below Osc C. **Osc Modulation** opens the shared matrix. The coloured outline follows the selected oscillator. Click an oscillator in **Flow** to highlight its tab.
 
@@ -36,13 +58,13 @@ Click an editor chevron in Modulators to open the matching LFO, envelope bank or
 
 ### Connect audio
 
-Open **Inputs** beside Output, or use the chevron on **Main mod** or **Aux mod**. A bus can have signal even when nothing is playing. **No bus** means the current host layout omits that input. **Silent** means the bus exists and has no measurable signal after gain and channel processing.
+Open **Inputs** beside Output to compare Main In and Aux In side by side. A bus can have signal even when nothing is playing. **No bus** means the current host layout omits that input. **Silent** means the bus exists and has no measurable signal after gain and channel processing.
 
-- **Use Tableau as an effect.** With **Initial sound**, raise **Direct** to send Main In straight to Effects without a note. Turn on Delay and raise its mix. Lower the direct send to zero to stop feeding the rack. Previously saved Rack thru settings recall as MIDI with the send at 100%.
+- **Use Tableau as an effect.** With **Initial sound**, raise **Send level** under **Direct** to send Main In straight to Effects without a note. Turn on Delay and raise its mix. Lower the direct send to zero to stop feeding the rack. Previously saved Rack thru settings recall as MIDI with the send at 100%.
 - **Play a live oscillator.** Choose Live In or Live Cloud and select its input. Play a MIDI note, choose **Hold** for a continuous voice, or select **Audio gate** and adjust its source and threshold. Trigger settings apply to the voice. You can select a different bus for each oscillator.
-- **Trace a route.** Under each bus, solid lines identify audio paths and dashed lines identify control signals. Click a destination to find its control. Open **Flow** to follow the three oscillators and the fourth filter feed through Resonance, the amplifier and Effects. **Back** returns to the previous editor.
-- **Modulate a parameter.** Select Envelope, Transient, Brightness, Pitch or Width. Drag the corresponding mod handle to a destination. In Inputs, the Main and Aux **Audio rate** levels switch supported routes to the incoming waveform independently of the two LFO rates.
-- **Capture a take.** Click **Capture audio** on a bus or a live oscillator to freeze up to two seconds of that input. Check the waveform and duration, then choose a destination oscillator and Sample or Table. Confirm to replace that source and switch engines together. Escape cancels. Undo restores the previous source. Saving a scene includes the captured source.
+- **Trace a route.** Click the destination count on either bus. Solid lines identify audio paths and dashed lines identify control signals. Click a destination to find its control. Click the count again to restore that bus’s modulation controls, or press Escape to close both lists. Open **Flow** to follow the three oscillators and the fourth filter feed through Resonance, the amplifier and Effects. **Back** returns to the previous editor.
+- **Modulate a parameter.** Select Envelope, Transient, Brightness, Pitch or Width. Drag the dotted handle beside the selector to a parameter, scene row or planet in the small Orbit. In Inputs, the Main and Aux **Audio rate** levels switch supported routes to the incoming waveform independently of the two LFO rates.
+- **Capture a take.** Click **Capture** on a bus or use the capture button on a live oscillator to freeze up to two seconds of that input. Check the waveform and duration, then choose a destination oscillator and Sample or Table. Confirm to replace that source and switch engines together. Escape cancels. Undo restores the previous source. Saving a scene includes the captured source.
 - **Check the rack.** The Vocoder shows separate carrier and modulator levels. For **Stereo Vocoder**, play the synth and supply the modulator on Aux In. Hold the SC Comp listen control to check its detector. Spectral has an independent source selector.
 
 ### Choose an engine
@@ -77,7 +99,7 @@ Try **Three engines** for a combination of granular, additive and resynthesized 
 
 A bracket under the keyboard spans the lowest and highest sounding notes of a chord. The number in the middle counts distinct pitches, including sustained notes. The bracket follows the amp envelopes as the chord sounds and fades.
 
-The **Pitch** and **Mod** wheels sit to the left of the 88 keys. Drag vertically to play them. Pitch springs back to centre when released and spans two semitones in either direction. Mod holds its CC1 value until you move it or double-click to reset. Drag the **Pitch** or **Mod** label onto a parameter or scene to route it. Pitch is bipolar by default. Centre adds zero, bending down sends a negative value and bending up sends a positive value. The wheel still bends the note. Its modulation follows wheel travel independently of the bend range, tuning and glide.
+Expanded Orbit uses the full width for the 88 keys. Leave Orbit to access **Pitch**, **Mod**, **Chord size** and **Chord span** to the left of the keyboard. Drag vertically to play them. Pitch springs back to centre when released and spans two semitones in either direction. Mod holds its CC1 value until you move it or double-click to reset. Drag the **Pitch** or **Mod** label onto a parameter or scene to route it. Pitch is bipolar by default. Centre adds zero, bending down sends a negative value and bending up sends a positive value. The wheel still bends the note. Its modulation follows wheel travel independently of the bend range, tuning and glide.
 
 ### Editor shortcuts
 
@@ -91,7 +113,7 @@ The power icons beside **Noise**, **Osc Modulation** and **Resonance** toggle ea
 
 For a Table oscillator, click its miniature waveform to show the wavetable editor. Source, Frame editor and Transform sit below the waveform and frame strip. The frame count is beside Frame editor. Click a thumbnail to edit that frame. Hover over a thumbnail to copy, paste, duplicate or delete that frame. The track below the thumbnails controls Position and accepts modulation and automation. Choose **Osc A**, **Osc B** or **Osc C** without leaving the editor. Links from Matrix and Mod routes keep the current editor when the target is already visible.
 
-- Click the Tableau logo to open Presets. Click again to return to the previous page. Choose **Deep** for all 95 evolving pads or **Cosmic** for the 17 space-themed ones. Press Up or Down to load the previous or next result. Under **Load parts**, choose which sections to take from a sound. The panel to the right of the list holds voicing, Glide, expression, channel takeover, tuning and MIDI assignment. The wheels and both chord sources stay beside the piano.
+- Click the Tableau logo to open Presets. Click again to return to the previous page. Choose **Deep** for all 95 evolving pads or **Cosmic** for the 17 space-themed ones. Press Up or Down to load the previous or next result. Under **Load parts**, choose which sections to take from a sound. The panel to the right of the list holds voicing, Glide, expression, channel takeover, tuning and MIDI assignment. The preset browser in expanded Orbit keeps the full-width keyboard.
 - Click the leaf beside the **Settings** cog at the bottom right to toggle **Eco**. A filled green leaf means Eco is on. Preset loads, partial imports and Tableau undo leave the setting in place. The host saves it with the instance. Eco limits unison to four lanes, grain overlap to four and the resonator to 12 modes.
 - Hold **Cmd** or **Option** on macOS, or **Ctrl** or **Alt** on Windows and Linux, and click a parameter to reset it. In depth mode this resets the selected depth to zero. Hold **Shift** while dragging or scrolling for smaller changes where available.
 - Double-click a parameter to open **Inspector** on it. Select **Inspector** at the top left to show the last parameter. Hover a destination to compare its manual and sounding values. Click to pin the destination, even while Modulators is visible. Click **Pin** again to resume following the pointer. A scene number opens the inputs to that morph without cueing it. The white marker on an input shows its contribution on the newest voice or the global modulation signal. A depth supplied entirely by a scene is marked **Scene**. Solo that scene to edit the depth.
@@ -109,7 +131,7 @@ See the [interface review and next experiments](UI-PLAN.md) for the proposed fol
 - Drag or scroll the **Pitch** knob from −24 to +24 semitones. Hold Shift to adjust cents. **Pan** sits between Level and Pitch.
 - The **Modulators** tab groups four LFOs, eight envelopes, performance inputs, random sources and macros. Hover a name for its assignment count. Drag it to a control or scene, or press Tab to adjust several destinations. Drag a macro dial to perform it.
 - Below the four macros, **Random** groups **Hold** and **Smooth**. Drag a name to route the generator or adjust its rate below the name. **Main**, **Aux** and **Gain red** (compressor gain reduction) follow. The arrows beside Main and Aux open their input editors.
-- Click a scene name to cue it, the record dot to arm capture or **S** to solo it for editing. Hover a name to see its full text. Drag or scroll the dial on the left to adjust the morph amount. The name briefly shows the percentage while you adjust the amount or a route depth. The plus on an empty row arms that scene.
+- Click a scene name to cue it, the record dot to arm capture or **S** to solo it for editing. Hover a name to see its full text. Drag or scroll the row to adjust the blend. The percentage appears beside the name as you edit. The plus on an empty row arms that scene.
 - **Modulators → Mod routes** lists existing assignments. **Matrix** shows all 31 sources across five scene morphs and 467 sound controls. It opens at Osc A. Choose **Scene morphs** to see all five slots, then **Back to sound** to restore your position and selected cell. Scroll with the wheel or drag the thumb. The group menu jumps to the first control of a section.
 
 ## Stereo performance
@@ -180,7 +202,7 @@ Open **Presets → Glass gears** and play a sustained chord. Macro 3 moves the w
 1. Select Macro 3 or 4 in **Modulators** and click **Edit formula** or the current expression in the header.
 2. Type `tri(4*t+d)*(.3+.7*d)`. The dotted curve is your drawing. The second curve previews the formula with the current source values. Enter applies the expression and selects Formula mode. Escape cancels. Backspace removes the last character. Applying an empty field restores the original phase modulation formula.
 3. Draw on the graph to change the pulse timing and level. Switch between Hz and Sync for free or tempo-based playback.
-4. Drag the macro source to a Morph knob, or hover over the source, press Tab and drag one or more destinations. On a morph row in **Modulators → Matrix**, choose **Per note** for independent velocity and pressure response. Try `max(p,v*tri(3*t)*e1)`.
+4. Drag the macro source to a scene row or its planet in the small Orbit, or hover over the source, press Tab and drag one or more destinations. On a morph row in **Modulators → Matrix**, choose **Per note** for independent velocity and pressure response. Try `max(p,v*tri(3*t)*e1)`.
 
 | Input | Meaning |
 | --- | --- |
@@ -198,15 +220,15 @@ Use decimal numbers, parentheses, `+ - * / >`, `min(a,b)`, `max(a,b)`, `abs(a)`,
 
 ## Try 0.20
 
-Load a **Deep** preset, hold a chord and watch the five Morph knobs follow the point in Orbit. Click **Live** to return to the working sound. Drag the point towards a named planet to bring in that scene.
+Load a **Deep** preset, hold a chord and watch the scene indicators follow the point in Orbit. Click **Live** to return to the working sound. Drag the point towards a named planet to bring in that scene.
 
 ### Perform a scene
 
 - The centre plays the current cue. Halfway from the centre to a planet gives that scene 50%. At the planet the scene reaches 100%. Between two neighbouring planets the point blends those scenes with the cue. Beyond the outer edge the two scenes share 100%.
-- The knobs, percentages and point show the same blend. Dragging a Morph knob takes over from Orbit at the current amounts. Dragging the point takes over from the knobs. Shift-drag a planet or a path point to move it. Right-click a planet to exclude it from Orbit.
-- Click the hand to make Orbit follow the pointer without dragging. Leaving the graph holds the blend. Click the four corners to expand Orbit into a 3D interstellar galaxy view with warped gravity wells, volumetric nebulae and nearby preset star systems. Click a nearby preset star to warp to that preset (Undo returns), drag empty space or right-drag to orbit the 3D camera, scroll to zoom and double-click space to reset the camera. Scenes and the piano remain available. Press Escape to collapse it.
-- Click the Orbit record dot and draw one stroke. Release to start Loop playback with X and Y centred. Up to 32 points are stored. Play/Pause holds and resumes the position. Open **…** for Playback, Speed, Jitter, Note offset and Reset. Try Reverse, Bounce or Random, or choose Free for continuous speed in Hz. Reset restores planet positions and clears the path.
-- Drag a source to reveal X and Y inside the Orbit graph. Drop it on either axis or on a scene Morph knob. Alternatively hover over the source, press Tab and drag the destination to set depth. You can also edit either kind of connection in **Modulators → Matrix**.
+- Drag a scene row to adjust its blend from the current amount. Drag the point to resume Orbit control. Shift-drag a planet or a path point to move it. Right-click a planet to exclude it from Orbit.
+- Click the hand to make Orbit follow the pointer without dragging. Leaving the graph holds the blend. Open **Orbit** for the 3D view. Nearby preset names stay on one side of each star, shift vertically to avoid overlaps and fade behind Orbit. Stars brighten as the pointer approaches and light up fully when clickable. Click a nearby star to load its preset. Undo returns to the previous sound. Drag empty space or right-drag to orbit the camera, scroll to zoom and double-click empty space to reset the camera. Escape closes open controls and returns to the editor.
+- Click the Orbit record dot and draw one stroke. Release to start Loop playback with X and Y centred. Up to 32 points are stored. Play/Pause holds and resumes the position. In the compact panel, open **…** for Playback, Speed, Jitter, Note offset and Reset. In Orbit, Playback and Speed sit beside the record dot. Open **…** for the remaining controls and six motion sources. Try Reverse, Bounce or Random, or choose Free for continuous speed in Hz. Reset restores planet positions and clears the path.
+- Drag a source to reveal X and Y inside the Orbit graph. Drop it on either axis, a scene row or a planet in the small Orbit. In expanded Orbit, click the name to cue or drag it to blend. The planet itself handles solo and placement. Alternatively hover over the source, press Tab and drag the destination to set depth. You can also edit either kind of connection in **Modulators → Matrix**.
 - Saving a scene automatically records its WAVs, wavetables, spectral transforms, LFO and envelope curves, voice offsets and rack order. Scenes without their own recording use the shared assets. Each voice crossfades sample and wavetable audio. The strongest contribution on the latest voice determines shared curves, voice offsets and rack order.
 
 ### Build the signal path
@@ -280,8 +302,9 @@ Open **Presets** and choose **Pressure bloom**. Hold a chord and press harder on
 - Faster glides give a stronger signal. A linear octave in 250 ms gives ±50%. In **Constant time**, wider intervals give larger values. In **Constant rate**, the same speed gives the same magnitude across intervals. In the Matrix, **Gld** starts bipolar for scene morphs. **Global** follows the newest sounding voice and **Per note** follows each voice independently.
 - **MPE** starts in the lower zone (master channel 1) for every factory sound. Select **MPE upper** for master channel 16 or **MPE off** for conventional MIDI. The other 15 channels are members. Match the member bend range to the controller, choosing ±2, 12, 24, 48 or 96 semitones. Members default to ±48. Master bend and sustain apply across the zone.
 - **Channel takeover** is separate from zone and bend range. **Follow channel** keeps older voices listening to the member channel through release. **Hold on reuse** captures the older voices’ current member expression when another note starts on the same channel. **Hold on release** also captures it at key-up, even with sustain down. Use this if the controller resets bend, pressure or slide before its next note-on. The next note always receives current expression. Master controls and pedals remain live. The channel display tracks following and held voices.
-- **Pressure** accepts channel and polyphonic aftertouch. **Slide** accepts CC74 and per-note brightness. Drag either to a sound control or a scene knob. On **Modulators → Matrix**, choose **Per note** for independent expression. **Global** uses the newest sounding voice for pressure and slide.
+- **Pressure** accepts channel and polyphonic aftertouch. **Slide** accepts CC74 and per-note brightness. Drag either to a sound control or a scene row. On **Modulators → Matrix**, choose **Per note** for independent expression. **Global** uses the newest sounding voice for pressure and slide.
 - **Load .scl** imports a Scala scale with 1–256 increasing positive intervals. Use a decimal point for cents or a ratio such as 3/2. The last degree is the repeating interval. A4 stays at 440 Hz. **12-TET** restores standard tuning.
+- The header shows the stereo output waveform beside **Output**. Drag or scroll the knob to set the gain in dB. When you select a modulation source, its button replaces the waveform and the knob sets signed output depth.
 - The 88 keys span A0 through C8. The stereo output spectrum appears behind the keys, with each pitch aligned to its key. The two faint traces in Orbit show the left and right output waveforms even when the point is centred. Analysis runs in the editor. The instrument still accepts all 128 MIDI notes.
 
 ## Chord and compressor modulation
@@ -296,23 +319,23 @@ Both sources follow held and pedal-sustained notes through attack, decay, sustai
 
 All three sources are shared across voices. They are available in sound routes, scene morphs, macro processors and formulas. The Tableau bank uses them in Glass current, Copper keys, Tidal air, Velvet choir, Felt upright and Wurli bark.
 
-## Preset banks
+## Preset galaxies
 
-Open **Presets** from the Tableau logo. The **All banks** menu beside Search lists the **Tableau**, **Oberheim Classics**, **Minimoog Model D**, **JUNO-60**, **DX7**, **Prophet-5**, **Jupiter-8**, **CS-80**, **TB-303 & MS-20**, **SH-101, Arp & Buchla**, **PPG, Fairlight & CZ**, **Drawbar, String & Tape**, **Cinema & Score**, **Club & Record Icons**, **Micro & Transients**, **Tectonic & Longform**, **Modulator Lab**, **Alchemy & Strange**, and **Earth, Concrete & Foley** factory banks, **User presets** for loose files and one entry per user bank. Pick a bank to narrow the list without changing the sound. Search matches names, tags and bank names. Tag filters, favourites, partial loads and the up/down arrows work within the results.
+Click the preset name for the Orbit browser. Open Settings for the full preset library. The **All galaxies** menu beside Search lists the **Tableau**, **Oberheim Classics**, **Minimoog Model D**, **JUNO-60**, **DX7**, **Prophet-5**, **Jupiter-8**, **CS-80**, **TB-303 & MS-20**, **SH-101, Arp & Buchla**, **PPG, Fairlight & CZ**, **Drawbar, String & Tape**, **Cinema & Score**, **Club & Record Icons**, **Micro & Transients**, **Tectonic & Longform**, **Modulator Lab**, **Alchemy & Strange**, and **Earth, Concrete & Foley** factory galaxies, **User presets** for loose files and one entry per user galaxy. Pick a galaxy to narrow the list without changing the sound. Search matches names, tags and galaxy names. Tag filters, favourites, partial loads and the up/down arrows work within the results.
 
-Each of the seven classic synth banks contains 20 original Tableau sounds, ten expansion banks contain 30 sounds each, and Earth, Concrete & Foley contains 50 sounds (350 expansion presets total). Each sound has a starting scene and four variations. All factory banks use internal synthesis or built-in clips and work without external samples.
+Each of the seven classic synth galaxies contains 20 original Tableau sounds, ten expansion galaxies contain 30 sounds each, and Earth, Concrete & Foley contains 50 sounds (350 expansion presets total). Each sound has a starting scene and four variations. All factory galaxies use internal synthesis or built-in clips and work without external samples.
 
-### Create and share a bank
+### Create and share a galaxy
 
-1. Click **New bank**, enter a folder name such as `Night Shift` and press Enter. Tableau selects the empty bank.
-2. Choose **Save as**, name the sound and press Enter. To copy an existing sound, load it first, select the destination bank and use **Save as**. **Import** also writes to the selected user bank. When a factory bank or **All banks** is selected, these actions use **User presets**.
-3. Share the folder `~/Music/Tableau/Presets/Night Shift/` with its `.tableau` files. To install a bank, copy its folder directly into `~/Music/Tableau/Presets/` and click **Refresh**. Tableau scans one folder level and skips hidden folders and directory links.
+1. Click **New galaxy**, enter a folder name such as `Night Shift` and press Enter. Tableau selects the empty galaxy.
+2. Choose **Save as**, name the sound and press Enter. To copy an existing sound, load it first, select the destination galaxy and use **Save as**. **Import** also writes to the selected user galaxy. When a factory galaxy or **All galaxies** is selected, these actions use **User presets**.
+3. Share the folder `~/Music/Tableau/Presets/Night Shift/` with its `.tableau` files. To install a galaxy, copy its folder directly into `~/Music/Tableau/Presets/` and click **Refresh**. Tableau scans one folder level and skips hidden folders and directory links.
 
-Use **Save** to update a sound loaded from a user bank during this session. Saving a factory sound writes a user copy. A matching filename in the destination can be overwritten. Two different bank folders can contain the same filename. Favourites and edited tags are local to the listener and keyed by the relative name, so renaming a folder or file resets those associations.
+Use **Save** to update a sound loaded from a user galaxy during this session. Saving a factory sound writes a user copy. A matching filename in the destination can be overwritten. Two different galaxy folders can contain the same filename. Favourites and edited tags are local to the listener and keyed by the relative name, so renaming a folder or file resets those associations.
 
 ### Oberheim Classics
 
-These 20 Tableau interpretations use two oscillators, occasional noise, independent amp and filter contours, and small pitch and pan differences between voice cards. The main voices are dry. The sound design references were the factory lists and hard-sync example in [Oberheim’s OB-X8 guide](https://oberheim.com/wp-content/uploads/2023/09/OB-X8-Manual-V2_2.pdf) and the oscillator, filter and envelope choices in the [FMR OB-Xa Patch Book for OB-Xd](https://github.com/zamaudio/OB-Xd/blob/master/Documents/discoDSP/OB-Xd/Banks/000%20-%20FMR%20OB-Xa%20Patch%20Book.fxb). Tableau supplies the oscillators and filters. No external bank file is required.
+These 20 Tableau interpretations use two oscillators, occasional noise, independent amp and filter contours, and small pitch and pan differences between voice cards. The main voices are dry. The sound design references were the factory lists and hard-sync example in [Oberheim’s OB-X8 guide](https://oberheim.com/wp-content/uploads/2023/09/OB-X8-Manual-V2_2.pdf) and the oscillator, filter and envelope choices in the [FMR OB-Xa Patch Book for OB-Xd](https://github.com/zamaudio/OB-Xd/blob/master/Documents/discoDSP/OB-Xd/Banks/000%20-%20FMR%20OB-Xa%20Patch%20Book.fxb). Tableau supplies the oscillators and filters. No external galaxy file is required.
 
 | Family | Sounds |
 | --- | --- |
@@ -327,7 +350,7 @@ Compare the CEM3320 core in **Xa Brass Ensemble** with the SEM core and envelope
 
 ### Minimoog Model D
 
-Try the Transistor core on **Walnut Bass** and **Rubber Ladder**. On **Velvet Portamento**, overlap notes a fifth apart and then an octave apart to hear constant-rate glide. **Foot Pedals** favours the lowest held note and **Octave Flare** the highest. **Bamboo Solo** restarts Feed’s envelope on legato notes. This bank uses mono or legato playing, three oscillator slots, a ladder filter and separate loudness and filter contours. On **Shortwave Sweep**, Feed supplies brown noise. **Three Saw Bass** and **Fuzz Ribbon** use the Overload input shape. The reference for the signal path and playing controls was the [Minimoog Model D manual](https://api.moogmusic.com/sites/default/files/2022-11/Minimoog_Model_D_Manual.pdf).
+Try the Transistor core on **Walnut Bass** and **Rubber Ladder**. On **Velvet Portamento**, overlap notes a fifth apart and then an octave apart to hear constant-rate glide. **Foot Pedals** favours the lowest held note and **Octave Flare** the highest. **Bamboo Solo** restarts Feed’s envelope on legato notes. This galaxy uses mono or legato playing, three oscillator slots, a ladder filter and separate loudness and filter contours. On **Shortwave Sweep**, Feed supplies brown noise. **Three Saw Bass** and **Fuzz Ribbon** use the Overload input shape. The reference for the signal path and playing controls was the [Minimoog Model D manual](https://api.moogmusic.com/sites/default/files/2022-11/Minimoog_Model_D_Manual.pdf).
 
 | Family | Sounds |
 | --- | --- |
@@ -378,7 +401,7 @@ Play **Five Voice Brass** with a soft attack, then try the Stab scene. For a lea
 | Leads | Sync Flare, Bent Alloy, Singing Wire |
 | Bells, plucks and effects | Poly Mod Bell, Hammered Brass, Chrome Harp, Sync Marimba, Fixed Beacon |
 
-The bank uses SSM2040 and CEM3320 filter colours. Pressure brightens the filter and drives A. Slide changes resonance and either symmetry, sync pitch or FM depth. Macros 1–4 control cutoff, timbre, drift and release. The oscillator routing takes inspiration from the sync and Poly Mod sections of [Sequential’s Prophet-5 User’s Guide](https://sequential.com/wp-content/uploads/2021/02/Prophet-5-Users-Guide-1.3.pdf#page=45).
+The galaxy uses SSM2040 and CEM3320 filter colours. Pressure brightens the filter and drives A. Slide changes resonance and either symmetry, sync pitch or FM depth. Macros 1–4 control cutoff, timbre, drift and release. The oscillator routing takes inspiration from the sync and Poly Mod sections of [Sequential’s Prophet-5 User’s Guide](https://sequential.com/wp-content/uploads/2021/02/Prophet-5-Users-Guide-1.3.pdf#page=45).
 
 ### Jupiter-8
 
@@ -409,7 +432,7 @@ Hold a chord on **Brass Horizon** and press into one note to bring it forward. O
 
 The two layers have independent amplitude envelopes. A passes through an OTA high-pass and low-pass pair. B has its own low-pass. C adds a sine to the lower register or sweeps the ring modulation of both layers independently of key pitch. Pressure opens both low-pass filters. Macros 1–4 control brightness, layer balance, pulse width or ring frequency, and release. See [Yamaha’s CS-80 overview](https://www.yamaha.com/en/about/experience/innovation-road/collection/detail/2039/) and [ring modulator notes](https://uk.yamaha.com/en/musical-instruments/keyboards/explore/montage-portal/essentials/cs.html) for the design references.
 
-## Tableau bank highlights
+## Tableau galaxy highlights
 
 Click the Tableau logo and enter a name in the preset search box. The table groups each sound by its main role. Some sounds appear under more than one filter.
 
@@ -433,7 +456,7 @@ Click the Tableau logo and enter a name in the preset search box. The table grou
 
 ## Brass
 
-Choose the **Tableau** bank and filter by **Brass** for 34 sounds, including the 20 below. **All banks** has 67. Start with **Session Horn** for the flexible solo sound. The Horn series and Swiss Army Horn in Eric Bowman’s *Sounds You Know* inspired these voices. Tableau generates the wavetable from a sine wave and stores it with the preset. No Vital installation or external samples are required.
+Choose the **Tableau** galaxy and filter by **Brass** for 34 sounds, including the 20 below. **All galaxies** has 67. Start with **Session Horn** for the flexible solo sound. The Horn series and Swiss Army Horn in Eric Bowman’s *Sounds You Know* inspired these voices. Tableau generates the wavetable from a sine wave and stores it with the preset. No Vital installation or external samples are required.
 
 | Part | New sounds |
 | --- | --- |
@@ -450,11 +473,11 @@ Start on middle C. The tuba sounds two octaves lower and the trumpet one octave 
 
 ## Plucks
 
-Filter **All banks** by **Pluck** for 161 sounds. Tableau has 108, including the 80 below. The classic synth and expansion banks add 53 more. Scene 1 matches the starting sound. Pick any scene, then raise the mod wheel (CC1) to blend into **scene 4**. Lower the wheel to return to the selected scene.
+Filter **All galaxies** by **Pluck** for 161 sounds. Tableau has 108, including the 80 below. The classic synth and expansion galaxies add 53 more. Scene 1 matches the starting sound. Pick any scene, then raise the mod wheel (CC1) to blend into **scene 4**. Lower the wheel to return to the selected scene.
 
 - Hold a single note on **Parlour Strum**. Scenes 2–4 spread the strings into major, minor and suspended second chords. Scene 5 cuts the chord down to a short, damped stroke.
 - Try **Orchard Mandolin** with the wheel down for a single stroke and up for tremolo. **Nylon Rosette** moves from a finger pluck to an octave harmonic. **Palm Spring Clav** brings in a wah sweep.
-- On the older patches, try **Bend** on **Koto string**, **Roll** on **Marimba wood** or **Shimmer** on the DX7 bank’s **Wire Harp**. The classic banks keep their own macro assignments and wheel modulation.
+- On the older patches, try **Bend** on **Koto string**, **Roll** on **Marimba wood** or **Shimmer** on the DX7 galaxy’s **Wire Harp**. The classic galaxies keep their own macro assignments and wheel modulation.
 
 On Tableau plucks, macros 1–4 open the filter, add pre-filter drive, extend decay and release, and move the layers across the stereo field. On the new sounds, velocity brings out the pick, pressure opens the filter and slide (CC74) changes the second layer’s tuning and position.
 
@@ -510,13 +533,13 @@ The four LFOs run over roughly 6–20 seconds. LFO 3 takes about 15–19 seconds
 
 Macro 1 adds brightness and Macro 2 increases reverb. Pressure and the mod wheel open the filter. Slide spreads or moves the two lower voices. Macros 3 and 4 generate the longest sweep. Macro 3 provides a 20-second ramp. Macro 4 compares its own phase with that ramp using `0.5-0.5*cos(t-m3)`. With a 15-second cycle against 20 seconds the difference is one cycle per minute. The slowest pads reach their brightest point around 30 seconds and return around 60 seconds. Change the speed of either macro to alter the time between swells.
 
-Factory sounds open with Link on when the active amp envelopes share a shape across Live and all scenes. Different layer contours keep Link off. Each preset assigns the four envelopes to its sources, and each scene saves its own attack, decay, sustain and release values. In the original bank, Env 5 often shapes filter cutoff, FM or sync pitch.
+Factory sounds open with Link on when the active amp envelopes share a shape and common stage modulation across Live and all scenes. Different layer contours or row-specific stage modulation keep Link off. Each preset assigns the four envelopes to its sources, and each scene saves its own attack, decay, sustain and release values. In the original galaxy, Env 5 often shapes filter cutoff, FM or sync pitch.
 
-## Expansion banks (300 presets)
+## Expansion galaxies (300 presets)
 
-Ten additional 30-preset factory banks expand Tableau across hardware models, landmark sounds, extreme short and long time domains, underutilized modulators, and experimental synthesis:
+Ten additional 30-preset factory galaxies expand Tableau across hardware models, landmark sounds, extreme short and long time domains, underutilized modulators, and experimental synthesis:
 
-| Bank | Focus |
+| Galaxy | Focus |
 | --- | --- |
 | TB-303 & MS-20 | 15 Diode-ladder acid voices with legato glide-velocity squelch and 15 dual-K35 series HPF+LPF patchbay screamers |
 | SH-101, Arp & Buchla | 10 IR3109 sub-oscillator voices, 10 sync/ring/S&H voices, and 10 West Coast wavefolder + vactrol LPG voices |
@@ -532,7 +555,7 @@ Ten additional 30-preset factory banks expand Tableau across hardware models, la
 
 ## Save and recover a sound
 
-The **Presets** page has 910 factory sounds across 19 banks. Each starts at −6 dB Output with oscillator levels balanced per sound. Try pressure and slide (CC74) separately or together. On **Pressure bloom**, pressure brings in the Petal scene. On **Koto string**, slide moves the pickup and pressure brightens the strings. Click **Save as**, type a new name and press Enter. Escape cancels. Each `.tableau` file contains Live, five scenes, modulation, macro and morph positions, the current cue and fade, effects order, performance settings, tuning, custom wavetables and embedded WAVs.
+The **Presets** page has 910 factory sounds across 19 galaxies. Each starts at −6 dB Output with oscillator levels balanced per sound. Try pressure and slide (CC74) separately or together. On **Pressure bloom**, pressure brings in the Petal scene. On **Koto string**, slide moves the pickup and pressure brightens the strings. Click **Save as**, type a new name and press Enter. Escape cancels. Each `.tableau` file contains Live, five scenes, modulation, macro and morph positions, the current cue, scene biospheres, effects order, performance settings, tuning, custom wavetables and embedded WAVs.
 
 User sounds live in `~/Music/Tableau/Presets`. Copy a shared preset there and press **Refresh**. User and factory sounds appear in the same list. Each instance also saves the active sound with the DAW project, so playback does not depend on the preset file.
 
@@ -555,14 +578,16 @@ Open **Filters** or click a filter in **Flow**. The left column controls the inp
 
 - Drag the **A**, **B**, **C** and fourth input sends horizontally. The fourth send shows the selected noise or input name. Send one oscillator to multiple filters to split it. Turning all three sends down silences that source.
 - Drag a response handle horizontally for cutoff and vertically for resonance. Drop a modulator on the plot to route it to cutoff. Drag a numeric field vertically to change its value, or drag a horizontal track along its length.
-- Choose one of six orders below Filter 3. The two sliders follow the selected order. At zero the three filters run in parallel. At 100% a link sends the whole output into the next filter. At 50% half goes forward and half stays in the output mix. Each filter keeps its own direct sends.
-- Drag the triangle toward **F1**, **F2** or **F3** to mix the remaining outputs. Reset the triangle for equal levels. The upper and lower halves accept separate X and Y modulation. With both links at 100%, only the last filter has a direct output.
-- **Input** sets drive before each filter. Choose **Overload** in Shape for two saturating stages with a bass boost between them. **Slew** limits how fast the waveform can change, softening bright transients. Input at zero bypasses both. The output Drive control and the feedback loop have separate shaping controls.
-- **Crossfeed** blends each feedback tap with the preceding filter’s delay. The last feeds back into the first. **Loop drive**, **Loop curve** and **Loop HP** shape all three returns. **Flow** shows the current order, links and output levels.
+- Click the power button beside a filter to compare the sound with and without that filter. **Bypassed** passes sound straight through that stage. Its sends, position, mix settings and modulation stay in place. The switch applies across scenes and saves with the filter settings.
+- **Separate** means each filter sends its sound straight to **Output mix**. To hear two filters in a row, raise **Send 1 → 2**. At 50%, half of Filter 1’s sound goes to Filter 2 and half stays in the mix. **Split** means some routing is active. At 100% on both sends, the filters are **Chained** and only the last filter feeds the mix directly. **Order** changes which filters the sends connect.
+- Drag **Output mix** toward a filter to hear more of its remaining output. Reset the triangle for equal weight. The upper and lower halves accept separate X and Y modulation. **Stereo spread** moves the first filter’s input left and the last one right.
+- Use **Drive** to add grit. **Pre** shapes the sound going into the filter. **Post** shapes the filtered sound.
+- Raise **Return** on a filter to feed some of its sound back through it. **Damp** softens the high notes on each repeat. **Delay** spaces the repeats apart.
+- Open **Shared feedback** to change the repeats across all three filters. With **Share** at zero each filter repeats its own sound. At 100% each repeats the previous filter in the chosen order, with the last feeding the first. **Drive** and **Shape** color the repeats. **Low cut** takes bass out of them. Click a filter’s return summary when the panel is closed to jump to that control.
 - **Model** blends between a 12 dB/octave state-variable filter, a 24 dB/octave cascade, a notch and a bell. **Type** sweeps low-pass, band-pass and high-pass on the first two. On the notch it moves toward all-pass, and on the bell it adjusts gain. The plot shows the linear response including Mix, before nonlinear drive.
-- Each of the four corners on F1, F2 and F3 can use a classic filter core. **SEM** and **OTA** give two-pole responses. **Transistor** uses a four-stage ladder. **IR3109** and **SSM2040** vary the feedback and saturation of a four-stage cascade. **CEM3320** uses two staggered pairs of poles. These are musical approximations. For a single core, move the pad to its corner and set Blend to 100%. Sweep Type from low-pass through band-pass to high-pass. The plot estimates their response at low signal levels.
+- Open a corner menu and hover a name or use the arrow keys. The bottom tooltip describes how each model changes the sound. Press Enter to choose it or Escape to cancel. Each of the four corners on F1, F2 and F3 can use a classic filter core. **SEM** and **OTA** give two-pole responses. **Transistor** uses a four-stage ladder. **IR3109** and **SSM2040** vary the feedback and saturation of a four-stage cascade. **CEM3320** uses two staggered pairs of poles. These are musical approximations. For a single core, move the pad to its corner and set Blend to 100%. Sweep Type from low-pass through band-pass to high-pass. The plot estimates their response at low signal levels.
 - **Tracking** at 100% shifts cutoff by one octave for every octave played relative to middle C, including pitch bend. **Mix** blends the input with the filtered and shaped output. Drag the Drive knob at the right of each row to adjust that filter’s output shaper.
-- Arm a scene, change the sends and routing, then save it. Drag an LFO onto its Morph knob to move between those signal paths. The sends, filter controls and their modulation depths are stored as scene moves.
+- Arm a scene, change the sends and routing, then save it. Drag an LFO onto its row to move between those signal paths. The sends, filter controls and their modulation depths are stored as scene moves.
 
 ## Build a stereo effects chain
 
@@ -612,7 +637,7 @@ Drag a name or its read-only envelope preview in Modulators to use it as a sourc
 
 **Hold** jumps between random values. **Smooth** glides between them. Drag either label to assign it and the slider below it to set the rate. **Macro 1–4** are host-automatable unipolar controls. Drag a macro name in the left column to connect it, then turn the knob below the name to change its value. A macro has the same value for every voice.
 
-The extra envelope settings, random rates and all sound routing depths are captured in scenes. Custom drawings, LFO playback options, macro positions, route response curves and connections driving scene knobs belong to the preset and survive cue changes.
+The extra envelope settings, random rates and all sound routing depths are captured in scenes. Custom drawings, LFO playback options, macro positions, route response curves and connections driving scene blends belong to the preset and survive cue changes.
 
 ## Make a variation
 
@@ -620,24 +645,24 @@ The extra envelope settings, random rates and all sound routing depths are captu
 2. Click the record dot on any row, then **Save** to store the current sound. Factory presets start with the original sound in scene 1 and their four variations in scenes 2–5. You can replace or clear any of the five.
 3. Click **Live**, arm scene 3, turn up Pre-filter Drive, lower Cutoff and press **Save**. Use **+** to arm an empty row.
 4. To make a variation, recall scene 3, arm scene 4, change Release and save. Scene 3 stays intact.
-5. Click the third scene’s name and turn the fourth scene’s **Morph** knob. At full depth you hear the fourth scene. Adjust **Cue fade** to set the time for a direct recall, from immediate to four seconds.
+5. Click the third scene’s name and drag the fourth scene’s row upwards. At full depth you hear the fourth scene. Adjust **Jump Speed** to set the time for a direct recall, from immediate to four seconds.
 
-Each scene stores an independent set of control positions and sound route depths. Saving a blend captures the knob settings and the current Orbit position. It excludes instantaneous note and LFO modulation. Cue fade, performance routes, Orbit playback and manual Morph lanes stay independent of scene recall.
+Each scene stores an independent set of control positions and sound route depths. Saving a blend captures the knob settings and the current Orbit position. It excludes instantaneous note and LFO modulation. Jump Speed, performance routes, Orbit playback and manual Morph lanes stay independent of scene recall.
 
 While armed, click another scene to use its sound before saving. **Cancel** leaves the current sound in place. To erase a scene, arm it, click **Clear**, then **Confirm**. Double-click a saved name to rename it and press Enter.
 
 ## Modulate a scene
 
-1. Start on **Initial sound** and click scene 1. Hold a chord and drag **LFO 1** over **Morph 4** beside Ripple. Listen while hovering. Release to connect or move away and release to cancel. Escape also cancels.
-2. At a manual setting of zero, the connection sweeps from scene 1 to Ripple and back. The dial and percentage track the latest note. The coloured arc shows the modulation range.
-3. While the source is selected, drag the Morph knob vertically to edit signed depth. Click the source again to edit the manual position. Right-click the destination with the source selected to remove the connection.
+1. Start on **Initial sound** and click scene 1. Hold a chord and drag **LFO 1** over the **Ripple** row or its planet in the small Orbit. Listen while hovering. Release to connect or move away and release to cancel. Escape also cancels.
+2. At a manual setting of zero, the connection sweeps from scene 1 to Ripple and back. The lines below the scene name show its blend and modulation range.
+3. While the source is selected, drag the row vertically to edit signed depth. Click the source again to edit the manual position. Right-click the destination with the source selected to remove the connection.
 4. Open **Modulators → Matrix** and jump to **Scene morphs** if the morph rows are above the visible area. Select a cell to change its scope, polarity or bypass. Try **Env 1** on **Morph 3**, then select **Per note** and play a broken chord. Each note moves toward Tine as it attacks and falls back as it releases.
 
 All 31 sources can drive any of the five saved slots. The five morph rows contain 155 possible connections. Each connection has a signed depth and three switches saved with the plugin preset. Cue changes and armed copies leave them in place. Clearing a slot removes its connections.
 
 - **Global** starts retriggered LFOs and envelopes with the first note of a chord. The envelopes release after the last note, including notes held by sustain. Global velocity follows the latest strike. Global Mod follows the latest CC1. Global Pitch follows the on-screen wheel and the master channel bend.
 - **Per note** follows each voice's own phase, envelope and velocity. Mod and Pitch follow that note’s MIDI channel. In MPE, Pitch combines master and member bend.
-- **Unipolar** starts at the manual or automated knob position. Dropping a new source targets 100% from the lower half of the knob or 0% from above halfway. **Bipolar** moves to both sides of the starting position. For a full symmetric sweep, use a 50% knob position and 50% bipolar depth.
+- **Unipolar** starts at the manual or automated scene position. Dropping a new source targets 100% from the lower half of the range or 0% from above halfway. **Bipolar** moves to both sides of the starting position. For a full symmetric sweep, use a 50% scene position and 50% bipolar depth.
 - **Bypass** keeps the depth and options. Dropping the same source again reactivates the connection. **Remove** clears its settings.
 
 The engine adds the modulation offsets to each Morph position, limits each result to 0–100%, then applies the same proportional blend as manual morphing. Every eight host samples it blends the controls and routing depths before applying voice modulation. Changes to glide velocity, LFO speed and envelope timing feed the next update. Voice smoothing keeps changes continuous.
@@ -648,7 +673,7 @@ The engine adds the modulation offsets to each Morph position, limits each resul
 - **Tab to edit several depths.** Hover over a source and press Tab, or click its label outside Motion. Drag destination knobs vertically to set positive or negative depths. Try Env 2 on Cutoff, Position and Morph 2 in one pass. Click a different source to switch. The center of each dial is zero depth. Its outer arc shows the modulation range around the manual setting.
 - **Return to the sound.** Press Tab again, click the active source or use its header button. With the pointer over a regular knob, Tab resumes the last source, initially LFO 1. Tab works when the host passes it to the editor. It ignores active drags and text entry.
 
-Hold Shift for smaller moves. Right-click a destination in depth mode to remove its route. Depth edits on sound controls are stored in scenes. Mod routes to Morph knobs stay with the preset.
+Hold Shift for smaller moves. Right-click a destination in depth mode to remove its route. Depth edits on sound controls are stored in scenes. Mod routes to scenes stay with the preset.
 
 **Modulators → Matrix** contains 15,221 sound connections and 155 morph connections. The source columns stay aligned as you scroll between them. Drag a cell vertically to edit it. LFOs, Pitch wheel and Glide velocity are bipolar on sound routes. The other sources are unipolar. The graphs and white markers follow the newest voice or the shared source for global modulation.
 
@@ -660,7 +685,7 @@ The seven voice shaping stages sit in the oscillator rows, the pre-filter mix an
 
 ## Perform and automate
 
-- Clicking a scene name cues that sound, centres Orbit and resets the five Morph knobs. Editing a recalled sound or manual blend copies it to Live before the first change.
+- Clicking a scene name cues that sound, centres Orbit and resets the five manual blends. Editing a recalled sound or manual blend copies it to Live before the first change.
 - Automate **Cue** to select Live (0) or scenes 1 through 5 (1–5). Host cue automation leaves the independent Morph lanes and Orbit position in place. Empty slots have no morph weight.
 - The current cue contributes the unused weight. When the total exceeds 100%, the active scene weights scale proportionally. Two full knobs give an equal blend.
 - Automate individual sound controls and route depths on Live. With MPE off, pitch bend spans two semitones each way. CC1 drives the wheel source and CC64 controls sustain.
@@ -672,6 +697,8 @@ Tableau stores repeated WAV references once. Portable presets have a 128 MiB lim
 The routing diagram offers defined paths. Filter models are original approximations. Macro processing reuses the four macro outlets. Formulas support arithmetic and functions with no loops or user scripts. WAV analysis tracks peak magnitudes and frequencies across up to 256 windows, without phase-locked reconstruction.
 
 ## Build and verify
+
+For preset review, debug builds and local builds installed with `TABLEAU_PRESET_REVIEW=1 tableau/scripts/install.sh` show a red **!** left of each favourite star in both preset lists. Click it to flag a damaged preset without loading it. Click again to remove the flag. The first flag creates `~/Music/Tableau/Presets/Damaged presets.json`, grouped by galaxy. Standard release builds omit this control.
 
 Run from the workspace root on macOS.
 

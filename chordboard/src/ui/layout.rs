@@ -83,7 +83,10 @@ pub(super) const LATCH: Rect = (
 pub(super) const KEY_MENU: Rect = (104.0, 100.0, 260.0, 28.0);
 pub(super) const ORDER: Rect = (372.0, 100.0, 116.0, 28.0);
 pub(super) const ROOT_ON_SELECT: Rect = (496.0, 100.0, 148.0, 28.0);
-pub(super) const APPEARANCE: Rect = (W - 16.0 - 72.0, 24.0, 72.0, 30.0);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(W - 16., 24., 72., 30.);
+pub(super) const APPEARANCE: Rect = WINDOW_BUTTONS.0;
+pub(super) const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
 pub(super) const STRUM_BYPASS: Rect = (PERF_SURFACE.0 + 10.0, 100.0, 28.0, 28.0);
 pub(super) fn strum_bypass_rect(expand: f32) -> Rect {
     let r = perf_surface_rect(expand);

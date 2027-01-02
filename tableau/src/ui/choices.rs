@@ -37,6 +37,47 @@ pub(super) fn select(d: &mut Draw, r: Rect, label: &str, c: Ink, on: bool) {
     selector(d, r, label, c, on, 12.);
 }
 
+/// Draw a discrete selector with an inline shaper transfer-function preview icon
+/// so the active curve shape is immediately legible without opening the dropdown.
+pub(super) fn select_shaper(
+    d: &mut Draw,
+    r: Rect,
+    label: &str,
+    c: Ink,
+    on: bool,
+    shape: usize,
+    knobs: &[f32; N],
+) {
+    let (x, y, w, h) = r;
+    let hover = d.is_hovered(r);
+    d.panel_fill(
+        r,
+        if hover || on {
+            tint(c, if hover { 0.19 } else { 0.12 })
+        } else {
+            tint(LINE, 0.8)
+        },
+    );
+    let ink = if on || hover { c } else { TEXT };
+    let icon_w = 24.;
+    let inset = 6.;
+    let arrow = 11.;
+    let cy = y + h * 0.5;
+    menu_icons::Icons::Shaper.draw(d, (x + inset, cy), c, shape, knobs);
+    let text_x = x + inset + icon_w + 4.;
+    d.with_label_font(|d| {
+        let width = (w - (text_x - x) - arrow - 5.).max(18.);
+        let text = d.fit_text(label, width, 11.5);
+        d.text_middle(text_x, cy, &text, 11.5, ink);
+    });
+    let (ax, ay) = (x + w - arrow, cy);
+    d.poly(
+        &[(ax - 3., ay - 1.), (ax, ay + 2.), (ax + 3., ay - 1.)],
+        if on { ink } else { MUTED },
+        1.5,
+    );
+}
+
 pub(super) fn table_select(d: &mut Draw, r: Rect, label: &str, c: Ink) {
     selector(d, r, label, c, false, 13.);
 }
@@ -82,7 +123,45 @@ pub(super) struct Menu {
     rows: usize,
     first: usize,
 }
+pub(super) fn filter_description(index: usize) -> String {
+    use crate::studio::*;
+    let sound = match index {
+        CORE_SVF_12 => "A gentle slope. Keeps more of the sound beyond the cutoff.",
+        CORE_CASCADE_24 => "A steep slope. Removes more of the sound beyond the cutoff.",
+        CORE_NOTCH => "Scoops out a narrow band. Sweep the cutoff for a moving hollow sound.",
+        CORE_BELL => "Accents or softens a band around the cutoff.",
+        CORE_SEM => "A gentle sweep with a rounded peak near the cutoff.",
+        CORE_TRANSISTOR => "A steep sweep. Raising resonance thins the bass as the peak grows.",
+        CORE_IR3109 => "A steep sweep with a higher ringing peak and more low end at high resonance.",
+        CORE_CEM3320 => "Two slightly different cutoff points soften the peak as you sweep.",
+        CORE_SSM2040 => "A steep sweep that keeps more bass. The peak grows fastest near maximum resonance.",
+        CORE_OTA => "A gentle slope with a pronounced peak even at moderate resonance.",
+        CORE_DIODE => "Adds uneven distortion as the sound gets louder.",
+        CORE_K35 => "A gentler slope with a gritty edge on loud notes.",
+        CORE_COMB_PLUS => "Adds a very short echo for a hollow, pitched ring. Raise resonance to hear it.",
+        CORE_COMB_MINUS => "Subtracts a very short echo for a different set of ringing pitches.",
+        CORE_STRING => "Rings like a plucked string. Use cutoff to tune it.",
+        CORE_PIPE => "Rings like a hollow pipe. Use cutoff to tune it.",
+        CORE_FORMANT => "Emphasizes bands of sound like a vowel.",
+        CORE_BANK => "Highlights six bands of sound together. Sweep the cutoff to move them.",
+        CORE_HARMONIC => "Highlights a series of related pitches for a more tonal ring.",
+        CORE_CUT_WARP => "Louder sounds push the cutoff higher.",
+        CORE_RES_WARP => "Louder sounds bring out more resonance.",
+        _ => return String::new(),
+    };
+    format!("{}   ·   {sound}", CORES[index])
+}
+
 impl Menu {
+    pub(super) fn filter_help(&self, hover: Option<(f32, f32)>) -> Option<String> {
+        let Hit::Value(Value::Knob(key)) = self.hit else { return None };
+        if !(0..FILTERS).any(|j| core_corners(j).contains(&key)) {
+            return None;
+        }
+        let index = self.cursor.or_else(|| hover.and_then(|(x, y)| self.at(x, y))).unwrap_or(self.selected);
+        Some(filter_description(index))
+    }
+
     fn new(hit: Hit, labels: Vec<String>, selected: usize, anchor: Rect) -> Self {
         let (x, y, w, h) = anchor;
         let below = y + h + 4.;
@@ -242,6 +321,12 @@ impl Surface {
     fn menu_anchor(&self, hit: Hit, x: f32, y: f32) -> Option<Rect> {
         Some(match hit {
             Hit::InputAction(a) => a.anchor(self, x, y)?,
+            Hit::ChorusMode => {
+                let slot = self.controls.view_design().order.slot(crate::effects::CHORUS);
+                let layout = self.rack_layout();
+                let scroll = layout.clamp_scroll(self.rack_scroll);
+                rack_chorus_chip_in(layout.row_rect(slot, scroll).1)
+            }
             Hit::OscInputBus(j) => osc_input_rect(j),
             Hit::OscRate(_) => OSC_RATE_BTN,
             Hit::Engine(j) => osc_engine(j),
@@ -253,7 +338,13 @@ impl Surface {
                     r
                 }
             }
-            Hit::PresetBank => BANK_SELECTOR,
+            Hit::PresetBank => {
+                if self.orbit_expanded {
+                    ORBIT_BANK_SELECTOR
+                } else {
+                    BANK_SELECTOR
+                }
+            }
             Hit::LibraryOption(option) => library_option(option),
             Hit::Takeover => TAKEOVER,
             Hit::Priority => PRIORITY,
@@ -320,6 +411,10 @@ impl Surface {
                 let (labels, selected) = a.menu(&self.controls.design.read().input)?;
                 (strings(labels), selected)
             }
+            Hit::ChorusMode => (
+                strings(&crate::effects::ChorusMode::ALL.map(crate::effects::ChorusMode::label)),
+                self.controls.view_design().chorus_mode as usize,
+            ),
             Hit::OscInputBus(j) => (
                 strings(&["Main In", "Aux In"]),
                 usize::from(self.controls.library.read().input_bus[j] != 0),
@@ -640,7 +735,11 @@ impl Surface {
                     self.inspector.open && !matches!(self.page, Page::Active | Page::Matrix),
                 ));
             }
-            Hit::PresetBank => self.browser.choose_bank(n),
+            Hit::PresetBank => {
+                self.browser.choose_bank(n);
+                self.set_atlas_mode(false);
+                self.ensure_galaxy_neighbors();
+            }
             Hit::LibraryOption(LibraryControl::Target) => {
                 self.browser.target = n;
                 self.monitor
@@ -656,11 +755,15 @@ impl Surface {
             }
             _ => {
                 self.history.staged =
-                    Some(Box::new(crate::program::Program::capture(&self.controls)));
+                    Some(crate::program::Edit::sound(&self.controls));
                 self.dirty.set(false);
                 match hit {
                     Hit::InputAction(a) => {
                         a.choose(&mut self.controls.design.write().input, n);
+                        self.bank_edited(cx);
+                    }
+                    Hit::ChorusMode => {
+                        *self.controls.edit_chorus_mode() = crate::effects::ChorusMode::ALL[n];
                         self.bank_edited(cx);
                     }
                     Hit::OscInputBus(j) => {

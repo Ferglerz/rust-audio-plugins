@@ -864,11 +864,11 @@ impl Surface {
             };
             state.draw(d, |d| self.generator_plot(d, f, &library, osc, kind, r, c));
         } else {
-            d.line(569., 501., 569., 638., LINE, 1.);
+            d.line(569., 501., 569., 633., LINE, 1.);
             for (x, y, label) in [
                 (282., 515., "Source"),
                 (578., 515., "Frame editor"),
-                (282., 591., "Transform"),
+                (282., 582., "Transform"),
             ] {
                 self.title(d, x, y, label, 13., TEXT);
             }

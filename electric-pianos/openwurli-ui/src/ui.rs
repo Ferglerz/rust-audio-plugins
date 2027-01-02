@@ -73,7 +73,10 @@ const KEYS: Rect = (30., 506., EDITOR_WIDTH - 60., 62.);
 const REPLAY: Rect = (642., 68., 59., 23.);
 const EXTENDED: Rect = (407., 452., 158., 30.);
 const EQ_OVERRIDE: Rect = (603., 452., 120., 30.);
-const THEME: Rect = (EDITOR_WIDTH - 114., 10., 96., 32.);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(EDITOR_WIDTH - 18., 10., 96., 32.);
+const THEME: Rect = WINDOW_BUTTONS.0;
+const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
 const SAG: Rect = (540., 274., 146., 26.);
 const MODEL_SWITCH: Rect = (512., 273., 184., 28.);
 const TREMOLO: Rect = (528., 273., 164., 28.);
@@ -150,6 +153,7 @@ enum Target {
     Tremolo,
     Peterson,
     Theme,
+    Fullscreen,
     Replay,
     Keyboard,
 }
@@ -296,6 +300,7 @@ impl PianoView {
             (EQ_OVERRIDE, Target::EqOverride),
             (EXTENDED, Target::Extended),
             (THEME, Target::Theme),
+            (FULLSCREEN, Target::Fullscreen),
         ] {
             if on(r) {
                 return Some(t);
@@ -477,6 +482,7 @@ impl PianoView {
             Some(Target::EqOverride) => "Unlock fixed EQ frequencies. Drag gold points sideways to tune them. Turn off to hear the factory frequencies without losing edits.",
             Some(Target::Extended) => "Extend the selected piano from its original keyboard to all 128 MIDI pitches.",
             Some(Target::Sag) => "Add power-supply sag to soften strong Wurli attacks.",
+            Some(Target::Fullscreen) => pleasant_ui::editor::FULLSCREEN_HELP,
             Some(Target::Theme) => "Cycle Dark, Light and Auto appearance.",
             Some(Target::Tremolo) => "Switch tremolo on or off. Rate and depth retain their settings.",
             Some(Target::Keyboard) => "Click or drag to play. Gold keys are pressed. Teal marks show notes held by a pedal.",
@@ -594,6 +600,7 @@ impl PianoView {
         d.editor_header(EDITOR_WIDTH, 52., "ELECTRIC PIANOS", 18., true);
         piano_menu::selector(d, p.instrument(), self.piano_menu_open);
         d.appearance_button(THEME, appearance.label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
         self.paint_instrument(d, target);
         self.paint_studio(d);
         self.paint_globals(d);
@@ -968,6 +975,7 @@ impl PianoView {
             Some(Target::Extended) => toggle(cx, &self.params.extended_notes),
             Some(Target::Sag) => toggle(cx, &self.params.rail_sag),
             Some(Target::Tremolo) => toggle(cx, self.tremolo()),
+            Some(Target::Fullscreen) => self.params.editor_state.toggle_fullscreen(),
             Some(Target::Theme) => {
                 prefs().toggle();
             }

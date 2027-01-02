@@ -33,7 +33,7 @@ fn brass_players_and_controls() {
         let name = h.preset.name;
         assert!(h.preset.tags.contains(&"Brass") && p.valid(), "{name}");
         assert_eq!(p.setup.name, name);
-        assert!(p.design.split_envelopes);
+        assert!(p.live.knobs[crate::patch::AMP_LINK] == 0.);
         assert_eq!(
             p.design.amp_routing.targets,
             crate::modulation::AmpTarget::ALL

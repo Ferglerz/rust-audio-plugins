@@ -511,7 +511,8 @@ fn modulator_cards_fill_the_module_and_appearance_aligns_with_its_edge() {
         first.3 > 40.0,
         "cards need breathing room above their meters"
     );
-    assert_eq!(APPEARANCE.0 + APPEARANCE.2, MOD_SURFACE.0 + MOD_SURFACE.2);
+    assert!(APPEARANCE.0 + APPEARANCE.2 < FULLSCREEN.0);
+    assert_eq!(FULLSCREEN.0 + FULLSCREEN.2, MOD_SURFACE.0 + MOD_SURFACE.2);
 }
 
 #[test]

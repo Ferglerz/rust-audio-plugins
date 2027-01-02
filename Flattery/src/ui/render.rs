@@ -60,6 +60,7 @@ impl FlatteryView {
         d.button_tinted(DELTA_BUTTON, "Delta", delta, COLORS[0]);
         d.button(BYPASS_BUTTON, "Bypass", bypassed, GOLD);
         d.appearance_button(THEME_BUTTON, appearance);
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
 
         let module = (
             16.0,

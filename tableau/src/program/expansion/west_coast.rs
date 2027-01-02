@@ -2,7 +2,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, DELAY, J_CHORUS, PHASER, REVERB},
+    effects::{ChorusMode, CHORUS, DELAY, PHASER, REVERB},
     patch::*,
     performance::{GlideMode, Mode, Priority},
     program::{Program, ShippedPreset},
@@ -163,7 +163,8 @@ fn build_101(p: &mut Program, i: usize) {
     p.live.depth[12][RELEASE] = 0.20;
 
     if i == 8 {
-        set_fx(&mut p.live.knobs, J_CHORUS, [0., 0.5, 0.5, 0.9, 0., 0.42]);
+        p.design.chorus_mode = ChorusMode::AnalogI;
+        set_fx(&mut p.live.knobs, CHORUS, [0.5, 0.5, 0.75, 0.9, 0., 0.42]);
         set_fx(&mut p.live.knobs, REVERB, [0.58, 0.54, 0.5, 0.88, 0.12, 0.22]);
     } else if matches!(i, 5 | 6 | 7) {
         set_fx(&mut p.live.knobs, DELAY, [0.43, 0.36, 0.78, 0.35, 0.65, 0.22]);
@@ -188,7 +189,7 @@ fn build_101(p: &mut Program, i: usize) {
                 sk[GLIDE] = (sk[GLIDE] + 0.16).min(0.55);
                 sd[1][POS_A] = 0.28;
                 sk[RATE_2] = hz(2.6);
-                set_fx(sk, J_CHORUS, [0.5, 0.5, 0.55, 0.92, 0., 0.38]);
+                set_fx(sk, CHORUS, [0.5, 0.55, 0.75, 0.92, 0., 0.38]);
             }
             _ => {
                 sk[DECAY] = ms(230.);

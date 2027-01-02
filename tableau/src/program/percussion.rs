@@ -115,7 +115,6 @@ pub(super) fn build(p: &mut Program, index: usize) {
     }
     // A quick cue change keeps the next attack intact. The mod wheel
     // blends the current stroke into scene 4 without changing cues.
-    p.fade = 0.04;
     p.routes[connection(4, 3)].depth = 1.;
     let mut gain = GAIN[index];
     // Narrow noise bands need more gain than the oscillator faders allow.
@@ -249,7 +248,7 @@ mod tests {
             let name = preset.name;
             assert_eq!(p.setup.name, name);
             assert!(preset.tags.contains(&"Percussion"), "{name}");
-            assert!(p.design.split_envelopes && p.valid(), "{name}");
+            assert!(p.live.knobs[crate::patch::AMP_LINK] == 0. && p.valid(), "{name}");
             assert_eq!(p.routes[connection(4, 3)].depth, 1., "{name}");
             for slot in 0..SLOTS.len() {
                 let s = p.bank.scene(slot).unwrap();

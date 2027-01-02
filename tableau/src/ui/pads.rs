@@ -340,9 +340,14 @@ impl Surface {
         let live = crate::studio::pick(f.values[key], names.len());
         let (x, y, w, _) = r;
         d.with_label_font(|d| d.text_centered(x + w / 2., y + 14., label, 12., TEXT));
-        choices::select(d, choice_button(r), names[manual], c, live != manual);
+        if key == 172 {
+            // Keep long shape names and the modulated readout inside the feedback row.
+            choices::select(d, (x, y + 21., w, 26.), names[manual], c, live != manual);
+        } else {
+            choices::select(d, choice_button(r), names[manual], c, live != manual);
+        }
         if live != manual {
-            d.text_centered(x + w / 2., y + 82., names[live], 11., c);
+            d.text_centered(x + w / 2., y + if key == 172 { r.3 - 4. } else { 82. }, names[live], 11., c);
         }
         true
     }

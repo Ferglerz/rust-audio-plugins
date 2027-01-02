@@ -50,7 +50,10 @@ pub(super) const FREQ_AXIS: [(f64, &str); 8] = [
     (5000.0, "5k"),
     (10000.0, "10k"),
 ];
-pub(super) const THEME_BUTTON: (f32, f32, f32, f32) = (32.0, FOOTER_BTN_Y, 88.0, 28.0);
+const WINDOW_BUTTONS: (pleasant_ui::layout::Rect, pleasant_ui::layout::Rect) =
+    pleasant_ui::layout::window_buttons(UI_W - 32., (HEADER_H - 28.) * 0.5, 88., 28.);
+pub(super) const THEME_BUTTON: pleasant_ui::layout::Rect = WINDOW_BUTTONS.0;
+pub(super) const FULLSCREEN: pleasant_ui::layout::Rect = WINDOW_BUTTONS.1;
 pub(super) const EQ2_ID_BASE: u64 = 10_000;
 pub(super) const SC_EQ_ID_BASE: u64 = 20_000;
 pub(super) const GRAPH_CLIP_W: f32 = EQ_W;
@@ -108,7 +111,7 @@ pub(super) fn tick_page_anim(progress: &Cell<f32>, target: f32, dt: f32) {
     progress.set(next);
 }
 
-pub(super) const PROCESS_BUTTON: (f32, f32, f32, f32) = (128.0, FOOTER_BTN_Y, 152.0, 28.0);
+pub(super) const PROCESS_BUTTON: (f32, f32, f32, f32) = (32.0, FOOTER_BTN_Y, 152.0, 28.0);
 
 pub(super) fn processing_menu_rect(resolution: bool) -> (f32, f32, f32, f32) {
     let r = if resolution {
@@ -122,7 +125,7 @@ pub(super) fn processing_menu_rect(resolution: bool) -> (f32, f32, f32, f32) {
 }
 
 pub(super) fn resolution_button_rect() -> (f32, f32, f32, f32) {
-    (288.0, FOOTER_BTN_Y, 104.0, 28.0)
+    (PROCESS_BUTTON.0 + PROCESS_BUTTON.2 + 8.0, FOOTER_BTN_Y, 104.0, 28.0)
 }
 
 pub(super) fn output_gain_rect() -> (f32, f32, f32, f32) {

@@ -144,6 +144,8 @@ impl FlatteryView {
 
                     if Self::inside(mouse_x, mouse_y, PRESET_BUTTON) {
                         self.preset_menu_open = true;
+                    } else if Self::inside(mouse_x, mouse_y, FULLSCREEN) {
+                        self.params.editor_state.toggle_fullscreen();
                     } else if Self::inside(mouse_x, mouse_y, THEME_BUTTON) {
                         prefs().toggle();
                     } else if Self::inside(mouse_x, mouse_y, BYPASS_BUTTON) {

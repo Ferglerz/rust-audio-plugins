@@ -5,6 +5,7 @@ use pleasant_ui::{LINE, MUTED, TEXT};
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum List {
     Presets,
+    OrbitPresets(bool),
     Active,
     Matrix,
     Inspector,
@@ -21,6 +22,7 @@ impl List {
     fn track(self) -> Rect {
         match self {
             Self::Presets => PRESET_TRACK,
+            Self::OrbitPresets(load_parts) => orbit_preset_track(load_parts),
             Self::Active => (854., 142., 16., 492.),
             Self::Matrix => (856., 135., 15., 444.),
             Self::Inspector => inspector::TRACK,
@@ -56,6 +58,25 @@ impl List {
 
 impl Surface {
     fn list_at(&self, x: f32, y: f32) -> Option<List> {
+        if self.orbit_expanded {
+            let lp = self.orbit_panels.load_parts;
+            let top = orbit_preset_list_top(lp);
+            if self.orbit_panels.presets
+                && point_in_rect(
+                    x,
+                    y,
+                    (
+                        ORBIT_PRESET_DRAWER.0,
+                        top,
+                        ORBIT_PRESET_DRAWER.2,
+                        ORBIT_PRESET_DRAWER.1 + ORBIT_PRESET_DRAWER.3 - top,
+                    ),
+                )
+            {
+                return Some(List::OrbitPresets(lp));
+            }
+            return None;
+        }
         if self.page != Page::Library && self.inspector.open && point_in_rect(x, y, inspector::LIST) {
             return Some(List::Inspector);
         }
@@ -77,6 +98,11 @@ impl Surface {
     fn metrics(&self, list: List) -> (usize, usize, usize) {
         match list {
             List::Presets => (self.browser.first, self.browser.entries.len(), PRESET_ROWS),
+            List::OrbitPresets(lp) => (
+                self.browser.first,
+                self.browser.entries.len(),
+                orbit_preset_rows(lp),
+            ),
             List::Active => (
                 self.active_first,
                 self.active_keys(&self.sound()).len(),
@@ -88,21 +114,28 @@ impl Surface {
                 self.inspector_keys().len(),
                 self.inspector.rows(),
             ),
-            List::Rack => (self.rack_first, UNITS, RACK_VISIBLE),
+            List::Rack => {
+                let layout = self.rack_layout();
+                let scroll = layout.clamp_scroll(self.rack_scroll).round() as usize;
+                let total = layout.total_height.ceil() as usize;
+                let visible = RACK_TRACK.3.round() as usize;
+                (scroll, total, visible)
+            }
         }
     }
     fn set_first(&mut self, list: List, first: usize) {
         match list {
-            List::Presets => self.browser.first = first,
+            List::Presets | List::OrbitPresets(_) => self.browser.first = first,
             List::Active => self.active_first = first,
             List::Matrix => self.matrix.scroll(first),
             List::Inspector => self.inspector.first = first,
             List::Rack => {
-                let first = first.min(UNITS.saturating_sub(RACK_VISIBLE));
-                if self.rack_first != first {
+                let layout = self.rack_layout();
+                let next = layout.clamp_scroll(first as f32);
+                if (self.rack_scroll - next).abs() > 0.5 {
                     self.highlight = None;
                     self.rack_motion.set(None);
-                    self.rack_first = first;
+                    self.rack_scroll = next;
                 }
             }
         }
@@ -145,12 +178,13 @@ impl Surface {
             WindowEvent::MouseScroll(_, dy) => {
                 let (first, total, visible) = self.metrics(list);
                 let limit = total.saturating_sub(visible);
+                let scale = if list == List::Rack { 36. } else { 1. };
                 let carry = self
                     .scroll
                     .wheel
                     .filter(|(last, _)| *last == list)
                     .map_or(0., |(_, n)| n);
-                let n = carry - dy;
+                let n = carry - dy * scale;
                 self.scroll.wheel = Some((list, n.fract()));
                 self.set_first(
                     list,

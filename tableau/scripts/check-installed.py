@@ -22,8 +22,10 @@ def channels():
     """Map DSP indices used by the test patches to the grouped automation layout."""
     source = (Path(__file__).resolve().parents[1] / "src/patch.rs").read_text()
     body = source.split("pub const DESTINATIONS:", 1)[1].split("= [", 1)[1].split("];", 1)[0]
-    layout = [int(v) for v in re.findall(r"\d+", re.sub(r"//.*", "", body.replace("IN_THRU_LEVEL", "181")))]
-    assert len(layout) == len(set(layout)) == 491
+    # Keep symbolic destinations intact, including array indices and offsets.
+    entries = [part.strip() for part in re.sub(r"//.*", "", body).split(",") if part.strip()]
+    layout = [int(key) if key.isdecimal() else key for key in entries]
+    assert len(layout) == len(set(layout)) == 528
     return {index: n for n, index in enumerate(layout)}
 
 
@@ -46,6 +48,51 @@ def routed_patch(initial):
     return routed
 
 
+def check_envelope_link(h):
+    """Exercise CC1 across one held note and compare against static endpoints."""
+    state = h.save_state()
+    assert state["version"] == "0.48.0"
+    assert "t48_scenes" in state["fields"] and "t48_modulators" in state["fields"]
+    for start in (13, 32, 36, 276):
+        for stage, value in enumerate((0., 0., 0.18, 0.25)):
+            knob(state, start + stage, value)
+    for key, value in [("LINK_ADSR", 0.), ("LINK_ADSR + 1", 0.),
+                       ("LINK_ADSR + 2", 0.85), ("LINK_ADSR + 3", 0.25)]:
+        knob(state, key, value)
+    # Isolate the blend from the factory wheel-to-cutoff assignment.
+    depth(state, 4, 10, 0.)
+    knob(state, "AMP_LINK", 0.)
+    depth(state, 4, "AMP_LINK", 1.)
+
+    def phrase(patch, positions):
+        h.load_state(patch)
+        levels = []
+        for i, position in enumerate(positions):
+            events = [midi(0, 0xB0, 1, position)]
+            if i == 0:
+                events.append(midi(1, 0x90, 60, 110))
+            samples = []
+            for step in range(16):
+                _, data, _ = block(h, 512, events=events if step == 0 else [], synth=True)
+                assert all(map(math.isfinite, data[0]))
+                if step >= 8:
+                    samples.extend(data[0])
+            levels.append(math.sqrt(statistics.mean(x*x for x in samples)))
+        return levels
+
+    sweep = [0, 64, 127, 0]
+    levels = phrase(state, sweep)
+    saved = h.save_state()
+    assert levels == phrase(saved, sweep)
+    assert levels[0] < levels[1] < levels[2] and levels[3] < levels[1], levels
+    for value in (0., 1.):
+        static = deepcopy(saved)
+        knob(static, "AMP_LINK", value)
+        depth(static, 4, "AMP_LINK", 0.)
+        assert phrase(static, [0]) == phrase(saved, [int(value * 127)])
+    print("Verified amp envelope endpoints, CC1 sweep, return and state reload.")
+
+
 def check(h, engines_only=False):
     assert samples(h, "latency") == 12
     assert len(set(h.ids.values())) == len(h.ids) == h.params.count(h.ptr)
@@ -66,14 +113,14 @@ def check(h, engines_only=False):
     direct = chord(initial)
     probe = deepcopy(initial)
     depth(probe, 3, 31, -0.4)
-    design = json.loads(probe["fields"]["t47_modulators"])
+    design = json.loads(probe["fields"]["t48_modulators"])
     assert [g["mode"] for g in design["gestures"]] == ["Direct"] * 3
     velocity = design["gestures"][2]
     velocity["formula"] = "1-v"
     renders = []
     for mode in ("Direct", "Shaped", "Formula"):
         velocity["mode"] = mode
-        probe["fields"]["t47_modulators"] = json.dumps(design)
+        probe["fields"]["t48_modulators"] = json.dumps(design)
         result = chord(probe)
         assert result == chord(h.save_state()), mode
         renders.append(result)
@@ -96,7 +143,7 @@ def check(h, engines_only=False):
     basic["fields"]["t47_source-library"] = json.dumps(library)
     for key in (9, 46):
         knob(basic, key, 0.)
-    for key in (488, 491, 494):
+    for key in ("OSC_TRACK[0]", "OSC_TRACK[1]", "OSC_TRACK[2]"):
         assert initial["params"][f"t47_v_{CHANNEL[key]+1}"] == {"f32": 1.0}
     def compare(patches):
         fingerprints = set()
@@ -105,10 +152,11 @@ def check(h, engines_only=False):
             assert data == chord(h.save_state())
             fingerprints.add(tuple(data))
         assert len(fingerprints) == len(patches)
-    for key in (495, 496, 497):
+    for key in ("OSC_SYMMETRY[0]", "OSC_SYMMETRY[1]", "OSC_SYMMETRY[2]"):
         assert initial["params"][f"t47_v_{CHANNEL[key]+1}"] == {"f32": 0.5}
     # Check both directions against the same audible carrier without modulation.
-    for level, keys in [(0., (498, 505, 512)), (0.6, (501, 508, 515))]:
+    for level, keys in [(0., ("NOISE_PM", "NOISE_FM", "NOISE_RING")),
+                        (0.6, ("NOISE_PM + 3", "NOISE_FM + 3", "NOISE_RING + 3"))]:
         carrier = deepcopy(initial)
         knob(carrier, 221, level)
         knob(carrier, 85, 1.)
@@ -136,7 +184,7 @@ def check(h, engines_only=False):
     skew = []
     for amount in (0.15, 0.5, 0.85):
         patch = deepcopy(basic)
-        knob(patch, 495, amount)
+        knob(patch, "OSC_SYMMETRY[0]", amount)
         skew.append(patch)
     compare(skew)
 
@@ -184,7 +232,7 @@ def check(h, engines_only=False):
             ("Last", "Time", "Always")]:
         patch = deepcopy(basic)
         knob(patch, 139, 0.16)
-        knob(patch, 13, 0.35)
+        knob(patch, "LINK_ADSR", 0.35)
         setup = dict(performance, mode="Legato", priority=priority, glide_mode=glide,
                      retrigger=[retrigger, "Hold", "Follow", "Always"])
         patch["fields"]["t47_performance"] = json.dumps(setup)
@@ -208,7 +256,7 @@ def check(h, engines_only=False):
     for x, y, tracking in [(0,0,1), (1,0,1), (0,1,1), (1,1,1),
                            (0.35,0.75,1), (0.35,0.75,0.5), (0.35,0.75,0)]:
         shape = deepcopy(basic)
-        for key, value in [(486, x), (487, y), (488, tracking)]:
+        for key, value in [("WAVE_X[0]", x), ("WAVE_Y[0]", y), ("OSC_TRACK[0]", tracking)]:
             knob(shape, key, float(value))
         shapes.append(shape)
     compare(shapes)
@@ -235,9 +283,9 @@ def check(h, engines_only=False):
         patch = deepcopy(basic)
         knob(patch, 4, 0.)
         knob(patch, 221, 0.7)
-        design = json.loads(patch["fields"]["t47_modulators"])
+        design = json.loads(patch["fields"]["t48_modulators"])
         design["input"]["aux_send"] = colour
-        patch["fields"]["t47_modulators"] = json.dumps(design)
+        patch["fields"]["t48_modulators"] = json.dumps(design)
         noise.append(patch)
     compare(noise)
     print("Verified waveform mixing, tracking, J Chorus modes, drive types and Feed colours.")
@@ -251,9 +299,9 @@ def check(h, engines_only=False):
     knob(stack, 446, .5)
     mixed = chord(stack)
     assert len({tuple(poly), tuple(lanes), tuple(mixed)}) == 3
-    design = json.loads(stack["fields"]["t47_modulators"])
+    design = json.loads(stack["fields"]["t48_modulators"])
     design["offsets"][11][0] = .5
-    stack["fields"]["t47_modulators"] = json.dumps(design)
+    stack["fields"]["t48_modulators"] = json.dumps(design)
     edited = chord(stack)
     assert edited != mixed and chord(h.save_state()) == edited
     for key in (222, 417, 420, 423, 426, 429):
@@ -295,7 +343,7 @@ def check(h, engines_only=False):
     motion = chord(routed)
     assert motion != direct
     restored = h.save_state()
-    assert restored["fields"]["t47_scenes"] == initial["fields"]["t47_scenes"]
+    assert restored["fields"]["t48_scenes"] == initial["fields"]["t48_scenes"]
     assert chord(restored) == motion
     state_value(restored, "t47_mb_28", True)
     assert chord(restored) != motion
@@ -353,9 +401,9 @@ def check(h, engines_only=False):
         state_value(patch, f"t47_md_{key}", 1.)
         wet = chord(patch)
         assert wet != direct and chord(h.save_state()) == wet
-        design = json.loads(patch["fields"]["t47_modulators"])
+        design = json.loads(patch["fields"]["t48_modulators"])
         design["scene_via"][src][3] = 10  # Macro 1
-        patch["fields"]["t47_modulators"] = json.dumps(design)
+        patch["fields"]["t48_modulators"] = json.dumps(design)
         assert chord(patch) == direct
         state_value(patch, "t47_macro_1", 1.)
         assert chord(patch) == wet
@@ -365,9 +413,9 @@ def check(h, engines_only=False):
     state_value(conditioned, "t47_md_99", 1.)
     state_value(conditioned, "t47_mn_99", True)
     unfiltered = chord(conditioned)
-    design = json.loads(conditioned["fields"]["t47_modulators"])
+    design = json.loads(conditioned["fields"]["t48_modulators"])
     design["timing"][0] = dict(key=1+19*(len(CHANNEL)+5)+len(CHANNEL)+3, time=6, steps=4)
-    conditioned["fields"]["t47_modulators"] = json.dumps(design)
+    conditioned["fields"]["t48_modulators"] = json.dumps(design)
     filtered = chord(conditioned)
     assert filtered != unfiltered and filtered == chord(h.save_state())
 
@@ -375,24 +423,24 @@ def check(h, engines_only=False):
     state_value(custom, "t47_md_4", 1.0)
     heard = chord(custom)
     assert heard != direct and chord(h.save_state()) == heard
-    design = json.loads(custom["fields"]["t47_modulators"])
+    design = json.loads(custom["fields"]["t48_modulators"])
     design["scene"][0][3] = 1
-    custom["fields"]["t47_modulators"] = json.dumps(design)
+    custom["fields"]["t48_modulators"] = json.dumps(design)
     assert chord(custom) != heard
 
     # Reopen an edited slot and verify its name, sound, and inherited controls.
     saved = deepcopy(initial)
-    bank = json.loads(saved["fields"]["t47_scenes"])
+    bank = json.loads(saved["fields"]["t48_scenes"])
     bank["slots"][4] = deepcopy(bank["slots"][2])
     bank["slots"][4]["name"] = "Copy"
-    saved["fields"]["t47_scenes"] = json.dumps(bank)
+    saved["fields"]["t48_scenes"] = json.dumps(bank)
     state_value(saved, "t47_cue", 5)
     assert chord(saved) == tine
     reopened = h.save_state()
-    assert json.loads(reopened["fields"]["t47_scenes"])["slots"][4]["name"] == "Copy"
+    assert json.loads(reopened["fields"]["t48_scenes"])["slots"][4]["name"] == "Copy"
     assert chord(reopened) == tine
     bank["slots"][4]["sound"]["knobs"][CHANNEL[31]] = 0.42
-    saved["fields"]["t47_scenes"] = json.dumps(bank)
+    saved["fields"]["t48_scenes"] = json.dumps(bank)
     quieter = chord(saved)
     assert max(map(abs, quieter)) < max(map(abs, tine)) * 0.4
 
@@ -443,9 +491,9 @@ def check(h, engines_only=False):
 
     rack = effect_patch(filter_patch(source_patch(initial)))
     normal = chord(rack)
-    design = json.loads(rack["fields"]["t47_modulators"])
+    design = json.loads(rack["fields"]["t48_modulators"])
     design["order"].reverse()
-    rack["fields"]["t47_modulators"] = json.dumps(design)
+    rack["fields"]["t48_modulators"] = json.dumps(design)
     reversed_audio = chord(rack)
     assert normal != reversed_audio and chord(h.save_state()) == reversed_audio
 
@@ -485,7 +533,7 @@ def check(h, engines_only=False):
         data = chord(modified)
         assert data != before and data == chord(h.save_state()), index
 
-    bank = json.loads(initial["fields"]["t47_scenes"])
+    bank = json.loads(initial["fields"]["t48_scenes"])
     assert len(bank["slots"]) == 5
     assert all(len(scene["sound"]["knobs"]) == len(CHANNEL) for scene in bank["slots"])
     assert "base" not in bank
@@ -503,31 +551,31 @@ def check_stereo(h, routed, pads=False, files=False):
         other["pcm"].reverse()
         other["name"] = "Reverse strike.wav"
         library["pool"].append(other)
-        design = json.loads(stress["fields"]["t47_modulators"])
+        design = json.loads(stress["fields"]["t48_modulators"])
         snap = dict(tables=library["tables"], lfos=design["lfos"],
                     curves=design["curves"], order=design["order"])
         for cue, sample in [(1, 0), (4, 1)]:
             library["snapshots"][cue-1] = snap
             library["files"][cue][0] = sample
         stress["fields"]["t47_source-library"] = json.dumps(library)
-        bank = json.loads(stress["fields"]["t47_scenes"])
+        bank = json.loads(stress["fields"]["t48_scenes"])
         for index, amount in [(210, 1.), (219, 0.9)]:
             knob(stress, index, amount)
             for scene in bank["slots"]:
                 scene["sound"]["knobs"][CHANNEL[index]] = amount
-        stress["fields"]["t47_scenes"] = json.dumps(bank)
+        stress["fields"]["t48_scenes"] = json.dumps(bank)
     if pads:
         # Both filter blends at 50%, all four cores sounding in each.
         # Enable the Soft/Fold bridge on all three oscillators too.
-        bank = json.loads(stress["fields"]["t47_scenes"])
+        bank = json.loads(stress["fields"]["t48_scenes"])
         for key in (155, 162, 332, 333, 337, 338, 322, 323, 324):
             for scene in bank["slots"]:
                 scene["sound"]["knobs"][CHANNEL[key]] = 0.5
             knob(stress, key, 0.5)
-        stress["fields"]["t47_scenes"] = json.dumps(bank)
-    design = json.loads(stress["fields"]["t47_modulators"])
+        stress["fields"]["t48_scenes"] = json.dumps(bank)
+    design = json.loads(stress["fields"]["t48_modulators"])
     design["lfos"][0]["stereo"] = 2
-    stress["fields"]["t47_modulators"] = json.dumps(design)
+    stress["fields"]["t48_modulators"] = json.dumps(design)
     state_value(stress, "t47_md_28", 0.65)
     state_value(stress, "t47_mn_28", True)
     h.load_state(stress)
@@ -651,20 +699,20 @@ def check_expression(h, initial):
 
 def demo_patch(state):
     state = deepcopy(state)
-    design = json.loads(state["fields"]["t47_modulators"])
+    design = json.loads(state["fields"]["t48_modulators"])
     lfo = design["lfos"][0]
     lfo.update(custom=True, division=6, count=6)
     for i, (x, y, bend) in enumerate([(0, -1, -0.45), (0.125, 1, 0.45),
                                      (0.4, -0.6, -0.45), (0.66, 0.72, 0.45),
                                      (0.79, -0.8, 0), (1, -1, 0)]):
         lfo["points"][i] = dict(x=x, y=y, bend=bend)
-    state["fields"]["t47_modulators"] = json.dumps(design)
+    state["fields"]["t48_modulators"] = json.dumps(design)
     return state
 
 
 def source_patch(state):
     state = deepcopy(state)
-    bank = json.loads(state["fields"]["t47_scenes"])
+    bank = json.loads(state["fields"]["t48_scenes"])
     for key, value in {42: 0.38, 46: 0.36, 47: 0.13, 59: 0.67, 60: 0.16,
                        61: 0.88, 62: 0.32, 63: 0.22}.items():
         knob(state, key, value)
@@ -674,7 +722,7 @@ def source_patch(state):
         edits = bank["slots"][slot + 1]["sound"]
         edits["knobs"][CHANNEL[42]] = position
         edits["knobs"][CHANNEL[63]] = warp
-    state["fields"]["t47_scenes"] = json.dumps(bank)
+    state["fields"]["t48_scenes"] = json.dumps(bank)
     library = json.loads(state["fields"]["t47_source-library"])
     # Original struck-tone transient at C4.
     pcm = []
@@ -699,7 +747,7 @@ def source_patch(state):
 
 def filter_patch(state):
     state = deepcopy(state)
-    bank = json.loads(state["fields"]["t47_scenes"])
+    bank = json.loads(state["fields"]["t48_scenes"])
     # Separate the strike and the bright unison layer from A and B.
     for key, value in {70: 0.33, 71: 0.42, 72: 1., 73: 0.35, 74: 0.65,
                        75: 1/3, 78: 0.87, 79: 0.21, 80: 0.35,
@@ -713,16 +761,16 @@ def filter_patch(state):
     ]:
         for key, value in edits.items():
             bank["slots"][slot + 1]["sound"]["knobs"][CHANNEL[key]] = value
-    state["fields"]["t47_scenes"] = json.dumps(bank)
+    state["fields"]["t48_scenes"] = json.dumps(bank)
     return state
 
 
 def effect_patch(state):
     state = deepcopy(state)
-    bank = json.loads(state["fields"]["t47_scenes"])
-    design = json.loads(state["fields"]["t47_modulators"])
+    bank = json.loads(state["fields"]["t48_scenes"])
+    design = json.loads(state["fields"]["t48_modulators"])
     design["order"] = [0, 11, 1, 2, 5, 3, 4, 6, 7, 8, 9, 10]
-    state["fields"]["t47_modulators"] = json.dumps(design)
+    state["fields"]["t48_modulators"] = json.dumps(design)
     # Light stereo movement, dotted eighth echoes at 120 BPM, a diffuse room.
     for key, value in {
             96: 1., 95: 0.22, 102: 0.13, 103: 1., 109: 0.08, 110: 1.,
@@ -739,7 +787,7 @@ def effect_patch(state):
             bank["slots"][slot + 1]["sound"]["knobs"][CHANNEL[key]] = value
     bank["slots"][3]["sound"]["depth"][1][CHANNEL[98]] = 0.27
     bank["slots"][2]["sound"]["depth"][5][CHANNEL[127]] = 0.13
-    state["fields"]["t47_scenes"] = json.dumps(bank)
+    state["fields"]["t48_scenes"] = json.dumps(bank)
     return state
 
 
@@ -757,7 +805,7 @@ def performance_patch(state):
                 for h in range(1, 33))
             for i in range(1024)]
     state["fields"]["t47_source-library"] = json.dumps(library)
-    design = json.loads(state["fields"]["t47_modulators"])
+    design = json.loads(state["fields"]["t48_modulators"])
     design["pad"]["path"] = [[0.5 + 0.39*math.cos(math.tau*i/31),
                                0.5 + 0.34*math.sin(2*math.tau*i/31)] for i in range(32)]
     design["pad"]["count"] = 32
@@ -769,10 +817,10 @@ def performance_patch(state):
     shapes[2].update(mode=1, division=6)
     shapes[1]["points"][1].update(x=0.08, bend=0.95)
     shapes[3]["points"][1].update(x=0.32, y=0.6)
-    state["fields"]["t47_modulators"] = json.dumps(design)
+    state["fields"]["t48_modulators"] = json.dumps(design)
     state["fields"]["t47_performance"] = json.dumps(setup)
     state_value(state, "t47_md_67", 0.55)
-    bank = json.loads(state["fields"]["t47_scenes"])
+    bank = json.loads(state["fields"]["t48_scenes"])
     bank["slots"][3]["sound"]["knobs"][CHANNEL[62]] = 0.96
     bank["slots"][2]["sound"]["knobs"][CHANNEL[62]] = 0.04
     source_count = len(bank["slots"][0]["sound"]["depth"])
@@ -802,7 +850,7 @@ def performance_patch(state):
     for scene in bank["slots"]:
         scene["sound"]["depth"][14][CHANNEL[11]] = 0.42
     depth(state, 14, 11, 0.42)
-    state["fields"]["t47_scenes"] = json.dumps(bank)
+    state["fields"]["t48_scenes"] = json.dumps(bank)
     return state
 
 
@@ -879,6 +927,7 @@ def demo(h, path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", type=Path)
+    parser.add_argument("--envelope-link", action="store_true", help="Check amp envelope blending with MIDI CC1")
     parser.add_argument("--engines", action="store_true", help="Check the four new oscillator engines and state reload")
     parser.add_argument("--stress", action="store_true",
                         help="Run only the automated 16-voice stereo benchmark")
@@ -889,7 +938,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     host = Harness(BINARY, b"com.fergler.tableau", RATE)
     try:
-        if args.stress or args.stress_pads or args.stress_files:
+        if args.envelope_link:
+            check_envelope_link(host)
+        elif args.stress or args.stress_pads or args.stress_files:
             check_stereo(host, routed_patch(host.save_state()), pads=args.stress_pads, files=args.stress_files)
         else:
             check(host, engines_only=args.engines)

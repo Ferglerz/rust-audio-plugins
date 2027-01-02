@@ -774,8 +774,8 @@ pub(super) fn draw(
             d.line(end, y - 6., end, y + 6., c, 2.3);
         }
         SerialArrow => {
-            let col = if v > 0.005 { c } else { LINE };
-            d.line(x, y, x + w, y, LINE, 1.4);
+            let col = if v > 0.005 { c } else { MUTED };
+            d.line(x, y, x + w, y, LINE, 2.);
             if v > 0.005 {
                 d.line(x, y, end, y, col, 2.4);
             }

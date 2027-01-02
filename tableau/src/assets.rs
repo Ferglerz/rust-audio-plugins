@@ -569,6 +569,8 @@ pub struct Timbre {
     pub lfos: [crate::modulation::Lfo; 2],
     pub curves: crate::modulation::Curves,
     pub order: crate::effects::Order,
+    #[serde(default)]
+    pub chorus_mode: crate::effects::ChorusMode,
 }
 impl Timbre {
     pub fn apply(&self, d: &mut crate::modulation::Design) {
@@ -576,6 +578,7 @@ impl Timbre {
         d.lfos = self.lfos;
         d.curves = self.curves;
         d.order = self.order;
+        d.chorus_mode = self.chorus_mode;
     }
 }
 impl Library {
@@ -588,6 +591,7 @@ impl Library {
             lfos: d.lfos,
             curves: d.curves,
             order: d.order,
+            chorus_mode: d.chorus_mode,
         }));
     }
     pub fn snapshot(&self, cue: usize) -> Option<&Timbre> {

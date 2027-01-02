@@ -3,7 +3,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, COMP, DELAY, J_CHORUS, PHASER, REVERB, SHAPER, STEREOIZER},
+    effects::{ChorusMode, CHORUS, COMP, DELAY, PHASER, REVERB, SHAPER, STEREOIZER},
     patch::*,
     performance::{GlideMode, Mode},
     program::{Program, ShippedPreset},
@@ -354,7 +354,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             set_curve_env(p, ENV5, &[(0., 0., 0.), (0.02, 1., -0.75), (0.38, 0.12, 0.), (1., 0., 0.)], 0.32, 0, 2, 2, 1, false);
             p.live.depth[ENV5][CUTOFF] = 0.44;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.28;
-            set_fx(&mut p.live.knobs, J_CHORUS, [0., 0.5, 0.48, 0.85, 0., 0.30]);
+            p.design.chorus_mode = ChorusMode::AnalogI;
+            set_fx(&mut p.live.knobs, CHORUS, [0.5, 0.48, 0.75, 0.85, 0., 0.30]);
         }
         15 => {
             // Berlin School Pulse (Tangerine Dream formula step sequence)
@@ -471,7 +472,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.depth[8][POS_B + 1] = 0.22 / 48.;
             set_all_adsr(&mut p.live.knobs, [18., 2200., 0.46, 1150.], [28., 2400., 0.42, 1250.], [6., 120., 0., 60.], [6., 80., 0., 40.]);
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.24;
-            set_fx(&mut p.live.knobs, J_CHORUS, [0.5, 0.55, 0.62, 0.96, 0.12, 0.58]);
+            p.design.chorus_mode = ChorusMode::AnalogII;
+            set_fx(&mut p.live.knobs, CHORUS, [0.55, 0.62, 0.72, 0.96, 0.12, 0.58]);
             set_fx(&mut p.live.knobs, REVERB, [0.88, 0.84, 0.58, 0.94, 0.18, 0.42]);
         }
         22 => {
@@ -553,7 +555,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             set_curve_env(p, ENV5, &[(0., 0., 0.), (0.04, 1., -0.7), (0.45, 0.14, 0.), (1., 0., 0.)], 0.44, 0, 0, 2, 1, false);
             p.live.depth[ENV5][CUTOFF] = 0.34;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.28;
-            set_fx(&mut p.live.knobs, J_CHORUS, [0., 0.48, 0.52, 0.90, 0., 0.36]);
+            p.design.chorus_mode = ChorusMode::AnalogI;
+            set_fx(&mut p.live.knobs, CHORUS, [0.48, 0.52, 0.75, 0.90, 0., 0.36]);
             set_fx(&mut p.live.knobs, DELAY, [0.48, 0.42, 0.84, 0.38, 0.58, 0.24]);
             set_fx(&mut p.live.knobs, REVERB, [0.68, 0.64, 0.54, 0.90, 0.14, 0.26]);
         }
@@ -602,7 +605,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             p.live.knobs[RATE_1] = hz(4.6);
             p.live.depth[0][POS_A] = 0.34;
             p.live.depth[MOD_WHEEL][CUTOFF] = 0.26;
-            set_fx(&mut p.live.knobs, J_CHORUS, [1.0, 0.55, 0.65, 0.94, 0., 0.52]); // I+II thick hoover chorus!
+            p.design.chorus_mode = ChorusMode::AnalogDual;
+            set_fx(&mut p.live.knobs, CHORUS, [0.55, 0.65, 0.75, 0.94, 0., 0.52]); // Analog Dual thick hoover chorus!
         }
     }
 

@@ -7,6 +7,7 @@ pub(super) struct Destination {
     pub name: String,
     pub state: String,
     pub control: bool,
+    pub silent: bool,
     pub hit: Hit,
 }
 
@@ -27,7 +28,12 @@ impl InputControl {
     }
 
     pub(super) fn anchor(self, ui: &Surface, x: f32, y: f32) -> Option<Rect> {
-        let row = || insert_slot(ui.rack_first, x, y).map(|i| i - ui.rack_first);
+        let row_top = || {
+            let layout = ui.rack_layout();
+            let scroll = layout.clamp_scroll(ui.rack_scroll);
+            let slot = layout.slot_at(scroll, x, y)?;
+            Some(layout.row_rect(slot, scroll).1)
+        };
         Some(match self {
             Self::Channel(b) => audio_bus_channel(b),
             Self::Feature(b) => audio_bus_feature(b),
@@ -36,8 +42,8 @@ impl InputControl {
             Self::AuxSend => AUDIO_AUX_SEND_BTN,
             Self::BodyExcite => AUDIO_BODY_EXCITE_BTN,
             Self::VocRouting => VOC_ROUTING_BTN,
-            Self::ScSource | Self::SpectralMode => rack_mode_chip(row()?),
-            Self::SpectralSource => rack_source(row()?),
+            Self::ScSource | Self::SpectralMode => rack_mode_chip_in(row_top()?),
+            Self::SpectralSource => rack_source_in(row_top()?),
             _ => return None,
         })
     }
@@ -60,7 +66,7 @@ impl InputControl {
     pub(super) fn help(self) -> &'static str {
         match self {
             Self::Channel(_) => "Choose stereo, a mono sum, one channel or swapped channels before analysis and capture.",
-            Self::Feature(_) => "Choose the feature that drives this bus’s modulation routes. Drag the mod handle to a destination.",
+            Self::Feature(_) => "Choose the analysis feature (Envelope, Transient, Brightness, Pitch, Width) extracted from this bus to drive Main/Aux mod routes. Drag the dotted handle or the matching source in the left rail to a destination.",
             Self::StereoEnv(_) => "Track left and right envelopes independently for stereo modulation.",
             Self::FreezeRing(_) => "Preview up to two seconds of this bus. Choose an oscillator and Sample or Table before applying.",
             Self::Trigger(0) => "MIDI notes start voices. The direct Main send works with no notes.",
@@ -120,10 +126,12 @@ impl Surface {
             }
         };
         let mut audio = |name: String, state: String, hit| {
+            let silent = matches!(state.as_str(), "Silent" | "No bus" | "Level 0%" | "Off");
             links.push(Destination {
                 name,
                 state,
                 control: false,
+                silent,
                 hit,
             });
         };
@@ -212,6 +220,7 @@ impl Surface {
                 name: "Voice trigger".into(),
                 state: trigger.into(),
                 control: true,
+                silent: activity != "Signal",
                 hit: Hit::Reveal(Value::Knob(IN_GATE_THRESH)),
             });
         }
@@ -219,32 +228,48 @@ impl Surface {
             if depth.abs() < 1e-5 || retired(i) {
                 continue;
             }
-            let mode = if design.modifiers.get(source, i) & crate::modulation::MUTE != 0 {
+            let muted = design.modifiers.get(source, i) & crate::modulation::MUTE != 0;
+            let mode = if muted {
                 "Muted"
             } else if p.knobs[AUDIO_EXT_MAIN + bus] > 0.0001 && crate::audio_rate::supports(i) {
                 "Audio rate"
             } else {
                 input.buses[bus].feature.label()
             };
+            let bus_idle = !muted && activity != "Signal";
+            let state = if bus_idle {
+                format!("{mode} {:+.0}% · {activity}", 100. * depth)
+            } else {
+                format!("{mode} {:+.0}%", 100. * depth)
+            };
             links.push(Destination {
                 name: self.destination_name(i).into(),
-                state: format!("{mode} {:+.0}%", 100. * depth),
+                state,
                 control: true,
+                silent: muted || bus_idle,
                 hit: Hit::Reveal(Value::Depth(source, i)),
             });
         }
         for (i, name) in SLOTS.iter().enumerate() {
             let route = self.route(source, i);
             if route.depth != 0. {
-                let mode = if route.bypass {
+                let muted = route.bypass;
+                let mode = if muted {
                     "Muted"
                 } else {
                     input.buses[bus].feature.label()
                 };
+                let bus_idle = !muted && activity != "Signal";
+                let state = if bus_idle {
+                    format!("{mode} {:+.0}% · {activity}", 100. * route.depth)
+                } else {
+                    format!("{mode} {:+.0}%", 100. * route.depth)
+                };
                 links.push(Destination {
                     name: format!("Scene {name}"),
-                    state: format!("{mode} {:+.0}%", 100. * route.depth),
+                    state,
                     control: true,
+                    silent: muted || bus_idle,
                     hit: Hit::Reveal(Value::SceneDepth(source, i)),
                 });
             }
@@ -256,40 +281,53 @@ impl Surface {
         let over = |r| point_in_rect(x, y, r);
         let action = |a| Hit::InputAction(a);
         let knob = |k| Hit::Value(Value::Knob(k));
-        for (bus, &(left, _, width, _)) in AUDIO_BUS_CARD.iter().enumerate() {
+        for (bus, card) in AUDIO_BUS_CARD.into_iter().enumerate() {
+            if !over(card) {
+                continue;
+            }
             for (r, h) in [
                 (audio_bus_gain(bus), knob(IN_MAIN_GAIN + 2 * bus)),
                 (audio_bus_width(bus), knob(IN_MAIN_WIDTH + 2 * bus)),
-                (audio_bus_rate(bus), knob(AUDIO_EXT_MAIN + bus)),
-                (audio_bus_handle(bus), Hit::Source(MAIN_MOD + bus)),
                 (audio_bus_channel(bus), action(InputControl::Channel(bus))),
-                (audio_bus_feature(bus), action(InputControl::Feature(bus))),
-                (audio_bus_stereo(bus), action(InputControl::StereoEnv(bus))),
                 (audio_bus_freeze(bus), action(InputControl::FreezeRing(bus))),
             ] {
                 if over(r) {
                     return Some(h);
                 }
             }
-            if y >= 485. && (left..left + width).contains(&x) {
+            if over(audio_disclosure(bus)) || self.input_pages[bus].is_some() {
                 let f = *self.monitor.frame.read();
                 let links = self.destinations(&self.display_patch(&f), &f, bus);
-                let last = links.len().saturating_sub(1) / AUDIO_ROWS;
-                let page = self.input_pages[bus].min(last);
-                if page > 0 && over(audio_page(bus, false)) {
-                    return Some(Hit::InputLinks(bus, false));
+                if !links.is_empty() {
+                    if let Some(page) = self.input_pages[bus] {
+                        let last = (links.len() - 1) / AUDIO_ROWS;
+                        let page = page.min(last);
+                        if last > 0 {
+                            if over(audio_page(bus, false)) {
+                                return (page > 0).then_some(Hit::InputLinks(bus, false));
+                            }
+                            if over(audio_page(bus, true)) {
+                                return (page < last).then_some(Hit::InputLinks(bus, true));
+                            }
+                        }
+                        if !over(audio_disclosure(bus)) {
+                            return links.chunks(AUDIO_ROWS).nth(page)?.iter().enumerate()
+                                .find(|(i, _)| over(audio_destination(bus, *i)))
+                                .map(|(_, link)| link.hit);
+                        }
+                    }
+                    return Some(Hit::InputDestinations(bus));
                 }
-                if page < last && over(audio_page(bus, true)) {
-                    return Some(Hit::InputLinks(bus, true));
-                }
-                return links
-                    .iter()
-                    .skip(page * AUDIO_ROWS)
-                    .take(AUDIO_ROWS)
-                    .enumerate()
-                    .find(|(i, _)| over(audio_destination(bus, *i)))
-                    .map(|(_, link)| link.hit);
             }
+            return [
+                (audio_bus_rate(bus), knob(AUDIO_EXT_MAIN + bus)),
+                (audio_bus_handle(bus), Hit::Source(MAIN_MOD + bus)),
+                (audio_bus_feature(bus), action(InputControl::Feature(bus))),
+                (audio_bus_stereo(bus), action(InputControl::StereoEnv(bus))),
+            ]
+            .into_iter()
+            .find(|(r, _)| over(*r))
+            .map(|(_, h)| h);
         }
         for i in 0..3 {
             if over(audio_trigger(i)) {

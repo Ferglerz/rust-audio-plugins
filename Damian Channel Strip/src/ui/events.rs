@@ -118,6 +118,11 @@ impl StripView {
                 }
                 WindowEvent::MouseDown(MouseButton::Left) => {
                     cx.focus();
+                    if inside(x, y, FULLSCREEN) {
+                        self.params.editor_state.toggle_fullscreen();
+                        cx.needs_redraw();
+                        return;
+                    }
                     if inside(x, y, THEME_BUTTON) {
                         preferences::toggle();
                         cx.needs_redraw();

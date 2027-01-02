@@ -1,7 +1,7 @@
 //! The selected tab on the left shares its outline with the editor on the right.
 use super::*;
 
-fn draw_power(d: &mut Draw, power: Rect, ink: Ink, bypass: bool) {
+pub(super) fn draw_power(d: &mut Draw, power: Rect, ink: Ink, bypass: bool) {
     let (cx, cy) = (power.0 + 12., power.1 + 13.);
     if d.is_hovered(power) {
         d.circle(cx, cy, 11., tint(ink, 0.17), true);
@@ -258,7 +258,7 @@ impl Surface {
         let contour = &points[..count];
         let radius = pleasant_ui::theme::RADII.panel;
         d.fill_rounded_poly(contour, radius, PANEL);
-        d.stroke_rounded_poly(contour, radius, ink, 1.5);
+        d.stroke_rounded_poly(contour, radius, selection_outline(ink), 1.5);
     }
 
     pub(super) fn oscillators(&self, selected: usize, d: &mut Draw, p: &Patch, f: &Frame) {

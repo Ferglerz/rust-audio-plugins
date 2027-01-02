@@ -3,8 +3,142 @@ use nih_plug::prelude::FloatParam;
 use nih_plug_vizia::widgets::util::ModifiersExt;
 use pleasant_ui::param;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GalaxyDragSource {
+    Atlas,
+    BankSelector,
+    GalaxyButton,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Diagonal-safe drag axis lock: supports both horizontal and vertical drags
+/// (with up equivalent to right), prevents diagonal double-speed, ignores small
+/// incidental orthogonal wobble (including near clamped ends), and unlocks/relocks
+/// when the user deliberately switches direction (e.g. left then up).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AxisLock {
+    last: (f32, f32),
+    axis: Option<DragAxis>,
+    acc_x: f32,
+    acc_y: f32,
+    ortho: f32,
+    along: f32,
+}
+
+impl AxisLock {
+    pub(super) fn reset(&mut self, pos: (f32, f32)) {
+        *self = Self {
+            last: pos,
+            axis: None,
+            acc_x: 0.,
+            acc_y: 0.,
+            ortho: 0.,
+            along: 0.,
+        };
+    }
+
+    pub(super) fn step(&mut self, x: f32, y: f32) -> f32 {
+        let dx = x - self.last.0;
+        let dy = self.last.1 - y; // up == right
+        self.last = (x, y);
+        if dx == 0. && dy == 0. {
+            return 0.;
+        }
+        match self.axis {
+            None => {
+                // Pure single-axis input responds immediately without lag.
+                if dy == 0. {
+                    self.acc_x += dx;
+                    if self.acc_x.abs() >= 4. {
+                        self.axis = Some(DragAxis::Horizontal);
+                    }
+                    return dx;
+                }
+                if dx == 0. {
+                    self.acc_y += dy;
+                    if self.acc_y.abs() >= 4. {
+                        self.axis = Some(DragAxis::Vertical);
+                    }
+                    return dy;
+                }
+                self.acc_x += dx;
+                self.acc_y += dy;
+                let ax = self.acc_x.abs();
+                let ay = self.acc_y.abs();
+                if ax >= 5. && ax >= ay * 1.25 {
+                    self.axis = Some(DragAxis::Horizontal);
+                    let out = self.acc_x;
+                    self.acc_x = 0.;
+                    self.acc_y = 0.;
+                    out
+                } else if ay >= 5. && ay >= ax * 1.25 {
+                    self.axis = Some(DragAxis::Vertical);
+                    let out = self.acc_y;
+                    self.acc_x = 0.;
+                    self.acc_y = 0.;
+                    out
+                } else if ax.max(ay) >= 9. {
+                    if ax >= ay {
+                        self.axis = Some(DragAxis::Horizontal);
+                        let out = self.acc_x;
+                        self.acc_x = 0.;
+                        self.acc_y = 0.;
+                        out
+                    } else {
+                        self.axis = Some(DragAxis::Vertical);
+                        let out = self.acc_y;
+                        self.acc_x = 0.;
+                        self.acc_y = 0.;
+                        out
+                    }
+                } else {
+                    0.
+                }
+            }
+            Some(DragAxis::Horizontal) => {
+                if self.ortho == 0. || dy.signum() == self.ortho.signum() {
+                    self.ortho += dy;
+                } else {
+                    self.ortho = dy;
+                }
+                self.along = self.along * 0.82 + dx.abs();
+                if self.ortho.abs() >= 14. && self.ortho.abs() >= self.along * 1.45 {
+                    self.axis = Some(DragAxis::Vertical);
+                    let out = self.ortho;
+                    self.ortho = 0.;
+                    self.along = 0.;
+                    return out;
+                }
+                dx
+            }
+            Some(DragAxis::Vertical) => {
+                if self.ortho == 0. || dx.signum() == self.ortho.signum() {
+                    self.ortho += dx;
+                } else {
+                    self.ortho = dx;
+                }
+                self.along = self.along * 0.82 + dy.abs();
+                if self.ortho.abs() >= 14. && self.ortho.abs() >= self.along * 1.45 {
+                    self.axis = Some(DragAxis::Horizontal);
+                    let out = self.ortho;
+                    self.ortho = 0.;
+                    self.along = 0.;
+                    return out;
+                }
+                dy
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
+    Planet { slot: usize, start: (f32,f32) },
     Wheel(usize),
     Adjust {
         key: Value,
@@ -24,24 +158,35 @@ pub(super) enum Drag {
     Filter(usize),
     Eq(eq::DragPoint),
     Pad(pads::Pad),
-    Speed(usize, f32, f32),
-    GestureBar(usize, usize, f32),
-    Insert(usize, f32),
+    Speed(usize, f32),
+    GestureBar(usize, usize),
+    Insert {
+        slot: usize,
+        grab: f32,
+        start_y: f32,
+        moved: bool,
+    },
     ScListen,
+    RouteArm { source: usize, start: (f32, f32) },
     Route(usize),
     Offset {
         target: crate::unison::SpreadRow,
         voice: usize,
-        last: f32,
         changed: bool,
     },
     Graph(usize),
     Frames(usize),
-    Position(Value, f32, f32),
+    Position(Value, f32, f32, f32),
     Draw(usize, (usize, f32)),
     Node(usize, usize),
     Bend(usize, usize, f32, f32),
     GalaxyCamera { last: (f32, f32) },
+    GalaxyToKey {
+        bank_index: usize,
+        start: (f32, f32),
+        dragged: bool,
+        source: GalaxyDragSource,
+    },
 }
 
 // Single 1–16 voice parameter with integer stepping and Eco clamp at 4.
@@ -133,7 +278,10 @@ impl Value {
     }
     pub(super) fn value(self, ui: &Surface) -> f32 {
         match self {
-            Self::Knob(i) => ui.sound().knobs[i],
+            Self::Knob(i) => {
+                let k = ui.sound().knobs;
+                k[env_edit_key(&k, i)]
+            }
             Self::Depth(s, i) => 0.5 + 0.5 * ui.sound().depth[s][i],
             Self::Morph(i) => ui.orbit_amounts()[i],
             _ => self.param(&ui.controls).unmodulated_normalized_value(),
@@ -141,11 +289,18 @@ impl Value {
     }
     fn edit_group(self, ui: &Surface, mut visit: impl FnMut(Self)) {
         if let Self::Knob(key) = self {
-            if let Some(row) = env_index(key) {
-                if !ui.controls.design.read().split_envelopes {
-                    for start in ADSR {
-                        visit(Self::Knob(start + (key - ADSR[row])));
+            if env_index(key).is_some() || (LINK_ADSR..N).contains(&key) {
+                let k = ui.sound().knobs;
+                let target = env_edit_key(&k, key);
+                if (LINK_ADSR..N).contains(&target) && editing_linked(&k) {
+                    // Seed the independent version while the two designs still
+                    // match. Once any stage differs, keep both endpoints intact.
+                    if ADSR.iter().all(|&a| k[a..a + 4] == k[LINK_ADSR..LINK_ADSR + 4]) {
+                        for a in ADSR {
+                            visit(Self::Knob(a + (target - LINK_ADSR)));
+                        }
                     }
+                    visit(Self::Knob(target));
                     return;
                 }
             }
@@ -212,7 +367,7 @@ pub(super) fn destination(over: Option<Hit>) -> Option<usize> {
     match over {
         Some(Hit::Wave(i) | Hit::Value(Value::Knob(i) | Value::Depth(_, i))) => Some(i),
         Some(Hit::Filter(j)) => Some(FILTER_KEYS[j]),
-        Some(Hit::EqPoint(i)) => Some(i),
+        Some(Hit::EqPoint(_, i)) => Some(i),
         _ => None,
     }
 }
@@ -366,7 +521,7 @@ impl Surface {
                 Some(Preview::Scene(s, i, None))
             }
             Some(Hit::Cue(c))
-                if c >= FIRST && self.controls.bank.read().slots[c - FIRST].is_some() =>
+                if c >= FIRST && self.compact_orbit() && self.controls.bank.read().slots[c - FIRST].is_some() =>
             {
                 Some(Preview::Scene(s, c - FIRST, None))
             }
@@ -536,15 +691,23 @@ impl Surface {
 
     fn navigate(&mut self, page: Page, returning: bool) {
         self.orbit_menu = false;
-        if self.orbit_expanded {
-            self.toggle_orbit();
-        }
         let from = self.page;
         let page = if page == Page::Library && from == Page::Library {
             self.previous
         } else {
             page
         };
+        if page == Page::Orbit {
+            if !returning && from != Page::Orbit {
+                self.previous = from;
+            }
+            self.page = Page::Orbit;
+            self.enter_orbit(None);
+            return;
+        }
+        if self.orbit_expanded {
+            self.leave_orbit();
+        }
         self.assets.inspect = None;
         if from == page {
             return;
@@ -601,6 +764,7 @@ impl Surface {
     fn action(&mut self, cx: &mut EventContext, h: Hit) {
         if matches!(h, Hit::Cue(_)) || (h == Hit::Cancel && self.armed.is_none()) {
             self.controls.set_solo(None);
+            self.orbit_panels.biospheres = false;
         }
         if h != Hit::Clear {
             self.confirm_clear = false;
@@ -614,6 +778,7 @@ impl Surface {
             Hit::LibraryOption(_)
             | Hit::Preset(_)
             | Hit::Fav(_)
+            | Hit::Damaged(_)
             | Hit::PresetBank
             | Hit::NewBank
             | Hit::FilterTag(_)
@@ -683,20 +848,35 @@ impl Surface {
                 drop(design);
                 self.bank_edited(cx);
             }
-            Hit::EqToggle => {
-                self.set_rack_view((!self.eq_expanded).then_some(crate::effects::EQ));
+            Hit::PreEqToggle(bus) => {
+                let target = match bus {
+                    EqBus::DelayPre => RackDetail::DelayPreEq,
+                    _ => RackDetail::ReverbPreEq,
+                };
+                self.set_rack_detail((self.rack_detail != Some(target)).then_some(target));
             }
             Hit::VocToggle => {
-                self.set_rack_view((!self.vocoder_expanded).then_some(crate::effects::VOCODER));
+                let open = self.rack_detail == Some(RackDetail::Vocoder);
+                self.set_rack_detail((!open).then_some(RackDetail::Vocoder));
+            }
+            Hit::FilterLoopToggle => {
+                let patch = self.sound();
+                let open = !self.filter_loop_visible(&patch);
+                self.filter_loop_open = (open != self.filter_loop_needed(&patch)).then_some(open);
+            }
+            Hit::FlowEqFocus(bus) => {
+                let slot = usize::from(bus == EqBus::PostFx);
+                self.focus_control(Page::Paths, FLOW_EQ_CARD[slot]);
             }
             Hit::RackSlot(slot)
                 if self.page == Page::Effects
-                    && self.shaper_expanded
+                    && self.rack_detail == Some(RackDetail::Shaper)
                     && self.controls.view_design().order.ids()[slot] == crate::effects::SHAPER =>
             {
                 self.set_rack_view(None)
             }
             Hit::RackSlot(slot) => self.focus_rack_slot(slot),
+            Hit::RackToggle(unit) => self.toggle_rack_unit(unit),
             Hit::Inputs if !self.page.inputs() && !self.back.last().is_some_and(|p| p.inputs()) => {
                 self.open_page(Page::Motion(MAIN_MOD));
             }
@@ -704,15 +884,19 @@ impl Surface {
                 let page = self.back.pop().unwrap_or_default();
                 self.navigate(page, true);
             }
+            Hit::InputDestinations(bus) => {
+                self.input_pages[bus] = self.input_pages[bus].is_none().then_some(0);
+            }
             Hit::InputLinks(bus, next) => {
                 let f = *self.monitor.frame.read();
                 let n = self.destinations(&self.display_patch(&f), &f, bus).len();
-                let page = self.input_pages[bus].min(n.saturating_sub(1) / AUDIO_ROWS);
-                self.input_pages[bus] = if next {
-                    page + 1
+                let last = n.saturating_sub(1) / AUDIO_ROWS;
+                let page = self.input_pages[bus].unwrap_or(0).min(last);
+                self.input_pages[bus] = Some(if next {
+                    (page + 1).min(last)
                 } else {
                     page.saturating_sub(1)
-                };
+                });
             }
             Hit::CaptureLive(j) => {
                 let bus = usize::from(self.controls.library.read().input_bus[j] != 0);
@@ -747,7 +931,7 @@ impl Surface {
                 match result {
                     Ok(profile) => {
                         self.history.staged =
-                            Some(Box::new(crate::program::Program::capture(&self.controls)));
+                            Some(crate::program::Edit::sound(&self.controls));
                         self.dirty.set(false);
                         *self.controls.edit_body() = Some(Arc::new(profile));
                         self.body_status = None;
@@ -763,7 +947,7 @@ impl Surface {
                 let cue = self.controls.solo().map_or(0, |s| FIRST + s);
                 if self.controls.library.read().body_at(cue).is_some() {
                     self.history.staged =
-                        Some(Box::new(crate::program::Program::capture(&self.controls)));
+                        Some(crate::program::Edit::sound(&self.controls));
                     self.dirty.set(false);
                     *self.controls.edit_body() = None;
                     self.body_status = None;
@@ -791,7 +975,7 @@ impl Surface {
             }
             Hit::ExpressiveSetup => {
                 self.history.staged =
-                    Some(Box::new(crate::program::Program::capture(&self.controls)));
+                    Some(crate::program::Edit::sound(&self.controls));
                 {
                     let mut setup = self.controls.setup.write();
                     setup.amp_mode = crate::performance::AmpMode::Blend;
@@ -819,7 +1003,7 @@ impl Surface {
                         .unwrap_or(stops[0])
                 };
                 self.history.staged =
-                    Some(Box::new(crate::program::Program::capture(&self.controls)));
+                    Some(crate::program::Edit::sound(&self.controls));
                 {
                     let mut d = self.controls.design.write();
                     let pe = &mut d.prob_excite;
@@ -887,17 +1071,6 @@ impl Surface {
                 self.controls.design.write().amp_routing.targets[row].toggle(source);
                 self.bank_edited(cx);
             }
-            Hit::LinkEnvelopes => {
-                let split = !self.controls.design.read().split_envelopes;
-                self.controls.design.write().split_envelopes = split;
-                if !split {
-                    let patch = self.sound();
-                    for i in ATTACK..=RELEASE {
-                        Value::Knob(i).once(self, cx, patch.knobs[i]);
-                    }
-                }
-                self.bank_edited(cx);
-            }
             Hit::OscBypass(j) => {
                 self.controls.library.write().bypass[j] ^= true;
                 self.bank_edited(cx);
@@ -922,6 +1095,12 @@ impl Surface {
             Hit::FilterExpand(j) => {
                 self.expanded_filter = j;
             }
+            Hit::FilterBypass(j) => {
+                let mut design = self.controls.design.write();
+                design.bypass.filters[j] = !design.bypass.filters[j];
+                drop(design);
+                self.bank_edited(cx);
+            }
             Hit::FilterDrivePlace(j) => {
                 let mut d = self.controls.design.write();
                 d.filter_post_drive[j] = !d.filter_post_drive[j];
@@ -930,11 +1109,26 @@ impl Surface {
             }
             Hit::OrbitButton(0) => {
                 self.selected = None;
-                self.orbit_latch = false;
+                self.set_orbit_latch(false);
+                self.set_orbit_manual(None);
+                self.orbit_manual_override = false;
                 self.record_path = !self.record_path;
+                if self.record_path {
+                    if !self.compact_orbit() {
+                        self.galaxy
+                            .borrow_mut()
+                            .animate_pitch_to(paint::galaxy::RECORD_TOP_DOWN_PITCH);
+                        self.animating.set(true);
+                    }
+                } else {
+                    self.record_start = None;
+                    self.record_samples.clear();
+                }
             }
             Hit::OrbitButton(1) => {
-                self.orbit_latch = false;
+                if !self.controls.orbit_locks.read().mouse_latch {
+                    self.set_orbit_latch(false);
+                }
                 let manual = crate::studio::pick(self.sound().knobs[199], 6) == 0;
                 let mut design = self.controls.design.write();
                 design.pad.paused = !manual && !design.pad.paused;
@@ -946,11 +1140,11 @@ impl Surface {
                 self.bank_edited(cx);
             }
             Hit::OrbitButton(4) => {
-                self.orbit_latch = !self.orbit_latch;
+                let next = !self.orbit_latch();
+                self.set_orbit_latch(next);
                 self.selected = None;
                 self.record_path = false;
             }
-            Hit::OrbitButton(5) => self.toggle_orbit(),
             Hit::OrbitButton(6) => {
                 let mut design = self.controls.design.write();
                 let closed = !design.pad.closed;
@@ -970,10 +1164,87 @@ impl Surface {
                 self.centre_orbit(cx);
                 self.set_morphs(cx, Default::default(), None);
                 self.record_path = false;
-                if self.orbit_expanded {
-                    self.galaxy.borrow_mut().camera.reset();
+                self.record_start = None;
+                self.record_samples.clear();
+                self.set_orbit_manual(None);
+                self.orbit_manual_override = false;
+                if !self.compact_orbit() {
+                    let mut galaxy = self.galaxy.borrow_mut();
+                    galaxy.cancel_pitch_anim();
+                    galaxy.camera.reset();
                 }
                 self.bank_edited(cx);
+            }
+            Hit::OrbitLock(kind) => {
+                let mut locks = self.controls.orbit_locks.write();
+                match kind {
+                    OrbitLockKind::MouseLatch => locks.mouse_latch = !locks.mouse_latch,
+                    OrbitLockKind::OrbitPlayback => locks.orbit_playback = !locks.orbit_playback,
+                }
+            }
+            Hit::OrbitTogglePanel(panel) => match panel {
+                OrbitPanel::Presets => {
+                    self.orbit_panels.presets = !self.orbit_panels.presets;
+                    if !self.orbit_panels.presets {
+                        self.browser.searching = false;
+                        self.browser.naming = None;
+                    } else if self.browser.all_entries().is_empty() {
+                        self.browser.refresh();
+                    }
+                }
+                OrbitPanel::Motion => {
+                    self.orbit_panels.motion = !self.orbit_panels.motion;
+                    if !self.orbit_panels.motion {
+                        self.selected = None;
+                    }
+                }
+                OrbitPanel::Biospheres => {
+                    self.orbit_panels.biospheres = !self.orbit_panels.biospheres;
+                }
+                OrbitPanel::LoadParts => {
+                    self.orbit_panels.load_parts = !self.orbit_panels.load_parts;
+                }
+            },
+            Hit::OrbitClearSky => {
+                self.orbit_menu = false;
+                self.orbit_panels.clear = !self.orbit_panels.clear;
+                self.orbit_panels.presets = false;
+                self.orbit_panels.motion = false;
+                self.browser.searching = false;
+                self.browser.naming = None;
+                self.selected = None;
+            }
+            Hit::Biosphere(family) => {
+                if let Some(i) = self.controls.solo() {
+                    let mut bank = self.controls.bank.write();
+                    if let Some(scene) = &mut bank.slots[i] {
+                        if scene.biosphere != Some(family) {
+                            scene.biosphere = Some(family);
+                            drop(bank);
+                            self.bank_edited(cx);
+                        }
+                    }
+                }
+            }
+            Hit::OrbitView(false) => self.show_current_solar_system(),
+            Hit::OrbitView(true) => self.set_atlas_mode(true),
+            Hit::OrbitPresetSort => {
+                self.browser.sort_by_brightness = !self.browser.sort_by_brightness;
+                self.browser.first = 0;
+                self.browser.filter();
+            }
+            Hit::PresetHeader => {
+                if self.page == Page::Orbit && self.orbit_panels.presets {
+                    self.orbit_panels.presets = false;
+                    self.browser.searching = false;
+                    self.browser.naming = None;
+                } else {
+                    if self.page != Page::Orbit {
+                        self.previous = self.page;
+                        self.page = Page::Orbit;
+                    }
+                    self.enter_orbit(Some(true));
+                }
             }
             Hit::GalaxyPreset(index) => self.warp_to_galaxy_preset(cx, index),
             Hit::DuplicateFrame | Hit::DeleteFrame => {
@@ -1037,25 +1308,48 @@ impl Surface {
             Hit::Lfo(j, k) => self.lfo_option(cx, j, k),
             Hit::RouteOption(opt) => self.toggle_option(cx, opt),
             Hit::FinishRouting => self.selected = None,
+            Hit::Fullscreen => self.controls.editor.toggle_fullscreen(),
             Hit::Theme => {
                 prefs().toggle();
             }
             Hit::Solo(i) => {
                 if self.controls.bank.read().slots[i].is_some() {
-                    self.controls
-                        .set_solo((self.controls.solo() != Some(i)).then_some(i));
+                    let solo = (self.controls.solo() != Some(i)).then_some(i);
+                    self.controls.set_solo(solo);
+                    self.selected = None;
+                    self.record_path = false;
+                    if solo.is_none() {
+                        self.orbit_panels.biospheres = false;
+                    }
                 }
             }
             Hit::Arm(i) if self.armed == Some(i) => {
                 let sound = self.sound();
                 self.controls.bank.write().save(i, &sound);
                 self.store_timbre(i);
+                // The first capture fixes the family. Re-recording keeps it.
+                if let Some(scene) = &mut self.controls.bank.write().slots[i] {
+                    if scene.biosphere.is_none() {
+                        let traits = crate::biosphere::for_scene(
+                            scene,
+                            i,
+                            &self.controls.design.read(),
+                            &self.controls.library.read(),
+                        );
+                        scene.biosphere = Some(crate::biosphere::automatic(traits));
+                    }
+                }
                 self.controls.set_solo(None);
                 self.bank_edited(cx);
                 self.disarm();
                 self.recall(cx, FIRST + i);
             }
             Hit::Arm(i) => self.arm_scene(i),
+            Hit::Cancel if !self.compact_orbit() => {
+                // Exit solo independently of an armed row on another editor page.
+                self.controls.set_solo(None);
+                self.orbit_panels.biospheres = false;
+            }
             Hit::Cancel => self.disarm(),
             Hit::Clear => {
                 if let Some(i) = self.armed {
@@ -1090,6 +1384,11 @@ impl Surface {
 
     fn key_for(&self, over: Option<Hit>) -> Option<Value> {
         match over? {
+            Hit::Cue(c) if c >= FIRST && !self.compact_orbit() => Some(Value::Morph(c - FIRST)),
+            Hit::Cue(c) if c >= FIRST && self.armed.is_none() && self.controls.solo().is_none() => {
+                let i = c - FIRST;
+                Some(self.selected.map_or(Value::Morph(i), |s| Value::SceneDepth(s, i)))
+            }
             Hit::Value(Value::Morph(i) | Value::SceneDepth(_, i))
                 if self.controls.bank.read().slots[i].is_none() =>
             {
@@ -1108,7 +1407,7 @@ impl Surface {
                 Some(self.selected.map_or(Value::Knob(i), |s| Value::Depth(s, i)))
             }
             Hit::Value(v) => Some(v),
-            Hit::EqPoint(i) => self.selected.map(|s| Value::Depth(s, i)),
+            Hit::EqPoint(_, i) => self.selected.map(|s| Value::Depth(s, i)),
             Hit::Filter(j) => self.selected.map(|s| Value::Depth(s, FILTER_KEYS[j])),
             _ => None,
         }
@@ -1175,7 +1474,9 @@ impl Surface {
                 }
             }
             Hit::GalaxySpace => {
-                self.galaxy.borrow_mut().camera.reset();
+                let mut galaxy = self.galaxy.borrow_mut();
+                galaxy.cancel_pitch_anim();
+                galaxy.camera.reset();
             }
             Hit::GestureBar(bar) => {
                 let Some(g) = self.page_gesture() else {
@@ -1186,7 +1487,7 @@ impl Surface {
                     [spec.curve, spec.key_tilt, spec.slide_mod][bar]
                 });
             }
-            Hit::EqPoint(i) => Value::Knob(i).reset(self, cx),
+            Hit::EqPoint(_, i) => Value::Knob(i).reset(self, cx),
             Hit::Filter(j) => {
                 for key in [FILTER_KEYS[j], FILTER_KEYS[j] + 1] {
                     Value::Knob(key).reset(self, cx);
@@ -1228,7 +1529,7 @@ impl Surface {
         match drag {
             // Snap to the committed (or restored) order as soon as the pointer
             // is released. No displaced control remains live during easing.
-            Drag::Insert(..) => self.rack_motion.set(None),
+            Drag::Insert { .. } => self.rack_motion.set(None),
             Drag::Wheel(0) => self.play_wheel(0, 0.5),
             Drag::ScListen => self
                 .monitor
@@ -1247,24 +1548,53 @@ impl Surface {
             }
             Drag::Graph(9) => {
                 self.record_path = false;
+                if let (Some(start), Some(&(last_t, last_xy))) =
+                    (self.record_start.take(), self.record_samples.last())
+                {
+                    let elapsed = start.elapsed().as_secs_f32();
+                    if elapsed > last_t + 0.015 {
+                        self.record_samples.push((elapsed, last_xy));
+                    }
+                }
+                let samples = std::mem::take(&mut self.record_samples);
                 let mut design = self.controls.design.write();
-                design.pad.finish_draw();
+                if samples.len() >= 2 {
+                    design.pad.record_timed_stroke(&samples);
+                } else {
+                    design.pad.finish_draw();
+                }
                 let count = design.pad.count;
+                let secs = design.pad.effective_recorded_secs();
                 if count > 1 {
                     design.pad.paused = false;
                 }
                 drop(design);
+                self.set_orbit_manual(None);
+                self.orbit_manual_override = false;
                 if count > 1 {
-                    Value::Knob(199).once(self, cx, 0.2);
+                    // Play back in Free mode at the exact recorded duration and timing.
+                    Value::Knob(199).once(self, cx, 1.0);
+                    if secs > 0. {
+                        let speed = crate::studio::free_orbit_speed_for_secs(secs);
+                        Value::Knob(200).once(self, cx, speed);
+                    }
                     for j in 196..198 {
                         Value::Knob(j).once(self, cx, 0.5);
                     }
+                    self.monitor
+                        .orbit_phase_reset
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
                     self.bank_edited(cx);
                 }
             }
             Drag::Graph(6) => {
-                for j in 196..198 {
-                    Value::Knob(j).end(self, cx);
+                if self.orbit_manual_override {
+                    self.orbit_manual_override = false;
+                    self.set_orbit_manual(None);
+                } else {
+                    for j in 196..198 {
+                        Value::Knob(j).end(self, cx);
+                    }
                 }
             }
             Drag::Graph(7) => {
@@ -1283,7 +1613,11 @@ impl Surface {
                 self.assets.drawing = None;
                 self.assets.spectrum = None;
             }
-            Drag::Route(_) => *self.monitor.preview.write() = None,
+            Drag::Route(_) => {
+                self.input_cable = None;
+                *self.monitor.preview.write() = None;
+            }
+            Drag::RouteArm { .. } => self.input_cable = None,
             Drag::Offset { changed: true, .. } | Drag::Node(..) | Drag::Bend(..) => {
                 self.bank_edited(cx)
             }
@@ -1496,9 +1830,22 @@ impl Surface {
                 _ => None,
             };
         }
+        // A scroll or release can reach the destination before the next move
+        // event. Hit-test it in routing mode once the drag threshold is met.
+        if let Some(Drag::RouteArm { source, start }) = self.drag {
+            if matches!(
+                e,
+                WindowEvent::MouseMove(..)
+                    | WindowEvent::MouseScroll(..)
+                    | WindowEvent::MouseUp(MouseButton::Left)
+            ) && (x - start.0).hypot(y - start.1) >= 5.
+            {
+                self.drag = Some(Drag::Route(source));
+            }
+        }
         let over = self.hit_at(x, y);
         if self.drag.is_none() {
-            self.keyboard.event(cx, e, PIANO, x, y);
+            self.keyboard.event(cx, e, piano(self.key_bounds()), x, y);
         }
         if matches!(e, WindowEvent::MouseDown(..) | WindowEvent::MouseMove(..)) {
             self.hover = Some((x, y));
@@ -1519,16 +1866,26 @@ impl Surface {
                 if reset && over.is_some_and(|hit| self.reset_parameter(cx, hit)) {
                     return true;
                 }
-                if let Some(menu) = over.and_then(|h| self.menu_for(h, x, y)) {
-                    self.menu = Some(menu);
-                    return true;
+                let defer_bank_menu = self.orbit_expanded && over == Some(Hit::PresetBank);
+                if !defer_bank_menu {
+                    if let Some(menu) = over.and_then(|h| self.menu_for(h, x, y)) {
+                        self.menu = Some(menu);
+                        return true;
+                    }
                 }
                 if let (Some(Hit::Frame(i)), Page::Oscillators(osc @ 0..=2)) = (over, self.page) {
                     self.assets.frame = i;
                     self.drag = Some(Drag::Frames(self.frame_count(osc)));
                 } else if let Some(Hit::Insert(slot)) = over {
-                    let grab = y - insert_row(slot - self.rack_first).1;
-                    self.drag = Some(Drag::Insert(slot, grab));
+                    let layout = self.rack_layout();
+                    let scroll = layout.clamp_scroll(self.rack_scroll);
+                    let grab = y - layout.row_rect(slot, scroll).1;
+                    self.drag = Some(Drag::Insert {
+                        slot,
+                        grab,
+                        start_y: y,
+                        moved: false,
+                    });
                 } else if over == Some(Hit::InputAction(InputControl::ScListen)) {
                     self.monitor
                         .sc_listen
@@ -1536,16 +1893,34 @@ impl Surface {
                     self.drag = Some(Drag::ScListen);
                 } else if let Some(key) = self.key_for(over) {
                     if let Some(j) = voice_osc(key) {
+                        self.drag_axis.reset((x, y));
                         self.drag = Some(Drag::Voices(VoiceDial::new(self, j, y)));
                         cx.capture();
                         return true;
                     }
                     if let Value::Knob(i) = key {
-                        if matches!(
-                            crate::effects::parameter(i),
-                            Some((_, crate::effects::POWER))
-                        ) {
-                            key.once(self, cx, if key.value(self) > 0. { 0. } else { 1. });
+                        if let Some((_, crate::effects::POWER)) = eq_parameter(i) {
+                            let next = if key.value(self) > 0. { 0. } else { 1. };
+                            key.once(self, cx, next);
+                            return true;
+                        }
+                        if let Some((unit, crate::effects::POWER)) = crate::effects::parameter(i) {
+                            let next = if key.value(self) > 0. { 0. } else { 1. };
+                            key.once(self, cx, next);
+                            if next > 0. {
+                                self.rack_open[unit] = true;
+                                let layout = self.rack_layout();
+                                let slot = self.controls.view_design().order.slot(unit);
+                                self.rack_scroll = layout.ensure_visible(self.rack_scroll, slot);
+                            } else {
+                                let p = self.sound();
+                                let design = self.controls.view_design();
+                                if !Self::rack_unit_modulated(&p, &design, unit) {
+                                    self.rack_open[unit] = false;
+                                }
+                                self.clamp_rack_scroll();
+                            }
+                            self.rack_motion.set(None);
                             return true;
                         }
                         if self.page == Page::Effects && (SHAPE..SHAPE + 9).contains(&i) && !fine {
@@ -1620,9 +1995,11 @@ impl Surface {
                             _ => None,
                         };
                         if let Some((left, width)) = span.filter(|_| !fine) {
+                            let initial = ((x - left) / width).clamp(0., 1.);
                             key.start(self, cx);
-                            key.set(self, cx, ((x - left) / width).clamp(0., 1.));
-                            self.drag = Some(Drag::Position(key, left, width));
+                            key.set(self, cx, initial);
+                            self.drag_axis.reset((x, y));
+                            self.drag = Some(Drag::Position(key, left, width, initial));
                             cx.capture();
                             return true;
                         }
@@ -1656,6 +2033,7 @@ impl Surface {
                     if matches!(key, Value::SceneDepth(..) | Value::Depth(..)) {
                         self.matrix.select(key);
                     }
+                    self.drag_axis.reset((x, y));
                     self.drag = Some(Drag::Adjust {
                         key,
                         last: (x, y),
@@ -1664,8 +2042,15 @@ impl Surface {
                     });
                 } else {
                     match over {
-                        Some(Hit::EqPoint(i)) => {
-                            self.drag = Some(Drag::Eq(eq::DragPoint::new(self, i, x, y)))
+                        Some(Hit::EqPoint(bus, i)) => {
+                            self.drag = Some(Drag::Eq(eq::DragPoint::new(
+                                self,
+                                bus,
+                                i,
+                                eq::graph_rect(bus),
+                                x,
+                                y,
+                            )))
                         }
                         Some(Hit::GestureBar(bar_idx)) => {
                             if let Some(g_idx) = self.page_gesture() {
@@ -1674,29 +2059,42 @@ impl Surface {
                                         (x - r.0) / r.2
                                     });
                                 }
-                                self.drag = Some(Drag::GestureBar(g_idx, bar_idx, x));
+                                self.drag_axis.reset((x, y));
+                                self.drag = Some(Drag::GestureBar(g_idx, bar_idx));
                             }
                         }
                         Some(Hit::Speed(j)) => {
                             if self.controls.view_design().curves.shapes[j - 2].division != 0 {
                                 return true;
                             }
+                            self.drag_axis.reset((x, y));
                             self.drag = Some(Drag::Speed(
                                 j,
-                                x,
                                 self.controls.view_design().curves.rates[j - 2],
                             ))
+                        }
+                        Some(Hit::Solo(slot)) if !self.compact_orbit() => {
+                            if fine && self.controls.solo().is_none() {
+                                self.drag = Some(Drag::Graph(slot));
+                            } else {
+                                self.drag = Some(Drag::Planet {
+                                    slot,
+                                    start: (x, y),
+                                });
+                            }
                         }
                         Some(Hit::MotionGraph | Hit::OrbitPad) => {
                             let action = match over {
                                 Some(Hit::MotionGraph) => 8,
                                 _ if self.record_path => {
                                     self.controls.design.write().pad.clear_path();
+                                    self.record_start = Some(std::time::Instant::now());
+                                    self.record_samples.clear();
                                     9
                                 }
                                 _ if fine => self.near_node(x, y).unwrap_or_else(|| {
                                     let pad = self.controls.design.read().pad;
-                                    if self.orbit_expanded {
+                                    if !self.compact_orbit() {
                                         self.galaxy
                                             .borrow()
                                             .nearest_path_node_3d(WIDE_ORBIT, &pad, x, y)
@@ -1714,12 +2112,41 @@ impl Surface {
                                     }
                                 }),
                                 _ => {
-                                    self.begin_orbit(cx);
+                                    if self.orbit_has_playback() {
+                                        self.orbit_manual_override = true;
+                                    } else {
+                                        self.orbit_manual_override = false;
+                                        self.begin_orbit(cx);
+                                    }
                                     6
                                 }
                             };
                             self.drag = Some(Drag::Graph(action));
                             self.plot_edit(cx, action, x, y);
+                        }
+                        Some(Hit::AtlasGalaxy(idx)) => {
+                            self.drag = Some(Drag::GalaxyToKey {
+                                bank_index: idx,
+                                start: (x, y),
+                                dragged: false,
+                                source: GalaxyDragSource::Atlas,
+                            });
+                        }
+                        Some(Hit::PresetBank) if self.orbit_expanded => {
+                            self.drag = Some(Drag::GalaxyToKey {
+                                bank_index: self.active_bank_index(),
+                                start: (x, y),
+                                dragged: false,
+                                source: GalaxyDragSource::BankSelector,
+                            });
+                        }
+                        Some(Hit::OrbitView(true)) if self.orbit_expanded => {
+                            self.drag = Some(Drag::GalaxyToKey {
+                                bank_index: self.active_bank_index(),
+                                start: (x, y),
+                                dragged: false,
+                                source: GalaxyDragSource::GalaxyButton,
+                            });
                         }
                         Some(Hit::GalaxySpace) => {
                             self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
@@ -1738,10 +2165,10 @@ impl Surface {
                         }
                         Some(Hit::Curve(j)) => self.curve_down(cx, j, x, y, false),
                         Some(Hit::Offset(target, voice)) => {
+                            self.drag_axis.reset((x, y));
                             self.drag = Some(Drag::Offset {
                                 target,
                                 voice,
-                                last: y,
                                 changed: false,
                             })
                         }
@@ -1749,14 +2176,22 @@ impl Surface {
                             self.drag = Some(Drag::Wheel(i));
                             self.wheel_at(i, y);
                         }
-                        Some(Hit::Source(s)) => self.drag = Some(Drag::Route(s)),
+                        Some(Hit::Source(s)) => {
+                            self.input_cable = (self.page.inputs() && matches!(s, MAIN_MOD | AUX_MOD))
+                                .then(|| audio_bus_handle(s - MAIN_MOD))
+                                .filter(|&r| point_in_rect(x, y, r));
+                            self.drag = Some(Drag::RouteArm {
+                                source: s,
+                                start: (x, y),
+                            })
+                        }
                         Some(Hit::EnvPoint(start, node)) => {
                             let p = self.sound();
                             self.drag = Some(Drag::EnvPoint {
                                 start,
                                 node,
                                 at: (x, y),
-                                initial: std::array::from_fn(|i| p.knobs[start + i]),
+                                initial: std::array::from_fn(|i| p.knobs[env_edit_key(&p.knobs, start + i)]),
                                 changed: [false; 4],
                             });
                         }
@@ -1774,7 +2209,25 @@ impl Surface {
                             self.drag = Some(Drag::Filter(j));
                         }
                         Some(h) => self.action(cx, h),
-                        None => self.selected = None,
+                        None => {
+                            self.selected = None;
+                            // Clicking negative space outside the selected planet (and not on
+                            // another planet or inside open Orbit HUD/drawer padding) exits solo.
+                            let in_overlay = (!self.orbit_panels.clear
+                                && point_in_rect(x, y, ORBIT_VIEW_HUD))
+                                || (self.orbit_panels.presets
+                                    && point_in_rect(x, y, ORBIT_PRESET_DRAWER))
+                                || (self.orbit_panels.biospheres
+                                    && point_in_rect(x, y, BIOSPHERE_LIST));
+                            if !self.compact_orbit()
+                                && self.controls.solo().is_some()
+                                && point_in_rect(x, y, WIDE_ORBIT)
+                                && !in_overlay
+                            {
+                                self.controls.set_solo(None);
+                                self.orbit_panels.biospheres = false;
+                            }
+                        }
                     }
                 }
                 if self.drag.is_some() {
@@ -1800,13 +2253,20 @@ impl Surface {
                     self.set_via(cx, k, None);
                 } else if let Some(Hit::Curve(j)) = over {
                     self.curve_down(cx, j, x, y, true);
+                } else if !self.compact_orbit() && matches!(over, Some(Hit::Solo(_))) {
+                    if let Some(Hit::Solo(i)) = over.filter(|_| self.controls.solo().is_none()) {
+                        let mut design = self.controls.design.write();
+                        design.pad.disabled[i] = !design.pad.disabled[i];
+                        drop(design);
+                        self.bank_edited(cx);
+                    }
                 } else if over == Some(Hit::OrbitPad) {
                     if let Some(i) = self.near_node(x, y) {
                         let mut d = self.controls.design.write();
                         d.pad.disabled[i] = !d.pad.disabled[i];
                         drop(d);
                         self.bank_edited(cx);
-                    } else if self.orbit_expanded {
+                    } else if !self.compact_orbit() {
                         self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
                         cx.capture();
                     }
@@ -1827,43 +2287,79 @@ impl Surface {
             }
             WindowEvent::MouseDown(MouseButton::Middle)
                 if self.drag.is_none()
-                    && self.orbit_expanded
-                    && point_in_rect(x, y, WIDE_ORBIT) =>
+                    && self.orbit_expanded && self.controls.solo().is_none()
+                    && point_in_rect(x, y, self.orbit_panels.sky_bounds(self.browsing_galaxy())) =>
             {
                 self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
                 cx.capture();
             }
             WindowEvent::MouseMove(..) => match self.drag {
+                Some(Drag::Planet {start,..}) if (start.0-x).hypot(start.1-y)>5. => {
+                    // Leaving the click slop cancels solo even if the pointer comes back.
+                    if self.controls.solo().is_none() {
+                        self.drag=Some(Drag::GalaxyCamera {last:(x,y)});
+                    } else {
+                        self.stop(cx);
+                    }
+                }
+                Some(Drag::Insert {
+                    slot,
+                    grab,
+                    start_y,
+                    moved,
+                }) => {
+                    let moved = moved || (y - start_y).abs() >= 5.;
+                    self.drag = Some(Drag::Insert {
+                        slot,
+                        grab,
+                        start_y,
+                        moved,
+                    });
+                }
                 Some(Drag::GalaxyCamera { last }) => {
-                    self.galaxy
-                        .borrow_mut()
-                        .camera
-                        .orbit_by(x - last.0, y - last.1);
+                    let mut galaxy = self.galaxy.borrow_mut();
+                    galaxy.cancel_pitch_anim();
+                    galaxy.camera.orbit_by(x - last.0, y - last.1);
                     self.drag = Some(Drag::GalaxyCamera { last: (x, y) });
+                }
+                Some(Drag::GalaxyToKey {
+                    bank_index,
+                    start,
+                    dragged,
+                    source,
+                }) => {
+                    let dragged = dragged || (x - start.0).hypot(y - start.1) >= 6.;
+                    self.drag = Some(Drag::GalaxyToKey {
+                        bank_index,
+                        start,
+                        dragged,
+                        source,
+                    });
                 }
                 Some(Drag::Offset {
                     target,
                     voice,
-                    last,
                     changed,
                 }) => {
-                    let mut offsets = self.controls.edit_offsets();
-                    let prev = offsets.coeff(target, voice);
-                    let scale = match target {
-                        crate::unison::SpreadRow::Osc { row, .. } => offset_travel(row),
-                        _ => 14.,
-                    };
-                    offsets.set_row(
-                        target,
-                        voice,
-                        prev + (last - y) / scale * if fine { 0.1 } else { 1. },
-                    );
-                    self.drag = Some(Drag::Offset {
-                        target,
-                        voice,
-                        last: y,
-                        changed: changed || prev != offsets.coeff(target, voice),
-                    });
+                    let delta = self.drag_axis.step(x, y);
+                    if delta != 0. {
+                        let mut offsets = self.controls.edit_offsets();
+                        let prev = offsets.coeff(target, voice);
+                        let scale = match target {
+                            crate::unison::SpreadRow::Osc { row, .. } => offset_travel(row),
+                            _ => 14.,
+                        };
+                        offsets.set_row(
+                            target,
+                            voice,
+                            prev + delta / scale * if fine { 0.1 } else { 1. },
+                        );
+                        self.drag = Some(Drag::Offset {
+                            target,
+                            voice,
+                            changed: changed || prev != offsets.coeff(target, voice),
+                        });
+                    }
                 }
                 Some(Drag::EnvPoint {
                     start,
@@ -1904,14 +2400,20 @@ impl Surface {
                     });
                 }
                 Some(Drag::Voices(mut dial)) => {
-                    let delta = (dial.y - y) / if fine { 48. } else { 10. };
+                    let raw = self.drag_axis.step(x, y);
+                    let delta = raw / if fine { 48. } else { 10. };
                     dial.y = y;
                     dial.step(self, cx, delta);
                     self.drag = Some(Drag::Voices(dial));
                 }
                 Some(Drag::Field(key, field)) => key.set(self, cx, field.value(x)),
-                Some(Drag::Position(key, left, width)) => {
-                    key.set(self, cx, ((x - left) / width).clamp(0., 1.))
+                Some(Drag::Position(key, left, width, n)) => {
+                    let delta = self.drag_axis.step(x, y);
+                    if delta != 0. {
+                        let next = (n + delta / width.max(1.)).clamp(0., 1.);
+                        key.set(self, cx, next);
+                        self.drag = Some(Drag::Position(key, left, width, next));
+                    }
                 }
                 Some(Drag::Graph(action)) => self.plot_edit(cx, action, x, y),
                 Some(Drag::Adjust {
@@ -1920,8 +2422,16 @@ impl Surface {
                     n,
                     started,
                 }) => {
-                    let (dx, dy) = (x - last.0, last.1 - y);
-                    let delta = if dx.abs() > dy.abs() { dx } else { dy };
+                    // Allow a little hand movement on a click-to-cue row.
+                    if !started && matches!(key, Value::Morph(_))
+                        && (x - last.0).hypot(y - last.1) < 4.
+                    {
+                        return true;
+                    }
+                    if self.drag_axis.last != last {
+                        self.drag_axis.reset(last);
+                    }
+                    let delta = self.drag_axis.step(x, y);
                     if delta != 0. {
                         if !started {
                             key.start(self, cx);
@@ -1931,7 +2441,8 @@ impl Surface {
                             (_, true) => 0.00055,
                             _ => 0.0055,
                         };
-                        let n = (n + delta * step).clamp(0., 1.);
+                        let dir = if key == Value::Fade { -1. } else { 1. };
+                        let n = (n + delta * step * dir).clamp(0., 1.);
                         let value = if !fine && matches!(key, Value::Knob(1 | 6 | 43)) {
                             (n * 48.).round() / 48.
                         } else {
@@ -1944,20 +2455,32 @@ impl Surface {
                             n,
                             started: true,
                         });
+                    } else {
+                        self.drag = Some(Drag::Adjust {
+                            key,
+                            last: (x, y),
+                            n,
+                            started,
+                        });
                     }
                 }
-                Some(Drag::GestureBar(g, bar, last)) => {
-                    self.edit_gesture_bar(cx, g, bar, |n, r| {
-                        n + (x - last) * if fine { 0.1 } else { 1. } / r.2
-                    });
-                    self.drag = Some(Drag::GestureBar(g, bar, x));
+                Some(Drag::GestureBar(g, bar)) => {
+                    let delta = self.drag_axis.step(x, y);
+                    if delta != 0. {
+                        self.edit_gesture_bar(cx, g, bar, |n, r| {
+                            n + delta * if fine { 0.1 } else { 1. } / r.2
+                        });
+                    }
                 }
-                Some(Drag::Speed(j, start, v)) => {
-                    let delta = if j >= 4 { start - x } else { x - start } / speed_bar(j).2;
-                    let rate = (v + delta * if fine { 0.1 } else { 1. }).clamp(0., 1.);
-                    self.controls.edit_curves().rates[j - 2] = rate;
-                    self.drag = Some(Drag::Speed(j, x, rate));
-                    self.bank_edited(cx);
+                Some(Drag::Speed(j, v)) => {
+                    let raw = self.drag_axis.step(x, y);
+                    if raw != 0. {
+                        let delta = (if j >= 4 { -raw } else { raw }) / speed_bar(j).2;
+                        let rate = (v + delta * if fine { 0.1 } else { 1. }).clamp(0., 1.);
+                        self.controls.edit_curves().rates[j - 2] = rate;
+                        self.drag = Some(Drag::Speed(j, rate));
+                        self.bank_edited(cx);
+                    }
                 }
                 Some(Drag::Draw(osc, last)) => {
                     let xy = self.assets.coordinate(x, y);
@@ -1998,10 +2521,96 @@ impl Surface {
                 _ => (),
             },
             WindowEvent::MouseUp(MouseButton::Left) => {
-                if let Some(Drag::Insert(from, _)) = self.drag {
-                    if let Some(to) = insert_slot(self.rack_first, x, y).filter(|&to| to != from) {
-                        self.controls.edit_order().move_to(from, to);
-                        self.bank_edited(cx);
+                if let Some(Drag::Adjust { key: Value::Morph(i), started: false, .. }) = self.drag {
+                    if over == Some(Hit::Cue(FIRST + i)) {
+                        self.action(cx, Hit::Cue(FIRST + i));
+                    }
+                }
+                if let Some(Drag::Planet { slot, start }) = self.drag {
+                    if (start.0 - x).hypot(start.1 - y) <= 5. && over == Some(Hit::Solo(slot)) {
+                        self.action(cx, Hit::Solo(slot));
+                    }
+                }
+                if let Some(Drag::GalaxyToKey {
+                    bank_index,
+                    start,
+                    dragged,
+                    source,
+                }) = self.drag
+                {
+                    if let Some(bank) = self.browser.banks.get(bank_index).cloned() {
+                        let bounds = self.key_bounds();
+                        if dragged && point_in_rect(x, y, bounds) {
+                            let target = ((x - bounds.0) / bounds.2).clamp(0., 1.);
+                            let note = piano(bounds).note_at(x, y);
+                            self.browser.choose_bank(bank_index);
+                            self.set_atlas_mode(false);
+                            if let Some((entry, _)) =
+                                self.browser.pick_preset_by_brightness(&bank, target)
+                            {
+                                let accent = self
+                                    .galaxy
+                                    .borrow()
+                                    .galaxy_profile(&bank)
+                                    .map_or(paint::AQUA, |g| g.primary_hue);
+                                let dir = [(target - 0.5) * 2., 0.35, -1.6];
+                                self.history.staged = Some(crate::program::Edit::sound(&self.controls));
+                                self.dirty.set(false);
+                                self.load_preset_entry(cx, entry, Some((dir, accent)), None);
+                                if self.dirty.get() {
+                                    self.history.commit();
+                                }
+                                self.history.staged = None;
+                                if let Some(n) = note {
+                                    self.monitor.keyboard.audition(Some(n));
+                                    self.audition_until.set(Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_millis(450),
+                                    ));
+                                    (self.wake)();
+                                }
+                            } else {
+                                self.ensure_galaxy_neighbors();
+                            }
+                        } else if !dragged {
+                            match source {
+                                GalaxyDragSource::Atlas => {
+                                    self.browser.choose_bank(bank_index);
+                                    self.set_atlas_mode(false);
+                                }
+                                GalaxyDragSource::BankSelector => {
+                                    if let Some(menu) =
+                                        self.menu_for(Hit::PresetBank, start.0, start.1)
+                                    {
+                                        self.menu = Some(menu);
+                                    }
+                                }
+                                GalaxyDragSource::GalaxyButton => {
+                                    self.set_atlas_mode(true);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(Drag::Adjust { key: Value::Knob(AMP_LINK), started: false, n, .. }) = self.drag {
+                    if over == Some(Hit::Value(Value::Knob(AMP_LINK))) {
+                        Value::Knob(AMP_LINK).once(self, cx, if n >= 0.5 { 0. } else { 1. });
+                    }
+                }
+                if let Some(Drag::Insert {
+                    slot: from, moved, ..
+                }) = self.drag
+                {
+                    if moved {
+                        let layout = self.rack_layout();
+                        let scroll = layout.clamp_scroll(self.rack_scroll);
+                        if let Some(to) = layout.drop_slot(scroll, x, y).filter(|&to| to != from) {
+                            self.controls.edit_order().move_to(from, to);
+                            self.bank_edited(cx);
+                        }
+                    } else {
+                        let unit = self.controls.view_design().order.ids()[from];
+                        self.toggle_rack_unit(unit);
                     }
                 }
                 if let Some(Drag::Draw(osc, _)) = self.drag {
@@ -2009,6 +2618,17 @@ impl Surface {
                     if let Some(drawing) = self.assets.drawing.take() {
                         self.assets.error = self.publish_table(osc, drawing).err();
                         self.bank_edited(cx);
+                    }
+                }
+                if let Some(Drag::RouteArm { source: s, .. }) = self.drag {
+                    if over == Some(Hit::Source(s)) {
+                        if matches!(self.page, Page::Motion(_)) && x < 0. {
+                            self.edit_source(s);
+                        } else if self.selected == Some(s) {
+                            self.selected = None;
+                        } else {
+                            self.select_source(s);
+                        }
                     }
                 }
                 if let Some(Drag::Route(s)) = self.drag {
@@ -2075,7 +2695,7 @@ impl Surface {
                     return true;
                 }
                 if let Some(Hit::Cue(cue)) =
-                    over.filter(|h| matches!(h, Hit::Cue(c) if *c >= FIRST))
+                    over.filter(|h| self.compact_orbit() && matches!(h, Hit::Cue(c) if *c >= FIRST))
                 {
                     if let Some(scene) = &self.controls.bank.read().slots[cue - FIRST] {
                         cx.focus();
@@ -2107,7 +2727,20 @@ impl Surface {
                 }
             }
             WindowEvent::MouseScroll(dx, dy) if self.drag.is_none() => {
-                if self.orbit_expanded && point_in_rect(x, y, WIDE_ORBIT) && self.source().is_none()
+                if self.orbit_expanded
+                    && point_in_rect(x, y, self.orbit_panels.sky_bounds(self.browsing_galaxy()))
+                    && self.source().is_none()
+                    && self.controls.solo().is_none()
+                    && matches!(
+                        over,
+                        Some(
+                            Hit::GalaxySpace
+                                | Hit::GalaxyPreset(_)
+                                | Hit::OrbitPad
+                                | Hit::AtlasGalaxy(_)
+                                | Hit::Solo(_)
+                        )
+                    )
                 {
                     if dy != 0. {
                         self.galaxy
@@ -2136,8 +2769,8 @@ impl Surface {
                     return true;
                 }
                 let Some(k) = self.key_for(over).or_else(|| {
-                    if let Some(Hit::EqPoint(i)) = over {
-                        Some(Value::Knob(if i == eq::BELL { i + 1 } else { i }))
+                    if let Some(Hit::EqPoint(bus, i)) = over {
+                        Some(Value::Knob(if i == eq::bell(bus) { i + 1 } else { i }))
                     } else {
                         None
                     }
@@ -2164,7 +2797,8 @@ impl Surface {
                     0.01
                 };
                 let before = k.value(self);
-                let after = (before + dy * delta).clamp(0., 1.);
+                let dir = if k == Value::Fade { -1. } else { 1. };
+                let after = (before + dy * delta * dir).clamp(0., 1.);
                 k.once(self, cx, after);
                 if before != after
                     && (matches!(self.page, Page::OscMod(_) | Page::Noise(_))
@@ -2185,8 +2819,32 @@ impl Surface {
             WindowEvent::KeyDown(Code::Escape, _) => {
                 if self.drag.is_some() {
                     self.stop(cx);
+                } else if self.page.inputs() && self.input_pages.iter().any(Option::is_some) {
+                    self.input_pages = [None; 2];
+                } else if self.record_path {
+                    self.record_path = false;
+                    self.record_start = None;
+                    self.record_samples.clear();
                 } else if self.orbit_expanded {
-                    self.toggle_orbit();
+                    if self.browsing_galaxy() && self.armed.is_some() {
+                        self.disarm();
+                    } else if self.orbit_panels.biospheres && self.controls.solo().is_some() {
+                        self.orbit_panels.biospheres = false;
+                    } else if self.controls.solo().is_some() {
+                        self.controls.set_solo(None);
+                    } else if self.selected.is_some() {
+                        self.selected = None;
+                    } else if self.orbit_panels.motion {
+                        self.orbit_panels.motion = false;
+                    } else if self.orbit_panels.presets {
+                        self.orbit_panels.presets = false;
+                    } else if self.orbit_panels.clear {
+                        self.orbit_panels.clear = false;
+                    } else if self.orbit_panels.atlas {
+                        self.set_atlas_mode(false);
+                    } else {
+                        self.toggle_orbit();
+                    }
                 } else if self.page == Page::Effects
                     && self.rack_expanded()
                     && self.selected.is_none()
@@ -2237,18 +2895,22 @@ impl Surface {
         }
         if hit == Hit::OrbitButton(0) || (self.record_path && hit == Hit::OrbitPad) {
             if self.record_path && hit == Hit::OrbitButton(0) {
-                return "Cancel recording without drawing a new path.".into();
+                return "Cancel Rec Arm without drawing a new path.".into();
             }
-            return "Draw a path. Release to loop it with X and Y centred.".into();
+            if self.record_path {
+                return "Rec armed — click and drag to record an Orbit loop with exact timing. Click Rec or press Escape to cancel.".into();
+            }
+            return "Arm Orbit recording. Click and drag on Orbit to record a loop with exact speed and timing.".into();
         }
         if let Some(i) = destination(Some(hit)) {
             let pad = core_axis_filter(i);
             let corner = (0..FILTERS).find(|&j| core_corners(j).contains(&i));
             if pad.or(corner).is_some() {
                 if pad.is_some() {
-                    return "Drag to blend the four filter cores on the quadrant pad.".into();
+                    return "Drag toward a corner to hear more of that filter sound. The center blends all four equally.".into();
                 } else {
-                    return "Choose a filter core for this corner of the quadrant pad.".into();
+                    let n = crate::studio::pick(self.sound().knobs[i], crate::studio::CORES.len());
+                    return format!("{} Click to change this corner.", choices::filter_description(n));
                 }
             }
         }
@@ -2259,7 +2921,7 @@ impl Surface {
                     hit,
                     Hit::Speed(_)
                         | Hit::Offset(..)
-                        | Hit::EqPoint(_)
+                        | Hit::EqPoint(..)
                         | Hit::EnvPoint(..)
                         | Hit::Filter(_)
                         | Hit::GestureBar(_)
@@ -2292,7 +2954,10 @@ impl Surface {
         if self.response.is_some() {
             return "Drag across the graph to draw a response. Each stroke is one undo step. Done or Escape closes the editor.".into();
         }
-        if self.menu.is_some() {
+        if let Some(menu) = &self.menu {
+            if let Some(text) = menu.filter_help(self.hover) {
+                return text;
+            }
             return "Choose an option or use the arrow keys and Enter. Escape cancels.".into();
         }
         if self.assets.mode != TableTool::Wave && matches!(self.hovered(), Some(Hit::Pencil)) {
@@ -2310,18 +2975,18 @@ impl Surface {
                 }));
             }
         }
-        if matches!(self.drag, Some(Drag::Insert(..))) {
+        if matches!(self.drag, Some(Drag::Insert { .. })) {
             return "Release on a row to move this effect. Escape or release outside the rack to cancel.".into();
         }
         if self.browser.naming.is_some() {
             if self.browser.creating_bank {
-                return "Name the new bank and press Enter to create its folder. Escape cancels."
+                return "Name the new galaxy and press Enter to create its folder. Escape cancels."
                     .into();
             }
-            return "Type a preset name and press Enter to save in the selected user bank. Escape cancels.".into();
+            return "Type a preset name and press Enter to save in the selected user galaxy. Escape cancels.".into();
         }
         if self.browser.searching {
-            return "Type to filter presets by name, bank or tag. Enter or Escape closes search."
+            return "Type to filter presets by name, galaxy or tag. Enter or Escape closes search."
                 .into();
         }
         if let Some((_, text)) = &self.expression {
@@ -2370,13 +3035,15 @@ impl Surface {
             }
             return "Select a destination group. Escape closes the list.".into();
         }
-        if let Some(Hit::Cue(c)) = h {
+        if let Some(Hit::Cue(c)) = h.filter(|_| self.compact_orbit()) {
             if c >= FIRST {
                 if let Some(scene) = &self.controls.bank.read().slots[c - FIRST] {
-                    return format!(
-                        "{}   ·   Click to cue and centre Orbit. Double-click to rename.",
-                        scene.name
-                    );
+                    if self.armed.is_some() || self.controls.solo().is_some() {
+                        return format!("{}   ·   Click to cue. Double-click to rename.", scene.name);
+                    }
+                    if self.selected.is_none() {
+                        return format!("{}   ·   Click to cue, drag to blend or double-click to rename. Drop a source on this row or its planet.", scene.name);
+                    }
                 }
             }
         }
@@ -2467,14 +3134,14 @@ impl Surface {
                 let [a, b] = pad.keys.map(|key| sound.knobs[key]);
                 if i == BLEND_X {
                     let [g1, g2, g3] = crate::filters::Chain::new(&sound.knobs).output_gains();
-                    return format!("F1 {:.0}%   F2 {:.0}%   F3 {:.0}%    Output levels after links. Drag to blend. Drop a source on X or Y.",100.*g1,100.*g2,100.*g3);
+                    return format!("Drag toward a filter to hear more of it. Center gives equal weight. After sends, F1 {:.0}%   F2 {:.0}%   F3 {:.0}%.",100.*g1,100.*g2,100.*g3);
                 }
                 if WAVE_X.contains(&i) {
                     return format!("X {:.0}%   Y {:.0}%    Drag to mix the four waveforms. Drop a source on X or Y.", 100. * a, 100. * b);
                 }
                 if FILTER_KEYS.iter().any(|&cut| i == cut + 2) {
                     let [lp, bp, hp] = crate::waves::shape_weights(a, b);
-                    return format!("LP {:.0}%   BP {:.0}%   HP {:.0}%    Drag to blend response. Drop a source on X or Y.", lp * 100., bp * 100., hp * 100.);
+                    return format!("Drag toward LP to keep lows, BP for the middle, or HP to keep highs.   LP {:.0}%   BP {:.0}%   HP {:.0}%", lp * 100., bp * 100., hp * 100.);
                 }
                 if core_axis_filter(i).is_some() {
                     return format!("X {:.0}%   Y {:.0}%    Drag to blend the four cores. Drop a source on X or Y.",100.*a,100.*b);
@@ -2502,11 +3169,18 @@ impl Surface {
                 let uses = availability::curve_users(&self.sound().knobs);
                 return format!("Draw output level against input level. Shift-drag one point. Enable Waveshaper and raise Mix to hear it in the stereo rack. {uses}");
             }
+            if i == AMP_LINK {
+                let amount = self.sound().knobs[AMP_LINK] * 100.;
+                return format!("Amp envelope link · {amount:.0}%. Click to switch shapes, drag to blend, or drop Mod wheel here to sweep between them.");
+            }
+            if (LINK_ADSR..N).contains(&i) {
+                return format!("{} · {}. Edits the shared envelope. Lower Link to edit individual shapes.", NAMES[i], readout(i, self.sound().knobs[i]));
+            }
             if let Some(row) = env_index(i) {
                 let source = amp_label(row, self.controls.design.read().amp_routing.targets[row]);
                 let value = crate::patch::readout(i, self.sound().knobs[i]);
                 let stage = ["attack", "decay", "sustain", "release"][i - ADSR[row]];
-                return format!("{source} {stage} · {value}. Link edits all four envelopes together. Modulation depths stay independent.");
+                return format!("{source} {stage} · {value}. At 100% Link, all four use the shared shape.");
             }
             if i == MATRIX_MIX {
                 return "Scale all 48 Phase, FM and Ring amounts together. Sync and Fold stay independent.".into();
@@ -2526,7 +3200,18 @@ impl Surface {
                 );
             }
             if i == CHAIN_ORDER {
-                return "Choose the order of the three filters.".into();
+                return "Choose which filter comes first, second and last. Raise a send below to pass sound from one to the next.".into();
+            }
+            if matches!(i, SERIES | PATHS) {
+                let chain = crate::filters::Chain::new(&self.monitor.frame.read().values);
+                let j = usize::from(i == PATHS);
+                let sent = (chain.links[j] * 100.).round() as i32;
+                return format!("Filter {} sends {sent}% to Filter {}. The other {}% goes to Output mix. At 100% all of it goes through the next filter.",
+                    chain.order[j] + 1, chain.order[j + 1] + 1, 100 - sent);
+            }
+            if i == PATHS + 1 {
+                let [a, b, c] = crate::filters::Chain::new(&self.monitor.frame.read().values).order;
+                return format!("Spread the inputs apart. Filter {} moves left and Filter {} moves right. Filter {} stays unchanged.", a + 1, c + 1, b + 1);
             }
             if (175..=177).contains(&i) {
                 return "Choose the oscillator that resets this row’s phase when Sync is raised."
@@ -2534,34 +3219,65 @@ impl Surface {
             }
             if (170..=173).contains(&i) {
                 let k = self.sound().knobs;
+                let bypass = self.controls.view_design().bypass.filters;
                 let paths = (0..FILTERS)
-                    .filter(|&j| availability::feedback(&k, j))
+                    .filter(|&j| !bypass[j] && availability::feedback(&k, j))
                     .map(|j| ["F1", "F2", "F3"][j])
                     .collect::<Vec<_>>();
                 let status = if paths.is_empty() {
-                    "No active returns.".to_owned()
+                    String::new()
                 } else {
-                    format!("Used by {}.", paths.join(", "))
+                    format!(" Used by {}.", paths.join(", "))
                 };
                 let help = match i {
-                    170 => "Crossfeed blends in the preceding filter’s delay tap in chain order. The last feeds the first.",
-                    171 => "Loop drive shapes the feedback before it returns to each filter.",
-                    172 => "Select the feedback shaper. Drawn uses the shared transfer curve.",
-                    _ => "Loop HP removes low frequencies from the feedback.",
+                    170 => "At 0% each filter repeats its own sound. At 100% it repeats the previous filter. The last feeds the first.",
+                    171 => "Add grit to each repeat. Higher settings make the repeats distort more.",
+                    172 => "Choose how Drive colors the repeats. Soft rounds the peaks. Hard cuts them off.",
+                    _ => "Remove bass from the repeats to keep low notes from building up.",
                 };
-                return format!("{help} {status}");
+                return format!("{help}{status}");
             }
             if matches!(i, 157 | 164 | 351) {
                 return "Choose the input drive. Overload accents bass between two saturating stages. Slew rounds fast, loud transitions.".into();
             }
-            if let Some((crate::effects::J_CHORUS, column @ 0..=4)) = crate::effects::parameter(i) {
-                return match column {
-                    0 => "Choose I for a gentle sweep, II for faster movement or I+II for rapid, shallow vibrato.",
-                    1 => "Scale the mode’s sweep speed. Centre restores the original rate.",
-                    2 => "Scale the mode’s delay excursion. At zero, the delay stays fixed.",
-                    3 => "Set the wet stereo width. At zero the two delay returns sum to mono.",
-                    _ => "Add filtered hiss to the delay returns. The noise fades as the input falls silent.",
-                }.into();
+            if let Some((crate::effects::CHORUS, column @ 0..=4)) = crate::effects::parameter(i) {
+                let mode = self.controls.view_design().chorus_mode;
+                return if mode == crate::effects::ChorusMode::Modern {
+                    match column {
+                        0 => "Set the chorus LFO speed in Hz.",
+                        1 => "Set the pitch-modulation depth of the dual delay taps.",
+                        2 => "Set the base delay time before modulation.",
+                        3 => "Offset the left and right LFO phase for stereo width.",
+                        _ => "Feed the delayed taps back into the chorus input.",
+                    }
+                } else {
+                    match column {
+                        0 => "Scale the analog BBD sweep speed. Centre restores the classic rate.",
+                        1 => "Scale the analog BBD delay excursion. At zero the delay stays fixed.",
+                        2 => "Set the warm BBD low-pass tone cutoff on the wet chorus returns.",
+                        3 => "Set the wet stereo width. At zero the two delay returns sum to mono.",
+                        _ => "Add subtle filtered BBD clock hiss to the wet returns, gated when silent.",
+                    }
+                }
+                .into();
+            }
+            if let Some((bus, column)) = eq_parameter(i) {
+                let scope = match bus {
+                    EqBus::PreFx => "Pre-FX bus EQ before the effects rack.",
+                    EqBus::PostFx => "Post-FX bus EQ after the effects rack.",
+                    EqBus::DelayPre => "Pre-filter EQ on Delay’s wet input only (dry signal stays untouched).",
+                    EqBus::ReverbPre => "Pre-filter EQ on Reverb’s wet tank input only (dry signal stays untouched).",
+                };
+                let detail = match column {
+                    0 => "Adjust the low shelf at 140 Hz.",
+                    1 => "Set the bell centre frequency from 60 Hz to 12 kHz.",
+                    2 => "Boost or cut the bell band. Drag the bell handle in the graph for frequency and gain together.",
+                    3 => "Adjust bell bandwidth (Q). Scroll over the bell handle to change Q directly.",
+                    4 => "Adjust the high shelf at 5.7 kHz.",
+                    5 => "Blend the EQ with its dry bus signal.",
+                    _ => "Toggle this EQ stage on or off.",
+                };
+                return format!("{}    {detail} {scope}", self.destination_name(i));
             }
             if let Some((crate::effects::STEREOIZER, column @ 0..=4)) = crate::effects::parameter(i) {
                 return match column {
@@ -2638,7 +3354,6 @@ impl Surface {
                 }
                 1 | 6 |43 => "Drag or scroll to tune in semitones. Hold Shift to adjust in cents.",
                 3 | 8 |45|272 => "Point left or right to position the sound. The middle snaps to centre. Shift-drag vertically for fine changes.",
-                169=>"Spread the first input left and the last input right. The middle filter keeps its stereo input.",
                 216|372|397|278=>"Pull the circles apart for more stereo width. Drag toward the centre to narrow the field.",
                 4 | 9 |46 => "Set the level after the oscillator shaper and before the mix shaper.",
                 50|55|60=>"Offset stacked pitches symmetrically by up to 50 cents.",
@@ -2647,14 +3362,13 @@ impl Surface {
                 53|58|63=>"Bend the oscillator phase to reshape each cycle.",
                 SEND..=89 | SEND3..CHAIN_ORDER => "Drag horizontally to send this source to the filter. Turn all three sends down to silence the source.",
                 MODE | MODE2 | MODE3 => "Drag the LP / BP / HP triangle to blend low-pass, band-pass and high-pass responses.",
-                TRACK | 74 | TRACK3 => "At 100% the cutoff follows pitch by one octave per octave, centered on MIDI note 60.",
+                TRACK | 74 | TRACK3 => "Higher notes move the cutoff up. At 100% it follows the notes you play, starting from middle C.",
                 CUTOFF | RES | CUT2 | RES2 | CUT3 | RES3 => "Drag the graph handle for cutoff and resonance together, or drag a modulator onto the graph.",
-                WET | 78 | WET3 => "Blend the dry input with the filtered and shaped signal.",
-                SERIES | PATHS => "Divert this share of the first named filter into the next one. Set both links to zero for parallel or both to 100% for a full chain.",
-                156 | 163 | 350 => "Drive this filter using the adjacent Shape setting and Pre / Post toggle.",
-                158 | 165 | 352 => "Feed the delayed output back into the filter. Crossfeed blends in another filter’s delay tap.",
-                159 | 166 | 353 => "Roll off high frequencies in the feedback loop.",
-                160 | 167 | 354 => "Add delay to the cutoff-tuned feedback path. Comb cores also use this delay.",
+                WET | 78 | WET3 => "At 0% you hear the input. At 100% you hear the filtered sound.",
+                156 | 163 | 350 => "Raise Drive to add grit. Pre shapes sound before the filter. Post shapes it afterward.",
+                158 | 165 | 352 => "Send some sound back through this filter. Raise it for stronger ringing or repeats.",
+                159 | 166 | 353 => "Soften the high frequencies each time the sound repeats.",
+                160 | 167 | 354 => "Increase the time between repeats. This also changes the pitch of a comb filter.",
                 MIX => "Drive the oscillator mix going into each filter. Zero bypasses the stage.",
                 DRIVE_A | DRIVE_B | DRIVE_C => "Drag the knob to change oscillator output drive. Blend Soft, Clip and Fold on the triangle. Zero bypasses this stage.",
                 FX..GLIDE | FX_EXT..FX_END if matches!(crate::effects::parameter(i), Some((_, crate::effects::POWER)))=>"Click to toggle this effect. Power can also be morphed or modulated without changing Mix.",
@@ -2666,8 +3380,6 @@ impl Surface {
                 111=>"Set delay time from 10 ms to two seconds. Changes bend the pitch of the echoes.",
                 113=>"Feed repeats across the stereo field. At 100% each repeat switches sides.",
                 119=>"Adjust the time for the reverb to decay by 60 dB.",
-                125..=130 if self.page==Page::Effects && self.eq_expanded=>"Drag horizontally or scroll to adjust. Drag the bell in the graph to edit frequency and gain together.",
-                125|129=>"Adjust the low shelf at 140 Hz or high shelf at 5.7 kHz.",
                 FX.. =>"Drag horizontally to adjust. Shift for fine changes. The newest voice drives modulation of this stereo effect.",
                 ATTACK => "Set the time from a note strike to peak level.",
                 DECAY => "Set how quickly the envelope falls from its peak to the sustain level.",
@@ -2677,7 +3389,7 @@ impl Surface {
                 40|41=>"Set the rate of new random values. Hold jumps between them and Smooth interpolates.",
                 18 | 20 => "Morph from sine through triangle and saw to pulse in Classic mode. Custom mode uses the drawn curve.",
                 OUT => {
-                    "Adjust final voice gain before the stereo safety limiter. Drag horizontally."
+                    "Drag or scroll to adjust output gain before the stereo safety limiter."
                 }
                 _ if i % 2 == 1 => "Drive this shaper harder. Zero bypasses the stage.",
                 _ => "Blend between soft saturation, hard clipping and wavefolding.",
@@ -2696,10 +3408,14 @@ impl Surface {
             return format!("{}    {help}", self.destination_name(i));
         }
         match h {
-            Some(Hit::Cue(LIVE)) => "Return to your working sound and zero the gravity knobs.",
+            Some(Hit::Cue(LIVE)) => "Return to your working sound and reset scene gravity.",
+            Some(Hit::Cue(_)) if !self.compact_orbit() => "Click the name to cue this scene. Drag or scroll the name to blend.",
             Some(Hit::Cue(_)) => "Click to cue this scene. Double-click to rename.",
+            Some(Hit::Solo(_)) if !self.compact_orbit() && self.controls.solo().is_some() => "Click another planet to switch solo. Click the foreground planet or empty space to return to the blend.",
+            Some(Hit::Solo(_)) if !self.compact_orbit() => "Click to solo this scene. Shift-drag to move it. Right-click to toggle its influence on the blend.",
             Some(Hit::Solo(i)) if self.controls.solo()==Some(i)=>"Exit Solo and restore the cue and all scene movement. Your scene edits stay saved.",
             Some(Hit::Solo(_))=>"Edit this scene directly with incoming gravity routes paused. Sound modulation keeps playing. Undo reverses edits.",
+            Some(Hit::Cancel) if !self.compact_orbit() => "Exit solo and restore the previous blend.",
             Some(Hit::Cancel) if self.controls.solo().is_some() && self.armed.is_none()=>"Return to the previous mix. Solo edits are already saved to the scene.",
             Some(Hit::Cancel) => "Disarm without writing the scene. Keep the current sound.",
             Some(Hit::Clear) => "Click twice to erase this slot and return to Live.",
@@ -2707,12 +3423,10 @@ impl Surface {
             Some(Hit::Arm(_)) => "Arm this slot, then press Save to store the current sound. Cancel keeps your edits.",
             Some(Hit::Value(Value::Morph(_))) if self.controls.solo().is_some()=>"Gravity paused in Solo. Exit Solo to hear all scene routes.",
             Some(Hit::Value(Value::Morph(_))) => "Drag to scale this planet's gravity pull and blend weight. Drop a source here to modulate it.",
-            Some(Hit::Value(Value::Fade)) => "Drag horizontally to set transition duration for cue switches and non-contiguous Orbit jumps, from instant to four seconds.",
+            Some(Hit::Value(Value::Fade)) => "Jump Speed controls cue and Orbit transitions from four seconds to instant. It stays with the project when you load a preset.",
             Some(Hit::GroupMenu)=>"Choose a group of sound destinations.",
-            Some(Hit::LinkEnvelopes) if self.controls.view_design().split_envelopes => "Link Env 1–4 and copy the shape of Env 1 to the other three. Modulation depths stay independent.",
-            Some(Hit::LinkEnvelopes) => "Unlink Env 1–4 to edit them separately. Each envelope keeps its current shape.",
             Some(Hit::EnvPoint(_,node))=>["Drag the peak left or right to set attack time.","Drag horizontally for decay and vertically for sustain.","Drag left for a longer release, right for a shorter one."][node],
-            Some(Hit::Filter(_)) => "Drag the graph horizontally for cutoff and vertically for resonance.",
+            Some(Hit::Filter(_)) => "Drag left or right to choose the cutoff frequency. Drag up to emphasize notes near it.",
             Some(Hit::Wheel(0)) => "Pitch bend · Drag up or down by two semitones. Release to centre. Drag the Pitch label to assign a bipolar route.",
             Some(Hit::Wheel(_)) => "Mod wheel · Drag vertically for CC1. Double-click to reset. Drag the Mod label to assign a route.",
             Some(Hit::Piano) => pleasant_ui::playable_keyboard::HELP,
@@ -2725,10 +3439,16 @@ impl Surface {
             Some(Hit::Eco) if self.controls.design.read().eco => "Eco on    Limited to 4 voices per unison stack, 4 overlapping grains and 12 Resonance modes. Click to hear the saved values.",
             Some(Hit::Eco) => "Eco off    Click to limit each unison stack to 4 voices, grain overlap to 4 and Resonance to 12 modes.",
             Some(Hit::ShapePreset(_)) => "Replace the nine shared curve points. Enable Waveshaper to process the stereo mix. Drawn filters and Curve macros also use these points.",
-            Some(Hit::EqToggle) if self.eq_expanded=>"Collapse the EQ and return to the rack. Escape also closes the graph.",
-            Some(Hit::EqToggle)=>"Expand the EQ in the rack. Drag the graph handles to shape the sound.",
-            Some(Hit::VocToggle) if self.vocoder_expanded=>"Collapse the Vocoder and return to the rack. Escape also closes the graph.",
-            Some(Hit::VocToggle)=>"Expand the 24-band stereo Vocoder spectrum and routing view.",
+            Some(Hit::PreEqToggle(bus)) if self.pre_eq_expanded() == Some(bus) => "Collapse this Pre EQ editor and return to the effects rack. Escape also closes it.",
+            Some(Hit::PreEqToggle(EqBus::DelayPre)) => "Open the Delay wet-input Pre EQ editor. Shapes only the signal entering the delay line; dry signal stays untouched.",
+            Some(Hit::PreEqToggle(_)) => "Open the Reverb wet-input Pre EQ editor. Shapes only the signal entering the reverb tank; dry signal stays untouched.",
+            Some(Hit::ChorusMode) => "Switch Chorus engine between Modern dual-tap sine and Analog I / II / Dual BBD modes.",
+            Some(Hit::FilterLoopToggle) if self.filter_loop_visible(&self.sound()) => "Hide the shared feedback controls. The sound stays the same.",
+            Some(Hit::FilterLoopToggle) => "Show how the three filters share and color their repeats. Raise Return on a filter to hear them.",
+            Some(Hit::FlowEqFocus(EqBus::PreFx)) => "Bus-level Pre-FX EQ running immediately before the stereo Effects rack.",
+            Some(Hit::FlowEqFocus(_)) => "Bus-level Post-FX EQ running immediately after the stereo Effects rack before Out.",
+            Some(Hit::VocToggle) if self.rack_detail == Some(RackDetail::Vocoder) => "Collapse the Vocoder and return to the rack. Escape also closes the graph.",
+            Some(Hit::VocToggle) => "Expand the 24-band stereo Vocoder spectrum and routing view.",
             Some(Hit::OscInputBus(_))=>"Choose the Main or Aux input for this oscillator and its capture buffer.",
             Some(Hit::EnvTarget(..))=>"Toggle a source for this envelope. Select as many as you like. A source without an envelope plays steadily while the note is held.",
             Some(Hit::EnvOp(_))=>"Add sums envelopes on the same source. Multiply scales that sum, or multiplies the envelopes together when all use Multiply.",
@@ -2738,8 +3458,21 @@ impl Surface {
             Some(Hit::Inputs) if self.page.inputs() => "Return to your previous editor.",
             Some(Hit::Inputs) => "Open both input buses, check their levels, choose a voice trigger or send Main straight to Effects.",
             Some(Hit::Back) => "Return to the previous editor without changing the sound.",
+            Some(Hit::InputDestinations(b)) if self.input_pages[b].is_some() => "Close destinations to edit the modulation source and audio rate.",
+            Some(Hit::InputDestinations(_)) => "Show destinations. Solid lines mark audio paths and dashed lines mark modulation. Click a destination to open it.",
             Some(Hit::InputLinks(_, true)) => "Show the next destinations for this input.",
             Some(Hit::InputLinks(_, false)) => "Show the previous destinations for this input.",
+            Some(Hit::RackToggle(u)) => {
+                let p = self.sound();
+                let design = self.controls.view_design();
+                if self.rack_unit_can_expand(&p, &design, u) {
+                    return format!("Expand or collapse {} controls.", crate::effects::TITLES[u]);
+                }
+                return format!(
+                    "{} is bypassed. Enable power or modulate a parameter to expand it.",
+                    crate::effects::TITLES[u]
+                );
+            }
             Some(Hit::RackSlot(slot))=> {
                 let unit = self.controls.view_design().order.ids()[slot];
                 return format!("Open {} in the rack.",crate::effects::TITLES[unit])
@@ -2775,11 +3508,15 @@ impl Surface {
                 2 => "Brown noise — −6 dB/octave deep rumble.",
                 _ => "Crackle — sparse high-voltage impulses shaped by Density.",
             },
+            Some(Hit::Reveal(Value::Knob(k))) if self.page == Page::Filters && FILTER_TONES.iter().any(|&t| k == t + 4) => "Open this filter’s Return control to set how much sound goes back through it.",
             Some(Hit::FilterExpand(_)) => "Expand this filter to edit its response, four-corner core pad, drive and feedback.",
+            Some(Hit::FilterBypass(j)) if self.controls.design.read().bypass.filters[j] => "Turn this filter back on with its saved settings. Applies to all scenes.",
+            Some(Hit::FilterBypass(_)) => "Bypass this filter in every scene. Sound still passes through to the mix and the next filter.",
             Some(Hit::FilterDrivePlace(_)) => "Switch this filter’s Drive stage between Pre-filter and Post-filter.",
             Some(Hit::Page(Page::Filters))=>"Open Filters to edit all three responses, core blends, input sends and feedback.",
-            Some(Hit::Page(Page::Paths))=>"Trace oscillators, filter sends, Resonance and direct audio to Effects. Select a node to edit it.",
-            Some(Hit::EqPoint(_))=>"Drag vertically for gain. Move the bell horizontally for frequency and scroll over it for Q.",
+            Some(Hit::Page(Page::Paths))=>"Trace oscillators, filter sends, Resonance, Pre/Post-FX EQs and direct audio to Out. Select a node to edit it.",
+            Some(Hit::EqPoint(..))=>"Drag vertically for gain. Move the bell horizontally for frequency and scroll over it for Q.",
+            Some(Hit::Fullscreen) => pleasant_ui::editor::FULLSCREEN_HELP,
             Some(Hit::Theme) => "Cycle dark, light and system appearance.",
             Some(Hit::FinishRouting) if self.selected.is_some() => "Click or press Tab to return to control values. Tab again resumes depth editing.",
             Some(Hit::Engine(_))=>"Choose this oscillator’s engine across all scenes. Sampler blends straight playback into granular clouds with Cloud.",
@@ -2792,13 +3529,36 @@ impl Surface {
             Some(Hit::Generator(4))=>"Edit a formula, e.g. tri(3*t+x*d)*v. Enter selects Formula mode. An empty expression restores the default.",
             Some(Hit::Generator(_))=>"Choose a mode, then draw. Its macro knob controls speed. Formula uses Macro 1 and 2 for phase modulation.",
             Some(Hit::MotionGraph)=>"Draw the 16 segments. Gated holds at segment 12 until release. Drag the macro label onto a knob or scene.",
-            Some(Hit::OrbitButton(4)) if self.orbit_latch=>"Turn off mouse follow. Orbit will hold its position until you drag again.",
+            Some(Hit::OrbitButton(4)) if self.orbit_latch()=>"Turn off mouse follow. Orbit will hold its position until you drag again.",
             Some(Hit::OrbitButton(4))=>"Latch Orbit to the mouse. Move over the graph to blend without dragging.",
-            Some(Hit::OrbitButton(5)) if self.orbit_expanded=>"Collapse Orbit and return to the editor. Escape also closes it.",
-            Some(Hit::OrbitButton(5))=>"Expand Orbit across the editor while keeping Scenes and the keyboard available.",
-            Some(Hit::OrbitPad) if self.orbit_expanded && self.orbit_latch => "3D Orbit follows the mouse. Hold Shift to move a planet or knot. Right-drag space to orbit camera; scroll to zoom.",
-            Some(Hit::OrbitPad) if self.orbit_expanded => "Drag on the 3D ecliptic to blend scenes. Shift-drag a planet or knot. Right-click a planet to exclude it; right-drag space to orbit camera; scroll to zoom.",
-            Some(Hit::OrbitPad) if self.orbit_latch=>"Orbit follows the mouse. Hold Shift to move a planet or path point without changing the blend.",
+            Some(Hit::OrbitLock(OrbitLockKind::MouseLatch)) if self.controls.orbit_locks.read().mouse_latch => "Mouse latch is locked. Loading presets keeps your mouse follow state.",
+            Some(Hit::OrbitLock(OrbitLockKind::MouseLatch)) => "Lock Mouse latch so loading presets keeps mouse follow enabled.",
+            Some(Hit::OrbitLock(OrbitLockKind::OrbitPlayback)) if self.controls.orbit_locks.read().orbit_playback => "Orbit playback, path and planets are locked across preset loads.",
+            Some(Hit::OrbitLock(OrbitLockKind::OrbitPlayback)) => "Lock Orbit playback settings, recorded path and planet positions across preset loads.",
+            Some(Hit::OrbitTogglePanel(OrbitPanel::Presets)) => "Close the preset browser. Click the preset name to reopen it.",
+            Some(Hit::OrbitTogglePanel(OrbitPanel::Motion)) => "Show path settings and six motion sources. Drag a source to an Orbit axis.",
+            Some(Hit::OrbitTogglePanel(OrbitPanel::Biospheres)) => "Choose this scene’s biosphere. The sound shapes its terrain and atmosphere.",
+            Some(Hit::Biosphere(_)) => "Set this scene’s biosphere. Save the preset to keep the choice with the sound.",
+            Some(Hit::OrbitTogglePanel(OrbitPanel::LoadParts)) => "Choose which sections load from a preset, keep patch tails, or override voicing (Saved / Poly / Mono / Legato).",
+            Some(Hit::OrbitClearSky) => "Hide or restore floating panels over the galaxy.",
+            Some(Hit::OrbitView(false)) => "Return to the current patch and its galaxy without reloading the sound.",
+            Some(Hit::OrbitView(true)) => "Galaxy view — zoom out to all galaxies, or drag onto piano keys to load darker (left) or brighter (right) presets.",
+            Some(Hit::OrbitPresetSort) if self.browser.sort_by_brightness => "Sorted darkest to brightest by cached sonic brightness. Click for A–Z.",
+            Some(Hit::OrbitPresetSort) => "Sort presets darkest to brightest using cached sonic brightness.",
+            Some(Hit::PresetHeader) => "Toggle the Orbit preset browser.",
+            Some(Hit::Page(Page::Orbit)) => "Open Orbit. Click a planet to solo it, its name to cue it or drag the name to blend.",
+            Some(Hit::AtlasGalaxy(i)) => {
+                if let Some(bank) = self.browser.banks.get(i) {
+                    return format!(
+                        "{} galaxy. Click to enter, or drag onto any piano key to grab darker (left) or brighter (right) presets.",
+                        bank.label()
+                    );
+                }
+                "Click to enter this galaxy, or drag onto any piano key to grab darker or brighter presets."
+            }
+            Some(Hit::OrbitPad) if !self.compact_orbit() && self.orbit_latch() => "3D Orbit follows the mouse. Hold Shift to move a planet or knot. Right-drag to rotate the camera. Scroll to zoom.",
+            Some(Hit::OrbitPad) if !self.compact_orbit() => "Drag on the 3D ecliptic to blend scenes. Shift-drag a planet or knot. Right-click a planet to exclude it. Right-drag space to rotate the camera. Scroll to zoom.",
+            Some(Hit::OrbitPad) if self.orbit_latch()=>"Orbit follows the mouse. Hold Shift to move a planet or path point without changing the blend.",
             Some(Hit::OrbitPad)=>"Drag from the centre towards a scene to blend it in. Shift-drag a planet or path point to move it. Right-click a planet to exclude it.",
             Some(Hit::GalaxyPreset(i)) => {
                 self.ensure_galaxy_neighbors();
@@ -2809,12 +3569,12 @@ impl Surface {
                     .map(paint::galaxy::neighbor_tooltip)
                     .unwrap_or_else(|| "Click to warp to this preset in the galaxy.".into());
             }
+            Some(Hit::GalaxySpace) if self.browsing_galaxy() && !self.orbit_panels.clear => "Click a star to load a patch. The controls on the right still play your current patch. Click Solar to return to it.",
             Some(Hit::GalaxySpace) => "Click any nearby star to warp to that preset. Drag interstellar space to orbit camera, scroll to zoom, double-click to reset view.",
             Some(Hit::InspectBack)=>"Return to the previous parameter and its input list.",
             Some(Hit::EditGroup(ModGroup::Macros)) => "Open Macros 1–4 to edit math operations, drawable generators and formulas.",
             Some(Hit::EditGroup(ModGroup::Lfos)) => "Open LFO 1–4 to edit curves, rates, tempo sync, audio rate and stereo phase.",
-            Some(Hit::EditGroup(ModGroup::AmpEnvs)) if self.controls.view_design().split_envelopes => "Env 1–4 are independent. Click to open the editor, where you can link them using Env 1’s shape.",
-            Some(Hit::EditGroup(ModGroup::AmpEnvs)) => "Env 1–4 share one shape. Click to open the editor, where you can unlink them for separate edits.",
+            Some(Hit::EditGroup(ModGroup::AmpEnvs)) => "Open Env 1–4. Set Link to 100% to edit the shared shape or lower it to edit the four independent shapes.",
             Some(Hit::EditGroup(ModGroup::ModEnvs)) => "Open Env 5–8 to edit multi-stage curves, hold and loop points, and timing.",
             Some(Hit::EditGroup(ModGroup::Random)) => "Open Sample hold and Smooth random traces and rate controls.",
             Some(Hit::EditGroup(ModGroup::Expression)) => "Open Velocity, Pressure and Slide shapers (Direct, Shaped or Formula).",
@@ -2869,26 +3629,48 @@ impl Surface {
             Some(Hit::Scale(true))=>"Load a Scala .scl scale anchored at A4 (440 Hz). The tuning is saved with the preset.",
             Some(Hit::Scale(false))=>"Return to twelve-tone equal temperament.",
             Some(Hit::Fav(_))=>"Toggle favourite for this preset. Saved in the local preset index.",
+            Some(Hit::Damaged(i)) => {
+                if self.browser.entries.get(self.browser.first + i).is_some_and(|p| self.browser.is_damaged(p)) {
+                    "Remove this preset from Damaged presets.json."
+                } else {
+                    "Mark this preset as damaged without loading it. Click again to remove it from Damaged presets.json."
+                }
+            }
             Some(Hit::KeepPatchTails)=>"Let the previous patch’s held and released notes finish in their original sound. New notes use the newly loaded patch.",
-            Some(Hit::PresetBank) => "Choose a factory or user bank. Scroll long lists or use the arrow keys and Enter.",
-            Some(Hit::NewBank) => "Create a bank under Music/Tableau/Presets. Use Save as or Import to add sounds.",
+            Some(Hit::PresetBank) if self.orbit_expanded => "Choose a galaxy, or drag onto any piano key to load darker (left) or brighter (right) presets.",
+            Some(Hit::PresetBank) => "Choose a factory or user galaxy. Scroll long lists or use the arrow keys and Enter.",
+            Some(Hit::NewBank) => "Create a galaxy under Music/Tableau/Presets. Use Save as or Import to add sounds.",
             Some(Hit::FilterTag(_))=>"Toggle this tag filter chip. Right-click to solo this tag.",
             Some(Hit::FilterFav)=>"Show only favourited presets.",
-            Some(Hit::FilterAll)=>"Clear bank, tag and favourite filters.",
+            Some(Hit::FilterAll)=>"Clear galaxy, tag and favourite filters.",
             Some(Hit::FilterMode)=>"Switch tag matching between Any (OR) and All (AND).",
             Some(Hit::EditPresetTags)=>"Edit tags for the selected preset. Right-click a different row to select it without loading.",
             Some(Hit::LoadPart(_))=>"Include or exclude this section when loading a preset. Right-click to solo this section.",
             Some(Hit::LoadAll)=>"Toggle all load-part chips on or off.",
-            Some(Hit::Search)=>"Search presets by name, bank or tag.",
+            Some(Hit::Search)=>"Search presets by name, galaxy or tag.",
             Some(Hit::ClearSearch)=>"Clear the search query.",
-            Some(Hit::SaveDirect)=>"Save the current sound and playing mode in its original user bank. Factory sounds save to User presets.",
-            Some(Hit::ImportPreset)=>"Import a .tableau file into the selected user bank or User presets and load the enabled parts.",
+            Some(Hit::SaveDirect)=>"Save the current sound and playing mode in its original user galaxy. Factory sounds save to User presets.",
+            Some(Hit::ImportPreset)=>"Import a .tableau file into the selected user galaxy or User presets and load the enabled parts.",
             Some(Hit::LibraryOption(option))=>match option{
                 LibraryControl::Target=>"Choose a macro or scene for MIDI learn.",
                 LibraryControl::Learn=>"Arm, then move the MIDI controller you want to assign. Click again to cancel.",
                 LibraryControl::Clear=>"Clear the selected MIDI assignment.",
             },
-            Some(Hit::Save)=>"Save a copy with the current playing mode in the selected user bank or User presets. Type a name and press Enter.",
+            Some(Hit::Save)=>"Save a copy with the current playing mode in the selected user galaxy or User presets. Type a name and press Enter.",
+            Some(Hit::Preset(_)) if self.orbit_expanded => {
+                let mask = self.browser.load_parts;
+                return if mask == LOAD_ALL {
+                    "Load this preset. Use ↑/↓ to browse. Undo restores the previous sound.".into()
+                } else if mask == 0 {
+                    "Enable at least one load-part chip before clicking a preset.".into()
+                } else {
+                    format!(
+                        "Load {} of {} parts from this preset. Use ↑/↓ to browse.",
+                        mask.count_ones(),
+                        LOAD_PARTS.len()
+                    )
+                };
+            }
             Some(Hit::Preset(_))=>{
                 let mask = self.browser.load_parts;
                 return if mask == LOAD_ALL {
@@ -2972,7 +3754,7 @@ impl Surface {
             _ if self.orbit_expanded => "Click nearby stars to warp presets. Drag space to orbit camera, scroll to zoom. Escape returns to the editor.",
             _ if self.selected.is_some() => "Drag right or up to increase depth. Click another source to switch. Press Tab to return to control values.",
             _ if self.controls.solo().is_some()=>"Solo edits the scene directly. Gravity inputs are paused. Press Escape to hear the full mix.",
-            _ if self.armed.is_some() => "Choose a scene or edit the sound, then press Save to replace the armed scene.",
+            _ if !self.orbit_expanded && self.armed.is_some() => "Choose a scene or edit the sound, then press Save to replace the armed scene.",
             _ if self.page == Page::Library => "Use ↑ and ↓ to browse presets. Choose As saved to follow each patch’s voicing. Click the logo or cog to return.",
             _ => "Drag a source onto a knob or scene, or hover over a source and press Tab to edit depths.",
         }.into()
@@ -2980,11 +3762,6 @@ impl Surface {
 }
 impl Surface {
     fn begin_orbit(&self, cx: &mut EventContext) {
-        for j in [199, 209] {
-            if Value::Knob(j).value(self) != 0. {
-                Value::Knob(j).once(self, cx, 0.);
-            }
-        }
         for j in 196..198 {
             Value::Knob(j).start(self, cx);
         }
@@ -2993,7 +3770,7 @@ impl Surface {
     pub(super) fn track_orbit(&mut self, cx: &mut EventContext, e: &WindowEvent, x: f32, y: f32) {
         let moving = matches!(e, WindowEvent::MouseMove(..));
         if moving
-            && self.orbit_latch
+            && self.orbit_latch()
             && self.drag.is_none()
             && !self.record_path
             && !cx.modifiers().shift()
@@ -3004,13 +3781,20 @@ impl Surface {
             && self.hit_at(x, y) == Some(Hit::OrbitPad)
         {
             if !self.orbit_tracking {
-                self.history.staged =
-                    Some(Box::new(crate::program::Program::capture(&self.controls)));
-                self.begin_orbit(cx);
+                if self.orbit_has_playback() {
+                    self.orbit_manual_override = true;
+                } else {
+                    self.orbit_manual_override = false;
+                    self.history.staged =
+                        Some(crate::program::Edit::sound(&self.controls));
+                    self.begin_orbit(cx);
+                }
                 self.orbit_tracking = true;
             }
             self.plot_edit(cx, 6, x, y);
-            self.history.commit();
+            if !self.orbit_manual_override {
+                self.history.commit();
+            }
         } else if self.orbit_tracking
             && (moving
                 || matches!(
@@ -3021,15 +3805,20 @@ impl Surface {
                         | WindowEvent::KeyDown(..)
                 ))
         {
-            for i in [196, 197] {
-                Value::Knob(i).end(self, cx);
+            if self.orbit_manual_override {
+                self.orbit_manual_override = false;
+                self.set_orbit_manual(None);
+            } else {
+                for i in [196, 197] {
+                    Value::Knob(i).end(self, cx);
+                }
             }
             self.orbit_tracking = false;
         }
     }
 
     fn near_node(&self, x: f32, y: f32) -> Option<usize> {
-        if self.orbit_expanded {
+        if !self.compact_orbit() {
             let pad = self.controls.design.read().pad;
             let bank = self.controls.bank.read();
             let gravity = self.controls.weights();
@@ -3052,7 +3841,7 @@ impl Surface {
                 ((x - graph.0) / graph.2).clamp(0., 1.),
                 ((y - graph.1) / graph.3).clamp(0., 1.),
             ]
-        } else if self.orbit_expanded && action != 7 {
+        } else if !self.compact_orbit() && action != 7 {
             let Some(uv) = self
                 .galaxy
                 .borrow()
@@ -3077,6 +3866,10 @@ impl Surface {
                 d.pad.rebuild_bends();
             }
             6 => {
+                if self.orbit_manual_override {
+                    self.set_orbit_manual(Some(v));
+                    return;
+                }
                 for (j, n) in v.into_iter().enumerate() {
                     Value::Knob(196 + j).set(self, cx, n);
                 }
@@ -3098,10 +3891,123 @@ impl Surface {
                 g.points[crate::studio::pick(v[0], 17)] = ((1. - v[1]) * 255.).round() as u8;
             }
             9 => {
+                let start = *self
+                    .record_start
+                    .get_or_insert_with(std::time::Instant::now);
+                let elapsed = start.elapsed().as_secs_f32();
+                if let Some(&(last_t, last_v)) = self.record_samples.last() {
+                    // Preserve deliberate holds/pauses before moving again.
+                    if elapsed - last_t > 0.035 {
+                        self.record_samples.push(((elapsed - 0.016).max(last_t), last_v));
+                    }
+                }
+                self.record_samples.push((elapsed, v));
                 self.controls.design.write().pad.record_point(v);
+                self.set_orbit_manual(Some(v));
             }
             _ => return,
         }
         self.bank_edited(cx);
+    }
+}
+
+#[cfg(test)]
+mod drag_axis_tests {
+    use super::*;
+
+    #[test]
+    fn axis_lock_prevents_diagonal_double_speed_and_relocks_on_turn() {
+        let mut lock = AxisLock::default();
+        lock.reset((100., 100.));
+        // Diagonal drag biased horizontally (dx=+4, dy=+1 per step -> up is smaller).
+        let mut total = 0.;
+        for i in 1..=10 {
+            total += lock.step(100. + i as f32 * 4., 100. - i as f32 * 1.);
+        }
+        assert!(
+            (total - 40.).abs() < 0.01,
+            "horizontal lock should match horizontal travel (40), got {total}"
+        );
+        // Small incidental vertical wobble while dragging left must not flip or add movement.
+        let left = lock.step(134., 92.); // dx=-6, dy=-2
+        assert!((left - (-6.)).abs() < 0.01);
+        // Deliberate switch from horizontal to upward vertical drag unlocks & relocks Vertical.
+        let mut switched = 0.;
+        for step in 1..=6 {
+            switched += lock.step(134., 92. - step as f32 * 4.);
+        }
+        assert!(
+            switched > 18.,
+            "deliberate upward turn should unlock and drive positive vertical delta, got {switched}"
+        );
+    }
+
+    #[test]
+    fn drag_adjust_preserves_axis_lock_across_zero_delta_wobble() {
+        let monitor = std::sync::Arc::new(Monitor::default());
+        let kb = Rc::new(PlayableKeyboard::new(monitor.keyboard.clone(), || {}));
+        let mut ui = Surface::new(std::sync::Arc::new(Controls::default()), monitor, kb);
+        let mut cx = Context::default();
+        let target = Element::new(&mut cx).entity();
+        let mut ev = EventContext::new_with_current(&mut cx, target);
+        ui.controls.set_solo(Some(0));
+        let key = Value::Knob(CUTOFF);
+        let start = (200., 200.);
+        ui.drag_axis.reset(start);
+        ui.drag = Some(Drag::Adjust {
+            key,
+            last: start,
+            n: 0.5,
+            started: false,
+        });
+        // Small initial diagonal (< 5 px) returns delta == 0; last must still advance so
+        // the next step accumulates cleanly instead of resetting AxisLock.
+        ui.input(&mut ev, &WindowEvent::MouseMove(203., 199.), 203., 199.);
+        ui.input(&mut ev, &WindowEvent::MouseMove(208., 198.), 208., 198.);
+        let after_horiz = match ui.drag {
+            Some(Drag::Adjust { n, .. }) => n,
+            _ => panic!("expected Drag::Adjust"),
+        };
+        assert!(after_horiz > 0.5, "horizontal lock should engage after small diagonal");
+        // Pure vertical wobble (dx == 0, dy == +3) while locked Horizontal returns delta == 0
+        // and must NOT reset AxisLock or change value.
+        ui.input(&mut ev, &WindowEvent::MouseMove(208., 195.), 208., 195.);
+        ui.input(&mut ev, &WindowEvent::MouseMove(208., 192.), 208., 192.);
+        let after_wobble = match ui.drag {
+            Some(Drag::Adjust { n, .. }) => n,
+            _ => panic!("expected Drag::Adjust"),
+        };
+        assert!(
+            (after_wobble - after_horiz).abs() < 1e-6,
+            "orthogonal wobble must not disturb locked value: {after_horiz} vs {after_wobble}"
+        );
+        assert_eq!(ui.drag_axis.axis, Some(DragAxis::Horizontal));
+    }
+
+    #[test]
+    fn solo_negative_space_ignores_open_drawer_and_hud_padding() {
+        let monitor = std::sync::Arc::new(Monitor::default());
+        let kb = Rc::new(PlayableKeyboard::new(monitor.keyboard.clone(), || {}));
+        let mut ui = Surface::new(std::sync::Arc::new(Controls::default()), monitor, kb);
+        let mut cx = Context::default();
+        let target = Element::new(&mut cx).entity();
+        let mut ev = EventContext::new_with_current(&mut cx, target);
+        ui.open_page(Page::Orbit);
+        ui.orbit_expanded = true;
+        ui.orbit_panels.presets = true;
+        ui.orbit_panels.biospheres = true;
+        ui.controls.set_solo(Some(0));
+
+        // Clicking empty margin inside open preset drawer must NOT exit solo.
+        let dx = ORBIT_PRESET_DRAWER.0 + 4.;
+        let dy = ORBIT_PRESET_DRAWER.1 + ORBIT_PRESET_DRAWER.3 - 4.;
+        ui.input(&mut ev, &WindowEvent::MouseDown(MouseButton::Left), dx, dy);
+        assert_eq!(ui.controls.solo(), Some(0));
+
+        // Clicking open sky negative space outside overlays DOES exit solo.
+        let sx = ORBIT_CX + 320.;
+        let sy = 420.;
+        ui.input(&mut ev, &WindowEvent::MouseDown(MouseButton::Left), sx, sy);
+        assert_eq!(ui.controls.solo(), None);
     }
 }

@@ -3,9 +3,10 @@ use super::{
     *,
 };
 
-const THEME_BUTTON_W: f32 = 72.0;
-pub(super) const THEME_BUTTON: (f32, f32, f32, f32) =
-    (UI_W - 20.0 - THEME_BUTTON_W, 22.0, THEME_BUTTON_W, 26.0);
+const WINDOW_BUTTONS: (pleasant_ui::layout::Rect, pleasant_ui::layout::Rect) =
+    pleasant_ui::layout::window_buttons(UI_W - 20., 22., 72., 26.);
+pub(super) const THEME_BUTTON: pleasant_ui::layout::Rect = WINDOW_BUTTONS.0;
+pub(super) const FULLSCREEN: pleasant_ui::layout::Rect = WINDOW_BUTTONS.1;
 
 pub(super) const SECTION_GAP: f32 = 10.0;
 pub(super) const DROP_SLIDER_W: f32 = 40.0;
@@ -53,7 +54,7 @@ pub(super) const SETTINGS_Y: f32 = 434.0;
 pub(super) const AFFECT_MIDI: (f32, f32, f32, f32) = (GRAPH_X, SETTINGS_Y + 7.0, 138.0, 30.0);
 pub(super) const TEMPO_HEADER: pleasant_ui::tempo::Header = pleasant_ui::tempo::Header {
     source: (600.0, 22.0, 136.0, 30.0),
-    bpm: (746.0, 22.0, 150.0, 30.0),
+    bpm: (746.0, 22.0, 134.0, 30.0),
 };
 
 const GRAPH_OVERLAY_MARGIN: f32 = 14.0;

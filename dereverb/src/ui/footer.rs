@@ -82,6 +82,8 @@ impl DereverbView {
             }.into()
         } else if let Some(sample) = history_hover {
             sample.tooltip().into()
+        } else if self.hover.is_some_and(|p| point_in_rect(p.0, p.1, FULLSCREEN)) {
+            pleasant_ui::editor::FULLSCREEN_HELP.into()
         } else if self.hover.is_some_and(|p| point_in_rect(p.0, p.1, THEME)) {
             "Cycle Dark, Light, and Auto appearance.".into()
         } else if let Some((_, _, kind)) = ENGINE_BUTTONS

@@ -134,40 +134,6 @@ fn osc_wave(d: &mut Draw, r: Rect, f: &Frame, osc: usize, ink: Ink, enabled: boo
     d.poly(&wave, ink, 1.25);
 }
 
-const ROUTE_HEADERS: [&str; 8] = [
-    "Filter routing", "Osc A", "Osc B", "Osc C", "Feed", "Wet", "To next", "To mix",
-];
-
-fn routing_cell(rank: usize, col: usize) -> Rect {
-    let y = PATH_ROUTING.1 + 46. + 61. * rank as f32;
-    match col {
-        0 => (28., y, 158., 54.),
-        1..=4 => (190. + (col - 1) as f32 * 88., y, 88., 54.),
-        _ => (574. + (col - 5) as f32 * 96., y, 96., 54.),
-    }
-}
-
-// Only the serial links are indexed by position. Sends and cutoffs move
-// with the filter, and all three output gains lead to the same blend pad.
-fn routing_at(chain: Chain, x: f32, y: f32) -> Option<(usize, usize)> {
-    if !point_in_rect(x, y, PATH_ROUTING) {
-        return None;
-    }
-    for (rank, j) in chain.order.into_iter().enumerate() {
-        if let Some(col) = (0..ROUTE_HEADERS.len()).find(|&i| point_in_rect(x, y, routing_cell(rank, i))) {
-            let key = match col {
-                0 => FILTER_KEYS[j],
-                1..=4 => FILTER_SENDS[j] + col - 1,
-                5 => FILTER_MIX[j],
-                6 => *[SERIES, PATHS].get(rank)?,
-                _ => BLEND_X,
-            };
-            return Some((rank, key));
-        }
-    }
-    None
-}
-
 pub(super) fn filter_name(j: usize, k: &[f32; N]) -> String {
     let [a, b] = core_axes(j);
     let weights = core_weights(k[a], k[b]);
@@ -182,6 +148,7 @@ pub(super) fn filter_name(j: usize, k: &[f32; N]) -> String {
 // Trace by filter position, looking up each send by filter identity. Keeping
 // these two index spaces separate matters when the chain is reordered.
 struct SendTrace {
+    hovered_send: Option<usize>,
     active: [bool; 3],
     traced: [bool; 3],
     sources: [bool; 4],
@@ -229,6 +196,7 @@ impl SendTrace {
             active,
             traced,
             sources: source_traced,
+            hovered_send,
             edges,
         }
     }
@@ -247,63 +215,6 @@ impl SendTrace {
         }
     }
 
-    fn routing(&self, d: &mut Draw, chain: Chain, k: &[f32; N], enabled: [bool; 4], inks: [Ink; 4]) {
-        let top = PATH_ROUTING.1 + 28.;
-        d.with_label_font(|d| {
-            d.text(38., top, ROUTE_HEADERS[0], 14., TEXT);
-            for (col, name) in ROUTE_HEADERS.iter().enumerate().skip(1) {
-                let (x, _, w, _) = routing_cell(0, col);
-                let ink = inks.get(col - 1).copied().unwrap_or(MUTED);
-                d.text_centered(x + w * 0.5, top, name, 13., ink);
-            }
-        });
-        let outputs = chain.output_gains();
-        for (rank, j) in chain.order.into_iter().enumerate() {
-            let key = FILTER_KEYS[j];
-            let ink = color(key);
-            let first = routing_cell(rank, 0);
-            let (x, y, _, h) = first;
-            let row = (x, y, 834., h);
-            let focus = self.traced[rank] || d.is_hovered(row);
-            let bg = if focus { tint(ink, 0.09) } else { BG };
-            let (feed, _, w, _) = routing_cell(rank, 4);
-            let output = routing_cell(rank, 5).0 - 10.;
-            d.panel_fill((x, y, feed + w + 10. - x, h), bg);
-            d.panel_fill((output, y, x + row.2 - output, h), bg);
-            if d.is_hovered(first) {
-                d.panel_fill(first, tint(ink, 0.14));
-            }
-            d.with_label_font(|d| {
-                let label = format!("F{}   {}", j + 1, filter_name(j, k));
-                let label = d.fit_text(&label, first.2 - 18., 13.);
-                d.text(x + 10., y + 22., &label, 13., ink);
-            });
-            d.text(x + 10., y + 40., &readout(key, k[key]), 12., MUTED);
-            for col in 1..ROUTE_HEADERS.len() {
-                let r = routing_cell(rank, col);
-                let cx = r.0 + r.2 * 0.5;
-                let (value, c, active) = match col {
-                    1..=4 => (k[FILTER_SENDS[j] + col - 1], inks[col - 1], enabled[col - 1]),
-                    5 => (k[FILTER_MIX[j]], ink, self.active[rank]),
-                    6 if rank < 2 => (chain.links[rank], GOLD, self.active[rank]),
-                    6 => {
-                        d.text_centered(cx, y + 29., "—", 12., MUTED);
-                        continue;
-                    }
-                    _ => (outputs[j], ink, self.active[rank]),
-                };
-                let hover = d.is_hovered(r);
-                if hover {
-                    d.panel_fill(r, tint(c, 0.14));
-                }
-                let lit = hover || active && value > SILENT;
-                let color = if lit { c } else { MUTED };
-                d.text_centered(cx, y + 25., &format!("{:.0}%", 100. * value), 13., color);
-                slider_fill(d, (cx - 32., y + 37., 64.), 3., 0., value, color);
-            }
-        }
-    }
-
     fn draw(
         &self,
         d: &mut Draw,
@@ -311,7 +222,7 @@ impl SendTrace {
         k: &[f32; N],
         enabled: [bool; 4],
         inks: [Ink; 4],
-        hovered_send: Option<usize>,
+        bypass: [bool; FILTERS],
     ) -> (bool, bool) {
         let Self {
             active,
@@ -322,6 +233,7 @@ impl SendTrace {
         let outputs = chain.output_gains();
         let mut mix = false;
         let mut mix_focus = false;
+        let bus_y = mid_y(PATH_FX);
         for (rank, j) in chain.order.into_iter().enumerate() {
             let r = path_filter(rank);
             let c = color(FILTER_KEYS[j]);
@@ -334,10 +246,10 @@ impl SendTrace {
                 if k[key] > SILENT || focus {
                     d.circle(DRIVE_PANEL.0 - 2., points[24].1, 2., inks[i], true);
                 }
-                if hovered_send == Some(key) {
+                if self.hovered_send == Some(key) {
                     let name = ["A", "B", "C", "Feed"][i];
                     let label = format!("{name} → F{}   {:.0}%", j + 1, k[key] * 100.);
-                    d.text_centered(783., mid_y(PATH_SERIAL), &label, 11., inks[i]);
+                    d.text_centered(760., mid_y(PATH_SERIAL), &label, 11., inks[i]);
                 }
             }
             wire(
@@ -371,15 +283,17 @@ impl SendTrace {
                 d,
                 &[
                     (right(r), mid_y(r)),
-                    (571., mid_y(r)),
-                    (588., mid_y(PATH_FX)),
-                    (597., mid_y(PATH_FX)),
+                    (520., mid_y(r)),
+                    (526., bus_y),
+                    (BODY_LINK.0, bus_y),
                 ],
                 c,
                 gain,
                 focus,
             );
-            let name = if d.is_hovered(r) {
+            let name = if bypass[j] {
+                "Bypassed".into()
+            } else if d.is_hovered(r) {
                 filter_name(j, k)
             } else if !active[rank] {
                 "No input".into()
@@ -413,6 +327,9 @@ impl SendTrace {
 
 impl Surface {
     pub(in crate::ui) fn signal_hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if !point_in_rect(x, y, PATH_DIAGRAM) {
+            return None;
+        }
         let over = |r| point_in_rect(x, y, r);
         for (r, hit) in [
             (PATH_MAIN, Hit::Page(Page::Motion(MAIN_MOD))),
@@ -421,7 +338,9 @@ impl Surface {
             (feed_level(), Hit::Value(Value::Knob(AUX))),
             (path_preview(3), Hit::Reveal(Value::Knob(AUX))),
             (PATH_SERIAL, Hit::Reveal(Value::Knob(CHAIN_ORDER))),
+            (PATH_PRE_EQ, Hit::FlowEqFocus(EqBus::PreFx)),
             (PATH_FX, Hit::Page(Page::Effects)),
+            (PATH_POST_EQ, Hit::FlowEqFocus(EqBus::PostFx)),
             (PATH_OUT, Hit::Reveal(Value::Knob(OUT))),
         ] {
             if over(r) {
@@ -435,7 +354,7 @@ impl Surface {
         if over(PATH_EXCITE) && design.input.body_excite != BodyExciteSource::Internal {
             return Some(Hit::Reveal(Value::Knob(BODY_EXT_EXCITE)));
         }
-        if !over(PATH_ROUTING) && (x < right(path_preview(0)) || x > right(path_filter(0))) {
+        if x < right(path_preview(0)) || x > right(path_filter(0)) {
             return None;
         }
         let frame = *self.monitor.frame.read();
@@ -445,9 +364,6 @@ impl Surface {
             frame.values
         };
         let chain = Chain::new(&k);
-        if over(PATH_ROUTING) {
-            return routing_at(chain, x, y).map(|(_, key)| Hit::Reveal(Value::Knob(key)));
-        }
         for (rank, j) in chain.order.into_iter().enumerate() {
             if over(path_filter(rank)) {
                 return Some(Hit::Reveal(Value::Knob(FILTER_KEYS[j])));
@@ -480,17 +396,14 @@ impl Surface {
         ];
         let mut enabled = [false; 4];
         let mut selected = [false; 4];
-        let cell = d.hover.and_then(|(x, y)| routing_at(chain, x, y));
-        let hovered_send = cell.map(|(_, key)| key).filter(|&key| is_send(key))
-            .or_else(|| d.hover.and_then(|(x, y)| send_at(x, y, chain, k)));
+        let hovered_send = d.hover.and_then(|(x, y)| send_at(x, y, chain, k));
         let direct = d.is_hovered(PATH_DIRECT);
         let hovered_bus = [PATH_MAIN, PATH_AUX]
             .into_iter()
             .position(|r| d.is_hovered(r));
         let hovered_source = (0..4).find(|&i| d.is_hovered(path_preview(i)));
-        let hovered_filter = cell.filter(|&(_, key)| !is_send(key)).map(|(rank, _)| rank)
-            .or_else(|| (0..3).find(|&rank| d.is_hovered(path_filter(rank))));
-        let downstream = [body, PATH_FX, PATH_OUT]
+        let hovered_filter = (0..3).find(|&rank| d.is_hovered(path_filter(rank)));
+        let downstream = [body, PATH_PRE_EQ, PATH_FX, PATH_POST_EQ, PATH_OUT]
             .into_iter()
             .any(|r| d.is_hovered(r));
         for i in 0..3 {
@@ -538,8 +451,7 @@ impl Surface {
         if place == BodyPlace::PreFilters {
             sends.return_body(chain, body_input, body_focus);
         }
-        sends.routing(d, chain, k, enabled, inks);
-        let (mix, traced_mix) = sends.draw(d, chain, k, enabled, inks, hovered_send);
+        let (mix, traced_mix) = sends.draw(d, chain, k, enabled, inks, design.bypass.filters);
         let voice = match place {
             BodyPlace::PostFilters => mix || external,
             BodyPlace::PreFilters => mix,
@@ -549,7 +461,11 @@ impl Surface {
         let mix_focus = downstream || traced_mix || body_focus;
         for i in 0..4 {
             let label = if i == 3 {
-                format!("Feed   {}", feed.short())
+                if feed.is_noise() {
+                    format!("Feed   {} Noise", feed.short())
+                } else {
+                    format!("Feed   {}", feed.short())
+                }
             } else {
                 let engine = library.engines[i];
                 let input = if library.input_bus[i] == 0 {
@@ -602,10 +518,10 @@ impl Surface {
             wire(
                 d,
                 &[
-                    (424., mid_y(path_filter(0))),
-                    (424., PATH_SERIAL.1 - 14.),
-                    (581., PATH_SERIAL.1 - 14.),
-                    (581., end),
+                    (382., mid_y(path_filter(0))),
+                    (382., PATH_SERIAL.1 - 14.),
+                    (524., PATH_SERIAL.1 - 14.),
+                    (524., end),
                     (body.0, end),
                 ],
                 GOLD,
@@ -619,11 +535,11 @@ impl Surface {
                     d,
                     &[
                         (body.0 + 10., body.1),
-                        (607., PATH_SERIAL.1 - 22.),
-                        (568., PATH_SERIAL.1 - 22.),
-                        (568., filter.1 + filter.3 + 4.),
-                        (543., filter.1 + filter.3 + 4.),
-                        (543., filter.1 + filter.3),
+                        (body.0 + 10., PATH_SERIAL.1 - 22.),
+                        (518., PATH_SERIAL.1 - 22.),
+                        (518., filter.1 + filter.3 + 4.),
+                        (496., filter.1 + filter.3 + 4.),
+                        (496., filter.1 + filter.3),
                     ],
                     GOLD,
                     if body_input { k[BODY] } else { 0. },
@@ -632,17 +548,17 @@ impl Surface {
             } else {
                 wire(
                     d,
-                    &[(right(body), end), (715., end), (715., y)],
+                    &[(right(body), end), (624., end), (624., y)],
                     GOLD,
                     if body_input { k[BODY] } else { 0. },
                     body_focus || d.is_hovered(body),
                 );
             }
-            wire(d, &[(597., y), (PATH_FX.0, y)], SKY, voice, mix_focus);
+            wire(d, &[(BODY_LINK.0, y), (PATH_PRE_EQ.0, y)], SKY, voice, mix_focus);
         } else {
             wire(
                 d,
-                &[(right(body), y), (PATH_FX.0, y)],
+                &[(right(body), y), (PATH_PRE_EQ.0, y)],
                 SKY,
                 voice,
                 mix_focus,
@@ -665,8 +581,11 @@ impl Surface {
             )
         });
         d.text_centered(
-            body.0 + body.2 * 0.5, body.1 + body.3 + 14.,
-            &format!("{:.0}% mix", k[BODY] * 100.), 11., if body_on { GOLD } else { MUTED },
+            body.0 + body.2 * 0.5,
+            body.1 + body.3 + 14.,
+            &format!("{:.0}% mix", k[BODY] * 100.),
+            11.,
+            if body_on { GOLD } else { MUTED },
         );
         if let Some(i) = exciter {
             let name = ["Main", "Aux"][i];
@@ -683,10 +602,14 @@ impl Surface {
         let gain = k[IN_THRU_LEVEL];
         let focus = direct
             || hovered_bus == Some(0)
-            || gain > SILENT && (d.is_hovered(PATH_FX) || d.is_hovered(PATH_OUT));
+            || gain > SILENT
+                && (d.is_hovered(PATH_PRE_EQ)
+                    || d.is_hovered(PATH_FX)
+                    || d.is_hovered(PATH_POST_EQ)
+                    || d.is_hovered(PATH_OUT));
         let direct_gain = if unmuted[0] { gain } else { 0. };
         let top = mid_y(PATH_DIRECT);
-        let x = PATH_FX.0 + PATH_FX.2 * 0.5;
+        let pre_x = PATH_PRE_EQ.0 + PATH_PRE_EQ.2 * 0.5;
         wire(
             d,
             &[(right(PATH_MAIN), top), (PATH_DIRECT.0, top)],
@@ -696,7 +619,7 @@ impl Surface {
         );
         wire(
             d,
-            &[(right(PATH_DIRECT), top), (x, top), (x, PATH_FX.1)],
+            &[(right(PATH_DIRECT), top), (pre_x, top), (pre_x, PATH_PRE_EQ.1)],
             main,
             direct_gain,
             focus,
@@ -735,17 +658,54 @@ impl Surface {
             if gain > SILENT { main } else { MUTED },
             focus,
         );
+        let bus_gain = voice.max(direct_gain);
         let fx_focus = mix_focus || focus;
+        let pre_eq_on = k[BUS_EQ_PRE + crate::effects::POWER] > SILENT && k[BUS_EQ_PRE + 5] > SILENT;
+        let post_eq_on =
+            k[BUS_EQ_POST + crate::effects::POWER] > SILENT && k[BUS_EQ_POST + 5] > SILENT;
         wire(
             d,
-            &[(right(PATH_FX), y), (PATH_OUT.0, y)],
-            AQUA,
-            voice.max(direct_gain),
+            &[(right(PATH_PRE_EQ), y), (PATH_FX.0, y)],
+            LIME,
+            bus_gain,
             fx_focus,
         );
-        node(d, PATH_FX, "Effects", AQUA, fx_focus);
+        wire(
+            d,
+            &[(right(PATH_FX), y), (PATH_POST_EQ.0, y)],
+            AQUA,
+            bus_gain,
+            fx_focus,
+        );
+        wire(
+            d,
+            &[(right(PATH_POST_EQ), y), (PATH_OUT.0, y)],
+            SKY,
+            bus_gain,
+            fx_focus,
+        );
+        node(
+            d,
+            PATH_PRE_EQ,
+            "Pre EQ",
+            if pre_eq_on { LIME } else { MUTED },
+            fx_focus || d.is_hovered(FLOW_EQ_CARD[0]),
+        );
+        node(d, PATH_FX, "FX", AQUA, fx_focus);
+        node(
+            d,
+            PATH_POST_EQ,
+            "Post EQ",
+            if post_eq_on { SKY } else { MUTED },
+            fx_focus || d.is_hovered(FLOW_EQ_CARD[1]),
+        );
         node(d, PATH_OUT, "Out", TEXT, fx_focus);
-        for (start, end, ink) in [(701., PATH_FX.0, SKY), (right(PATH_FX), PATH_OUT.0, AQUA)] {
+        for (start, end, ink) in [
+            (right(BODY_LINK), PATH_PRE_EQ.0, SKY),
+            (right(PATH_PRE_EQ), PATH_FX.0, LIME),
+            (right(PATH_FX), PATH_POST_EQ.0, AQUA),
+            (right(PATH_POST_EQ), PATH_OUT.0, SKY),
+        ] {
             let mid = (start + end) * 0.5;
             d.poly(
                 &[(mid - 2., y - 3.), (mid + 1., y), (mid - 2., y + 3.)],
@@ -755,12 +715,96 @@ impl Surface {
         }
     }
 
+    fn draw_flow_eq_card(
+        &self,
+        d: &mut Draw,
+        p: &Patch,
+        f: &Frame,
+        slot: usize,
+        bus: EqBus,
+        title: &str,
+        accent: Ink,
+    ) {
+        let card = FLOW_EQ_CARD[slot];
+        let base = eq_base(bus);
+        let key_pow = base + crate::effects::POWER;
+        let power = f.values[key_pow];
+        let enabled = power > SILENT;
+        let wet = enabled && f.values[base + 5] > SILENT;
+        d.panel_fill(card, PANEL);
+
+        let r = flow_eq_power(slot);
+        let source = self.source();
+        let c = if enabled { accent } else { TEXT };
+        let ring = source.map_or(if enabled || d.is_hovered(r) { c } else { MUTED }, |s| SOURCE[s]);
+        if let Some(s) = source {
+            d.outline_rounded(r.0 + 0.5, r.1 + 0.5, r.2 - 1., r.3 - 1., 4., SOURCE[s], 1.2);
+            d.text_centered(
+                r.0 + r.2 * 0.5,
+                r.1 + r.3 * 0.5 + 3.5,
+                &format!("{:+.0}", 100. * p.depth[s][key_pow]),
+                10.,
+                SOURCE[s],
+            );
+        } else {
+            if d.is_hovered(r) {
+                d.outline(r, tint(ring, 0.72));
+            }
+            let pcx = r.0 + r.2 * 0.5;
+            let pcy = r.1 + r.3 * 0.5;
+            d.circle(pcx, pcy, 8., tint(ring, 0.12 + 0.12 * power), true);
+            let arc: [_; 25] = std::array::from_fn(|i| {
+                let a = std::f32::consts::TAU * (0.84 + 0.82 * i as f32 / 24.);
+                (pcx + a.cos() * 5.6, pcy + a.sin() * 5.6)
+            });
+            d.poly(&arc, ring, 1.5);
+            d.line(pcx, pcy - 7., pcx, pcy, ring, 1.6);
+            if let Some(s) = p.depth.iter().position(|row| row[key_pow].abs() > 1e-5) {
+                d.circle(pcx + 8., pcy - 7., 1.8, SOURCE[s], true);
+            }
+        }
+        self.title(
+            d,
+            card.0 + 40.,
+            card.1 + 24.,
+            title,
+            13.5,
+            if enabled { TEXT } else { MUTED },
+        );
+        let status = if !enabled {
+            "Bypassed"
+        } else if !wet {
+            "Dry"
+        } else {
+            "Active"
+        };
+        d.text_right(
+            card.0 + card.2 - 12.,
+            card.1 + 23.,
+            status,
+            11.,
+            if wet { accent } else { MUTED },
+        );
+
+        let dimmed = d.dimmed;
+        d.dimmed = dimmed || !enabled;
+        let graph = flow_eq_graph(slot);
+        if d.dimmed {
+            self.draw_eq_graph(d, f, bus, None, graph, accent, true);
+        } else {
+            self.knob_state(base)
+                .draw(d, |d| self.draw_eq_graph(d, f, bus, None, graph, accent, true));
+        }
+        d.dimmed = dimmed;
+    }
+
     pub(super) fn paths(&self, d: &mut Draw, p: &Patch, f: &Frame) {
         let library = self.controls.view_library();
         d.panel_fill(PATH_DIAGRAM, PANEL);
-        d.panel_fill(PATH_ROUTING, PANEL);
         d.panel(DRIVE_PANEL, BG, LINE);
         self.signal(d, p, f, &library);
+        self.draw_flow_eq_card(d, p, f, 0, EqBus::PreFx, "Pre-FX EQ", LIME);
+        self.draw_flow_eq_card(d, p, f, 1, EqBus::PostFx, "Post-FX EQ", SKY);
     }
 
     pub(super) fn noise(&self, d: &mut Draw, p: &Patch, f: &Frame) {
@@ -768,7 +812,12 @@ impl Surface {
         let design = self.controls.view_design();
         let source = design.input.aux_send;
         self.title(d, 286., 106., "Noise", 16., ink);
-        choices::select(d, NOISE_SOURCE, source.label(), ink, false);
+        let source_label = if source.is_noise() {
+            format!("{} Noise", source.label())
+        } else {
+            source.label().to_owned()
+        };
+        choices::select(d, NOISE_SOURCE, &source_label, ink, false);
         button(d, NOISE_MATRIX, "Osc Modulation   ›", TEXT, false);
         let (x, y, w, h) = NOISE_PREVIEW;
         if source.is_noise() {
@@ -1130,7 +1179,9 @@ mod tests {
         targets(&ui, PATH_MAIN, Hit::Page(Page::Motion(MAIN_MOD)));
         targets(&ui, PATH_AUX, Hit::Page(Page::Motion(AUX_MOD)));
         targets(&ui, PATH_DIRECT, Hit::Reveal(Value::Knob(IN_THRU_LEVEL)));
+        targets(&ui, PATH_PRE_EQ, Hit::FlowEqFocus(EqBus::PreFx));
         targets(&ui, PATH_FX, Hit::Page(Page::Effects));
+        targets(&ui, PATH_POST_EQ, Hit::FlowEqFocus(EqBus::PostFx));
         targets(&ui, PATH_OUT, Hit::Reveal(Value::Knob(OUT)));
         for i in 0..3 {
             targets(&ui, path_preview(i), Hit::Oscillator(i));
@@ -1202,17 +1253,7 @@ mod tests {
                 path_filter(rank),
                 Hit::Reveal(Value::Knob(FILTER_KEYS[id])),
             );
-            for (col, key) in [(0, FILTER_KEYS[id]), (5, FILTER_MIX[id]), (7, BLEND_X)] {
-                targets(&ui, routing_cell(rank, col), Hit::Reveal(Value::Knob(key)));
-            }
-            if rank < 2 {
-                targets(&ui, routing_cell(rank, 6), Hit::Reveal(Value::Knob([SERIES, PATHS][rank])));
-            } else {
-                let (x, y, _, _) = routing_cell(rank, 6);
-                assert_eq!(ui.hit_at(x + 10., y + 10.), None);
-            }
             for i in 0..4 {
-                targets(&ui, routing_cell(rank, i + 1), Hit::Reveal(Value::Knob(FILTER_SENDS[id] + i)));
                 let (x, y) = socket(i, rank, 0.975);
                 assert_eq!(
                     ui.hit_at(x, y),

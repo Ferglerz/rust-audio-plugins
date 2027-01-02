@@ -120,7 +120,12 @@ pub struct ViziaState {
     /// Whether the editor's window is currently open.
     #[serde(skip)]
     open: AtomicBool,
-    /// Fit a fresh default once on the UI thread. Explicit sizes bypass this.
+    /// Presentation is local to the open view, never part of project state.
+    #[serde(skip)]
+    fullscreen: vizia_baseview::Fullscreen,
+    #[serde(skip, default)]
+    host_size: AtomicCell<Option<(u32, u32)>>,
+    /// Fresh instances leave extra breathing room at the sides.
     #[serde(skip)]
     fit_to_screen: AtomicBool,
     /// Plugin name used to store the last size for new instances.
@@ -188,8 +193,8 @@ impl ViziaState {
 
     /// Start from the last resized size for `plugin_id`, or 100% of artwork
     /// drawn at 120% when nothing has been saved yet. The first-open default
-    /// fits within 90% of screen width with room for host chrome. Saved and
-    /// manually resized windows always override that initial fit.
+    /// fits within 90% of screen width with room for host chrome. Restored
+    /// sizes can use the whole work area, including on a smaller display.
     ///
     /// Restoring a plugin instance overwrites this scale from that instance's
     /// persisted editor state.
@@ -216,6 +221,8 @@ impl ViziaState {
             size_fn: Box::new(size_fn),
             scale_factor: AtomicCell::new(default_scale_factor),
             open: AtomicBool::new(false),
+            fullscreen: Default::default(),
+            host_size: AtomicCell::new(None),
             fit_to_screen: AtomicBool::new(fit_to_screen),
             plugin_id,
             pending_remember: AtomicCell::new(None),
@@ -239,16 +246,48 @@ impl ViziaState {
     }
 
     fn fit_screen_if_available(&self) {
-        if self.fit_to_screen.load(Ordering::Relaxed) && !self.is_open() {
+        if !self.plugin_id.is_empty() && !self.is_open() {
             if let Some(screen) = baseview::available_screen_size() {
-                self.scale_factor.store(screen_fit_scale(
-                    self.inner_logical_size(),
-                    self.scale_factor.load(),
-                    (screen.width, screen.height),
-                ));
-                self.fit_to_screen.store(false, Ordering::Relaxed);
+                let preferred = self.scale_factor.load();
+                let scale = if self.fit_to_screen.swap(false, Ordering::Relaxed) {
+                    screen_fit_scale(self.inner_logical_size(), preferred, (screen.width, screen.height))
+                } else {
+                    self.limit_scale(preferred, screen)
+                };
+                self.scale_factor.store(scale);
             }
         }
+    }
+
+    fn limit_scale(&self, scale: f64, screen: baseview::Size) -> f64 {
+        self.fit_scale(screen.width, screen.height - 80.)
+            .map_or(scale, |limit| scale.min(limit))
+    }
+
+    fn fit_scale(&self, width: f64, height: f64) -> Option<f64> {
+        let (w, h) = self.inner_logical_size();
+        if w == 0 || h == 0 || !width.is_finite() || !height.is_finite() || width < 1. || height < 1. {
+            return None;
+        }
+        Some((width / w as f64).min(height / h as f64))
+    }
+
+    fn windowed_scale(&self, scale: f64) -> f64 {
+        baseview::available_screen_size().map_or(scale, |screen| self.limit_scale(scale, screen))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn screen_scale(&self) -> Option<f64> {
+        let screen = baseview::available_screen_size()?;
+        self.fit_scale(screen.width, screen.height - 80.)
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.active()
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        self.fullscreen.set(!self.is_fullscreen());
     }
 
     /// Returns a `(width, height)` pair for the current size of the GUI in logical pixels, after
@@ -256,6 +295,12 @@ impl ViziaState {
     pub fn scaled_logical_size(&self) -> (u32, u32) {
         let (logical_width, logical_height) = self.inner_logical_size();
         let scale_factor = self.user_scale_factor();
+        #[cfg(not(target_os = "macos"))]
+        let scale_factor = if self.is_fullscreen() {
+            self.screen_scale().unwrap_or(scale_factor)
+        } else {
+            scale_factor
+        };
 
         (
             (logical_width as f64 * scale_factor).round() as u32,
@@ -345,6 +390,8 @@ mod sizing_tests {
             size_fn: Box::new(|| (0, 0)),
             scale_factor: AtomicCell::new(0.91),
             open: AtomicBool::new(false),
+            fullscreen: Default::default(),
+            host_size: AtomicCell::new(None),
             fit_to_screen: AtomicBool::new(false),
             plugin_id: "",
             pending_remember: AtomicCell::new(None),

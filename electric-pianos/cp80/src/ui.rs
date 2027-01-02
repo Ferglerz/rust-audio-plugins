@@ -27,7 +27,10 @@ pleasant_ui::appearance_store!("Electric Grand 80");
 
 type Rect = (f32, f32, f32, f32);
 const PANEL_Y: f32 = 267.;
-const THEME: Rect = (632., 11., 80., 30.);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(SIZE.0 - 16., 11., 80., 30.);
+const THEME: Rect = WINDOW_BUTTONS.0;
+const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
 const TREMOLO: Rect = (534., PANEL_Y + 3., 164., 27.);
 const KEYS: Rect = (16., PANEL_Y + 154., 696., 64.);
 pub(crate) const SIZE: (f32, f32) = (string_action::PANEL_WIDTH, KEYS.1 + KEYS.3 + TOOLTIP_HEIGHT);
@@ -89,6 +92,7 @@ impl PanelView {
         d.square_rect(0., 50., SIZE.0, 1., LINE);
         d.text(22., 34., "ELECTRIC GRAND 80", 24., GOLD);
         d.appearance_button(THEME, appearance.label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor);
         let action = string_action::StringAction::new(&self.strike);
         let part = self.hover.and_then(|(x, y)| action.hit(x, y));
         action.draw(d, part);
@@ -136,6 +140,8 @@ impl PanelView {
             }
             if point_in_rect(x, y, THEME) {
                 help = "Cycle Dark, Light and Auto. Auto follows the system appearance.";
+            } else if point_in_rect(x, y, FULLSCREEN) {
+                help = pleasant_ui::editor::FULLSCREEN_HELP;
             }
             if (0..3).any(|i| point_in_rect(x, y, brilliance_rect(i))) {
                 help = "Switch the high-frequency network between Low, Medium and High.";
@@ -176,7 +182,9 @@ impl View for PanelView {
             match e {
                 WindowEvent::MouseDown(MouseButton::Left) => {
                     self.end(cx);
-                    if point_in_rect(x, y, THEME) {
+                    if point_in_rect(x, y, FULLSCREEN) {
+                        self.params.editor.toggle_fullscreen();
+                    } else if point_in_rect(x, y, THEME) {
                         prefs().toggle();
                     } else if let Some(i) = hit {
                         let p = self.pot(i);

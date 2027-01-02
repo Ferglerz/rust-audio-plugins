@@ -99,7 +99,11 @@ impl View for ResizeHandle {
 
                     // If this is different then the window will automatically be resized at the end
                     // of the frame
-                    cx.set_user_scale_factor(new_scale_factor);
+                    if let Some(model) = cx.data::<super::WindowModel>() {
+                        if !model.vizia_state.is_fullscreen() {
+                            cx.set_user_scale_factor(model.vizia_state.windowed_scale(new_scale_factor));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -185,7 +189,7 @@ impl View for ResizeHandle {
 fn drag_scale(scale: f64, start: (f32, f32), current: (f32, f32)) -> f64 {
     let ratio = (current.0 * start.0 + current.1 * start.1)
         / (start.0 * start.0 + start.1 * start.1).max(1.0);
-    // Screen fitting is only a first-open default, never a manual resize limit.
+    // The editor applies the active display limit to this gesture.
     (scale * ratio as f64).clamp(0.2, 4.0)
 }
 
@@ -215,7 +219,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn corner_drag_scales_both_directions_without_a_screen_limit() {
+    fn corner_drag_scales_both_directions_before_display_fit() {
         let start = (1000.0, 600.0);
         assert_eq!(drag_scale(1.0, start, start), 1.0);
         assert!(drag_scale(1.0, start, (900.0, 600.0)) < 1.0);

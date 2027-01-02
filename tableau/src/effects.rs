@@ -6,12 +6,12 @@ use pleasant_dsp::filters::BiquadCoefficients;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
-mod j_chorus;
+mod analog_chorus;
 mod spectral_bloom;
 mod stereoizer;
 mod voice_fx;
-pub(crate) use j_chorus::sweep as j_sweep;
-use j_chorus::JChorus;
+pub(crate) use analog_chorus::sweep as analog_chorus_sweep;
+use analog_chorus::AnalogChorus;
 use spectral_bloom::SpectralBloom;
 use stereoizer::Stereoizer;
 pub use voice_fx::{
@@ -26,13 +26,11 @@ pub const TITLES: [&str; UNITS] = [
     "Flanger",
     "Delay",
     "Reverb",
-    "EQ",
     "Compressor",
     "SC Comp",
     "Vocoder",
     "Spectral",
     "Waveshaper",
-    "J Chorus",
     "Stereoizer",
     "Pad Halo",
     "Vintage",
@@ -52,39 +50,80 @@ pub const LABELS: [[&str; 6]; UNITS] = [
         "Mix",
     ],
     ["Size", "Decay", "Damping", "Width", "Pre-delay", "Mix"],
-    ["Bass", "Frequency", "Gain", "Q", "Treble", "Mix"],
     ["Threshold", "Ratio", "Attack", "Release", "Makeup", "Mix"],
     ["Threshold", "Ratio", "Attack", "Release", "SC HPF", "Mix"],
     ["Formant", "Attack", "Release", "Sibilance", "Freeze", "Mix"],
     ["Amount", "Tilt", "Attack", "Release", "Smooth", "Mix"],
     ["Pre gain", "Bias", "Asymmetry", "Crush", "Output", "Mix"],
-    ["Mode", "Rate", "Depth", "Width", "Noise", "Mix"],
     ["Delay", "High pass", "Spread", "Width", "Tone", "Mix"],
     ["Bandwidth", "Spread", "Diffusion", "Tilt", "Stereo", "Mix"],
     ["Drift", "Tolerance", "Warmth", "Flutter", "Age", "Mix"],
     ["Couple", "Harmonic", "Damp", "Feedback", "Width", "Mix"],
     ["Drive", "Harmonic", "Bloom", "Threshold", "Tone", "Mix"],
 ];
+pub const ANALOG_CHORUS_LABELS: [&str; 6] = ["Rate", "Depth", "Color", "Width", "Noise", "Mix"];
+pub const EQ_LABELS: [&str; 6] = ["Bass", "Frequency", "Gain", "Q", "Treble", "Mix"];
+
 pub const CHORUS: usize = 0;
 pub const PHASER: usize = 1;
 pub const FLANGER: usize = 2;
 pub const DELAY: usize = 3;
 pub const REVERB: usize = 4;
-pub const EQ: usize = 5;
-pub const COMP: usize = 6;
-pub const SC_COMP: usize = 7;
-pub const VOCODER: usize = 8;
-pub const SPECTRAL: usize = 9;
-pub const SHAPER: usize = 10;
-pub const J_CHORUS: usize = 11;
-pub const STEREOIZER: usize = 12;
-pub const PAD_HALO: usize = 13;
-pub const VINTAGE: usize = 14;
-pub const SYMPATHY: usize = 15;
-pub const SUSTAINER: usize = 16;
-pub const J_MODE: usize = effect(J_CHORUS);
-pub const J_MODES: [&str; 3] = ["I", "II", "I+II"];
+pub const COMP: usize = 5;
+pub const SC_COMP: usize = 6;
+pub const VOCODER: usize = 7;
+pub const SPECTRAL: usize = 8;
+pub const SHAPER: usize = 9;
+pub const STEREOIZER: usize = 10;
+pub const PAD_HALO: usize = 11;
+pub const VINTAGE: usize = 12;
+pub const SYMPATHY: usize = 13;
+pub const SUSTAINER: usize = 14;
 pub const POWER: usize = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChorusMode {
+    #[default]
+    Modern,
+    AnalogI,
+    AnalogII,
+    AnalogDual,
+}
+
+impl ChorusMode {
+    pub const ALL: [Self; 4] = [
+        Self::Modern,
+        Self::AnalogI,
+        Self::AnalogII,
+        Self::AnalogDual,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modern => "Modern",
+            Self::AnalogI => "Analog I",
+            Self::AnalogII => "Analog II",
+            Self::AnalogDual => "Analog Dual",
+        }
+    }
+
+    pub fn analog_index(self) -> Option<usize> {
+        match self {
+            Self::Modern => None,
+            Self::AnalogI => Some(0),
+            Self::AnalogII => Some(1),
+            Self::AnalogDual => Some(2),
+        }
+    }
+}
+
+pub fn unit_label(unit: usize, col: usize, mode: ChorusMode) -> &'static str {
+    if unit == CHORUS && mode != ChorusMode::Modern {
+        ANALOG_CHORUS_LABELS[col]
+    } else {
+        LABELS[unit][col]
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(from = "[usize;UNITS]")]
@@ -92,8 +131,8 @@ pub struct Order([usize; UNITS]);
 impl Default for Order {
     fn default() -> Self {
         Self([
-            CHORUS, J_CHORUS, PHASER, FLANGER, DELAY, REVERB, EQ, COMP, SC_COMP, VOCODER, SPECTRAL,
-            SHAPER, STEREOIZER, PAD_HALO, VINTAGE, SYMPATHY, SUSTAINER,
+            CHORUS, PHASER, FLANGER, DELAY, REVERB, COMP, SC_COMP, VOCODER, SPECTRAL, SHAPER,
+            STEREOIZER, PAD_HALO, VINTAGE, SYMPATHY, SUSTAINER,
         ])
     }
 }
@@ -125,12 +164,42 @@ impl Order {
 type Pair = [f32; 2];
 type Params = [f32; STRIDE];
 
+pub(crate) fn eq_scale(index: usize, x: f32) -> f32 {
+    match index {
+        0 | 2 | 4 => 30. * (x - 0.5),
+        1 => 60. * 200f32.powf(x),
+        3 => 0.25 * 32f32.powf(x),
+        _ => x,
+    }
+}
+
+pub fn eq_readout(index: usize, x: f32) -> String {
+    let v = eq_scale(index, x);
+    match index {
+        POWER if x == 0. => "Off".into(),
+        POWER if x == 1. => "On".into(),
+        0 | 2 | 4 => format!("{v:+.1} dB"),
+        1 if v >= 1000. => format!("{:.2} k", v * 0.001),
+        1 => format!("{v:.0} Hz"),
+        3 => format!("{v:.2}"),
+        _ => format!("{:.0}%", 100. * v),
+    }
+}
+
+pub(crate) fn scale_analog_chorus(index: usize, x: f32) -> f32 {
+    match index {
+        // Rate multiplier (0.50x .. 2.00x)
+        0 => (2. * x - 1.).exp2(),
+        // Depth excursion scale, leaving at least 0.27 ms of delay at max excursion.
+        1 => (2. * x).min(0.25 + 1.5 * x),
+        // BBD anti-aliasing / reconstruction Color cutoff (2.2 kHz .. 17.6 kHz)
+        2 => 2200. * 8f32.powf(x),
+        _ => x,
+    }
+}
+
 pub(crate) fn scale(unit: usize, index: usize, x: f32) -> f32 {
     match (unit, index) {
-        (J_CHORUS, 0) => crate::studio::pick(x, J_MODES.len()) as f32,
-        (J_CHORUS, 1) => (2. * x - 1.).exp2(),
-        // Leave at least 0.27 ms of delay at maximum excursion.
-        (J_CHORUS, 2) => (2. * x).min(0.25 + 1.5 * x),
         (STEREOIZER, 0) => 2. + 33. * x,
         (STEREOIZER, 1) => 40. * 50f32.powf(x),
         (STEREOIZER, 3) => 2. * x,
@@ -147,9 +216,6 @@ pub(crate) fn scale(unit: usize, index: usize, x: f32) -> f32 {
         (DELAY, 4) => 1000. * 18f32.powf(x),
         (REVERB, 1) => 0.25 * 48f32.powf(x),
         (REVERB, 4) => 150. * x,
-        (EQ, 0 | 2 | 4) => 30. * (x - 0.5),
-        (EQ, 1) => 60. * 200f32.powf(x),
-        (EQ, 3) => 0.25 * 32f32.powf(x),
         (COMP, 0) => 60. * (x - 1.),
         (COMP, 1) => 20f32.powf(x),
         (COMP, 2) => 0.2 * 500f32.powf(x),
@@ -183,6 +249,24 @@ pub fn parameter(key: usize) -> Option<(usize, usize)> {
     Some((offset / STRIDE, offset % STRIDE))
 }
 
+pub fn readout_with_mode(key: usize, x: f32, chorus_mode: ChorusMode) -> String {
+    let Some((u, i)) = parameter(key) else {
+        return format!("{:.0}%", 100. * x);
+    };
+    if u == CHORUS && chorus_mode != ChorusMode::Modern {
+        let v = scale_analog_chorus(i, x);
+        return match i {
+            POWER if x == 0. => "Off".into(),
+            POWER if x == 1. => "On".into(),
+            0 | 1 => format!("{v:.2}×"),
+            2 if v >= 1000. => format!("{:.2} k", v * 0.001),
+            2 => format!("{v:.0} Hz"),
+            _ => format!("{:.0}%", 100. * v),
+        };
+    }
+    readout(key, x)
+}
+
 pub fn readout(key: usize, x: f32) -> String {
     let Some((u, i)) = parameter(key) else {
         return format!("{:.0}%", 100. * x);
@@ -191,15 +275,13 @@ pub fn readout(key: usize, x: f32) -> String {
     match (u, i) {
         (_, POWER) if x == 0. => "Off".into(),
         (_, POWER) if x == 1. => "On".into(),
-        (J_CHORUS, 0) => J_MODES[v as usize].into(),
-        (J_CHORUS, 1 | 2) => format!("{v:.2}×"),
         (CHORUS | PHASER | FLANGER, 0) => format!("{v:.2} Hz"),
-        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) | (STEREOIZER, 1 | 4)
+        (PHASER, 2) | (DELAY, 3 | 4) | (SC_COMP, 4) | (STEREOIZER, 1 | 4)
             if v >= 1000. =>
         {
             format!("{:.2} k", v * 0.001)
         }
-        (PHASER, 2) | (DELAY, 3 | 4) | (EQ, 1) | (SC_COMP, 4) | (STEREOIZER, 1 | 4) => {
+        (PHASER, 2) | (DELAY, 3 | 4) | (SC_COMP, 4) | (STEREOIZER, 1 | 4) => {
             format!("{v:.0} Hz")
         }
         (FLANGER, 2) | (COMP | SC_COMP, 2) | (STEREOIZER, 0) if v < 10. => format!("{v:.2} ms"),
@@ -211,8 +293,7 @@ pub fn readout(key: usize, x: f32) -> String {
         | (STEREOIZER, 0) => time_label(v),
         (PHASER | FLANGER, 3) => format!("{:.0}°", 180. * v),
         (REVERB, 1) => format!("{v:.2} s"),
-        (EQ, 0 | 2 | 4) | (COMP, 0 | 4) | (SC_COMP, 0) => format!("{v:+.1} dB"),
-        (EQ, 3) => format!("{v:.2}"),
+        (COMP, 0 | 4) | (SC_COMP, 0) => format!("{v:+.1} dB"),
         (COMP | SC_COMP, 1) => format!("{v:.1}:1"),
         (VOCODER, 0) => format!("{v:+.1} st"),
         (SHAPER, 0 | 4) => format!("{v:.2}×"),
@@ -444,8 +525,6 @@ impl Room {
     }
 }
 
-// Both models use the original seven destinations, including their scene
-// depths, so switching models does not remap any automation.
 fn eq_bands(row: &[f32]) -> [pleasant_eq::BandSettings; 3] {
     use pleasant_eq::{BandSettings, EqShape::*};
     let shelf = std::f64::consts::FRAC_1_SQRT_2;
@@ -453,8 +532,8 @@ fn eq_bands(row: &[f32]) -> [pleasant_eq::BandSettings; 3] {
         (LowShelf, 140., shelf),
         (
             Bell,
-            scale(EQ, 1, row[1]) as f64,
-            scale(EQ, 3, row[3]) as f64,
+            eq_scale(1, row[1]) as f64,
+            eq_scale(3, row[3]) as f64,
         ),
         (HighShelf, 5700., shelf),
     ];
@@ -464,7 +543,7 @@ fn eq_bands(row: &[f32]) -> [pleasant_eq::BandSettings; 3] {
             shape,
             frequency_hz,
             q,
-            gain_db: scale(EQ, i * 2, row[i * 2]) as f64,
+            gain_db: eq_scale(i * 2, row[i * 2]) as f64,
             ..Default::default()
         }
     })
@@ -521,6 +600,9 @@ impl PleasantEq {
             eq_bands(row).map(|band| pleasant_eq::BandCoefficients::prepare(&band, sr as f64)),
         );
     }
+    fn reset(&mut self) {
+        self.filters = Default::default();
+    }
     fn tick(&mut self, input: Pair) -> Pair {
         let Some(bands) = &self.bands else {
             return input;
@@ -532,6 +614,69 @@ impl PleasantEq {
             }
             v as f32
         })
+    }
+}
+
+/// Zero-allocation stereo 3-band EQ used for Flow Pre-FX / Post-FX buses
+/// and Delay / Reverb wet-input Pre-EQ stages.
+#[derive(Default)]
+pub struct BusEq {
+    eq: PleasantEq,
+    smooth: [f32; STRIDE],
+    mix: f32,
+    running: bool,
+    initialized: bool,
+}
+
+impl BusEq {
+    pub fn reset(&mut self) {
+        self.eq.reset();
+        self.running = false;
+        self.initialized = false;
+        self.mix = 0.;
+    }
+
+    pub fn prepare(&mut self, k: &[f32; N], slot: EqBus, sr: f32) {
+        let base = eq_base(slot);
+        let smoothing = (8. / (sr * 0.004)).min(1.);
+        let was_running = self.running;
+        let mut changed = !self.initialized || !was_running;
+        for (v, &target) in self.smooth.iter_mut().zip(&k[base..base + STRIDE]) {
+            let next = if !self.initialized || (*v - target).abs() < 1e-5 {
+                target
+            } else {
+                *v + smoothing * (target - *v)
+            };
+            if next != *v {
+                *v = next;
+                changed = true;
+            }
+        }
+        let mix = (self.smooth[5] * self.smooth[POWER]).clamp(0., 1.);
+        self.mix = mix;
+        if mix <= 1e-6 {
+            if was_running {
+                self.eq.reset();
+                self.running = false;
+            }
+            self.initialized = true;
+            return;
+        }
+        self.running = true;
+        if changed {
+            self.eq.prepare(&self.smooth, sr);
+        }
+        self.initialized = true;
+    }
+
+    #[inline]
+    pub fn tick(&mut self, input: Pair) -> Pair {
+        if !self.running {
+            return input;
+        }
+        let wet = self.eq.tick(input);
+        let m = self.mix;
+        std::array::from_fn(|ch| (input[ch] + m * (wet[ch] - input[ch])).clamp(-8., 8.))
     }
 }
 #[derive(Default)]
@@ -911,7 +1056,7 @@ impl SpectralCarver {
 #[derive(Clone, Copy)]
 pub struct Display {
     pub phases: [f32; 3],
-    pub j_phase: f32,
+    pub analog_chorus_phase: f32,
     pub levels: [f32; UNITS],
     pub reduction: f32,
     pub sc_reduction: f32,
@@ -928,7 +1073,7 @@ impl Default for Display {
     fn default() -> Self {
         Self {
             phases: [0.; 3],
-            j_phase: 0.,
+            analog_chorus_phase: 0.,
             levels: [0.; UNITS],
             reduction: 0.,
             sc_reduction: 0.,
@@ -945,7 +1090,10 @@ impl Default for Display {
 pub struct Rack {
     sr: f32,
     chorus: ModDelay,
-    j_chorus: JChorus,
+    analog_chorus: AnalogChorus,
+    chorus_mode: ChorusMode,
+    chorus_blend: f32,
+    analog_chorus_params: Params,
     stereoizer: Stereoizer,
     pad_halo: PadHalo,
     vintage: Vintage,
@@ -954,8 +1102,9 @@ pub struct Rack {
     phaser: Phaser,
     flanger: ModDelay,
     delay: Echo,
+    delay_pre_eq: BusEq,
     room: Room,
-    pleasant: PleasantEq,
+    reverb_pre_eq: BusEq,
     compressor: Compressor,
     sc_comp: SidechainComp,
     sc_listen: bool,
@@ -982,7 +1131,10 @@ impl Rack {
         Self {
             sr,
             chorus: ModDelay::new(sr),
-            j_chorus: JChorus::new(sr),
+            analog_chorus: AnalogChorus::new(sr),
+            chorus_mode: ChorusMode::default(),
+            chorus_blend: 0.,
+            analog_chorus_params: [0.; STRIDE],
             stereoizer: Stereoizer::new(sr),
             pad_halo: PadHalo::new(sr),
             vintage: Vintage::new(sr),
@@ -991,8 +1143,9 @@ impl Rack {
             phaser: Phaser::default(),
             flanger: ModDelay::new(sr),
             delay: Echo::new(sr),
+            delay_pre_eq: BusEq::default(),
             room: Room::new(sr),
-            pleasant: Default::default(),
+            reverb_pre_eq: BusEq::default(),
             compressor: Compressor::default(),
             sc_comp: SidechainComp::default(),
             sc_listen: false,
@@ -1112,7 +1265,9 @@ impl Rack {
         };
         Display {
             phases: [self.chorus.phase, self.phaser.phase, self.flanger.phase],
-            j_phase: self.j_chorus.phase(self.params[J_CHORUS][0] as usize),
+            analog_chorus_phase: self
+                .analog_chorus
+                .phase(self.chorus_mode.analog_index().unwrap_or(0)),
             reduction: self.compressor.gain_reduction,
             sc_reduction: self.sc_comp.gain_reduction,
             vocoder_bands: self.vocoder.display_bands,
@@ -1146,7 +1301,6 @@ impl Rack {
     }
     fn clear(&mut self, u: usize) {
         match u {
-            J_CHORUS => self.j_chorus.reset(),
             STEREOIZER => self.stereoizer.reset(),
             PAD_HALO => self.pad_halo.reset(),
             VINTAGE => self.vintage.reset(),
@@ -1155,6 +1309,7 @@ impl Rack {
             CHORUS => {
                 self.chorus.line.reset();
                 self.chorus.phase = 0.;
+                self.analog_chorus.reset();
             }
             PHASER => self.phaser = Phaser::default(),
             FLANGER => {
@@ -1165,10 +1320,11 @@ impl Rack {
                 self.delay.line.reset();
                 self.delay.bass = [0.; 2];
                 self.delay.treble = [0.; 2];
+                self.delay_pre_eq.reset();
             }
-            REVERB => self.room.reset(),
-            EQ => {
-                self.pleasant.filters = Default::default();
+            REVERB => {
+                self.room.reset();
+                self.reverb_pre_eq.reset();
             }
             COMP => self.compressor = Compressor::default(),
             SC_COMP => {
@@ -1193,6 +1349,11 @@ impl Rack {
         self.initialized = false;
         self.running.fill(false);
         self.fade = 1.;
+        self.chorus_blend = if self.chorus_mode == ChorusMode::Modern {
+            0.
+        } else {
+            1.
+        };
         self.sc_listen = false;
         self.listen_mix = 0.;
     }
@@ -1208,7 +1369,23 @@ impl Rack {
     pub fn any_running(&self) -> bool {
         self.running.contains(&true)
     }
-    pub fn prepare(&mut self, k: &[f32; N], order: Order, input: &InputDesign, eco: bool) {
+    pub fn prepare(
+        &mut self,
+        k: &[f32; N],
+        order: Order,
+        input: &InputDesign,
+        chorus_mode: ChorusMode,
+        eco: bool,
+    ) {
+        let chorus_mode_changed = self.chorus_mode != chorus_mode;
+        self.chorus_mode = chorus_mode;
+        if !self.initialized {
+            self.chorus_blend = if chorus_mode == ChorusMode::Modern {
+                0.
+            } else {
+                1.
+            };
+        }
         self.requested = order;
         self.input = *input;
         self.eco = eco;
@@ -1225,17 +1402,16 @@ impl Rack {
                 *point = target;
             }
         }
+        self.delay_pre_eq.prepare(k, EqBus::DelayPre, sr);
+        self.reverb_pre_eq.prepare(k, EqBus::ReverbPre, sr);
         let monitoring = self.monitoring();
         for u in 0..UNITS {
             let base = effect(u);
             let was_running = self.running[u];
-            let mut changed = !self.initialized || !was_running;
+            let mut changed = !self.initialized || !was_running || (u == CHORUS && chorus_mode_changed);
             let row = &mut self.smooth[u];
-            for (i, (v, &target)) in row.iter_mut().zip(&k[base..base + STRIDE]).enumerate() {
-                // J Chorus fades between taps at audio rate. Ramping the mode
-                // number here would visit II on the way from I to I+II.
-                let next = if !self.initialized || base + i == J_MODE || (*v - target).abs() < 1e-5
-                {
+            for (v, &target) in row.iter_mut().zip(&k[base..base + STRIDE]) {
+                let next = if !self.initialized || (*v - target).abs() < 1e-5 {
                     target
                 } else {
                     *v + smoothing * (target - *v)
@@ -1259,6 +1435,12 @@ impl Rack {
             let mut p: Params = std::array::from_fn(|i| scale(u, i, row[i]));
             p[5] *= p[POWER];
             match u {
+                CHORUS => {
+                    let mut ap: Params = std::array::from_fn(|i| scale_analog_chorus(i, row[i]));
+                    ap[2] = pole(ap[2], sr);
+                    ap[5] *= ap[POWER];
+                    self.analog_chorus_params = ap;
+                }
                 SHAPER => {
                     if p[3] > 0. {
                         p[3] = (14. - 12. * p[3]).exp2();
@@ -1270,7 +1452,6 @@ impl Rack {
                     p[4] = pole(p[4], sr);
                 }
                 REVERB => self.room.prepare(&mut p, sr),
-                EQ => self.pleasant.prepare(row, sr),
                 COMP => {
                     p[2] = 1. - (-1000. / (sr * p[2])).exp();
                     p[3] = 1. - (-1000. / (sr * p[3])).exp();
@@ -1359,8 +1540,33 @@ impl Rack {
                     let zero = transfer(0.);
                     x.map(|v| (transfer(v) - zero) * p[4])
                 }
-                CHORUS => self.chorus.tick(x, p, self.sr, true),
-                J_CHORUS => self.j_chorus.tick(x, p),
+                CHORUS => {
+                    let target_blend = if self.chorus_mode == ChorusMode::Modern {
+                        0.
+                    } else {
+                        1.
+                    };
+                    if self.chorus_blend < target_blend {
+                        self.chorus_blend = (self.chorus_blend + step).min(1.);
+                    } else if self.chorus_blend > target_blend {
+                        self.chorus_blend = (self.chorus_blend - step).max(0.);
+                    }
+                    let ap = self.analog_chorus_params;
+                    let analog_mode = self.chorus_mode.analog_index().unwrap_or(0);
+                    if self.chorus_blend <= 0. {
+                        self.chorus.tick(x, p, self.sr, true)
+                    } else if self.chorus_blend >= 1. {
+                        self.analog_chorus
+                            .tick(x, analog_mode, ap[0], ap[1], ap[2], ap[3], ap[4])
+                    } else {
+                        let m = self.chorus.tick(x, p, self.sr, true);
+                        let a = self
+                            .analog_chorus
+                            .tick(x, analog_mode, ap[0], ap[1], ap[2], ap[3], ap[4]);
+                        let b = self.chorus_blend;
+                        [m[0] + b * (a[0] - m[0]), m[1] + b * (a[1] - m[1])]
+                    }
+                }
                 STEREOIZER => self.stereoizer.tick(x, p),
                 PAD_HALO => self.pad_halo.tick(x, p, self.sr),
                 VINTAGE => self.vintage.tick(x, p, self.sr),
@@ -1368,9 +1574,14 @@ impl Rack {
                 SUSTAINER => self.sustainer.tick(x, p, self.sr),
                 PHASER => self.phaser.tick(x, p, self.sr),
                 FLANGER => self.flanger.tick(x, p, self.sr, false),
-                DELAY => self.delay.tick(x, p),
-                REVERB => self.room.tick(x, p),
-                EQ => self.pleasant.tick(x),
+                DELAY => {
+                    let wet_in = self.delay_pre_eq.tick(x);
+                    self.delay.tick(wet_in, p)
+                }
+                REVERB => {
+                    let wet_in = self.reverb_pre_eq.tick(x);
+                    self.room.tick(wet_in, p)
+                }
                 COMP => self.compressor.tick(x, p),
                 SC_COMP => {
                     let out = self.sc_comp.tick(x, main_in, aux_in, p, &self.input);
@@ -1428,9 +1639,6 @@ mod tests {
     fn enabled(u: usize) -> [f32; N] {
         let mut k = Patch::default().knobs;
         k[effect(u) + POWER] = 1.;
-        if u == EQ {
-            k[effect(u)] = 0.8;
-        }
         k
     }
     #[test]
@@ -1441,6 +1649,10 @@ mod tests {
             }
         }
         assert_eq!(readout(effect(CHORUS) + 3, 0.65), "65%");
+        assert_eq!(unit_label(CHORUS, 2, ChorusMode::Modern), "Tap delay");
+        assert_eq!(unit_label(CHORUS, 2, ChorusMode::AnalogI), "Color");
+        assert_eq!(unit_label(CHORUS, 4, ChorusMode::Modern), "Feedback");
+        assert_eq!(unit_label(CHORUS, 4, ChorusMode::AnalogII), "Noise");
     }
     #[test]
     fn every_unit_processes_bypasses_and_resets() {
@@ -1457,7 +1669,7 @@ mod tests {
                 if !wet {
                     k[effect(u) + 5] = 0.;
                 }
-                rack.prepare(&k, Order::default(), &id, false);
+                rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
                 for i in 0..12000 {
                     let x = (i as f32 * TAU * 313. / SR).sin() * 0.4;
                     let a = (i as f32 * TAU * 477. / SR).sin() * 0.5;
@@ -1471,7 +1683,7 @@ mod tests {
             }
             assert!(difference > 0.1, "{}", TITLES[u]);
             rack.reset();
-            rack.prepare(&enabled(u), Order::default(), &id, false);
+            rack.prepare(&enabled(u), Order::default(), &id, ChorusMode::Modern, false);
             for _ in 0..20000 {
                 assert_eq!(rack.tick([0.; 2], [0.; 2], [0.; 2]), [0.; 2]);
             }
@@ -1486,7 +1698,7 @@ mod tests {
         let mut rack = Rack::new(SR);
         k[base] = 0.;
         k[SHAPE + 5] = 0.9;
-        rack.prepare(&k, Order::default(), &input, false);
+        rack.prepare(&k, Order::default(), &input, ChorusMode::Modern, false);
         let out = rack.tick([0.25, -0.25], [0.; 2], [0.; 2]);
         assert!((out[0] - 0.8).abs() < 1e-5);
         assert!((out[1] + 0.25).abs() < 1e-5);
@@ -1495,18 +1707,18 @@ mod tests {
         k[base + 3] = 0.34;
         k[SHAPE + 4] = 0.2;
         rack.reset();
-        rack.prepare(&k, Order::default(), &input, false);
+        rack.prepare(&k, Order::default(), &input, ChorusMode::Modern, false);
         assert_eq!(rack.tick([0.; 2], [0.; 2], [0.; 2]), [0.; 2]);
         assert!(!rack.active());
 
-        k[effect(EQ) + POWER] = 1.;
-        k[effect(EQ)] = 0.9;
+        k[effect(COMP) + POWER] = 1.;
+        k[effect(COMP)] = 0.3;
         let mut order = Order::default();
         let mut outputs = [0.; 2];
         pleasant_test::assert_no_allocations_or_frees(|| {
             for sum in &mut outputs {
                 rack.reset();
-                rack.prepare(&k, order, &input, false);
+                rack.prepare(&k, order, &input, ChorusMode::Modern, false);
                 for i in 0..4096 {
                     let v = (i as f32 * TAU * 80. / SR).sin() * 0.3;
                     *sum += rack.tick([v; 2], [0.; 2], [0.; 2])[0].abs();
@@ -1528,7 +1740,7 @@ mod tests {
             sc_source: ScSource::Aux,
             ..Default::default()
         };
-        rack.prepare(&k, Order::default(), &id, false);
+        rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
         let mut quiet = 0f32;
         for _ in 0..6000 {
             quiet = rack.tick([0.5; 2], [0.5; 2], [0.; 2])[0];
@@ -1557,7 +1769,7 @@ mod tests {
                 };
                 let mut energy = 0.;
                 pleasant_test::assert_no_allocations_or_frees(|| {
-                    rack.prepare(&k, Order::default(), &id, eco);
+                    rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, eco);
                     for i in 0..2048 {
                         let synth = (i as f32 * TAU * 220. / SR).sin() * 0.5;
                         let main = (i as f32 * TAU * 330. / SR).sin() * 0.5;
@@ -1585,7 +1797,7 @@ mod tests {
             };
             let mut diff = 0.;
             pleasant_test::assert_no_allocations_or_frees(|| {
-                rack.prepare(&k, Order::default(), &id, false);
+                rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
                 for i in 0..4096 {
                     let s = (i as f32 * TAU * 440. / SR).sin() * 0.5;
                     let a = (i as f32 * TAU * 440. / SR).sin() * 0.8;
@@ -1615,7 +1827,7 @@ mod tests {
 
         let run_case = |aux_hz: f32| {
             let mut rack = Rack::new(SR);
-            rack.prepare(&k, Order::default(), &id, false);
+            rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
             let burst_len = 24000;
             for i in 0..burst_len {
                 let main = (i as f32 * TAU * 440. / SR).sin() * 0.5;
@@ -1649,7 +1861,7 @@ mod tests {
 
         // Non-finite inputs must be sanitized and never poison the bloom memory bins.
         let mut nan_rack = Rack::new(SR);
-        nan_rack.prepare(&k, Order::default(), &id, false);
+        nan_rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
         let y0 = nan_rack.tick([0.2; 2], [0.; 2], [f32::NAN; 2]);
         assert!(y0[0].is_finite() && y0[1].is_finite());
         let _ = nan_rack.tick([f32::NAN; 2], [0.; 2], [f32::INFINITY; 2]);
@@ -1740,7 +1952,7 @@ mod tests {
                 ..Default::default()
             };
             let mut rack = Rack::new(SR);
-            rack.prepare(&k, Order::default(), &id, false);
+            rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let t = i as f32 / SR;
@@ -1826,7 +2038,7 @@ mod tests {
         k[d + 2] = 1.;
         k[d + 5] = 1.;
         let mut rack = Rack::new(SR);
-        rack.prepare(&k, Order::default(), &InputDesign::default(), false);
+        rack.prepare(&k, Order::default(), &InputDesign::default(), ChorusMode::Modern, false);
         for i in 0..144000 {
             let y = rack.tick([if i == 0 { 0.5 } else { 0. }; 2], [0.; 2], [0.; 2]);
             if i < 480 {
@@ -1849,7 +2061,7 @@ mod tests {
         let mut k = enabled(REVERB);
         k[effect(REVERB) + 1] = 0.25;
         k[effect(REVERB) + 5] = 1.;
-        rack.prepare(&k, Order::default(), &InputDesign::default(), false);
+        rack.prepare(&k, Order::default(), &InputDesign::default(), ChorusMode::Modern, false);
         rack.tick([1.; 2], [0.; 2], [0.; 2]);
         let mut stereo = 0.;
         for i in 1..96000 {
@@ -1863,21 +2075,20 @@ mod tests {
     }
 
     #[test]
-    fn bank_and_eq_response_matches_partial_mix_and_channels_are_independent() {
-        let mut rack = Rack::new(SR);
-        let mut k = enabled(EQ);
-        let row = &mut k[effect(EQ)..];
-        row[..6].copy_from_slice(&[0.68, 0.45, 0.12, 0.4, 0.65, 0.73]);
-        let plot = EqResponse::new(row, SR);
+    fn bus_eq_response_matches_partial_mix_and_channels_are_independent() {
+        let mut eq = BusEq::default();
+        let mut k = Patch::default().knobs;
+        let base = eq_base(EqBus::PreFx);
+        k[base..base + 7].copy_from_slice(&[0.68, 0.45, 0.12, 0.4, 0.65, 0.73, 1.0]);
+        let plot = EqResponse::new(&k[base..], SR);
         for hz in [93.75, 750., 6000.] {
-            rack.reset();
+            eq.reset();
             let mut power = 0.;
             pleasant_test::assert_no_allocations_or_frees(|| {
-                rack.prepare(&k, Order::default(), &InputDesign::default(), false);
+                eq.prepare(&k, EqBus::PreFx, SR);
                 for i in 0..8192 {
                     let x = (TAU * hz * (i % 512) as f32 / SR).sin();
-                    // Stay below the post-rack safety limiter when measuring EQ gain.
-                    let [a, b] = rack.tick([x * 0.1, 0.], [0.; 2], [0.; 2]);
+                    let [a, b] = eq.tick([x * 0.1, 0.]);
                     assert_eq!(b, 0.);
                     if i >= 4096 {
                         power += a * a;
@@ -1890,12 +2101,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn delay_and_reverb_pre_eq_filter_wet_input_only_leaving_dry_untouched() {
+        let id = InputDesign::default();
+        for (unit, slot) in [(DELAY, EqBus::DelayPre), (REVERB, EqBus::ReverbPre)] {
+            let mut k = enabled(unit);
+            k[effect(unit) + 5] = 0.0; // 0% wet -> pure dry
+            let pre = eq_base(slot);
+            k[pre] = 0.0; // -15 dB bass cut
+            k[pre + 4] = 1.0; // +15 dB treble boost
+            k[pre + POWER] = 1.0;
+            let mut rack = Rack::new(SR);
+            rack.prepare(&k, Order::default(), &id, ChorusMode::Modern, false);
+            for i in 0..1024 {
+                let x = (TAU * 90. * i as f32 / SR).sin() * 0.3;
+                let y = rack.tick([x; 2], [0.; 2], [0.; 2]);
+                assert_eq!(y, [x; 2], "dry must be untouched for unit {}", TITLES[unit]);
+            }
+
+            // Now 100% wet: compare bass energy with Pre EQ off vs -15 dB bass cut
+            k[effect(unit) + 5] = 1.0;
+            if unit == DELAY {
+                k[effect(DELAY)] = 0.0; // 10 ms
+            }
+            let measure = |knobs: &[f32; N]| {
+                let mut r = Rack::new(SR);
+                let mut e = 0.0f32;
+                pleasant_test::assert_no_allocations_or_frees(|| {
+                    r.prepare(knobs, Order::default(), &id, ChorusMode::Modern, false);
+                    for i in 0..8192 {
+                        let x = (TAU * 70. * i as f32 / SR).sin() * 0.25;
+                        let y = r.tick([x; 2], [0.; 2], [0.; 2]);
+                        if i >= 2048 {
+                            e += y[0] * y[0];
+                        }
+                    }
+                });
+                e
+            };
+            let mut k_off = k;
+            k_off[pre + POWER] = 0.0;
+            let e_off = measure(&k_off);
+            let e_cut = measure(&k);
+            assert!(
+                e_cut < e_off * 0.35,
+                "expected wet bass attenuation for {}: cut={e_cut} vs off={e_off}",
+                TITLES[unit]
+            );
+        }
+    }
+
     #[test]
     fn compressor_is_stereo_linked() {
         let mut k = enabled(COMP);
         k[effect(COMP) + 4] = 0.;
         let mut rack = Rack::new(SR);
-        rack.prepare(&k, Order::default(), &InputDesign::default(), false);
+        rack.prepare(&k, Order::default(), &InputDesign::default(), ChorusMode::Modern, false);
         for _ in 0..12000 {
             let y = rack.tick([0.7, 0.07], [0.; 2], [0.; 2]);
             assert!((y[0] - 10. * y[1]).abs() < 1e-5);
@@ -1907,20 +2169,25 @@ mod tests {
     fn live_reorder_changes_the_signal_and_rejects_bad_orders() {
         assert_eq!(Order::from([6; UNITS]), Order::default());
         let mut rack = Rack::new(SR);
-        let mut k = enabled(EQ);
+        let mut k = enabled(SHAPER);
+        k[effect(SHAPER)] = 0.9;
         k[effect(COMP) + POWER] = 1.;
+        k[effect(COMP)] = 0.65;
+        k[effect(COMP) + 1] = 0.8;
+        k[effect(COMP) + 4] = 0.;
+        k[effect(COMP) + 5] = 1.;
         let mut order = Order::default();
         let mut peaks = [0f32; 2];
         pleasant_test::assert_no_allocations_or_frees(|| {
             for peak in &mut peaks {
-                rack.prepare(&k, order, &InputDesign::default(), false);
+                rack.prepare(&k, order, &InputDesign::default(), ChorusMode::Modern, false);
                 for i in 0..24000 {
                     let y = rack.tick([0.1; 2], [0.; 2], [0.; 2]);
                     if i > 22000 {
                         *peak = peak.max(y[0]);
                     }
                 }
-                order.move_to(order.slot(COMP), 0);
+                order.move_to(order.slot(SHAPER), 0);
             }
         });
         assert!((peaks[0] - peaks[1]).abs() > 0.02);

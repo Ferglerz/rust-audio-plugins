@@ -61,6 +61,7 @@ pub(super) const PRESETS: [ShippedPreset; 30] = [
     micro("Clock Escapement",    &["Percussion", "Seq"],    ["Tick", "Wood", "Brass", "Fast", "Tock"]),
 ];
 
+#[expect(clippy::approx_constant, reason = "3.14 is a preset gain, independent of pi")]
 #[rustfmt::skip]
 pub(super) const GAIN: [f32; PRESETS.len()] = [
     0.75, 0.876, 0.714, 0.408, 4.85, 1.28, 3.25, 0.683, 2.64, 1.81,

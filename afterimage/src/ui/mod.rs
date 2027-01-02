@@ -28,8 +28,11 @@ use std::{
 
 pub const SIZE: (f32, f32) = (824., 584.);
 type Rect = (f32, f32, f32, f32);
-const THEME: Rect = (SIZE.0 - 20. - 72., 22., 72., 26.);
-const FOCUS_PILL: Rect = (534., 22., 180., 26.);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(SIZE.0 - 20., 22., 72., 26.);
+const THEME: Rect = WINDOW_BUTTONS.0;
+const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
+const FOCUS_PILL: Rect = (502., 22., 180., 26.);
 const FOCUS_COLORS: [nih_plug_vizia::vizia::vg::Color; 3] = [
     rgb(246, 202, 164),
     rgb(185, 161, 232),
@@ -467,6 +470,7 @@ impl AfterimageView {
             d.text(36., 44., "AFTERIMAGE", 24., GOLD);
             self.paint_focus_selector(d, focus);
             d.appearance_button(THEME, theme_label);
+            d.fullscreen_button(FULLSCREEN, &self.params.editor);
             graph::paint(
                 d,
                 &self.history.borrow(),
@@ -525,6 +529,9 @@ impl AfterimageView {
             }
             if point_in_rect(x, y, FOCUS_PILL) {
                 return "Input Focus chooses how pitches are tracked: Lead (vocal), Poly (chords), or Full (ambient).";
+            }
+            if point_in_rect(x, y, FULLSCREEN) {
+                return pleasant_ui::editor::FULLSCREEN_HELP;
             }
             if point_in_rect(x, y, THEME) {
                 return "Cycle dark, light, and system appearance.";
@@ -595,6 +602,9 @@ impl View for AfterimageView {
                         param::set_normalized(cx, controls[i].as_ptr(), v);
                         self.drag = Some((i, y, v));
                     }
+                }
+                WindowEvent::MouseDown(MouseButton::Left) if point_in_rect(x, y, FULLSCREEN) => {
+                    self.params.editor.toggle_fullscreen();
                 }
                 WindowEvent::MouseDown(MouseButton::Left) if point_in_rect(x, y, THEME) => {
                     prefs().toggle();

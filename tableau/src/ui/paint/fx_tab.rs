@@ -7,9 +7,8 @@ const LABEL_SIZE: f32 = 14.;
 const ACTIVE_EPS: f32 = 1e-4;
 
 /// Effective wet weight (`power * mix`) for an insert unit on the visual preview.
-/// EQ is intentionally skipped.
 pub(super) fn effect_wet(f: &Frame, unit: usize) -> f32 {
-    if unit == EQ || unit >= UNITS {
+    if unit >= UNITS {
         return 0.;
     }
     let base = effect(unit);
@@ -180,14 +179,8 @@ impl Ambience {
         let phase_lfo = (TAU * (f.effects.phases[PHASER] + 0.12 + 0.35 * phaser_k[0])).sin();
         let phase_hue = wet[PHASER] * (0.45 + 0.55 * phaser_k[1]);
 
-        let chr_w = wet[CHORUS];
-        let jch_w = wet[J_CHORUS];
-        let chorus_split = (chr_w + jch_w).min(1.);
-        let chorus_ink = if jch_w > chr_w {
-            rack::COLORS[J_CHORUS]
-        } else {
-            rack::COLORS[CHORUS]
-        };
+        let chorus_split = wet[CHORUS].min(1.);
+        let chorus_ink = rack::COLORS[CHORUS];
 
         let flg_k = &f.values[effect(FLANGER)..];
         let flanger_comb = wet[FLANGER] * (0.4 + 0.6 * flg_k[1]);
@@ -345,7 +338,10 @@ impl Surface {
         let Some(amb) = Ambience::from_frame(f, d.light) else {
             return;
         };
-        let fx_tab = tab(3);
+        let Some(fx_index) = Page::Effects.section_index() else {
+            return;
+        };
+        let fx_tab = tab(fx_index);
         let fx_cx = fx_tab.0 + fx_tab.2 * 0.5;
         let fx_cy = fx_tab.1 + fx_tab.3 * 0.5;
 
@@ -361,7 +357,6 @@ impl Surface {
         self.draw_spectral_backdrop(d, f, &amb, fx_cx, fx_cy);
         self.draw_vocoder_backdrop(d, f, &amb, fx_cy);
         self.draw_chorus_backdrop(d, f, &amb, fx_cx, fx_cy);
-        self.draw_j_chorus_backdrop(d, f, &amb, fx_cx, fx_cy);
         self.draw_phaser_backdrop(d, f, &amb, fx_cx, fx_cy);
         self.draw_flanger_backdrop(d, f, &amb, fx_cx, fx_cy);
         self.draw_delay_backdrop(d, f, &amb, fx_cx, fx_cy);
@@ -388,7 +383,6 @@ impl Surface {
             self.draw_flanger_button_core(d, f, &amb, name, text_x, mid, cy, tw);
             self.draw_phaser_button_core(d, f, &amb, name, text_x, mid, cy, tw);
             self.draw_chorus_button_core(d, f, &amb, name, text_x, mid, cy, tw);
-            self.draw_j_chorus_button_core(d, f, &amb, name, text_x, cy);
             self.draw_shaper_button_core(d, f, &amb, name, text_x, mid, cy, tw);
             self.draw_dynamics_button_core(d, f, &amb, mid, cy, tw);
 
@@ -897,75 +891,6 @@ impl Surface {
         }
     }
 
-    fn draw_j_chorus_backdrop(
-        &self,
-        d: &mut Draw,
-        f: &Frame,
-        amb: &Ambience,
-        fx_cx: f32,
-        fx_cy: f32,
-    ) {
-        let w = amb.wet[J_CHORUS];
-        if w <= ACTIVE_EPS {
-            return;
-        }
-        let k = &f.values[effect(J_CHORUS)..];
-        let mode = (scale(J_CHORUS, 0, k[0]) as usize).min(2);
-        let rate = k[1];
-        let depth = k[2];
-        let width = k[3];
-        let noise = k[4];
-        let delays = j_sweep(mode, f.effects.j_phase, scale(J_CHORUS, 2, depth));
-        let mod_l = (delays[0] * 0.25).clamp(-1., 1.);
-        let mod_r = (delays[1] * 0.25).clamp(-1., 1.);
-        let p = amb.pulse[J_CHORUS];
-
-        let ink = amb.harmonize(rack::COLORS[J_CHORUS], 0.5);
-        let mode_gain = [0.78, 1.0, 1.15][mode];
-        let span = (170. + 480. * width) * mode_gain * amb.comp_squeeze;
-        let a = amb.alpha(0.14 * w * p * mode_gain, 0.22);
-
-        soft_blob(
-            d,
-            fx_cx - span * (0.72 + 0.16 * mod_l) + amb.orbit_dx * 55.,
-            fx_cy + 16. + 130. * depth,
-            195. + 225. * width + 36. * amb.energy[J_CHORUS],
-            72. + 150. * depth + 24. * amb.attack,
-            -0.12 - 0.15 * rate,
-            tint(ink, a),
-        );
-        soft_blob(
-            d,
-            fx_cx + span * 0.78 * (0.72 + 0.16 * mod_r) + amb.orbit_dx * 55.,
-            fx_cy + 16. + 130. * depth,
-            195. + 225. * width + 36. * amb.energy[J_CHORUS],
-            72. + 150. * depth + 24. * amb.attack,
-            0.12 + 0.15 * rate,
-            tint(mix_ink(ink, TEXT, 0.18), a * 0.92),
-        );
-        if mode == 2 {
-            let canvas_mid = -LEFT + SIZE.0 * 0.5;
-            soft_ellipse(
-                d,
-                canvas_mid + (mod_l - mod_r) * 120. + amb.stereo_tilt * 80.,
-                fx_cy + 4.,
-                340. + 300. * width,
-                46. + 36. * rate,
-                tint(ink, a * 0.62),
-            );
-        }
-        if noise > 0.08 {
-            let speck_a = amb.alpha(0.18 * w * noise * (0.6 + 0.6 * amb.sound), 0.24);
-            for i in 0..14 {
-                let u = 0.5 + 0.5 * hash_signed(i, 7.1 + rate * 2.3 + amb.lfo_a * 0.2);
-                let v = 0.5 + 0.5 * hash_signed(i, 3.7 + mode as f32);
-                let sx = -LEFT + 40. + u * (SIZE.0 - 80.);
-                let sy = 6. + v * 48.;
-                soft_ellipse(d, sx, sy, 6. + 8. * v, 3.5 + 4. * u, tint(ink, speck_a));
-            }
-        }
-    }
-
     fn draw_vocoder_backdrop(&self, d: &mut Draw, f: &Frame, amb: &Ambience, fx_cy: f32) {
         let w = amb.wet[VOCODER];
         if w <= ACTIVE_EPS {
@@ -1382,54 +1307,6 @@ impl Surface {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn draw_j_chorus_button_core(
-        &self,
-        d: &mut Draw,
-        f: &Frame,
-        amb: &Ambience,
-        name: &str,
-        text_x: f32,
-        cy: f32,
-    ) {
-        let w = amb.wet[J_CHORUS];
-        if w <= ACTIVE_EPS {
-            return;
-        }
-        let k = &f.values[effect(J_CHORUS)..];
-        let mode = (scale(J_CHORUS, 0, k[0]) as usize).min(2);
-        let rate = k[1];
-        let width = k[3];
-        let p = amb.pulse[J_CHORUS];
-        let delays = j_sweep(mode, f.effects.j_phase + 0.18 * rate, scale(J_CHORUS, 2, k[2]));
-        let mod_l = (delays[0] * 0.25).clamp(-1., 1.);
-        let mod_r = (delays[1] * 0.25).clamp(-1., 1.);
-        let base_dx =
-            (1.8 + 3.2 * width) * [0.75, 1.05, 1.15][mode] * (1. + 0.2 * amb.energy[J_CHORUS]);
-        let a = amb.alpha(0.26 * w * p, 0.35);
-        let ink = rack::COLORS[J_CHORUS];
-
-        d.text_middle(
-            text_x - base_dx * (0.8 + 0.2 * mod_l),
-            cy - 0.55 * (0.5 + 0.5 * mod_l),
-            name,
-            LABEL_SIZE,
-            tint(ink, a),
-        );
-        d.text_middle(
-            text_x + base_dx * (0.8 + 0.2 * mod_r),
-            cy + 0.55 * (0.5 + 0.5 * mod_r),
-            name,
-            LABEL_SIZE,
-            tint(ink, a * 0.92),
-        );
-        if mode == 2 {
-            let inner = base_dx * 0.48;
-            d.text_middle(text_x - inner, cy + 0.6, name, LABEL_SIZE, tint(ink, a * 0.55));
-            d.text_middle(text_x + inner, cy - 0.6, name, LABEL_SIZE, tint(ink, a * 0.55));
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
     fn draw_shaper_button_core(
         &self,
         d: &mut Draw,
@@ -1565,13 +1442,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn effect_wet_scales_by_power_and_mix_and_skips_eq() {
+    fn effect_wet_scales_by_power_and_mix() {
         let mut f = Frame::default();
-        assert_eq!(total_preview_wet(&f), 0.);
-
-        f.values[effect(EQ) + POWER] = 1.;
-        f.values[effect(EQ) + 5] = 1.;
-        assert_eq!(effect_wet(&f, EQ), 0.);
         assert_eq!(total_preview_wet(&f), 0.);
 
         f.values[effect(REVERB) + POWER] = 1.;

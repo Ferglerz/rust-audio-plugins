@@ -9,9 +9,9 @@ use paint::{quiet, AQUA, ROSE, SCENE, SOURCE};
 use pleasant_ui::{with_alpha as tint, LINE, MUTED, TEXT};
 
 pub(super) const LIST: Rect = (MOD_STRIP.0, 241., MOD_STRIP.2, 405.);
-pub(super) const TRACK: Rect = (MOD_STRIP.0 + MOD_STRIP.2 - 11., 248., 11., 390.);
-const X: f32 = MOD_STRIP.0 + 9.;
-const WIDTH: f32 = MOD_STRIP.2 - 18.;
+pub(super) const TRACK: Rect = (RIGHT - 5., 248., 11., 390.);
+const X: f32 = RAIL_IN_X;
+const WIDTH: f32 = RAIL_IN_W;
 const RIGHT: f32 = X + WIDTH;
 pub(super) const BACK: Rect = (X, 103., 49., 26.);
 const PIN: Rect = (X + 63., 204., 36., 28.);
@@ -417,7 +417,8 @@ impl Surface {
             }
             value @ Value::Fade => {
                 let duration = value.value(self);
-                ("Cue fade".into(), duration, duration, AQUA)
+                let speed = 1. - duration;
+                ("Jump Speed".into(), speed, speed, AQUA)
             }
             _ => unreachable!(),
         };
@@ -461,7 +462,7 @@ impl Surface {
                 availability::macro_rate(design.generators[i - 2].sync, manual),
                 label(current),
             ),
-            Value::Fade => (time_label(fade_ms(manual)), time_label(fade_ms(current))),
+            Value::Fade => (fade_label(1. - manual), fade_label(1. - current)),
             _ => (label(manual), label(current)),
         };
         let a = d.fit_text(&manual_text, 105., 13.).into_owned();
@@ -469,7 +470,6 @@ impl Surface {
         d.text(X, 146., &a, 13., TEXT);
         d.text_centered(X + WIDTH * 0.5, 146., "→", 11., MUTED);
         d.text_right(RIGHT, 146., &b, 13., ink);
-        d.rounded_rect(X, 159., WIDTH, 3., 1.5, LINE);
         d.rounded_rect(X, 159., WIDTH * current.clamp(0., 1.), 3., 1.5, ink);
         d.line(
             X + WIDTH * manual,

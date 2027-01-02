@@ -33,6 +33,7 @@ impl TapeStopView {
         d.text(36.0, 44.0, "TAPE STOP", 24.0, GOLD);
         reels.draw(d, transport, enabled, now);
         d.appearance_button(THEME_BUTTON, prefs().label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
 
         self.draw_graph(d, transport);
         self.draw_performance(d);

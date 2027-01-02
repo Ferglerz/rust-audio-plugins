@@ -69,11 +69,23 @@ impl Editor for ViziaEditor {
             // And we'll link `WindowEvent::ResizeWindow` and `WindowEvent::SetScale` events to our
             // `ViziaState`. We'll notify the host when any of these change.
             let current_inner_window_size = cx.window_size();
+            let fullscreen = vizia_state.fullscreen.clone();
+            fullscreen.clone().build(cx);
+            cx.add_global_listener(move |cx, event| {
+                event.map(|window: &WindowEvent, meta| {
+                    if fullscreen.active() && matches!(window, WindowEvent::KeyDown(Code::Escape, _)) {
+                        fullscreen.set(false);
+                        crate::consume_window_event(cx, window, meta);
+                    }
+                });
+            });
             widgets::WindowModel {
                 context: context.clone(),
                 vizia_state: vizia_state.clone(),
                 accepted_scale: user_scale_factor,
                 pending_resize: None,
+                #[cfg(not(target_os = "macos"))]
+                maximized: false,
                 last_inner_window_size: AtomicCell::new((
                     current_inner_window_size.width,
                     current_inner_window_size.height,
@@ -129,6 +141,20 @@ impl Editor for ViziaEditor {
         self.vizia_state.scaled_logical_size()
     }
 
+    fn constrain_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let state = &self.vizia_state;
+        let Some(fit) = state.fit_scale(width as f64, height as f64) else {
+            return self.size();
+        };
+        let scale = state.windowed_scale(fit);
+        let (w, h) = state.inner_logical_size();
+        ((w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32)
+    }
+
+    fn set_size(&self, width: u32, height: u32) {
+        self.vizia_state.host_size.store(Some((width, height)));
+    }
+
     fn set_scale_factor(&self, factor: f32) -> bool {
         // If the editor is currently open then the host must not change the current HiDPI scale as
         // we don't have a way to handle that. Ableton Live does this.
@@ -177,5 +203,7 @@ impl Drop for ViziaEditorHandle {
         self.vizia_state.open.store(false, Ordering::Release);
         // XXX: This should automatically happen when the handle gets dropped, but apparently not
         self.window.close();
+        self.vizia_state.fullscreen.set(false);
+        self.vizia_state.host_size.store(None);
     }
 }

@@ -16,6 +16,8 @@ pub const ENV_X: f32 = MODULE_MARGIN;
 pub const ENV_Y: f32 = 12.0;
 pub const ENV_W: f32 = 381.0;
 pub const PLEASANT_EDITOR_WIDTH: u32 = 1449;
+pub const WINDOW_BUTTONS: (pleasant_ui::layout::Rect, pleasant_ui::layout::Rect) =
+    pleasant_ui::layout::window_buttons(PLEASANT_EDITOR_WIDTH as f32 - 24., 14., 108., 28.);
 pub const HARM_W: f32 = 168.0;
 pub const HARMONIC_BUTTON_W: f32 = 120.0;
 pub const HARMONIC_KNOB_W: f32 = 74.0;

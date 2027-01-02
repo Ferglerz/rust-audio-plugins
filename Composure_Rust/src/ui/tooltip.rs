@@ -58,7 +58,9 @@ impl View for TooltipView {
 
 fn hover_help(x: f32, screen_y: f32, params: &ComposureParams) -> &'static str {
     if screen_y < HEADER_H {
-        return if x > PLEASANT_EDITOR_WIDTH as f32 - 160.0 {
+        return if point_in_rect(x, screen_y, WINDOW_BUTTONS.1) {
+            pleasant_ui::editor::FULLSCREEN_HELP
+        } else if point_in_rect(x, screen_y, WINDOW_BUTTONS.0) {
             "Cycle Dark, Light, and Auto appearance."
         } else {
             "Hover a control for help · Drag to adjust · Click a value to type · Shift for fine adjustment"

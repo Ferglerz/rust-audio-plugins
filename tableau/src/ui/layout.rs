@@ -7,18 +7,22 @@ pub type Rect = (f32, f32, f32, f32);
 pub const RAIL_WIDTH: f32 = 264.;
 pub const LEFT: f32 = RAIL_WIDTH + 12.;
 pub const SIZE: (f32, f32) = (1160. + LEFT, 764.);
-pub const THEME: Rect = (1058., 14., 86., 29.);
+const WINDOW_BUTTONS: (Rect, Rect) =
+    pleasant_ui::layout::window_buttons(1144., 14., 76., 29.);
+pub const THEME: Rect = WINDOW_BUTTONS.0;
+pub const FULLSCREEN: Rect = WINDOW_BUTTONS.1;
 pub const WHEEL_PANEL: Rect = (16. - LEFT, 658., 208., 66.);
 const KEYS_X: f32 = WHEEL_PANEL.0 + WHEEL_PANEL.2 + 12.;
-pub const KEYS: Rect = (KEYS_X, 660., 1144. - KEYS_X, 50.);
+pub const KEYS: Rect = (KEYS_X, 660., 1144. - KEYS_X, 64.);
 pub fn wheel_rect(index: usize) -> Rect {
     (WHEEL_PANEL.0 + 10. + 48. * index as f32, 674., 38., 46.)
 }
 pub const SIDE: Rect = (886., 64., 258., 588.);
-pub const OUTPUT: Rect = (853., 10., 184., 38.);
+pub const OUTPUT: Rect = (THEME.0 - 128., 7., 116., 44.);
+pub const OUTPUT_SCOPE: Rect = (OUTPUT.0 - 130., 11., 124., 36.);
 pub const PRESET: Rect = (16. - LEFT, 6., 196., 48.);
-pub const ROUTING: Rect = (746., 15., 99., 28.);
-pub const FADE: Rect = (900., 607., 230., 38.);
+pub const ROUTING: Rect = (OUTPUT_SCOPE.0, 15., OUTPUT_SCOPE.2, 28.);
+pub const FADE: Rect = (898., 603., 130., 44.);
 pub const LIVE_BUTTON: Rect = (984., 73., 64., 26.);
 pub const CANCEL: Rect = (1064., 73., 67., 26.);
 pub const CLEAR: Rect = (986., 73., 71., 26.);
@@ -28,17 +32,19 @@ pub const STAGES: [usize; 4] = [DRIVE_A, DRIVE_B, DRIVE_C, MIX];
 pub struct ViewState {
     pub expanded_filter: usize,
     pub cloud: [bool; 3],
+    pub loop_open: bool,
 }
 pub const MOD_STRIP: Rect = (16. - LEFT, 64., RAIL_WIDTH, 588.);
-pub const RAIL_IN_X: f32 = MOD_STRIP.0 + 6.;
-pub const RAIL_IN_W: f32 = RAIL_WIDTH - 12.;
+const RAIL_PAD: f32 = 12.;
+pub const RAIL_IN_X: f32 = MOD_STRIP.0 + RAIL_PAD;
+pub const RAIL_IN_W: f32 = RAIL_WIDTH - 2. * RAIL_PAD;
 pub fn rail_tab(inspector: bool) -> Rect {
-    let width = (RAIL_WIDTH - 12.) * 0.5;
+    let width = (RAIL_IN_W - 4.) * 0.5;
     (
-        MOD_STRIP.0 + 4. + (width + 4.) * f32::from(inspector),
-        69.,
+        RAIL_IN_X + (width + 4.) * f32::from(inspector),
+        75.,
         width,
-        28.,
+        24.,
     )
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +57,7 @@ pub enum Page {
     Unison(usize),
     Oscillators(usize),
     Effects,
+    Orbit,
     Matrix,
     Motion(usize),
     Library,
@@ -61,7 +68,8 @@ impl Default for Page {
         Self::Oscillators(0)
     }
 }
-pub const TABS: [(Page, &str); 4] = [
+pub const TABS: [(Page, &str); 5] = [
+    (Page::Orbit, "Orbit"),
     (Page::Oscillators(0), "Oscillators"),
     (Page::Filters, "Filters"),
     (Page::Paths, "Flow"),
@@ -138,9 +146,9 @@ impl Detail {
         let before = shares[..i].iter().sum::<f32>();
         (
             x + Self::GAP + i as f32 * (Self::TAB + Self::GAP) + before * Self::TRAVEL,
-            y + Self::GAP,
+            y + 11.,
             Self::TAB + shares[i] * Self::TRAVEL,
-            h - 2. * Self::GAP,
+            h - 22.,
         )
     }
 }
@@ -156,12 +164,28 @@ pub enum Value {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrbitLockKind {
+    MouseLatch,
+    OrbitPlayback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrbitPanel {
+    Presets,
+    Motion,
+    Biospheres,
+    LoadParts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Inputs,
     Back,
+    InputDestinations(usize),
     InputLinks(usize, bool),
     Page(Page),
     Theme,
+    Fullscreen,
     History(bool),
     Voicing(Option<crate::performance::Mode>),
     Priority,
@@ -189,6 +213,7 @@ pub enum Hit {
     Scale(bool),
     Preset(usize),
     Fav(usize),
+    Damaged(usize),
     PresetBank,
     NewBank,
     FilterTag(usize),
@@ -205,9 +230,12 @@ pub enum Hit {
     Refresh,
     Eco,
     ShapePreset(usize),
-    EqToggle,
+    PreEqToggle(EqBus),
     VocToggle,
+    ChorusMode,
     RackSlot(usize),
+    RackToggle(usize),
+    FlowEqFocus(EqBus),
     InputAction(InputControl),
     CaptureLive(usize),
     OscInputBus(usize),
@@ -216,7 +244,7 @@ pub enum Hit {
     EnvTarget(usize, usize),
     EnvOp(usize),
     Engine(usize),
-    EqPoint(usize),
+    EqPoint(EqBus, usize),
     Rail(bool),
     EditGroup(ModGroup),
     MotionExpand(usize),
@@ -257,9 +285,19 @@ pub enum Hit {
     MotionGraph,
     Generator(usize),
     FilterExpand(usize),
+    FilterBypass(usize),
     FilterDrivePlace(usize),
+    FilterLoopToggle,
     OrbitPad,
     OrbitButton(usize),
+    OrbitLock(OrbitLockKind),
+    OrbitTogglePanel(OrbitPanel),
+    OrbitClearSky,
+    Biosphere(crate::biosphere::Biosphere),
+    OrbitView(bool),
+    OrbitPresetSort,
+    PresetHeader,
+    AtlasGalaxy(usize),
     GalaxyPreset(usize),
     GalaxySpace,
     Wavetable(TableTool),
@@ -279,15 +317,14 @@ pub enum Hit {
     Clear,
     Piano,
     Wheel(usize),
-    LinkEnvelopes,
     EnvPoint(usize, usize),
 }
 
-pub const INPUTS: Rect = (621., 9., 115., 40.);
 const TAB_LEFT: f32 = PRESET.0 + PRESET.2 + 12.;
-pub fn tab(i: usize) -> Rect {
-    let width = (INPUTS.0 - 8. - TAB_LEFT) / TABS.len() as f32;
-    (TAB_LEFT + i as f32 * width, INPUTS.1, width, INPUTS.3)
+const TAB_WIDTH: f32 = (OUTPUT_SCOPE.0 - 12. - TAB_LEFT) / (TABS.len() + 1) as f32;
+pub const INPUTS: Rect = tab(TABS.len());
+pub const fn tab(i: usize) -> Rect {
+    (TAB_LEFT + i as f32 * TAB_WIDTH, 9., TAB_WIDTH, 40.)
 }
 pub fn row(slot: usize) -> Rect {
     (897., 103. + 46. * slot as f32, 236., 44.)
@@ -303,13 +340,9 @@ pub fn solo(slot: usize) -> Rect {
     let (x, y, _, h) = full_arm(slot);
     (x + 30., y, 27., h)
 }
-pub fn morph(slot: usize) -> Rect {
-    let (x, y, _, h) = row(slot);
-    (x, y, 48., h)
-}
 pub fn scene_name(slot: usize) -> Rect {
-    let (x, y, w, h) = morph(slot);
-    let left = x + w + 6.;
+    let (x, y, _, h) = row(slot);
+    let left = x + 12.;
     (left, y, arm(slot).0 - left - 5., h)
 }
 
@@ -423,7 +456,8 @@ pub const LFO_HEADER: Rect = (RAIL_IN_X, 191., RAIL_IN_W, 18.);
 pub const ENV_LINK: Rect = (RAIL_IN_X, 273., 28., 20.);
 pub const ENV_OPEN: Rect = (RAIL_IN_X + 30., 273., RAIL_IN_W - 30., 20.);
 pub const MOD_ENV_HEADER: Rect = (RAIL_IN_X, 358., RAIL_IN_W, 18.);
-pub const RANDOM_PANEL: Rect = (MOD_STRIP.0 + 3., 436., RAIL_WIDTH - 6., 54.);
+#[cfg(test)]
+pub const RANDOM_PANEL: Rect = (RAIL_IN_X - 3., 436., RAIL_IN_W + 6., 54.);
 pub const RANDOM_HEADER: Rect = (RAIL_IN_X, 437., RAIL_IN_W, 18.);
 pub const EXPRESSION_HEADER: Rect = (RAIL_IN_X, 499., RAIL_IN_W, 18.);
 pub const INPUTS_HEADER: Rect = (RAIL_IN_X, 571., RAIL_IN_W, 18.);
@@ -611,7 +645,8 @@ pub fn env_strip(row: usize) -> Rect {
 // Keep short stages visible in the read-only thumbnail.
 pub fn env_stages(row: usize, k: &[f32; N]) -> [Rect; 4] {
     let (x, y, w, h) = env_strip(row);
-    let span = |i: usize| 10. + (w * 0.28 - 10.) * k[ADSR[row] + i].clamp(0., 1.);
+    let start = env_edit_key(k, ADSR[row]);
+    let span = |i: usize| 10. + (w * 0.28 - 10.) * k[start + i].clamp(0., 1.);
     let peak = x + span(0);
     let hold = peak + span(1);
     let release = x + w - span(3);
@@ -647,6 +682,15 @@ pub fn env_retrigger(row: usize) -> Rect {
     let (x, y, ..) = env_handle(row);
     (x + 99., y + 66., 107., 28.)
 }
+pub fn env_edit_key(k: &[f32; N], key: usize) -> usize {
+    if editing_linked(k) {
+        if let Some(row) = env_index(key) {
+            return LINK_ADSR + (key - ADSR[row]);
+        }
+    }
+    key
+}
+
 pub fn env_index(key: usize) -> Option<usize> {
     ADSR.iter().position(|&a| (a..a + 4).contains(&key))
 }
@@ -840,22 +884,30 @@ pub fn knobs_for_view(
             engine_fields(selected, engines[selected], view.cloud[selected], &mut visit);
         }
         Page::Filters => {
-            let keys = ["Stereo", "Crossfeed", "Loop drive", "Loop curve", "Loop HP"];
-            let fields: [_; 5] = std::array::from_fn(|n| (PATHS + 1 + n, keys[n]));
-            let (bx, by, bw, bh) = FILTER_BUS_TRACKS;
-            let w = bw / 5.;
-            for (i, &(k, name)) in fields.iter().enumerate() {
-                visit(k, (bx + i as f32 * w, by, w - 6., bh), name);
+            visit(PATHS + 1, FILTER_STEREO_TRACK, "Stereo spread");
+            if view.loop_open {
+                let keys = ["Share", "Drive", "Shape", "Low cut"];
+                let (bx, by, bw, bh) = FILTER_LOOP_TRACKS;
+                let w = bw / 4.;
+                for (i, name) in keys.into_iter().enumerate() {
+                    visit(PATHS + 2 + i, (bx + i as f32 * w, by, w - 6., bh), name);
+                }
             }
         }
         Page::Paths => {
             stage(
                 &mut visit,
                 MIX,
-                (287., 144., 124., 95.),
-                (286., 248., 126., 112.),
+                (251., 144., 120., 95.),
+                (250., 248., 122., 112.),
                 "Pre-filter Drive",
             );
+            for (slot, bus) in [EqBus::PreFx, EqBus::PostFx].into_iter().enumerate() {
+                let base = eq_base(bus);
+                for (col, label) in crate::effects::EQ_LABELS.into_iter().enumerate() {
+                    visit(base + col, flow_eq_knob(slot, col), label);
+                }
+            }
         }
         Page::Resonance(_) => {
             for (band, keys) in RESONANCE_BANDS.into_iter().enumerate() {
@@ -916,6 +968,7 @@ pub fn knobs_for_view(
         }
         Page::Matrix
         | Page::Effects
+        | Page::Orbit
         | Page::Library
         | Page::Motion(_)
         | Page::Active => {}
@@ -952,11 +1005,12 @@ pub fn hit_for_view(
     for (r, h) in [
         (INPUTS, Hit::Inputs),
         (THEME, Hit::Theme),
+        (FULLSCREEN, Hit::Fullscreen),
         (ECO, Hit::Eco),
         (SETTINGS_COG, Hit::Page(Page::Library)),
         (UNDO, Hit::History(false)),
         (REDO, Hit::History(true)),
-        (PRESET, Hit::Page(Page::Library)),
+        (PRESET, Hit::PresetHeader),
         (OUTPUT, Hit::Value(Value::Knob(OUT))),
         (KEYS, Hit::Piano),
         (wheel_rect(0), Hit::Wheel(0)),
@@ -982,7 +1036,7 @@ pub fn hit_for_view(
     if over(ORBIT_HIT) {
         return Some(Hit::OrbitPad);
     }
-    for i in [0, 1, 6, 4, 5, 2] {
+    for i in [0, 1, 6, 4, 2] {
         if over(panel_button(i)) {
             return Some(Hit::OrbitButton(i));
         }
@@ -993,9 +1047,6 @@ pub fn hit_for_view(
         }
         if over(solo(i)) && armed.is_none() {
             return Some(Hit::Solo(i));
-        }
-        if over(morph(i)) {
-            return Some(Hit::Value(Value::Morph(i)));
         }
         if over(row(i)) {
             return Some(Hit::Cue(i + FIRST));
@@ -1045,7 +1096,7 @@ pub fn hit_for_view(
         }
     }
     if over(ENV_LINK) {
-        return Some(Hit::LinkEnvelopes);
+        return Some(Hit::Value(Value::Knob(AMP_LINK)));
     }
     for group in ModGroup::ALL {
         if over(group.header_rect()) {
@@ -1152,8 +1203,19 @@ pub fn hit_for_view(
         Page::Filters | Page::Paths | Page::Unison(_) | Page::OscMod(_) => {
             if matches!(page, Page::Filters) {
                 let exp = view.expanded_filter;
+                for (j, &tone) in FILTER_TONES.iter().enumerate() {
+                    if over(filter_power(j, exp)) {
+                        return Some(Hit::FilterBypass(j));
+                    }
+                    if !view.loop_open && over(filter_return_link(j)) {
+                        return Some(Hit::Reveal(Value::Knob(tone + 4)));
+                    }
+                }
                 if over(FILTER_BLEND) {
                     return Some(Hit::Value(Value::Knob(BLEND_X)));
+                }
+                if over(FILTER_LOOP_TOGGLE) {
+                    return Some(Hit::FilterLoopToggle);
                 }
                 filter_bars_view(exp, |k, r, _| {
                     if over(r) {
@@ -1195,6 +1257,13 @@ pub fn hit_for_view(
                 }
             }
             if page == Page::Paths {
+                for (slot, bus) in [EqBus::PreFx, EqBus::PostFx].into_iter().enumerate() {
+                    if over(flow_eq_power(slot)) {
+                        return Some(Hit::Value(Value::Knob(
+                            eq_base(bus) + crate::effects::POWER,
+                        )));
+                    }
+                }
                 if over(feed_level()) {
                     return Some(Hit::Value(Value::Knob(AUX)));
                 }
@@ -1225,7 +1294,7 @@ pub fn hit_for_view(
         Page::Motion(s) => {
             if AMP_SOURCES.contains(&s) {
                 if over(ENV_PAGE_LINK) {
-                    return Some(Hit::LinkEnvelopes);
+                    return Some(Hit::Value(Value::Knob(AMP_LINK)));
                 }
                 if over(ENV_MODE) {
                     return Some(Hit::AmpMode);
@@ -1424,6 +1493,9 @@ pub fn hit_for_view(
                 }
             }
             for i in 0..PRESET_ROWS {
+                if damage_rect(preset_row(i), fav_rect(i)).is_some_and(over) {
+                    return Some(Hit::Damaged(i));
+                }
                 if over(fav_rect(i)) {
                     return Some(Hit::Fav(i));
                 }
@@ -1440,25 +1512,26 @@ pub fn hit_for_view(
                 return Some(Hit::ShapePreset(i));
             }
         }
+        Page::Orbit => {}
     }
     None
 }
 
 pub const WAVE_PAD: Rect = (601.0, 298.0, 218.0, 218.0);
 pub const OSC_DETAIL: Rect = (268.0, 64.0, 606.0, 588.0);
-pub const OSC_LEVEL: Rect = (282.0, 68.0, 72.0, 88.0);
-pub const OSC_PAN: Rect = (356.0, 68.0, 82.0, 88.0);
-pub const OSC_PITCH: Rect = (440.0, 68.0, 90.0, 88.0);
-pub const OSC_UNISON_VOICES: Rect = (546.0, 70.0, 284.0, 42.0);
-pub const OSC_UNISON_DETUNE: Rect = (546.0, 116.0, 138.0, 42.0);
-pub const OSC_UNISON_SPREAD: Rect = (692.0, 116.0, 138.0, 42.0);
+pub const OSC_LEVEL: Rect = (282.0, 75.0, 72.0, 82.0);
+pub const OSC_PAN: Rect = (356.0, 75.0, 82.0, 82.0);
+pub const OSC_PITCH: Rect = (440.0, 75.0, 90.0, 82.0);
+pub const OSC_UNISON_VOICES: Rect = (546.0, 76.0, 284.0, 39.0);
+pub const OSC_UNISON_DETUNE: Rect = (546.0, 119.0, 138.0, 39.0);
+pub const OSC_UNISON_SPREAD: Rect = (692.0, 119.0, 138.0, 39.0);
 pub const OSC_RATE_BTN: Rect = (282.0, 178.0, 120.0, 26.0);
 pub const OSC_RETRIGGER: Rect = (410.0, 178.0, 120.0, 26.0);
 pub const OSC_SYMMETRY_BAR: Rect = (546.0, 166.0, 138.0, 38.0);
 pub const OSC_TRACK_BAR: Rect = (692.0, 166.0, 138.0, 38.0);
-pub const ENGINE_PANEL: Rect = (273.0, 212.0, 565.0, 434.0);
-pub const IMPORT: Rect = (404.0, 530.0, 80.0, 30.0);
-pub const RESTORE: Rect = (490.0, 530.0, 70.0, 30.0);
+pub const ENGINE_PANEL: Rect = (273.0, 212.0, 565.0, 428.0);
+pub const IMPORT: Rect = (404.0, 526.0, 80.0, 28.0);
+pub const RESTORE: Rect = (490.0, 526.0, 70.0, 28.0);
 pub const FRAME_STRIP: Rect = (282.0, 409.0, 548.0, 56.0);
 pub const FRAME_POSITION: Rect = (282.0, 467.0, 548.0, 28.0);
 pub const FRAME_ACTIONS: [Hit; 4] = [
@@ -1473,7 +1546,7 @@ pub fn frame_actions(index: usize, count: usize) -> [(Hit, Rect); 4] {
     let left = (mid - 48.).clamp(x, x + w - 96.);
     std::array::from_fn(|i| (FRAME_ACTIONS[i], (left + 24. * i as f32, y - 21., 24., 24.)))
 }
-pub const PERIOD: Rect = (282.0, 530.0, 116.0, 30.0);
+pub const PERIOD: Rect = (282.0, 526.0, 116.0, 28.0);
 pub const PERIODS: [usize; 5] = [2048, 1024, 512, 256, 0];
 pub const DRAWING: Rect = (282.0, 248.0, 548.0, 152.0);
 
@@ -1766,9 +1839,19 @@ pub fn frame_span(count: usize) -> (f32, f32) {
 }
 
 pub const FILTER_BUS: Rect = (16., 541., 858., 111.);
-pub const FILTER_BLEND: Rect = (218., 548., 136., 98.);
-pub const ORDER_MENU: Rect = (28., 549., 180., 26.);
-pub const FILTER_BUS_TRACKS: Rect = (368., 552., 496., 90.);
+pub const FILTER_BLEND: Rect = (271., 565., 112., 83.);
+pub const ORDER_MENU: Rect = (112., 549., 142., 26.);
+pub const FILTER_STEREO_TRACK: Rect = (388., 549., 108., 93.);
+pub const FILTER_LOOP_DIVIDER_X: f32 = 505.;
+pub const FILTER_LOOP_TOGGLE: Rect = (517., 549., 160., 26.);
+pub const FILTER_LOOP_TRACKS: Rect = (513., 580., 358., 65.);
+pub fn filter_return_link(j: usize) -> Rect {
+    (517. + j as f32 * 117., 585., 110., 54.)
+}
+pub fn filter_power(j: usize, expanded: usize) -> Rect {
+    let (_, y, ..) = filter_row(j, expanded);
+    (21., y + if j == expanded { 9. } else { 10. }, 25., 26.)
+}
 pub fn filter_row(j: usize, expanded: usize) -> Rect {
     let mut y = 64.;
     for i in 0..j {
@@ -1813,11 +1896,7 @@ pub fn filter_spread_grid(j: usize) -> Rect {
 }
 pub fn filter_drive_place(j: usize) -> Rect {
     let (_, y, _, _) = filter_row(j, j);
-    (770., y + 196., 90., 30.)
-}
-pub fn filter_expand_btn(j: usize, expanded: usize) -> Rect {
-    let (_, y, _, h) = filter_row(j, expanded);
-    (776., y + (h - 28.) * 0.5, 84., 28.)
+    (736., y + 193., 124., 30.)
 }
 pub fn is_send(k: usize) -> bool {
     (SEND..FX).contains(&k) || (SEND3..CHAIN_ORDER).contains(&k)
@@ -1835,91 +1914,262 @@ pub fn filter_bars_view(expanded: usize, mut visit: impl FnMut(usize, Rect, &'st
     }
     let j = expanded;
     let y = filter_row(j, j).1;
-    visit(FILTER_TRACKS[j], (192., y + 240., 124., 78.), "Tracking");
-    visit(FILTER_MIX[j], (324., y + 240., 128., 78.), "Mix");
+    visit(FILTER_TRACKS[j], (192., y + 246., 124., 78.), "Tracking");
+    visit(FILTER_MIX[j], (324., y + 246., 128., 78.), "Mix");
     visit(FILTER_SPREAD[j], filter_spread_bar(j), "Spread");
     let t = FILTER_TONES[j];
-    visit(t + 2, (476., y + 178., 156., 66.), "Drive");
-    visit(t + 3, (640., y + 188., 122., 46.), "Shape");
-    visit(t + 4, (476., y + 252., 122., 72.), "Return");
-    visit(t + 5, (606., y + 252., 122., 72.), "Damp");
-    visit(t + 6, (736., y + 252., 124., 72.), "Delay");
+    visit(t + 2, (476., y + 172., 122., 62.), "Drive");
+    visit(t + 3, (606., y + 172., 122., 62.), "Shape");
+    visit(t + 4, (476., y + 255., 122., 70.), "Return");
+    visit(t + 5, (606., y + 255., 122., 70.), "Damp");
+    visit(t + 6, (736., y + 255., 124., 70.), "Delay");
 
     visit(CHAIN_ORDER, ORDER_MENU, "Order");
-    visit(SERIES, (28., 582., 88., 62.), "F1 → F2");
-    visit(PATHS, (122., 582., 88., 62.), "F2 → F3");
+    visit(SERIES, (24., 581., 114., 64.), "F1 → F2");
+    visit(PATHS, (142., 581., 114., 64.), "F2 → F3");
 }
 
 pub const RACK_VISIBLE: usize = 7;
+pub const RACK_THIN_H: f32 = 28.;
+pub const RACK_FULL_H: f32 = 73.;
+pub const RACK_GAP: f32 = 4.;
 const RACK_STEP: f32 = 79.;
 pub const RACK_TRACK: Rect = (861., 104., 13., 548.);
-pub const EQ_TOGGLE: Rect = (16., 64., 90., 28.);
-pub const VOC_TOGGLE: Rect = (110., 64., 96., 28.);
-pub fn insert_row(vis_slot: usize) -> Rect {
-    (16., RACK_TRACK.1 + vis_slot as f32 * RACK_STEP, 840., 73.)
+pub const VOC_TOGGLE: Rect = (16., 64., 96., 28.);
+pub const PRE_EQ_CLOSE_BTN: Rect = (120., 64., 156., 28.);
+
+#[derive(Clone, Copy, Debug)]
+pub struct RackEntry {
+    pub slot: usize,
+    pub unit: usize,
+    pub y: f32,
+    pub h: f32,
+    pub open: bool,
 }
-pub fn insert_control(vis_slot: usize, column: usize) -> Rect {
-    let y = insert_row(vis_slot).1 + 7.;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RackLayout {
+    pub entries: [RackEntry; UNITS],
+    pub total_height: f32,
+}
+
+impl RackLayout {
+    pub fn build(order: crate::effects::Order, open: [bool; UNITS]) -> Self {
+        let ids = order.ids();
+        let mut y = 0.;
+        let mut entries = [RackEntry {
+            slot: 0,
+            unit: 0,
+            y: 0.,
+            h: RACK_THIN_H,
+            open: false,
+        }; UNITS];
+        for (slot, &unit) in ids.iter().enumerate() {
+            let is_open = open[unit];
+            let h = if is_open { RACK_FULL_H } else { RACK_THIN_H };
+            entries[slot] = RackEntry {
+                slot,
+                unit,
+                y,
+                h,
+                open: is_open,
+            };
+            y += h + RACK_GAP;
+        }
+        let total_height = (y - RACK_GAP).max(0.);
+        Self {
+            entries,
+            total_height,
+        }
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.total_height - RACK_TRACK.3).max(0.)
+    }
+
+    pub fn clamp_scroll(&self, scroll: f32) -> f32 {
+        scroll.clamp(0., self.max_scroll())
+    }
+
+    pub fn row_rect(&self, slot: usize, scroll: f32) -> Rect {
+        let e = self.entries[slot];
+        (16., RACK_TRACK.1 + e.y - scroll, 840., e.h)
+    }
+
+    pub fn slot_at(&self, scroll: f32, x: f32, y: f32) -> Option<usize> {
+        if !point_in_rect(x, y, (16., RACK_TRACK.1 - 1., 840., RACK_TRACK.3 + 2.)) {
+            return None;
+        }
+        let cy = y - RACK_TRACK.1 + scroll;
+        let half_gap = RACK_GAP * 0.5;
+        for e in &self.entries {
+            if cy >= e.y - half_gap && cy <= e.y + e.h + half_gap {
+                return Some(e.slot);
+            }
+        }
+        None
+    }
+
+    pub fn drop_slot(&self, scroll: f32, x: f32, y: f32) -> Option<usize> {
+        if !point_in_rect(x, y, (16., RACK_TRACK.1 - 1., 840., RACK_TRACK.3 + 2.)) {
+            return None;
+        }
+        let cy = y - RACK_TRACK.1 + scroll;
+        self.entries
+            .iter()
+            .min_by(|a, b| {
+                let da = ((a.y + a.h * 0.5) - cy).abs();
+                let db = ((b.y + b.h * 0.5) - cy).abs();
+                da.total_cmp(&db)
+            })
+            .map(|e| e.slot)
+    }
+
+    pub fn ensure_visible(&self, scroll: f32, slot: usize) -> f32 {
+        let e = self.entries[slot];
+        let mut s = scroll;
+        if e.y < s {
+            s = e.y;
+        } else if e.y + e.h > s + RACK_TRACK.3 {
+            s = e.y + e.h - RACK_TRACK.3;
+        }
+        self.clamp_scroll(s)
+    }
+}
+
+pub fn insert_row(vis_slot: usize) -> Rect {
+    (16., RACK_TRACK.1 + vis_slot as f32 * RACK_STEP, 840., RACK_FULL_H)
+}
+pub fn insert_control_in(row_top: f32, open: bool, column: usize) -> Rect {
     if column == crate::effects::POWER {
-        (41., y + 14., 30., 30.)
+        if open {
+            (38., row_top + 21., 28., 30.)
+        } else {
+            (38., row_top + 2., 28., 24.)
+        }
     } else {
         // Keep Mix anchored at the right and use the spare room as a gutter.
         let x = if column == 5 { 756. } else { 286. + column as f32 * 91. };
-        (x, y + 3., 88., 52.)
+        (x, row_top + 10., 88., 52.)
     }
 }
-// Drag state and drop targets always use absolute slots.
-// Only card geometry uses rows relative to the current scroll position.
-pub fn insert_slot(first: usize, x: f32, y: f32) -> Option<usize> {
-    let (left, top, width, height) = insert_row(0);
-    let span = insert_row(RACK_VISIBLE - 1).1 - top + height;
-    if !point_in_rect(x, y, (left, top - 1., width, span + 2.)) {
-        return None;
+pub fn rack_toggle_in(row_top: f32, open: bool) -> Rect {
+    if open {
+        (68., row_top + 26., 20., 20.)
+    } else {
+        (68., row_top + 4., 20., 20.)
     }
-    let half_gap = (RACK_STEP - height) * 0.5;
-    let vis = (((y - top + half_gap) / RACK_STEP) as usize).min(RACK_VISIBLE - 1);
-    (first + vis < UNITS).then_some(first + vis)
 }
-pub fn insert_hit(order: crate::effects::Order, first: usize, x: f32, y: f32) -> Option<Hit> {
-    let slot = insert_slot(first, x, y)?;
-    let vis = slot - first;
-    let u = order.ids()[slot];
-    if u == crate::effects::SHAPER && point_in_rect(x, y, eq_link(vis)) {
+pub fn rack_thin_graph_btn(row_top: f32) -> Rect {
+    (194., row_top + 4., 54., 20.)
+}
+pub fn insert_preview_in(row_top: f32) -> Rect {
+    (173., row_top + 15., 105., 42.)
+}
+pub fn insert_preview_with_pre_eq_in(row_top: f32) -> Rect {
+    (152., row_top + 14., 62., 44.)
+}
+pub fn rack_pre_eq_btn_in(row_top: f32) -> Rect {
+    (218., row_top + 14., 60., 44.)
+}
+pub fn eq_link_in(row_top: f32) -> Rect {
+    (170., row_top + 13., 110., 46.)
+}
+pub fn rack_mode_chip_in(row_top: f32) -> Rect {
+    (76., row_top + 37., 98., 26.)
+}
+pub fn rack_chorus_chip_in(row_top: f32) -> Rect {
+    (76., row_top + 38., 94., 25.)
+}
+pub fn rack_listen_in(row_top: f32) -> Rect {
+    (180., row_top + 37., 94., 26.)
+}
+pub fn rack_source_in(row_top: f32) -> Rect {
+    rack_listen_in(row_top)
+}
+pub fn insert_control(vis_slot: usize, column: usize) -> Rect {
+    insert_control_in(insert_row(vis_slot).1, true, column)
+}
+pub fn insert_hit_layout(
+    layout: &RackLayout,
+    scroll: f32,
+    x: f32,
+    y: f32,
+) -> Option<Hit> {
+    let slot = layout.slot_at(scroll, x, y)?;
+    let entry = layout.entries[slot];
+    let top = RACK_TRACK.1 + entry.y - scroll;
+    let u = entry.unit;
+    if point_in_rect(x, y, insert_control_in(top, entry.open, crate::effects::POWER)) {
+        return Some(Hit::Value(Value::Knob(effect(u) + crate::effects::POWER)));
+    }
+    if point_in_rect(x, y, rack_toggle_in(top, entry.open)) {
+        return Some(Hit::RackToggle(u));
+    }
+    if !entry.open {
+        if matches!(
+            u,
+            crate::effects::SHAPER
+                | crate::effects::VOCODER
+                | crate::effects::DELAY
+                | crate::effects::REVERB
+        ) && point_in_rect(x, y, rack_thin_graph_btn(top))
+        {
+            return Some(match u {
+                crate::effects::VOCODER => Hit::VocToggle,
+                crate::effects::DELAY => Hit::PreEqToggle(EqBus::DelayPre),
+                crate::effects::REVERB => Hit::PreEqToggle(EqBus::ReverbPre),
+                _ => Hit::RackSlot(slot),
+            });
+        }
+        return if x < 192. {
+            Some(Hit::Insert(slot))
+        } else {
+            Some(Hit::RackToggle(u))
+        };
+    }
+    if u == crate::effects::CHORUS && point_in_rect(x, y, rack_chorus_chip_in(top)) {
+        return Some(Hit::ChorusMode);
+    }
+    if u == crate::effects::DELAY && point_in_rect(x, y, rack_pre_eq_btn_in(top)) {
+        return Some(Hit::PreEqToggle(EqBus::DelayPre));
+    }
+    if u == crate::effects::REVERB && point_in_rect(x, y, rack_pre_eq_btn_in(top)) {
+        return Some(Hit::PreEqToggle(EqBus::ReverbPre));
+    }
+    if u == crate::effects::SHAPER && point_in_rect(x, y, eq_link_in(top)) {
         return Some(Hit::RackSlot(slot));
     }
-    if u == crate::effects::EQ && point_in_rect(x, y, eq_link(vis)) {
-        return Some(Hit::EqToggle);
-    }
-    if u == crate::effects::VOCODER && point_in_rect(x, y, eq_link(vis)) {
+    if u == crate::effects::VOCODER && point_in_rect(x, y, eq_link_in(top)) {
         return Some(Hit::VocToggle);
     }
-    if u == crate::effects::SC_COMP && point_in_rect(x, y, rack_mode_chip(vis)) {
+    if u == crate::effects::SC_COMP && point_in_rect(x, y, rack_mode_chip_in(top)) {
         return Some(Hit::InputAction(InputControl::ScSource));
     }
-    if u == crate::effects::SC_COMP && point_in_rect(x, y, rack_listen(vis)) {
+    if u == crate::effects::SC_COMP && point_in_rect(x, y, rack_listen_in(top)) {
         return Some(Hit::InputAction(InputControl::ScListen));
     }
-    if u == crate::effects::SPECTRAL && point_in_rect(x, y, rack_mode_chip(vis)) {
+    if u == crate::effects::SPECTRAL && point_in_rect(x, y, rack_mode_chip_in(top)) {
         return Some(Hit::InputAction(InputControl::SpectralMode));
     }
-    if u == crate::effects::SPECTRAL && point_in_rect(x, y, rack_source(vis)) {
+    if u == crate::effects::SPECTRAL && point_in_rect(x, y, rack_source_in(top)) {
         return Some(Hit::InputAction(InputControl::SpectralSource));
     }
-    insert_parameter(u, vis, x, y).or_else(|| (x < 282.).then_some(Hit::Insert(slot)))
+    insert_parameter_in(u, top, x, y).or_else(|| (x < 282.).then_some(Hit::Insert(slot)))
 }
-pub fn rack_mode_chip(vis_slot: usize) -> Rect {
-    (76., insert_row(vis_slot).1 + 37., 98., 26.)
-}
-pub fn rack_listen(vis_slot: usize) -> Rect {
-    (180., insert_row(vis_slot).1 + 37., 94., 26.)
-}
-pub fn rack_source(vis_slot: usize) -> Rect {
-    rack_listen(vis_slot)
+pub fn insert_parameter_in(unit: usize, row_top: f32, x: f32, y: f32) -> Option<Hit> {
+    (0..STRIDE)
+        .find(|&i| point_in_rect(x, y, insert_control_in(row_top, true, i)))
+        .map(|i| Hit::Value(Value::Knob(effect(unit) + i)))
 }
 pub fn insert_parameter(unit: usize, row: usize, x: f32, y: f32) -> Option<Hit> {
+    insert_parameter_in(unit, insert_row(row).1, x, y)
+}
+pub fn eq_row_parameter(slot: EqBus, row: usize, x: f32, y: f32) -> Option<Hit> {
+    let base = eq_base(slot);
     (0..STRIDE)
         .find(|&i| point_in_rect(x, y, insert_control(row, i)))
-        .map(|i| Hit::Value(Value::Knob(effect(unit) + i)))
+        .map(|i| Hit::Value(Value::Knob(base + i)))
 }
 
 pub const BACK: Rect = (842., 731., 88., 27.);
@@ -1928,8 +2178,8 @@ pub const REDO: Rect = (1010., 731., 66., 27.);
 pub const ECO: Rect = (1083., 731., 27., 27.);
 pub const SETTINGS_COG: Rect = (1117., 731., 27., 27.);
 pub const ROUTE_LINKS: [(Rect, Page, &str); 2] = [
-    ((RAIL_IN_X, 620., 123., 28.), Page::Active, "Mod routes"),
-    ((RAIL_IN_X + 129., 620., 123., 28.), Page::Matrix, "Matrix"),
+    ((RAIL_IN_X, 617., RAIL_COL2_W, 24.), Page::Active, "Mod routes"),
+    ((RAIL_IN_X + RAIL_COL2_W + RAIL_COL2_GAP, 617., RAIL_COL2_W, 24.), Page::Matrix, "Matrix"),
 ];
 pub const PRESET_PANEL: Rect = (16., 64., 504., 588.);
 pub const SETTINGS_PANEL: Rect = (532., 64., 342., 588.);
@@ -1949,15 +2199,15 @@ pub const GLIDE_BAR: Rect = (552., 148., 302., 76.);
 pub const TAKEOVER: Rect = (720., 344., 134., 26.);
 pub const ZONE: Rect = (654., 282., 114., 26.);
 pub const RANGE: Rect = (774., 282., 80., 26.);
-pub const SCALE: Rect = (712., 519., 74., 24.);
-pub const EQUAL: Rect = (792., 519., 62., 24.);
-pub const PROB_EXCITE_ON: Rect = (624., 564., 56., 24.);
-pub const PROB_EXCITE_TARGET: Rect = (686., 564., 82., 24.);
-pub const PROB_EXCITE_RATE: Rect = (774., 564., 80., 24.);
-pub const PROB_EXCITE_PROB: Rect = (552., 594., 71., 24.);
-pub const PROB_EXCITE_REG: Rect = (629., 594., 71., 24.);
-pub const PROB_EXCITE_DRIVE: Rect = (706., 594., 71., 24.);
-pub const PROB_EXCITE_QUANT: Rect = (783., 594., 71., 24.);
+pub const SCALE: Rect = (712., 493., 74., 24.);
+pub const EQUAL: Rect = (792., 493., 62., 24.);
+pub const PROB_EXCITE_ON: Rect = (624., 534., 56., 24.);
+pub const PROB_EXCITE_TARGET: Rect = (686., 534., 82., 24.);
+pub const PROB_EXCITE_RATE: Rect = (774., 534., 80., 24.);
+pub const PROB_EXCITE_PROB: Rect = (552., 564., 71., 24.);
+pub const PROB_EXCITE_REG: Rect = (629., 564., 71., 24.);
+pub const PROB_EXCITE_DRIVE: Rect = (706., 564., 71., 24.);
+pub const PROB_EXCITE_QUANT: Rect = (783., 564., 71., 24.);
 pub const SAVE_DIRECT: Rect = (324., 78., 78., 30.);
 pub const SAVE: Rect = (410., 78., 94., 30.);
 pub const PRESET_NAME: Rect = (118., 78., 284., 30.);
@@ -1980,60 +2230,64 @@ pub const PRESET_ROWS: usize = 11;
 // Its processing position is independent of this display row.
 pub const EQ_ROW: usize = RACK_VISIBLE - 1;
 pub const EQ_GRAPH: Rect = (74., 128., 766., 406.);
-pub const EQ_MODEL: Rect = (139., 597., 139., 35.);
 pub const VOC_ROUTING_BTN: Rect = (34., 118., 164., 32.);
 pub const VOC_STEREO_BTN: Rect = (206., 118., 108., 32.);
-pub const AUDIO_BUS_CARD: [Rect; 2] = [(16., 105., 424., 213.), (450., 105., 424., 213.)];
-pub const AUDIO_FLOW: Rect = (745., 69., 129., 29.);
+// Paired Inputs. The modulation section and expanded destinations share
+// the lower part of each bus, keeping both meters and the sends stationary.
+pub const AUDIO_TRIGGER_ROW: Rect = (16., 64., 858., 60.);
+pub const AUDIO_BUS_CARD: [Rect; 2] = [(16., 136., 423., 362.), (451., 136., 423., 362.)];
+pub const AUDIO_SENDS: Rect = (16., 510., 858., 142.);
+pub const AUDIO_FLOW: Rect = (795., 78., 67., 32.);
+pub fn audio_trigger(i: usize) -> Rect {
+    let (x, w) = [(131., 62.), (196., 61.), (260., 86.)][i];
+    (x, 78., w, 32.)
+}
+pub const AUDIO_GATE_SRC_BTN: Rect = (359., 78., 84., 32.);
+pub const AUDIO_GATE_PITCH_BTN: Rect = (451., 78., 86., 32.);
+pub const AUDIO_GATE_BAR: Rect = (548., 74., 146., 40.);
+
 pub fn audio_bus_gain(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 16., 188., 120., 36.)
+    (AUDIO_BUS_CARD[bus].0 + 14., 220., 188., 40.)
 }
 pub fn audio_bus_width(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 152., 188., 120., 36.)
-}
-pub fn audio_bus_rate(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 288., 188., 120., 36.)
+    (AUDIO_BUS_CARD[bus].0 + 221., 220., 188., 40.)
 }
 pub fn audio_bus_channel(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 16., 230., 109., 30.)
-}
-pub fn audio_bus_feature(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 128., 271., 137., 31.)
-}
-pub fn audio_bus_stereo(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 133., 230., 98., 30.)
+    (AUDIO_BUS_CARD[bus].0 + 18., 270., 156., 32.)
 }
 pub fn audio_bus_freeze(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 239., 230., 169., 30.)
+    (AUDIO_BUS_CARD[bus].0 + 186., 270., 219., 32.)
 }
 pub fn audio_bus_handle(bus: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 12., 271., 110., 31.)
+    (AUDIO_BUS_CARD[bus].0 + 12., 335., 32., 34.)
 }
-pub fn audio_trigger(i: usize) -> Rect {
-    (147. + 94. * i as f32, 335., 90., 30.)
+pub fn audio_bus_feature(bus: usize) -> Rect {
+    (AUDIO_BUS_CARD[bus].0 + 48., 335., 163., 34.)
 }
-pub const AUDIO_GATE_SRC_BTN: Rect = (448., 335., 112., 30.);
-pub const AUDIO_GATE_PITCH_BTN: Rect = (568., 335., 99., 30.);
-pub const AUDIO_GATE_BAR: Rect = (683., 332., 174., 37.);
-pub const AUDIO_THRU_BAR: Rect = (450., 381., 406., 37.);
-pub const AUDIO_AUX_SEND_BTN: Rect = (147., 431., 141., 30.);
-pub const AUDIO_BODY_EXCITE_BTN: Rect = (535., 431., 121., 30.);
-pub const AUDIO_BODY_EXCITE_BAR: Rect = (666., 428., 191., 37.);
-pub const AUDIO_FEED_BAR: Rect = (303., 428., 122., 37.);
-pub const AUDIO_FEED_LINK: Rect = (30., 431., 108., 30.);
-pub const AUDIO_BODY_LINK: Rect = (434., 431., 94., 30.);
+pub fn audio_bus_stereo(bus: usize) -> Rect {
+    (AUDIO_BUS_CARD[bus].0 + 305., 335., 100., 34.)
+}
+pub fn audio_bus_rate(bus: usize) -> Rect {
+    (AUDIO_BUS_CARD[bus].0 + 14., 387., 395., 40.)
+}
+pub fn audio_disclosure(bus: usize) -> Rect {
+    (AUDIO_BUS_CARD[bus].0 + 12., 448., 399., 39.)
+}
 pub const AUDIO_ROWS: usize = 4;
 pub fn audio_page(bus: usize, next: bool) -> Rect {
-    (
-        AUDIO_BUS_CARD[bus].0 + if next { 382. } else { 350. },
-        488.,
-        28.,
-        25.,
-    )
+    (AUDIO_BUS_CARD[bus].0 + if next { 336. } else { 300. }, 452., 32., 31.)
 }
 pub fn audio_destination(bus: usize, i: usize) -> Rect {
-    (AUDIO_BUS_CARD[bus].0 + 8., 516. + i as f32 * 32., 408., 31.)
+    (AUDIO_BUS_CARD[bus].0 + 12., 318. + i as f32 * 31., 399., 30.)
 }
+
+pub const AUDIO_THRU_BAR: Rect = (30., 598., 269., 40.);
+pub const AUDIO_FEED_LINK: Rect = (323., 518., 97., 30.);
+pub const AUDIO_BODY_LINK: Rect = (596., 518., 129., 30.);
+pub const AUDIO_AUX_SEND_BTN: Rect = (329., 553., 240., 32.);
+pub const AUDIO_BODY_EXCITE_BTN: Rect = (602., 553., 254., 32.);
+pub const AUDIO_FEED_BAR: Rect = (325., 598., 248., 40.);
+pub const AUDIO_BODY_EXCITE_BAR: Rect = (598., 598., 262., 40.);
 pub fn osc_input_rect(j: usize) -> Rect {
     let (x, y, w, h) = osc_header(j);
     (x + 7., y + h, (w - 20.) * 0.5, 23.)
@@ -2042,13 +2296,6 @@ pub fn osc_capture_rect(j: usize) -> Rect {
     let (x, y, w, h) = osc_input_rect(j);
     (x + w + 6., y, w, h)
 }
-pub fn insert_preview(slot: usize) -> Rect {
-    (173., insert_row(slot).1 + 15., 105., 42.)
-}
-pub fn eq_link(slot: usize) -> Rect {
-    let (x, y, w, h) = insert_preview(slot);
-    (x - 33., y, w + 33., h)
-}
 pub fn preset_row(i: usize) -> Rect {
     (32., PRESET_TRACK.1 + i as f32 * 41., 458., 38.)
 }
@@ -2056,6 +2303,15 @@ pub fn fav_rect(i: usize) -> Rect {
     let (x, y, w, _) = preset_row(i);
     (x + w - 42., y + 6., 36., 26.)
 }
+pub fn preset_review_enabled() -> bool {
+    cfg!(any(test, debug_assertions)) || option_env!("TABLEAU_PRESET_REVIEW") == Some("1")
+}
+
+// Protect the whole column from loading a potentially broken preset.
+pub fn damage_rect(row: Rect, star: Rect) -> Option<Rect> {
+    preset_review_enabled().then_some((star.0 - star.2, row.1, star.2, row.3))
+}
+
 pub fn filter_tag_chip(i: usize) -> Rect {
     let col = (i % 3) as f32;
     let row = (i / 3) as f32;
@@ -2126,8 +2382,8 @@ impl TableTool {
         }
     }
 }
-pub const TABLE_FIELDS: [Rect; 2] = [(578., 574., 252., 31.), (578., 611., 252., 31.)];
-pub const TABLE_MODES: Rect = (578.0, 530.0, 175.0, 30.0);
+pub const TABLE_FIELDS: [Rect; 2] = [(578., 569., 252., 29.), (578., 604., 252., 29.)];
+pub const TABLE_MODES: Rect = (578.0, 526.0, 175.0, 28.0);
 pub const TABLE_TWEEN: Rect = (762.0, 496.0, 68.0, 28.0);
 const fn table_segment(index: usize) -> Rect {
     let (x, y, w, h) = TABLE_MODES;
@@ -2137,11 +2393,11 @@ pub const TABLE_TOOLS: [(TableTool, Rect); 8] = [
     (TableTool::Wave, table_segment(0)),
     (TableTool::Levels, table_segment(1)),
     (TableTool::Phase, table_segment(2)),
-    (TableTool::Band, (759., 530., 71., 30.)),
+    (TableTool::Band, (759., 526., 71., 28.)),
     (TableTool::Tween, TABLE_TWEEN),
-    (TableTool::Transform, (282., 605., 138., 31.)),
-    (TableTool::Bake, (425., 605., 62., 31.)),
-    (TableTool::Pad, (492., 605., 68., 31.)),
+    (TableTool::Transform, (282., 593., 138., 28.)),
+    (TableTool::Bake, (425., 593., 62., 28.)),
+    (TableTool::Pad, (492., 593., 68., 28.)),
 ];
 pub fn choice_button((x, y, w, _): Rect) -> Rect {
     (x + 5., y + 28., w - 10., 34.)
@@ -2174,20 +2430,135 @@ pub fn wide_graph() -> Rect {
     let (x, y, w, h) = wide_pad();
     (x + 24., y + 24., w - 48., h - 48.)
 }
-pub const WIDE_PER_VOICE: Rect = (900., 502., 74., 26.);
-pub const WIDE_CLOSE_LOOP: Rect = (978., 502., 74., 26.);
-pub const WIDE_RESET: Rect = (1056., 502., 74., 26.);
-pub const WIDE_ORBIT: Rect = (16. - LEFT, 64., 858. + LEFT, 588.);
+pub const WIDE_ORBIT: Rect = (16. - LEFT, 64., 1128. + LEFT, 588.);
 pub const ORBIT_GRAPH: Rect = (909., 376., 212., 212.);
 pub const ORBIT_HIT: Rect = (899., 366., 232., 232.);
 pub const ORBIT_MENU: Rect = (548., 280., 326., 254.);
-pub fn orbit_motion_chip(idx: usize, expanded: bool) -> Rect {
-    let col = (idx % 3) as f32;
-    let row = (idx / 3) as f32;
-    if expanded {
-        (900. + col * 78., 538. + row * 28., 74., 24.)
+pub const ORBIT_MENU_LOCK: Rect = (744., 291., 28., 28.);
+pub const ORBIT_MENU_LATCH_LOCK: Rect = (712., 291., 28., 28.);
+
+// Borderless Orbit controls. Shared by drawing and pointer routing.
+pub const ORBIT_CX: f32 = SIZE.0 * 0.5 - LEFT;
+pub const ORBIT_VIEW_HUD: Rect = (WIDE_ORBIT.0, 66., 380., 50.);
+pub const ORBIT_BANK_SELECTOR: Rect = (22. - LEFT, 70., 169., 44.);
+pub const ORBIT_VIEW_SOLAR: Rect = (201. - LEFT, 70., 82., 44.);
+pub const ORBIT_VIEW_GALAXY: Rect = (286. - LEFT, 70., 96., 44.);
+pub const ORBIT_CLEAR_SKY_BTN: Rect = (1100., 70., 44., 44.);
+pub const ORBIT_LIVE_BUTTON: Rect = (1022., 70., 72., 44.);
+pub const ORBIT_EXIT_SOLO: Rect = (1014., 70., 128., 44.);
+pub const ORBIT_BIOSPHERES: Rect = (830., 70., 180., 44.);
+pub const BIOSPHERE_LIST: Rect = (ORBIT_CX - 396., 117., 792., 67.);
+pub fn biosphere_choice(index: usize) -> Rect {
+    let (x, y, w, h) = BIOSPHERE_LIST;
+    let width = w / crate::biosphere::Biosphere::ALL.len() as f32;
+    (x + index as f32 * width, y, width, h)
+}
+
+pub const ORBIT_PRESET_DRAWER: Rect = (22. - LEFT, 119., 276., 522.);
+pub const ORBIT_PRESET_COLLAPSE: Rect = (24. - LEFT, 124., 26., 32.);
+pub const ORBIT_SAVE_DIRECT: Rect = (154. - LEFT, 591., 52., 32.);
+pub const ORBIT_SAVE: Rect = (210. - LEFT, 591., 74., 32.);
+pub const ORBIT_NAME_BOX: Rect = (32. - LEFT, 591., 174., 32.);
+pub const ORBIT_SEARCH_BOX: Rect = (54. - LEFT, 124., 161., 32.);
+pub const ORBIT_SEARCH_CLEAR: Rect = (192. - LEFT, 127., 22., 25.);
+pub const ORBIT_SORT_BRIGHT: Rect = (216. - LEFT, 124., 71., 32.);
+pub const ORBIT_LOAD_PARTS_BTN: Rect = (32. - LEFT, 160., 125., 34.);
+pub const ORBIT_FILTER_FAV: Rect = (159. - LEFT, 160., 128., 34.);
+pub const ORBIT_PRESET_ROWS: usize = 12;
+pub const ORBIT_PRESET_ROWS_COMPACT: usize = 8;
+
+pub fn orbit_preset_rows(load_parts_open: bool) -> usize {
+    if load_parts_open {
+        ORBIT_PRESET_ROWS_COMPACT
     } else {
-        (562. + col * 101., 470. + row * 28., 96., 24.)
+        ORBIT_PRESET_ROWS
+    }
+}
+
+pub fn orbit_preset_list_top(load_parts_open: bool) -> f32 {
+    if load_parts_open {
+        314.
+    } else {
+        199.
+    }
+}
+
+pub fn orbit_preset_track(load_parts_open: bool) -> Rect {
+    let top = orbit_preset_list_top(load_parts_open);
+    let rows = orbit_preset_rows(load_parts_open) as f32;
+    (ORBIT_PRESET_DRAWER.0 + 260., top, 12., rows * 32. - 3.)
+}
+
+pub fn orbit_preset_row(i: usize, load_parts_open: bool) -> Rect {
+    let top = orbit_preset_list_top(load_parts_open);
+    (ORBIT_PRESET_DRAWER.0 + 10., top + i as f32 * 32., 246., 30.)
+}
+
+pub fn orbit_preset_fav(i: usize, load_parts_open: bool) -> Rect {
+    let (x, y, w, h) = orbit_preset_row(i, load_parts_open);
+    (x + w - 28., y + 3., 24., h - 6.)
+}
+
+pub fn orbit_load_part_chip(i: usize) -> Rect {
+    let col = (i % 3) as f32;
+    let row = (i / 3) as f32;
+    (
+        ORBIT_PRESET_DRAWER.0 + 10. + col * 86.,
+        198. + row * 26.,
+        82.,
+        22.,
+    )
+}
+pub const ORBIT_LOAD_ALL: Rect = (ORBIT_PRESET_DRAWER.0 + 10., 253., 70., 24.);
+pub const ORBIT_KEEP_TAILS: Rect = (ORBIT_PRESET_DRAWER.0 + 86., 253., 180., 24.);
+pub const ORBIT_VOICING: [(Rect, Option<crate::performance::Mode>); 4] = [
+    ((ORBIT_PRESET_DRAWER.0 + 60., 282., 50., 23.), None),
+    (
+        (ORBIT_PRESET_DRAWER.0 + 112., 282., 44., 23.),
+        Some(crate::performance::Mode::Poly),
+    ),
+    (
+        (ORBIT_PRESET_DRAWER.0 + 158., 282., 48., 23.),
+        Some(crate::performance::Mode::Mono),
+    ),
+    (
+        (ORBIT_PRESET_DRAWER.0 + 208., 282., 58., 23.),
+        Some(crate::performance::Mode::Legato),
+    ),
+];
+
+pub const ORBIT_TRANSPORT: Rect = (ORBIT_CX - 280., 572., 580., 72.);
+pub const DOCK_LATCH_BTN: Rect = (ORBIT_CX - 266., 588., 72., 40.);
+pub const DOCK_LATCH_LOCK: Rect = (ORBIT_CX - 194., 588., 26., 40.);
+pub const DOCK_FADE_BAR: Rect = (ORBIT_CX - 164., 585., 128., 46.);
+pub const DOCK_REC_BTN: Rect = (ORBIT_CX + 35., 589., 38., 38.);
+pub const DOCK_PLAY_BTN: Rect = (ORBIT_CX - 33., 575., 66., 66.);
+pub const DOCK_PLAYBACK_SEL: Rect = (ORBIT_CX + 74., 588., 84., 40.);
+pub const DOCK_SPEED_SEL: Rect = (ORBIT_CX + 159., 588., 75., 40.);
+pub const DOCK_ORBIT_LOCK: Rect = (ORBIT_CX + 235., 588., 24., 40.);
+pub const DOCK_MORE_BTN: Rect = (ORBIT_CX + 260., 588., 36., 40.);
+pub const ORBIT_MOTION: Rect = (828., 159., 302., 407.);
+pub const DOCK_JITTER_BAR: Rect = (850., 217., 264., 51.);
+pub const DOCK_OFFSET_BAR: Rect = (850., 271., 264., 51.);
+pub const DOCK_PER_VOICE: Rect = (850., 322., 130., 34.);
+pub const DOCK_CLOSE_LOOP: Rect = (988., 322., 126., 34.);
+pub const DOCK_RESET: Rect = (1016., 177., 98., 36.);
+
+pub fn orbit_motion_chip(idx: usize, expanded: bool) -> Rect {
+    if expanded {
+        (
+            848. + (idx % 2) as f32 * 138.,
+            413. + (idx / 2) as f32 * 42.,
+            128.,
+            40.,
+        )
+    } else {
+        (
+            562. + (idx % 3) as f32 * 101.,
+            470. + (idx / 3) as f32 * 28.,
+            96.,
+            24.,
+        )
     }
 }
 pub const ORBIT_OPTIONS: [usize; 4] = [199, 200, 209, 201];
@@ -2222,8 +2593,8 @@ pub fn noise_bars() -> impl Iterator<Item = (usize, Rect)> {
 }
 pub const OSC_MOD_TAB: Rect = (16.0, 574.0, 246.0, 36.0);
 pub const RESONANCE_TAB: Rect = (16.0, 616.0, 246.0, 36.0);
-pub const LOW_PANEL: Rect = (306.0, 71.0, 274.0, 132.0);
-pub const HIGH_PANEL: Rect = (590.0, 71.0, 275.0, 132.0);
+pub const LOW_PANEL: Rect = (306.0, 75.0, 274.0, 128.0);
+pub const HIGH_PANEL: Rect = (590.0, 75.0, 275.0, 128.0);
 pub const SPREAD_PANEL: Rect = (305.0, 215.0, 560.0, 242.0);
 pub const PITCH_MOTION: Rect = (305.0, 469.0, 560.0, 170.0);
 pub fn drift_cell(col: usize) -> Rect {
@@ -2266,11 +2637,10 @@ pub fn orbit_screen((x, y, w, h): Rect, v: [f32; 2]) -> (f32, f32) {
 }
 pub fn panel_button(i: usize) -> Rect {
     match i {
-        0 => (949., 334., 27., 27.),
-        1 => (980., 334., 27., 27.),
-        6 => (1011., 334., 27., 27.),
-        4 => (1042., 334., 27., 27.),
-        5 => (1073., 334., 27., 27.),
+        0 => (1033., 610., 30., 30.),
+        1 => (1067., 610., 30., 30.),
+        6 => (1101., 610., 30., 30.),
+        4 => (1073., 334., 27., 27.),
         2 => (1104., 334., 27., 27.),
         3 => (777., 291., 82., 28.),
         7 => (562., 426., 144., 34.),
@@ -2296,9 +2666,9 @@ pub enum LibraryControl {
 }
 pub fn library_option(i: LibraryControl) -> Rect {
     match i {
-        LibraryControl::Target => (602., 586., 116., 28.),
-        LibraryControl::Learn => (724., 586., 94., 28.),
-        LibraryControl::Clear => (822., 586., 24., 28.),
+        LibraryControl::Target => (602., 605., 116., 28.),
+        LibraryControl::Learn => (724., 605., 94., 28.),
+        LibraryControl::Clear => (822., 605., 24., 28.),
     }
 }
 pub const LOAD_PARTS: [&str; 6] = [
@@ -2326,27 +2696,42 @@ pub fn core_rect(j: usize, n: usize, expanded: usize) -> Rect {
 // The direct and matrix modulation controls share a row per receiving oscillator.
 pub const PATH_SIGNAL: Rect = (16., 64., 858., 588.);
 pub const PATH_DIAGRAM: Rect = (16., 64., 858., 337.);
-pub const PATH_ROUTING: Rect = (16., 409., 858., 243.);
+pub const FLOW_EQ_CARD: [Rect; 2] = [(16., 409., 424., 243.), (450., 409., 424., 243.)];
+pub fn flow_eq_power(slot: usize) -> Rect {
+    let (x, y, ..) = FLOW_EQ_CARD[slot];
+    (x + 10., y + 7., 24., 24.)
+}
+pub fn flow_eq_graph(slot: usize) -> Rect {
+    let (x, y, w, ..) = FLOW_EQ_CARD[slot];
+    (x + 34., y + 36., w - 46., 128.)
+}
+pub fn flow_eq_knob(slot: usize, col: usize) -> Rect {
+    let (x, y, w, h) = FLOW_EQ_CARD[slot];
+    let cell_w = (w - 16.) / 6.;
+    (x + 8. + col as f32 * cell_w, y + h - 66., cell_w - 2., 60.)
+}
 pub const MOD_ROW_HEIGHT: f32 = 66.;
 pub const MATRIX_LEFT: f32 = 366.;
 pub const MATRIX_WIDTH: f32 = 165.;
-pub const PATH_AUX: Rect = (28., 78., 102., 30.);
-pub const PATH_MAIN: Rect = (138., 78., 110., 30.);
-pub const PATH_DIRECT: Rect = (276., 78., 118., 30.);
-pub const PATH_SERIAL: Rect = (435., 335., 126., 42.);
-pub const BODY_LINK: Rect = (597., 199., 104., 42.);
+pub const PATH_AUX: Rect = (26., 78., 96., 30.);
+pub const PATH_MAIN: Rect = (130., 78., 104., 30.);
+pub const PATH_DIRECT: Rect = (250., 78., 122., 30.);
+pub const PATH_SERIAL: Rect = (394., 335., 118., 42.);
+pub const BODY_LINK: Rect = (532., 199., 84., 42.);
 pub fn path_body(place: crate::studio::BodyPlace) -> Rect {
     match place {
         crate::studio::BodyPlace::PreFilters | crate::studio::BodyPlace::Parallel => {
-            (597., 335., 104., 42.)
+            (532., 335., 84., 42.)
         }
         crate::studio::BodyPlace::PostFilters => BODY_LINK,
     }
 }
-pub const DRIVE_PANEL: Rect = (286., 121., 126., 266.);
-pub const PATH_EXCITE: Rect = (594., 270., 110., 28.);
-pub const PATH_FX: Rect = (730., 199., 69., 42.);
-pub const PATH_OUT: Rect = (816., 199., 46., 42.);
+pub const DRIVE_PANEL: Rect = (250., 121., 122., 266.);
+pub const PATH_EXCITE: Rect = (528., 270., 92., 28.);
+pub const PATH_PRE_EQ: Rect = (632., 199., 54., 42.);
+pub const PATH_FX: Rect = (700., 199., 58., 42.);
+pub const PATH_POST_EQ: Rect = (772., 199., 54., 42.);
+pub const PATH_OUT: Rect = (836., 199., 30., 42.);
 pub fn path_enabled(engines: [Kind; 3], key: usize) -> bool {
     if (SYNC_DEPTH..SYNC_DEPTH + 3).contains(&key) {
         return engines[key - SYNC_DEPTH].cyclic();
@@ -2369,14 +2754,14 @@ pub fn osc_mod_curve(i: usize) -> Rect {
     (684., osc_mod_row_y(i), 168., 50.)
 }
 pub fn path_preview(i: usize) -> Rect {
-    (28., 124. + 68. * i as f32, 162., 56.)
+    (26., 124. + 68. * i as f32, 156., 56.)
 }
 pub fn feed_level() -> Rect {
     let (x, y, w, h) = path_preview(3);
-    (x + 96., y, w - 96., h)
+    (x + 90., y, w - 90., h)
 }
 pub fn path_filter(j: usize) -> Rect {
-    (435., path_preview(j).1 + 7., 126., 42.)
+    (394., path_preview(j).1 + 7., 118., 42.)
 }
 pub fn path_controls(mut visit: impl FnMut(usize, Rect)) {
     for i in 0..3 {

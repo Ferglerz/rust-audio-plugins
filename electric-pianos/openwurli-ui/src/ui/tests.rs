@@ -287,6 +287,7 @@ fn controls_and_era_dropdown_remain_reachable_in_short_hosts() {
                 check(&v, Knob::Volume.rect(), Target::Dial(Knob::Volume));
                 check(&v, EXTENDED, Target::Extended);
                 check(&v, THEME, Target::Theme);
+                check(&v, FULLSCREEN, Target::Fullscreen);
                 check(&v, studio::POWER, Target::StudioPower);
                 for out in [false, true] {
                     let k = Knob::StudioTrim(v.studio_index(), out);

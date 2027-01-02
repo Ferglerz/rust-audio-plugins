@@ -109,7 +109,6 @@ const GAIN: [f32; COUNT] = [
 
 pub(super) fn build(p: &mut Program, i: usize) {
     let horn = &HORNS[i];
-    p.fade = 0.055;
     p.routes[connection(4, 3)].depth = 1.;
     voice(p, horn);
     if matches!(horn.preset.name, "Round French Horn" | "Evening Flugelhorn") {

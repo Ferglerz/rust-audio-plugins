@@ -271,6 +271,7 @@ pub struct Rack {
     tones: [Tone; FILTERS],
     states: [[[State; 2]; 2]; FILTERS],
     input_drive: [InputDrive; FILTERS],
+    bypass: [bool; FILTERS],
     pub post_drive: [bool; FILTERS],
     pub extra_drive: f32,
     pub split: bool,
@@ -298,6 +299,27 @@ fn extended_path(k: &[f32; N], chain: Chain) -> bool {
         || (k[SERIES] != 0. && chain.order != [0, 1, 2])
 }
 impl Rack {
+    pub fn set_bypass(&mut self, bypass: [bool; FILTERS]) {
+        if self.bypass != bypass {
+            for (j, &off) in bypass.iter().enumerate() {
+                if off && !self.bypass[j] {
+                    self.states[j] = Default::default();
+                    self.input_drive[j] = Default::default();
+                }
+            }
+            self.bypass = bypass;
+        }
+    }
+
+    #[inline]
+    fn stage(&mut self, j: usize, ch: usize, input: f32) -> f32 {
+        if self.bypass[j] {
+            input
+        } else {
+            self.filters[j].tick(&mut self.states[j][ch], input)
+        }
+    }
+
     pub fn prepare(&mut self, k: &[f32; N], raw: &[f32; N], note: f32, rate: f32) {
         self.note = note;
         self.rate = rate;
@@ -374,7 +396,7 @@ impl Rack {
             ch,
         );
         if self.third_active {
-            pair + self.filters[2].tick(&mut self.states[2][ch], pre(buses[2][ch]))
+            pair + self.stage(2, ch, pre(buses[2][ch]))
         } else {
             pair
         }
@@ -433,17 +455,17 @@ impl Rack {
         if self.third_active {
             c.iter_mut().for_each(pre);
             for (x, z) in a.iter_mut().zip(c) {
-                *x += self.filters[2].tick(&mut self.states[2][ch], *z);
+                *x += self.stage(2, ch, *z);
             }
         }
     }
     #[inline]
     fn filtered(&mut self, a: f32, b: f32, series: f32, ch: usize) -> f32 {
-        let f1 = self.filters[0].tick(&mut self.states[0][ch], a);
+        let f1 = self.stage(0, ch, a);
         if !self.second_active {
             return f1;
         }
-        let f2 = self.filters[1].tick(&mut self.states[1][ch], b + series * f1);
+        let f2 = self.stage(1, ch, b + series * f1);
         f1 * (1. - series) + f2
     }
 }
@@ -696,6 +718,49 @@ mod tests {
     }
 
     #[test]
+    fn bypass_keeps_dry_sends_and_chain_in_both_processing_paths() {
+        let mut k = Patch::default().knobs;
+        k[MIX] = 0.;
+        k[SEND + 4] = 1.;
+        k[SEND3] = 1.;
+        let signal = [0.11, -0.17, 0.23];
+        for j in 0..FILTERS {
+            for extended in [false, true] {
+                let mut params = k;
+                if extended {
+                    params[FILTER_TONES[j] + 2] = 0.9;
+                    params[FILTER_TONES[j] + 4] = 0.8;
+                    params[CHAIN_ORDER] = 1.;
+                }
+                let mut rack = Rack::default();
+                rack.set_bypass(std::array::from_fn(|i| i == j));
+                rack.prepare(&params, &params, 60., RATE);
+                assert_eq!(rack.extra, extended);
+                let mut mem = Memory::default();
+                let input = std::array::from_fn(|i| if i == j { signal[i] } else { 0. });
+                let mut block = input.map(|x| [x; 8]);
+                rack.process_channel(&params, &mut block, 0, &mut mem);
+                assert_eq!(block[0], [signal[j]; 8]);
+                assert_eq!(rack.process_sample(&params, input.map(|v| [v; 2]), 0, &mut mem), signal[j]);
+                rack.set_bypass([false; FILTERS]);
+                rack.prepare(&params, &params, 60., RATE);
+                assert_ne!(rack.process_sample(&params, input.map(|v| [v; 2]), 0, &mut mem), signal[j]);
+            }
+        }
+        for order in 0..6 {
+            k[CHAIN_ORDER] = order as f32 / 5.;
+            k[SERIES] = 0.4;
+            k[PATHS] = 0.7;
+            let mut rack = Rack::default();
+            rack.set_bypass([true; FILTERS]);
+            rack.prepare(&k, &k, 60., RATE);
+            let mut mem = Memory::default();
+            let out = rack.process_sample(&k, signal.map(|x| [x; 2]), 0, &mut mem);
+            assert!((out - signal.iter().sum::<f32>()).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn three_filter_orders_and_blend_match_individual_outputs() {
         let mut k = Patch::default().knobs;
         k[MIX] = 0.;
@@ -852,6 +917,7 @@ impl Memory {
 // original clean path still wrap the entire filter, once per channel.
 #[derive(Default)]
 struct FilterBank {
+    dirty: bool,
     corners: [Core; 4],
     dc: f32,
     low: f32,
@@ -1170,6 +1236,27 @@ impl Rack {
             let key = FILTER_KEYS[j];
             let core = &mut mem.cores[j];
             let tone = &self.tones[j];
+            let side = if j == stereo[1 - ch] {
+                1. - k[PATHS + 1]
+            } else {
+                1.
+            };
+            let pre_drive = (k[MIX] + self.extra_drive * 0.5).min(1.);
+            let filt_drive = (k[t + 2] + self.extra_drive).min(1.);
+            let mut input: [f32; LEN] = std::array::from_fn(|i| {
+                shape(bus[i] * side, pre_drive, k[MIX + 1], k[curve_y(MIX)]) + feed[i] * gain
+            });
+            // Keep the direct sends, upstream link and downstream delay tap wired.
+            // Only the local drive, feedback and filter cores leave the path.
+            if self.bypass[j] {
+                *bus = input;
+                mem.rings[j].push(bus);
+                if core.dirty {
+                    *core = FilterBank::default();
+                }
+                return;
+            }
+            core.dirty = true;
             let mut ret = [0.; LEN];
             for i in 0..LEN {
                 let fb = tap[j][i] + k[PATHS + 2] * (tap[upstream[j]][i] - tap[j][i]);
@@ -1185,16 +1272,6 @@ impl Rack {
                 }
                 ret = ret.map(f32::tanh);
             }
-            let side = if j == stereo[1 - ch] {
-                1. - k[PATHS + 1]
-            } else {
-                1.
-            };
-            let pre_drive = (k[MIX] + self.extra_drive * 0.5).min(1.);
-            let filt_drive = (k[t + 2] + self.extra_drive).min(1.);
-            let mut input: [f32; LEN] = std::array::from_fn(|i| {
-                shape(bus[i] * side, pre_drive, k[MIX + 1], k[curve_y(MIX)]) + feed[i] * gain
-            });
             let post_drive = self.post_drive[j];
             if !post_drive && filt_drive != 0. {
                 for x in &mut input {

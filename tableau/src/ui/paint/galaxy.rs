@@ -1,18 +1,31 @@
-use super::orbit::{Invader, Labels};
+use super::orbit::Invader;
 use super::{
-    orbit_screen, rgb, tint, Draw, Frame, Ink, Patch, Rect, AQUA, GOLD, MUTED, SCENE, SKY, SLOTS,
-    TEXT,
+    rgb, tint, Draw, Frame, Ink, Patch, Rect, AQUA, GOLD, MUTED, ROSE, SCENE, SKY, SLOTS, TEXT,
 };
 use crate::patch::Bank;
 use crate::program::{self, SHIPPED};
 use crate::studio::{Pad, GRAVITY_RADIUS};
-use crate::ui::library::{PresetBank, PresetEntry, PresetSource};
-use nih_plug_vizia::vizia::vg::{CompositeOperation, LineCap, Paint, Path};
+use crate::ui::library::{Browser, PresetBank, PresetEntry, PresetSource};
+use nih_plug_vizia::vizia::vg::{CompositeOperation, LineCap, LineJoin, Paint, Path};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Instant;
 
+mod atlas;
+mod planet;
+#[cfg(all(test, target_os = "macos"))]
+mod planet_catalog;
+mod solo;
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::ui) mod study;
+mod surfaces;
+mod terrain;
+pub(in crate::ui) mod workspace;
+
 const DEFAULT_YAW: f32 = 0.0;
+const MAX_YAW: f32 = 0.92;
 const DEFAULT_PITCH: f32 = 0.60;
+pub(crate) const RECORD_TOP_DOWN_PITCH: f32 = 0.95;
+const PITCH_ANIM_DURATION: f32 = 0.42;
 const DEFAULT_ZOOM: f32 = 1.0;
 const MIN_PITCH: f32 = 0.24;
 const MAX_PITCH: f32 = 1.24;
@@ -20,19 +33,39 @@ const MIN_ZOOM: f32 = 0.68;
 const MAX_ZOOM: f32 = 1.60;
 const CAM_DIST: f32 = 3.75;
 const MAX_NEIGHBORS: usize = 24;
+const ORBIT_RADIUS: f32 = 1.44;
 const TRAIL_CAP: usize = 22;
 const WARP_DURATION: f32 = 0.68;
+const ATLAS_TRANSITION_DURATION: f32 = 0.42;
 
-// Glacial, high-momentum, wide-elasticity parallax tuning constants.
-const PARALLAX_ANCHOR_TAU: f32 = 0.62;
-const PARALLAX_OMEGA_BASE: f32 = 0.72;
-const PARALLAX_OMEGA_MOMENTUM: f32 = 0.14;
-const PARALLAX_ZETA_BASE: f32 = 0.22;
-const PARALLAX_ZETA_MIN: f32 = 0.11;
-const PARALLAX_MOMENTUM_DECAY_TAU: f32 = 4.6;
-const PARALLAX_MOUSE_VEL_TAU: f32 = 0.14;
-const PARALLAX_MAX_POS: f32 = 2.6;
-const PARALLAX_MAX_VEL: f32 = 3.4;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RecordVisual {
+    Armed,
+    Recording(f32),
+}
+
+#[inline]
+pub(crate) fn ease_in_out_cubic(x: f32) -> f32 {
+    let x = x.clamp(0., 1.);
+    if x < 0.5 {
+        4. * x * x * x
+    } else {
+        1. - (-2. * x + 2.).powi(3) * 0.5
+    }
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// Heavy, sluggish, overdamped parallax tuning for calm cinematic camera pans.
+const PARALLAX_ANCHOR_TAU: f32 = 1.90;
+const PARALLAX_OMEGA: f32 = 0.44;
+const PARALLAX_ZETA: f32 = 0.94;
+const PARALLAX_MAX_POS: f32 = 1.0;
+const PARALLAX_MAX_VEL: f32 = 0.38;
 
 // -----------------------------------------------------------------------------
 // 3D Perspective Camera
@@ -68,7 +101,10 @@ impl Default for Camera3D {
 impl Camera3D {
     fn center_and_focal(&self, bounds: Rect) -> (f32, f32, f32) {
         let cx = bounds.0 + bounds.2 * 0.5;
-        let cy = bounds.1 + bounds.3 * 0.56;
+        // Keep low placement at skewed angles for nearby star clicks, and shift up
+        // smoothly in top-down view so the bottom of the grid clears the transport dock.
+        let top_down = smoothstep(DEFAULT_PITCH, MAX_PITCH, self.pitch);
+        let cy = bounds.1 + bounds.3 * (0.56 - 0.085 * top_down);
         let focal = bounds.3 * 1.32 * self.zoom;
         (cx, cy, focal)
     }
@@ -134,7 +170,7 @@ impl Camera3D {
     }
 
     pub(crate) fn orbit_by(&mut self, dx_px: f32, dy_px: f32) {
-        self.yaw = wrap_angle(self.yaw + dx_px * 0.0055);
+        self.yaw = (self.yaw + dx_px * 0.0055).clamp(-MAX_YAW, MAX_YAW);
         self.pitch = (self.pitch + dy_px * 0.0045).clamp(MIN_PITCH, MAX_PITCH);
     }
 
@@ -151,17 +187,16 @@ impl Camera3D {
 
     fn with_parallax(&self, px: f32, py: f32, warp_progress: f32, warp_dir: [f32; 3]) -> Self {
         let mut cam = *self;
-        // Combine lateral/vertical camera translation (true depth-dependent parallax) with a
-        // subtle counter-tilt so far stars anchor deep space while closer nebulae, dust lanes,
-        // and foreground bokeh sweep dramatically across them.
+        // Subtle cinematic camera pan with gentle counter-tilt so deep stars stay anchored
+        // while midground nebulae and foreground bokeh drift gracefully across them.
         let (sy, cy) = self.yaw.sin_cos();
-        let pan_right = px * 0.78;
-        let pan_up = -py * 0.48;
+        let pan_right = px * 0.22;
+        let pan_up = -py * 0.12;
         cam.pan[0] += pan_right * cy;
         cam.pan[1] += pan_up;
         cam.pan[2] -= pan_right * sy;
-        cam.yaw += px * 0.022;
-        cam.pitch = (cam.pitch - py * 0.011).clamp(MIN_PITCH * 0.85, MAX_PITCH * 1.05);
+        cam.yaw += px * 0.006;
+        cam.pitch = (cam.pitch - py * 0.003).clamp(MIN_PITCH * 0.85, MAX_PITCH * 1.05);
         if warp_progress > 0. && warp_progress < 1. {
             // Smooth forward hyperjump pulse that peaks near t=0.25 and eases to rest.
             let ease_out = (1. - warp_progress).powi(3);
@@ -191,6 +226,53 @@ fn wrap_angle(mut a: f32) -> f32 {
 // Galaxy Preset Map & State
 // -----------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GalaxyMorphology {
+    Spiral { arms: u8, twist: f32 },
+    BarredSpiral { arms: u8, bar_angle: f32 },
+    RingNebula,
+    EllipticalCluster,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GalaxyProfile {
+    pub bank: PresetBank,
+    pub seed: u64,
+    pub morphology: GalaxyMorphology,
+    pub primary_hue: Ink,
+    pub secondary_hue: Ink,
+    pub mean_brightness: f32,
+    pub preset_count: usize,
+    pub atlas_world_pos: [f32; 3],
+    pub tilt: f32,
+}
+
+impl GalaxyProfile {
+    /// Sublinear patch-count size factor with clamping so tiny/empty banks stay
+    /// visible dwarf clusters while huge banks stay well-proportioned.
+    pub(crate) fn size_factor(&self) -> f32 {
+        let c = self.preset_count as f32;
+        let t = (1.0 + c).ln() / (1.0 + 180.0_f32).ln();
+        (0.56 + 0.92 * t.clamp(0., 1.)).clamp(0.56, 1.48)
+    }
+}
+
+pub(crate) fn atlas_radius(profile: &GalaxyProfile, proj_scale: f32) -> f32 {
+    (proj_scale * 0.245 * profile.size_factor()).clamp(19., 86.)
+}
+
+/// Spectral color ramp for cached preset brightness (`0.0` dark .. `1.0` bright).
+pub(crate) fn brightness_ink(b: f32) -> Ink {
+    let t = b.clamp(0., 1.);
+    if t < 0.35 {
+        mix_ink(rgb(112, 96, 232), rgb(232, 146, 86), t / 0.35)
+    } else if t < 0.72 {
+        mix_ink(rgb(232, 146, 86), rgb(246, 212, 108), (t - 0.35) / 0.37)
+    } else {
+        mix_ink(rgb(246, 212, 108), rgb(104, 240, 232), (t - 0.72) / 0.28)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NeighborStar {
     pub key: String,
@@ -199,6 +281,7 @@ pub(crate) struct NeighborStar {
     pub source: PresetSource,
     pub tags: u16,
     pub fav: bool,
+    pub brightness: f32,
     pub world_pos: [f32; 3],
     pub color: Ink,
     pub distance_ly: f32,
@@ -216,58 +299,149 @@ struct WarpAnim {
 }
 
 pub(crate) struct GalaxyState {
+    skins: [Option<planet::Skin>; SLOTS.len()],
+    surfaces: surfaces::Surfaces,
+    flight: solo::Flight,
+    pub(in crate::ui) targets: workspace::Targets,
     pub camera: Camera3D,
-    cache_key: (String, usize),
+    cache_key: Option<(String, PresetBank, u64)>,
+    pub(in crate::ui) patch_bank: Option<PresetBank>,
+    pub(in crate::ui) outside_bank: bool,
     neighbors: Vec<NeighborStar>,
+    captions: [workspace::Caption; MAX_NEIGHBORS],
+    galaxies: Vec<GalaxyProfile>,
     trail: [[f32; 2]; TRAIL_CAP],
     trail_len: usize,
     last_trail_time: Option<Instant>,
     warp: Option<WarpAnim>,
+    atlas_anim: Option<(f32, f32, Instant)>,
+    pitch_anim: Option<(f32, f32, Instant)>,
     parallax: [f32; 2],
     parallax_vel: [f32; 2],
     parallax_anchor: [f32; 2],
-    parallax_last_target: [f32; 2],
-    parallax_mouse_vel: [f32; 2],
-    parallax_momentum: f32,
-    parallax_had_hover: bool,
     last_parallax_time: Option<Instant>,
 }
 
 impl Default for GalaxyState {
     fn default() -> Self {
         Self {
+            skins: [None; SLOTS.len()],
+            surfaces: Default::default(),
+            flight: Default::default(),
+            targets: Default::default(),
             camera: Camera3D::default(),
-            cache_key: (String::new(), usize::MAX),
+            cache_key: None,
+            patch_bank: None,
+            outside_bank: false,
             neighbors: Vec::new(),
+            captions: Default::default(),
+            galaxies: Vec::new(),
             trail: [[0.5, 0.5]; TRAIL_CAP],
             trail_len: 0,
             last_trail_time: None,
             warp: None,
+            atlas_anim: None,
+            pitch_anim: None,
             parallax: [0.; 2],
             parallax_vel: [0.; 2],
             parallax_anchor: [0.; 2],
-            parallax_last_target: [0.; 2],
-            parallax_mouse_vel: [0.; 2],
-            parallax_momentum: 0.,
-            parallax_had_hover: false,
             last_parallax_time: None,
         }
     }
 }
 
 impl GalaxyState {
-    pub(crate) fn ensure_neighbors(&mut self, current_name: &str, entries: &[PresetEntry]) {
-        let len = if entries.is_empty() {
-            SHIPPED.len()
-        } else {
-            entries.len()
-        };
-        if self.cache_key.0 == current_name && self.cache_key.1 == len && !self.neighbors.is_empty()
-        {
+    pub(in crate::ui) fn animate_pitch_to(&mut self, target: f32) {
+        let clamped = target.clamp(MIN_PITCH, MAX_PITCH);
+        if (self.camera.pitch - clamped).abs() < 1e-4 {
+            self.camera.pitch = clamped;
+            self.pitch_anim = None;
             return;
         }
-        self.cache_key = (current_name.to_owned(), len);
-        self.neighbors = build_neighbors(current_name, entries);
+        self.pitch_anim = Some((self.camera.pitch, clamped, Instant::now()));
+    }
+
+    pub(in crate::ui) fn cancel_pitch_anim(&mut self) {
+        self.pitch_anim = None;
+    }
+
+    pub(in crate::ui) fn step_camera_anim(&mut self) -> bool {
+        let Some((from, to, start)) = self.pitch_anim else {
+            return false;
+        };
+        let raw = (start.elapsed().as_secs_f32() / PITCH_ANIM_DURATION).clamp(0., 1.);
+        if raw >= 1. {
+            self.camera.pitch = to;
+            self.pitch_anim = None;
+            false
+        } else {
+            self.camera.pitch = from + (to - from) * ease_in_out_cubic(raw);
+            true
+        }
+    }
+
+    pub(in crate::ui) fn update_planets(
+        &mut self,
+        d: &mut Draw,
+        bank: &Bank,
+        controls: &crate::params::Controls,
+        solo: Option<usize>,
+        acoustic: Option<&[Option<crate::biosphere::AcousticMetrics>; SLOTS.len()]>,
+    ) {
+        self.skins = self.surfaces.update(d, bank, controls, solo, acoustic);
+    }
+
+    pub(in crate::ui) fn planet_overview(
+        &self,
+        slot: usize,
+    ) -> Option<(nih_plug_vizia::vizia::vg::ImageId, Ink)> {
+        let skin = self.skins[slot]?;
+        let c = planet::PALETTES[skin.family as usize].colors[2];
+        Some((skin.overview, rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)))
+    }
+
+    // Drawing and hit testing both consult the sky. Keep the catalog sort
+    // and cloning off the frame loop, including for an empty galaxy.
+    pub(in crate::ui) fn ensure_catalog(&mut self, current: &str, browser: &Browser) {
+        match &self.cache_key {
+            Some((name, bank, revision)) if *revision == browser.catalog_revision => {
+                if name == current && *bank == browser.bank {
+                    return;
+                }
+            }
+            _ => self.galaxies = build_galaxy_profiles(&browser.banks, browser.all_entries()),
+        }
+        let entries = browser.entries_for_bank(&browser.bank);
+        self.targets = Default::default();
+        self.captions = Default::default();
+        self.patch_bank = browser.patch_bank(current).cloned();
+        (self.neighbors, self.outside_bank) =
+            build_neighbors(current, self.patch_bank.as_ref(), &browser.bank, &entries);
+        self.cache_key = Some((
+            current.to_owned(),
+            browser.bank.clone(),
+            browser.catalog_revision,
+        ));
+    }
+
+    pub(crate) fn galaxy_profile(&self, bank: &PresetBank) -> Option<&GalaxyProfile> {
+        self.galaxies.iter().find(|g| &g.bank == bank)
+    }
+
+    pub(crate) fn hit_atlas_galaxy(&self, bounds: Rect, x: f32, y: f32) -> Option<usize> {
+        let cam = self.sky_camera();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, g) in self.galaxies.iter().enumerate() {
+            let Some(p) = cam.project_world(bounds, g.atlas_world_pos) else {
+                continue;
+            };
+            let hit_r = (atlas_radius(g, p.scale) * 1.12).clamp(20., 82.);
+            let d = (x - p.sx).hypot(y - p.sy);
+            if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 
     #[cfg(test)]
@@ -303,6 +477,33 @@ impl GalaxyState {
         }
     }
 
+    pub(crate) fn start_atlas_transition(&mut self, to_atlas: bool) {
+        let target = if to_atlas { 1. } else { 0. };
+        let current = self.atlas_progress(!to_atlas);
+        if (current - target).abs() < 1e-4 {
+            self.atlas_anim = None;
+            return;
+        }
+        self.atlas_anim = Some((current, target, Instant::now()));
+    }
+
+    pub(crate) fn atlas_progress(&self, target_atlas: bool) -> f32 {
+        let Some((from, to, start)) = self.atlas_anim else {
+            return if target_atlas { 1. } else { 0. };
+        };
+        let raw = (start.elapsed().as_secs_f32() / ATLAS_TRANSITION_DURATION).clamp(0., 1.);
+        if raw >= 1. {
+            to
+        } else {
+            from + (to - from) * ease_in_out_cubic(raw)
+        }
+    }
+
+    pub(crate) fn atlas_animating(&self) -> bool {
+        self.atlas_anim
+            .is_some_and(|(_, _, start)| start.elapsed().as_secs_f32() < ATLAS_TRANSITION_DURATION)
+    }
+
     pub(crate) fn active_camera(&self) -> Camera3D {
         if let Some((t, dir, _)) = self.warp_progress() {
             self.camera.with_parallax(0., 0., t, dir)
@@ -325,126 +526,45 @@ impl GalaxyState {
             .last_parallax_time
             .replace(now)
             .map_or(0., |prev| now.duration_since(prev).as_secs_f32().clamp(0., 0.1));
-        let (target, pointer_active) = if locked {
-            ([0., 0.], false)
+        let target = if locked {
+            [0., 0.]
         } else if let Some((hx, hy)) = hover {
             let half_w = (bounds.2 * 0.5).max(1.);
             let half_h = (bounds.3 * 0.5).max(1.);
             let nx = ((hx - (bounds.0 + half_w)) / half_w).clamp(-1., 1.);
             let ny = ((hy - (bounds.1 + half_h)) / half_h).clamp(-1., 1.);
-            ([nx, ny], true)
+            [nx, ny]
         } else {
-            ([0., 0.], false)
+            [0., 0.]
         };
-        self.step_parallax(target, pointer_active, dt);
+        self.step_parallax(target, dt);
     }
 
-    pub(crate) fn step_parallax(&mut self, target: [f32; 2], pointer_active: bool, dt: f32) {
+    pub(crate) fn step_parallax(&mut self, target: [f32; 2], dt: f32) {
         if dt <= 1e-6 {
-            self.parallax_last_target = target;
-            self.parallax_had_hover = pointer_active;
             return;
         }
-
-        if pointer_active && self.parallax_had_hover {
-            let dx = target[0] - self.parallax_last_target[0];
-            let dy = target[1] - self.parallax_last_target[1];
-            let step_len = dx.hypot(dy);
-            if step_len > 1e-4 {
-                let inv_dt = 1. / dt.max(1. / 240.);
-                let mut ivx = dx * inv_dt;
-                let mut ivy = dy * inv_dt;
-                let inst_speed = ivx.hypot(ivy);
-                if inst_speed > 8. {
-                    let s = 8. / inst_speed;
-                    ivx *= s;
-                    ivy *= s;
-                }
-                let clamped_speed = inst_speed.min(8.);
-                let prev_speed = self.parallax_mouse_vel[0].hypot(self.parallax_mouse_vel[1]);
-                let turn_factor = if prev_speed > 0.06 && clamped_speed > 0.06 {
-                    let dot = (ivx * self.parallax_mouse_vel[0] + ivy * self.parallax_mouse_vel[1])
-                        / (clamped_speed * prev_speed);
-                    ((1. - dot.clamp(-1., 1.)) * 0.5).clamp(0., 1.)
-                } else {
-                    0.
-                };
-                let cam_speed = self.parallax_vel[0].hypot(self.parallax_vel[1]);
-                let cam_oppose = if cam_speed > 0.03 && clamped_speed > 0.06 {
-                    let dot = (ivx * self.parallax_vel[0] + ivy * self.parallax_vel[1])
-                        / (clamped_speed * cam_speed);
-                    (-dot.clamp(-1., 1.)).clamp(0., 1.)
-                } else {
-                    0.
-                };
-
-                let dir_change = (turn_factor * 0.85 + cam_oppose * 0.95).clamp(0., 1.5);
-                if dir_change > 0.05 {
-                    // Build up elastic momentum charge on direction changes.
-                    let charge = (dir_change * step_len * 2.2).min(0.55);
-                    self.parallax_momentum = (self.parallax_momentum + charge).min(1.);
-
-                    // Carry-through inertia: changing mouse direction kicks the heavy galaxy
-                    // further along its prior drift before the elastic tether swings it back
-                    // widely in the new direction.
-                    let (carry_x, carry_y) = if cam_speed > 0.06 {
-                        (self.parallax_vel[0] / cam_speed, self.parallax_vel[1] / cam_speed)
-                    } else if prev_speed > 0.06 {
-                        (
-                            self.parallax_mouse_vel[0] / prev_speed,
-                            self.parallax_mouse_vel[1] / prev_speed,
-                        )
-                    } else {
-                        (0., 0.)
-                    };
-                    let kick = (dir_change * step_len * (0.95 + 0.85 * self.parallax_momentum))
-                        .min(0.85);
-                    self.parallax_vel[0] += carry_x * kick;
-                    self.parallax_vel[1] += carry_y * kick;
-                }
-
-                let vel_alpha = 1. - (-dt / PARALLAX_MOUSE_VEL_TAU).exp();
-                self.parallax_mouse_vel[0] += (ivx - self.parallax_mouse_vel[0]) * vel_alpha;
-                self.parallax_mouse_vel[1] += (ivy - self.parallax_mouse_vel[1]) * vel_alpha;
-            } else {
-                let decay = (-dt / PARALLAX_MOUSE_VEL_TAU).exp();
-                self.parallax_mouse_vel[0] *= decay;
-                self.parallax_mouse_vel[1] *= decay;
-            }
-        } else {
-            let decay = (-dt / PARALLAX_MOUSE_VEL_TAU).exp();
-            self.parallax_mouse_vel[0] *= decay;
-            self.parallax_mouse_vel[1] *= decay;
-        }
-        self.parallax_last_target = target;
-        self.parallax_had_hover = pointer_active;
-
+        let clamped = [
+            target[0].clamp(-PARALLAX_MAX_POS, PARALLAX_MAX_POS),
+            target[1].clamp(-PARALLAX_MAX_POS, PARALLAX_MAX_POS),
+        ];
         let substeps = (dt / (1. / 120.)).ceil().clamp(1., 16.) as usize;
         let h = dt / substeps as f32;
         let anchor_alpha = 1. - (-h / PARALLAX_ANCHOR_TAU).exp();
-        let mom_decay = (-h / PARALLAX_MOMENTUM_DECAY_TAU).exp();
+        let k = PARALLAX_OMEGA * PARALLAX_OMEGA;
+        let c = 2. * PARALLAX_ZETA * PARALLAX_OMEGA;
+
         for _ in 0..substeps {
-            self.parallax_anchor[0] += (target[0] - self.parallax_anchor[0]) * anchor_alpha;
-            self.parallax_anchor[1] += (target[1] - self.parallax_anchor[1]) * anchor_alpha;
-
-            let omega = PARALLAX_OMEGA_BASE + PARALLAX_OMEGA_MOMENTUM * self.parallax_momentum;
-            let zeta = (PARALLAX_ZETA_BASE - 0.11 * self.parallax_momentum).max(PARALLAX_ZETA_MIN);
-            let k = omega * omega;
-            let c = 2. * zeta * omega;
-
-            for axis in 0..2 {
+            for (axis, target) in clamped.iter().enumerate() {
+                self.parallax_anchor[axis] +=
+                    (target - self.parallax_anchor[axis]) * anchor_alpha;
                 let disp = self.parallax_anchor[axis] - self.parallax[axis];
                 let acc = k * disp - c * self.parallax_vel[axis];
                 self.parallax_vel[axis] = (self.parallax_vel[axis] + acc * h)
                     .clamp(-PARALLAX_MAX_VEL, PARALLAX_MAX_VEL);
-                self.parallax[axis] += self.parallax_vel[axis] * h;
-                if self.parallax[axis].abs() > PARALLAX_MAX_POS {
-                    self.parallax[axis] =
-                        self.parallax[axis].clamp(-PARALLAX_MAX_POS, PARALLAX_MAX_POS);
-                    self.parallax_vel[axis] *= 0.85;
-                }
+                self.parallax[axis] = (self.parallax[axis] + self.parallax_vel[axis] * h)
+                    .clamp(-PARALLAX_MAX_POS, PARALLAX_MAX_POS);
             }
-            self.parallax_momentum *= mom_decay;
         }
     }
 
@@ -478,8 +598,19 @@ impl GalaxyState {
     }
 
     pub(crate) fn hit_neighbor(&self, bounds: Rect, x: f32, y: f32) -> Option<usize> {
+        self.neighbor_hover(bounds, x, y)
+            .filter(|&(_, strength)| strength == 1.)
+            .map(|(i, _)| i)
+    }
+
+    pub(super) fn neighbor_hover(&self, bounds: Rect, x: f32, y: f32) -> Option<(usize, f32)> {
+        if self.outside_bank {
+            if let Some(crate::ui::Hit::GalaxyPreset(i)) = self.targets.hit(x, y, true) {
+                return Some((i, 1.));
+            }
+        }
         let cam = self.sky_camera();
-        let mut best: Option<(usize, f32)> = None;
+        let mut best: Option<(usize, f32, f32)> = None;
         for (i, star) in self.neighbors.iter().enumerate() {
             let Some(p) = cam.project_world(bounds, star.world_pos) else {
                 continue;
@@ -491,13 +622,15 @@ impl GalaxyState {
             {
                 continue;
             }
-            let hit_r = (11. + 7. * star.similarity).clamp(11., 20.);
-            let d = (x - p.sx).hypot(y - p.sy);
-            if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((i, d));
+            let distance = (x - p.sx).hypot(y - p.sy);
+            let strength = neighbor_strength(distance, star.similarity);
+            if strength > 0. && best.is_none_or(|(_, prev, dist)| {
+                strength > prev || (strength == prev && distance < dist)
+            }) {
+                best = Some((i, strength, distance));
             }
         }
-        best.map(|(i, _)| i)
+        best.map(|(i, strength, _)| (i, strength))
     }
 
     pub(crate) fn in_active_field(&self, bounds: Rect, x: f32, y: f32) -> bool {
@@ -661,7 +794,160 @@ fn horizon_y(z: f32) -> f32 {
     z * DEFAULT_PITCH.tan()
 }
 
-fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborStar> {
+fn build_galaxy_profiles(banks: &[PresetBank], all_entries: &[PresetEntry]) -> Vec<GalaxyProfile> {
+    let mut profiles = Vec::with_capacity(banks.len());
+    let golden_angle: f32 = 2.399_963_1;
+    let total = banks.len().max(1) as f32;
+
+    for (idx, bank) in banks.iter().enumerate() {
+        let seed = fnv1a(bank.label()) ^ 0x4741_4c41_5859_u64;
+        let matching: Vec<&PresetEntry> = match bank {
+            PresetBank::All => all_entries.iter().collect(),
+            PresetBank::Recents => all_entries
+                .iter()
+                .filter(|e| e.last_used.is_some())
+                .collect(),
+            PresetBank::Favourites => all_entries.iter().filter(|e| e.fav).collect(),
+            _ => all_entries.iter().filter(|e| &e.bank == bank).collect(),
+        };
+        let count = matching.len();
+        let mean_brightness = if count > 0 {
+            matching.iter().map(|e| e.brightness).sum::<f32>() / count as f32
+        } else {
+            0.35 + hash_unit(seed, 5) * 0.45
+        };
+
+        let mut r_sum = 0.0f32;
+        let mut g_sum = 0.0f32;
+        let mut b_sum = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for e in &matching {
+            let col = tag_galaxy_color(e.tags, fnv1a(&e.key));
+            r_sum += col.r;
+            g_sum += col.g;
+            b_sum += col.b;
+            w_sum += 1.;
+        }
+        let tag_avg = if w_sum > 0. {
+            Ink {
+                r: (r_sum / w_sum).clamp(0., 1.),
+                g: (g_sum / w_sum).clamp(0., 1.),
+                b: (b_sum / w_sum).clamp(0., 1.),
+                a: 1.,
+            }
+        } else {
+            TAG_COLORS[(seed as usize) % TAG_COLORS.len()]
+        };
+        let bright_tint = brightness_ink(mean_brightness);
+        let (primary_hue, secondary_hue, morphology) = match bank {
+            PresetBank::Recents => (
+                AQUA,
+                rgb(138, 124, 255),
+                GalaxyMorphology::RingNebula,
+            ),
+            PresetBank::Favourites => (
+                GOLD,
+                rgb(255, 134, 174),
+                GalaxyMorphology::Spiral {
+                    arms: 3,
+                    twist: 3.1,
+                },
+            ),
+            PresetBank::All => (
+                SKY,
+                rgb(186, 136, 255),
+                GalaxyMorphology::BarredSpiral {
+                    arms: 4,
+                    bar_angle: 0.42,
+                },
+            ),
+            _ => {
+                let primary = mix_ink(tag_avg, bright_tint, 0.34);
+                let secondary = mix_ink(
+                    TAG_COLORS[((seed >> 8) as usize) % TAG_COLORS.len()],
+                    primary,
+                    0.35,
+                );
+                let morph = match seed % 4 {
+                    0 => GalaxyMorphology::Spiral {
+                        arms: 2 + ((seed >> 4) % 3) as u8,
+                        twist: 2.3 + hash_unit(seed, 7) * 1.6,
+                    },
+                    1 => GalaxyMorphology::BarredSpiral {
+                        arms: 2 + ((seed >> 6) % 2) as u8,
+                        bar_angle: hash_unit(seed, 9) * PI,
+                    },
+                    2 => GalaxyMorphology::RingNebula,
+                    _ => GalaxyMorphology::EllipticalCluster,
+                };
+                (primary, secondary, morph)
+            }
+        };
+
+        // Organic 3D Intergalactic Supercluster placement:
+        // Curved golden-angle cosmic filaments + brightness-tinted longitude (darker left, brighter right),
+        // varied depth Z and elevation Y — strictly non-grid!
+        let rank = idx as f32;
+        let theta = rank * golden_angle + 0.62;
+        let shell = if idx == 0 {
+            0.0
+        } else {
+            0.85 + (rank / total).sqrt() * 2.15
+        };
+        let bright_bias_x = (mean_brightness - 0.5) * 1.65;
+        let wx = theta.cos() * shell * 1.25 + bright_bias_x + (hash_unit(seed, 31) - 0.5) * 0.42;
+        let wz = -1.1 - shell * 0.88 + theta.sin() * 0.92 + (hash_unit(seed, 33) - 0.5) * 0.55;
+        let wy = horizon_y(wz)
+            + theta.sin() * (0.48 + 0.45 * (rank / total).sqrt())
+            + (hash_unit(seed, 37) - 0.5) * 0.58;
+
+        profiles.push(GalaxyProfile {
+            bank: bank.clone(),
+            seed,
+            morphology,
+            primary_hue,
+            secondary_hue,
+            mean_brightness,
+            preset_count: count,
+            atlas_world_pos: [wx, wy, wz],
+            tilt: (hash_unit(seed, 41) - 0.5) * 1.05,
+        });
+    }
+
+    // 3D repulsion pass keeps galaxies comfortably separated along the cosmic filaments,
+    // accounting for each galaxy's patch-count size factor.
+    for _ in 0..10 {
+        for i in 0..profiles.len() {
+            for j in (i + 1)..profiles.len() {
+                let a = profiles[i].atlas_world_pos;
+                let b = profiles[j].atlas_world_pos;
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let dz = b[2] - a[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+                let min_sep =
+                    1.15 + 0.34 * (profiles[i].size_factor() + profiles[j].size_factor());
+                if dist < min_sep {
+                    let push = (min_sep - dist) * 0.34 / dist;
+                    profiles[i].atlas_world_pos[0] -= dx * push;
+                    profiles[i].atlas_world_pos[1] -= dy * push * 0.72;
+                    profiles[i].atlas_world_pos[2] -= dz * push * 0.65;
+                    profiles[j].atlas_world_pos[0] += dx * push;
+                    profiles[j].atlas_world_pos[1] += dy * push * 0.72;
+                    profiles[j].atlas_world_pos[2] += dz * push * 0.65;
+                }
+            }
+        }
+    }
+    profiles
+}
+
+fn build_neighbors(
+    current_name: &str,
+    patch_bank: Option<&PresetBank>,
+    active_bank: &PresetBank,
+    entries: &[PresetEntry],
+) -> (Vec<NeighborStar>, bool) {
     struct Candidate {
         key: String,
         name: String,
@@ -669,6 +955,7 @@ fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborS
         source: PresetSource,
         tags: u16,
         fav: bool,
+        brightness: f32,
         coord: [f32; 3],
     }
 
@@ -682,10 +969,11 @@ fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborS
                 source: e.source.clone(),
                 tags: e.tags,
                 fav: e.fav,
+                brightness: e.brightness,
                 coord: preset_galaxy_coord(&e.name, e.bank.label(), e.tags),
             })
             .collect()
-    } else {
+    } else if *active_bank == PresetBank::All {
         SHIPPED
             .iter()
             .enumerate()
@@ -698,28 +986,32 @@ fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborS
                     source: PresetSource::Shipped(idx),
                     tags,
                     fav: false,
+                    brightness: program::shipped_brightness(idx),
                     coord: preset_galaxy_coord(s.name, s.bank, tags),
                 }
             })
             .collect()
+    } else {
+        Vec::new()
     };
 
-    let (cur_tags, cur_bank, cur_coord) = all
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(current_name))
-        .map(|c| (c.tags, c.bank.label().to_owned(), c.coord))
-        .unwrap_or_else(|| {
-            let tags = program::shipped_tags(current_name);
-            (
-                tags,
-                "Tableau".to_owned(),
-                preset_galaxy_coord(current_name, "Tableau", tags),
-            )
-        });
-
-    all.retain(|c| !c.name.eq_ignore_ascii_case(current_name));
+    // Match the full bank identity, including folders with identically named
+    // patches. Recents and Favourites use membership in the unfiltered sky.
+    let current = all.iter().position(|c| {
+        c.name == current_name
+            && (patch_bank == Some(&c.bank) || (patch_bank.is_none() && entries.is_empty()))
+    });
+    let outside_bank = *active_bank != PresetBank::All && current.is_none();
+    let (cur_tags, cur_bank, cur_coord) = if let Some(i) = current {
+        let c = all.remove(i);
+        (c.tags, c.bank.label().to_owned(), c.coord)
+    } else {
+        let tags = program::shipped_tags(current_name);
+        let bank = patch_bank.map_or("Tableau", PresetBank::label);
+        (tags, bank.to_owned(), preset_galaxy_coord(current_name, bank, tags))
+    };
     if all.is_empty() {
-        return Vec::new();
+        return (Vec::new(), outside_bank);
     }
 
     // Score each candidate by tag overlap, bank kinship, and galactic coordinate distance.
@@ -743,76 +1035,58 @@ fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborS
 
     scored.sort_by(|a, b| a.1.total_cmp(&b.1));
     scored.truncate(MAX_NEIGHBORS);
+    if outside_bank {
+        scored.sort_by(|a, b| all[a.0].brightness.total_cmp(&all[b.0].brightness));
+    }
 
-    // Place neighboring preset star systems across a rich, balanced 3D interstellar panorama
-    // aligned to the tilted camera sightline (`horizon_y(z)`):
-    //   - Sweeping upper galactic sky & nebula ridge (above the solar system)
-    //   - Wide left and right galactic wings (framing our active 5-planet deck)
-    //   - Subtle lower-corner deep-space outliers
-    let mut stars: Vec<NeighborStar> = Vec::with_capacity(scored.len());
+    let min_b = scored
+        .iter()
+        .map(|&(idx, ..)| all[idx].brightness)
+        .fold(1.0f32, f32::min);
+    let max_b = scored
+        .iter()
+        .map(|&(idx, ..)| all[idx].brightness)
+        .fold(0.0f32, f32::max);
+    let span_b = (max_b - min_b).max(1e-4);
+
+    // Place neighboring preset star systems across the 3D galaxy sky, aligning horizontal
+    // longitude with Darker (left) -> Brighter (right) so the sky mirrors the piano below!
+    let count = scored.len();
+    let mut stars: Vec<NeighborStar> = Vec::with_capacity(count);
     for (rank, (idx, _, sim)) in scored.into_iter().enumerate() {
         let c = &all[idx];
         let seed = fnv1a(&c.key);
-        let frac = rank as f32 / MAX_NEIGHBORS.max(1) as f32;
+        let b_norm = ((c.brightness - min_b) / span_b).clamp(0., 1.);
         let jitter_a = hash_unit(seed, 11) - 0.5;
         let jitter_b = hash_unit(seed, 13) - 0.5;
-        let jitter_c = hash_unit(seed, 17) - 0.5;
-
-        let (wx, wy, wz) = match rank % 12 {
-            // Sweeping upper nebula sky (left, center-left, center-right, right)
-            0 | 4 | 8 | 10 => {
-                let slot_x = match rank % 12 {
-                    0 => -2.65,
-                    4 => -0.70,
-                    8 => 1.25,
-                    _ => 3.15,
-                };
-                let z = -(3.8 + frac * 4.6 + hash_unit(seed, 12) * 1.2);
-                let depth_scale = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
-                let x = (slot_x + jitter_a * 1.15) * (0.72 + 0.34 * depth_scale);
-                let sky_lift = (1.52 + hash_unit(seed, 19) * 1.25) * (0.68 + 0.34 * depth_scale);
-                let y = horizon_y(z) + sky_lift;
-                (x, y, z)
-            }
-            // Left galactic wing (cleanly outside the active astrolabe perimeter)
-            1 | 5 | 9 => {
-                let z = -(1.5 + frac * 4.2 + hash_unit(seed, 14) * 1.1);
-                let depth_scale = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
-                let x = -(2.55 + hash_unit(seed, 15) * 1.35) * (0.80 + 0.30 * depth_scale);
-                let y_off = match rank % 12 {
-                    1 => 0.72 + jitter_b * 0.65,
-                    5 => -0.15 + jitter_b * 0.65,
-                    _ => -1.05 + jitter_b * 0.55,
-                };
-                let y = horizon_y(z) + y_off * (0.76 + 0.24 * depth_scale);
-                (x, y, z)
-            }
-            // Right galactic wing (cleanly outside the active astrolabe perimeter)
-            2 | 6 | 11 => {
-                let z = -(1.5 + frac * 4.2 + hash_unit(seed, 16) * 1.1);
-                let depth_scale = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
-                let x = (2.55 + hash_unit(seed, 18) * 1.35) * (0.80 + 0.30 * depth_scale);
-                let y_off = match rank % 12 {
-                    2 => 0.78 + jitter_b * 0.65,
-                    6 => -0.12 + jitter_b * 0.65,
-                    _ => -1.00 + jitter_b * 0.55,
-                };
-                let y = horizon_y(z) + y_off * (0.76 + 0.24 * depth_scale);
-                (x, y, z)
-            }
-            // Deep diagonal galactic arm (mid-background bridging wings to upper nebula core)
-            _ => {
-                let side = if rank % 2 == 0 { -1. } else { 1. };
-                let z = -(5.4 + frac * 4.5 + hash_unit(seed, 20) * 1.4);
-                let depth_scale = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
-                let x = side * (1.85 + hash_unit(seed, 21) * 1.95) * (0.74 + 0.30 * depth_scale);
-                let y = horizon_y(z) + (1.35 + jitter_c * 1.15) * (0.72 + 0.28 * depth_scale);
-                (x, y, z)
-            }
+        let (wx, wy, wz) = if outside_bank {
+            // Fill the space normally reserved for the active system. Spread
+            // the stars by brightness with a golden-ratio step between heights.
+            let u = (rank as f32 + 0.5 + jitter_a * 0.44) / count as f32;
+            let v = (rank as f32 * 0.618_034 + 0.5).fract();
+            let depth = 1.2 + hash_unit(seed, 12) * 2.4;
+            let scale = CAM_DIST + depth;
+            let x = (u - 0.5) * 0.98 * scale;
+            let y = (0.5 - v + jitter_b * 0.08) * 0.52 * scale;
+            let (s, c) = DEFAULT_PITCH.sin_cos();
+            (x, y * c - depth * s, -y * s - depth * c)
+        } else {
+            let frac = rank as f32 / MAX_NEIGHBORS as f32;
+            let z = -(2.4 + frac * 5.2 + hash_unit(seed, 12) * 1.3);
+            let depth_scale = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
+            let x = ((b_norm - 0.5) * 6.8 + jitter_a * 0.65) * (0.74 + 0.28 * depth_scale);
+            let sky_lift = if x.abs() < 2.2 {
+                1.42 + hash_unit(seed, 19) * 1.35
+            } else {
+                -0.55 + hash_unit(seed, 19) * 2.45 + jitter_b * 0.35
+            };
+            let y = horizon_y(z) + sky_lift * (0.70 + 0.30 * depth_scale);
+            (x, y, z)
         };
 
         let dist_3d = (wx * wx + wy * wy + wz * wz).sqrt();
         let distance_ly = (1.6 + dist_3d * 1.85 + (1. - sim) * 3.8).max(1.2);
+        let star_color = mix_ink(tag_galaxy_color(c.tags, seed), brightness_ink(b_norm), 0.38);
         stars.push(NeighborStar {
             key: c.key.clone(),
             name: c.name.clone(),
@@ -820,14 +1094,19 @@ fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborS
             source: c.source.clone(),
             tags: c.tags,
             fav: c.fav,
+            brightness: c.brightness,
             world_pos: [wx, wy, wz],
-            color: tag_galaxy_color(c.tags, seed),
+            color: star_color,
             distance_ly,
             similarity: sim,
             micro_planets: 2 + (seed % 4) as u8,
             phase_seed: hash_unit(seed, 23) * TAU,
             ring_tilt: 0.28 + hash_unit(seed, 29) * 0.42,
         });
+    }
+
+    if outside_bank {
+        return (stars, true);
     }
 
     // Repulsion pass keeps neighbor star systems nicely spaced in 3D.
@@ -873,7 +1152,7 @@ fn build_neighbors(current_name: &str, entries: &[PresetEntry]) -> Vec<NeighborS
         }
     }
 
-    stars
+    (stars, false)
 }
 
 // -----------------------------------------------------------------------------
@@ -1023,6 +1302,7 @@ fn raw_poly(d: &mut Draw, pts: &[(f32, f32)], color: Ink, width: f32) {
     let mut paint = Paint::color(d.raw_color(color));
     paint.set_line_width(width * d.s);
     paint.set_line_cap(LineCap::Round);
+    paint.set_line_join(LineJoin::Round);
     d.c.stroke_path(&path, &paint);
 }
 
@@ -1084,10 +1364,19 @@ fn star_flare(d: &mut Draw, cx: f32, cy: f32, span: f32, color: Ink, anamorphic:
 // -----------------------------------------------------------------------------
 
 pub(crate) struct GalaxyRenderInput<'a> {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(in crate::ui) study: Option<study::View>,
     pub canvas: Rect,
     pub bounds: Rect,
+    pub(in crate::ui) hud: workspace::Hud,
+    pub solo: Option<usize>,
     pub galaxy_alpha: f32,
+    pub browsing: bool,
     pub solar_alpha: f32,
+    pub atlas_mode: bool,
+    pub active_bank: &'a PresetBank,
+    pub hovered_atlas: Option<usize>,
+    pub dragging_bank: Option<usize>,
     pub patch: &'a Patch,
     pub bank: &'a Bank,
     pub pad: Pad,
@@ -1098,12 +1387,21 @@ pub(crate) struct GalaxyRenderInput<'a> {
     pub time: f32,
     pub preset_name: &'a str,
     pub preset_tags: u16,
-    pub hovered_neighbor: Option<usize>,
+    pub hovered_neighbor: Option<(usize, f32)>,
     pub hovered_planet: Option<usize>,
     pub axes_rects: Option<[Rect; 2]>,
     pub scope_wave: &'a [[f32; 2]],
     pub scope_opacity: f32,
     pub bold_font: Option<nih_plug_vizia::vizia::vg::FontId>,
+    pub record_state: Option<RecordVisual>,
+    pub hover_orbit_uv: Option<[f32; 2]>,
+    pub ghost_orbit_xy: Option<[f32; 2]>,
+}
+
+impl GalaxyRenderInput<'_> {
+    fn neighbor_strength(&self, index: usize) -> f32 {
+        self.hovered_neighbor.filter(|&(i, _)| i == index).map_or(0., |(_, k)| k)
+    }
 }
 
 pub(crate) fn draw_expanded_galaxy(
@@ -1117,14 +1415,37 @@ pub(crate) fn draw_expanded_galaxy(
     let bounds = input.bounds;
     let light = d.light;
     let prev_alpha = d.alpha_mul;
+    state.targets = Default::default();
     let sky_cam = state.sky_camera();
     let cam = state.active_camera();
+    let show_system = !input.browsing && !input.atlas_mode && input.galaxy_alpha > 1e-4;
+    if !show_system {
+        state.flight = Default::default();
+    }
+    let flight = if show_system {
+        state.flight.frame(input.solo, Instant::now())
+    } else {
+        None
+    };
+    #[cfg(all(test, target_os = "macos"))]
+    let flight = match input.study {
+        Some(study::View::Solo(i, step)) => Some((i, step as f32 / study::END as f32)),
+        Some(_) => None,
+        None => flight,
+    };
     let audio_energy = input.frame.peak[0].max(input.frame.peak[1]).clamp(0., 1.);
     let warp_info = state.warp_progress();
 
-    // Harmonize interstellar gas palette with current preset's sonic identity + active scene mix.
-    let preset_seed = fnv1a(input.preset_name);
-    let preset_tint = tag_galaxy_color(input.preset_tags, preset_seed);
+    // Harmonize interstellar gas palette with the active dynamic bank galaxy + preset identity.
+    let bank_profile = state.galaxy_profile(input.active_bank).cloned();
+    let preset_seed = bank_profile.as_ref().map_or_else(
+        || fnv1a(input.preset_name),
+        |g| g.seed ^ fnv1a(input.preset_name),
+    );
+    let base_preset_tint = tag_galaxy_color(input.preset_tags, preset_seed);
+    let preset_tint = bank_profile.as_ref().map_or(base_preset_tint, |g| {
+        mix_ink(base_preset_tint, g.primary_hue, 0.56)
+    });
     let active_scene_tint = {
         let (mut r, mut g, mut b, mut w) = (0., 0., 0., 0.);
         for (i, &amt) in input.amounts.iter().enumerate() {
@@ -1145,6 +1466,8 @@ pub(crate) fn draw_expanded_galaxy(
                 },
                 (0.42 * w).min(0.48),
             )
+        } else if let Some(prof) = &bank_profile {
+            mix_ink(preset_tint, prof.secondary_hue, 0.25)
         } else {
             preset_tint
         }
@@ -1155,6 +1478,9 @@ pub(crate) fn draw_expanded_galaxy(
 
     // 1. Deep Cosmic Backdrop & Soft Full-Window Vignette (always visible across full window)
     draw_cosmic_backdrop(d, canvas, light, active_scene_tint, audio_energy);
+    if let Some((_,amount))=flight {
+        d.alpha_mul *= 1. - 0.45 * smoothstep(0., 1., amount);
+    }
 
     // 2. Distant Galaxies & Far Starfield spanning the full plugin window
     draw_deep_sky(
@@ -1181,10 +1507,59 @@ pub(crate) fn draw_expanded_galaxy(
         preset_seed,
     );
 
+    // Continuous Solar (0.0) <-> Galaxy Atlas (1.0) ease-in-out zoom transition.
+    let atlas_t = state.atlas_progress(input.atlas_mode).clamp(0., 1.);
+    if !state.atlas_animating() {
+        state.atlas_anim = None;
+    }
+
+    // 3a. Procedural active bank galaxy arms/ring signature floating in deep background.
+    // During Solar -> Galaxy transition, this exact orb bridges seamlessly into the
+    // active galaxy's Atlas orb so we literally zoom out of the galaxy we're inside.
+    let active_world_pos = bank_profile
+        .as_ref()
+        .map_or([0., 0., -3.0], |g| g.atlas_world_pos);
+    let atlas_anchor = sky_cam
+        .project_world(bounds, active_world_pos)
+        .map_or(
+            (bounds.0 + bounds.2 * 0.5, bounds.1 + bounds.3 * 0.45),
+            |p| (p.sx, p.sy),
+        );
+    if let Some(prof) = &bank_profile {
+        if atlas_t <= 1e-4 {
+            draw_procedural_galaxy_orb(
+                d,
+                bounds.0 + bounds.2 * 0.5,
+                bounds.1 + bounds.3 * 0.45,
+                bounds.2.min(bounds.3) * 0.52,
+                prof,
+                input.time,
+                light,
+                0.24 * input.galaxy_alpha.max(0.24),
+                false,
+                false,
+            );
+        }
+    }
+
     // 3b. Merge audio-reactive effects backdrop directly into the cosmic sky & nebulae!
     d.alpha_mul = prev_alpha;
     effects_layer(d);
     d.scissor(canvas.0, canvas.1, canvas.2, canvas.3);
+
+    #[cfg(all(test, target_os = "macos"))]
+    if input.study == Some(study::View::Design) {
+        d.alpha_mul = prev_alpha;
+        d.reset_scissor();
+        return;
+    }
+    if let Some((slot, amount)) = flight {
+        d.alpha_mul *= input.galaxy_alpha;
+        solo::draw(d, cam, input, slot, amount, state);
+        d.alpha_mul = prev_alpha;
+        d.reset_scissor();
+        return;
+    }
 
     if input.galaxy_alpha <= 1e-4 {
         // Near-plane bokeh dust & edge wisps still drift behind the editor for multi-layer depth.
@@ -1205,139 +1580,252 @@ pub(crate) fn draw_expanded_galaxy(
         return;
     }
 
-    d.alpha_mul = prev_alpha * input.galaxy_alpha * input.solar_alpha;
-
-    // 4. Midground Starfield & Nearby Presets behind our Solar System
-    let center_cz = cam
-        .project_world(bounds, [0., 0., 0.])
-        .map_or(CAM_DIST, |p| p.cz);
-    let mut projected_neighbors: Vec<(usize, Projected)> = state
-        .neighbors
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| Some((i, sky_cam.project_world(bounds, s.world_pos)?)))
-        .filter(|(_, p)| {
-            p.sx >= canvas.0 - 40.
-                && p.sx <= canvas.0 + canvas.2 + 40.
-                && p.sy >= canvas.1 - 40.
-                && p.sy <= canvas.1 + canvas.3 + 40.
-        })
-        .collect();
-    // Back-to-front depth sort (larger cz = farther away).
-    projected_neighbors.sort_by(|a, b| b.1.cz.total_cmp(&a.1.cz));
-
-    // Faint constellation filaments between related nearby preset systems.
-    draw_constellation_web(
-        d,
-        &state.neighbors,
-        &projected_neighbors,
-        bounds,
-        &cam,
-        input.hovered_neighbor,
-        light,
-    );
-
-    // Neighbor star systems farther than our active solar system.
-    for &(idx, proj) in &projected_neighbors {
-        if proj.cz > center_cz {
-            draw_neighbor_system(
-                d,
-                &state.neighbors[idx],
-                proj,
-                input.time,
-                input.hovered_neighbor == Some(idx),
-                light,
-            );
-        }
+    // 3c. Intergalactic Atlas layer (drawn whenever atlas_t > 0, zooming directly out of / into active galaxy)
+    if atlas_t > 1e-4 {
+        let zoom_in = 1. - atlas_t;
+        let mut atlas_cam = sky_cam;
+        // Center pan on active galaxy as we dive in, sweeping neighbor galaxies outward past edges.
+        let pan_follow = 1. - smoothstep(0.05, 0.95, atlas_t);
+        atlas_cam.pan = [
+            sky_cam.pan[0] + (active_world_pos[0] - sky_cam.pan[0]) * pan_follow,
+            sky_cam.pan[1] + (active_world_pos[1] - sky_cam.pan[1]) * pan_follow,
+            sky_cam.pan[2] + (active_world_pos[2] - sky_cam.pan[2]) * pan_follow * 0.65,
+        ];
+        atlas_cam.zoom = sky_cam.zoom * (1. + zoom_in.powf(2.05) * 6.8);
+        let label_alpha = smoothstep(0.62, 0.96, atlas_t);
+        d.alpha_mul = prev_alpha * input.galaxy_alpha;
+        draw_intergalactic_atlas(
+            d,
+            state,
+            bounds,
+            &atlas_cam,
+            input,
+            light,
+            atlas_t,
+            label_alpha,
+        );
     }
 
-    // 5. Local Circumstellar Nebula Aura reacting to the 5 Scene Planets & Audio
-    draw_circumstellar_glow(
-        d,
-        bounds,
-        &cam,
-        &input.pad,
-        input.bank,
-        &input.amounts,
-        audio_energy,
-        light,
+    if atlas_t >= 0.999 {
+        d.alpha_mul = prev_alpha;
+        draw_foreground_dust(
+            d,
+            canvas,
+            canvas,
+            &sky_cam,
+            light,
+            input.time,
+            active_scene_tint,
+        );
+        if let Some((t, _, accent)) = warp_info {
+            draw_warp_effect(d, bounds, canvas, t, accent, light);
+        }
+        d.alpha_mul = prev_alpha;
+        d.reset_scissor();
+        return;
+    }
+
+    // Solar System layer recedes straight into the active galaxy's glowing core as atlas_t -> 1.
+    let solar_fade = 1. - smoothstep(0.06, 0.66, atlas_t);
+    let solar_label_fade = 1. - smoothstep(0.0, 0.34, atlas_t);
+    let shift_t = atlas_t.powf(1.25);
+    let solar_bounds = (
+        bounds.0 + (atlas_anchor.0 - (bounds.0 + bounds.2 * 0.5)) * shift_t,
+        bounds.1 + (atlas_anchor.1 - (bounds.1 + bounds.3 * 0.56)) * shift_t,
+        bounds.2,
+        bounds.3,
     );
+    let zoom_out = 1. / (1. + atlas_t.powf(1.65) * 7.2);
+    let mut solar_cam = cam;
+    solar_cam.zoom = cam.zoom * zoom_out;
+    let mut solar_sky_cam = sky_cam;
+    solar_sky_cam.zoom = sky_cam.zoom * zoom_out;
 
-    // 6. Live Audio 3D Equatorial Waveform Ring
-    draw_3d_audio_ring(
-        d,
-        bounds,
-        &cam,
-        input.scope_wave,
-        input.scope_opacity,
-        light,
-    );
+    if solar_fade > 1e-3 {
+        d.alpha_mul = prev_alpha * input.galaxy_alpha * input.solar_alpha * solar_fade;
 
-    // 7. 3D Warped Gravitational Spacetime Fabric & Ecliptic Astrolabe
-    draw_spacetime_grid(
-        d,
-        bounds,
-        &cam,
-        &input.pad,
-        input.bank,
-        &input.gravity,
-        &input.amounts,
-        light,
-    );
+        // 4. Midground Starfield & Nearby Presets behind our Solar System
+        let center_cz = solar_cam
+            .project_world(solar_bounds, [0., 0., 0.])
+            .map_or(CAM_DIST, |p| p.cz);
+        let mut projected_neighbors: Vec<(usize, Projected)> = state
+            .neighbors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, solar_sky_cam.project_world(solar_bounds, s.world_pos)?)))
+            .filter(|(_, p)| {
+                if input.browsing {
+                    return p.sx >= bounds.0 + 10.
+                        && p.sx <= bounds.0 + bounds.2 - 10.
+                        && p.sy >= bounds.1 + 10.
+                        && p.sy <= bounds.1 + bounds.3 - 10.;
+                }
+                p.sx >= canvas.0 - 40.
+                    && p.sx <= canvas.0 + canvas.2 + 40.
+                    && p.sy >= canvas.1 - 40.
+                    && p.sy <= canvas.1 + canvas.3 + 40.
+            })
+            .collect();
+        // Back-to-front depth sort (larger cz = farther away).
+        projected_neighbors.sort_by(|a, b| b.1.cz.total_cmp(&a.1.cz));
 
-    // 8. 3D Central Star Beacon (Rest Origin)
-    draw_central_star(
-        d,
-        bounds,
-        &cam,
-        &input.pad,
-        input.bank,
-        &input.gravity,
-        &input.amounts,
-        audio_energy,
-        input.time,
-        light,
-    );
+        // Faint constellation filaments between related nearby preset systems.
+        draw_constellation_web(
+            d,
+            &state.neighbors,
+            &projected_neighbors,
+            solar_bounds,
+            &solar_cam,
+            input.hovered_neighbor.filter(|_| !input.browsing),
+            light,
+        );
 
-    // 9. 3D Recorded Orbit Trajectory Ribbon + Control Buoys
-    draw_3d_orbit_path(
-        d,
-        bounds,
-        &cam,
-        &input.pad,
-        input.bank,
-        &input.gravity,
-        &input.amounts,
-        light,
-    );
+        // Neighbor star systems farther than our active solar system.
+        for &(idx, proj) in &projected_neighbors {
+            if proj.cz > center_cz {
+                draw_neighbor_system(
+                    d,
+                    &state.neighbors[idx],
+                    proj,
+                    input.time,
+                    input.neighbor_strength(idx),
+                    light,
+                );
+            }
+        }
 
-    // 10. Gravitational Energy Filaments linking active planets to the listener probe
-    draw_gravity_tethers(
-        d,
-        bounds,
-        &cam,
-        &input.pad,
-        input.bank,
-        &input.gravity,
-        &input.amounts,
-        input.live_xy,
-        input.time,
-        light,
-    );
-
-    // 11. Depth-Sorted 3D Active Scene Planets, Per-Voice Probes, Listener Comet & 3D Invader
-    draw_active_bodies_3d(d, state, invader, bounds, &cam, input, light);
-
-    // 12. Foreground Nearby Preset Systems (closer than active solar system center)
-    for &(idx, proj) in &projected_neighbors {
-        if proj.cz <= center_cz {
-            draw_neighbor_system(
+        if !input.browsing {
+            // 5. Local Circumstellar Nebula Aura reacting to the 5 Scene Planets & Audio
+            draw_circumstellar_glow(
                 d,
-                &state.neighbors[idx],
-                proj,
-                input.time,
-                input.hovered_neighbor == Some(idx),
+                solar_bounds,
+                &solar_cam,
+                &input.pad,
+                input.bank,
+                &input.amounts,
+                audio_energy,
                 light,
+            );
+
+            // 6. Live Audio 3D Equatorial Waveform Ring
+            draw_3d_audio_ring(
+                d,
+                solar_bounds,
+                &solar_cam,
+                input.scope_wave,
+                input.scope_opacity,
+                light,
+            );
+
+            // 7. 3D Warped Gravitational Spacetime Fabric & Ecliptic Astrolabe
+            draw_spacetime_grid(
+                d,
+                solar_bounds,
+                &solar_cam,
+                &input.pad,
+                input.bank,
+                &input.gravity,
+                &input.amounts,
+                light,
+            );
+
+            // 7b. Rec Arm / Recording 3D ecliptic ring & reticle
+            if let Some(rec) = input.record_state {
+                draw_3d_record_overlay(
+                    d,
+                    solar_bounds,
+                    &solar_cam,
+                    rec,
+                    input.hover_orbit_uv,
+                    input.time,
+                    light,
+                );
+            }
+
+            // 8. 3D Central Star Beacon (Rest Origin)
+            draw_central_star(
+                d,
+                solar_bounds,
+                &solar_cam,
+                &input.pad,
+                input.bank,
+                &input.gravity,
+                &input.amounts,
+                audio_energy,
+                input.time,
+                light,
+            );
+
+            // 9. 3D Recorded Orbit Trajectory Ribbon + Control Buoys
+            draw_3d_orbit_path(
+                d,
+                solar_bounds,
+                &solar_cam,
+                &input.pad,
+                input.bank,
+                &input.gravity,
+                &input.amounts,
+                light,
+            );
+
+            // 9b. Live moving orbit ghost ring while manual override / Jump Speed return is active
+            if let Some(ghost_xy) = input.ghost_orbit_xy {
+                draw_3d_orbit_ghost(
+                    d,
+                    solar_bounds,
+                    &solar_cam,
+                    &input.pad,
+                    input.bank,
+                    &input.gravity,
+                    &input.amounts,
+                    ghost_xy,
+                    input.live_xy,
+                    light,
+                );
+            }
+
+            // 10. Gravitational Energy Filaments linking active planets to the listener probe
+            draw_gravity_tethers(
+                d,
+                solar_bounds,
+                &solar_cam,
+                &input.pad,
+                input.bank,
+                &input.gravity,
+                &input.amounts,
+                input.live_xy,
+                input.time,
+                light,
+            );
+
+            // 11. Depth-Sorted 3D Active Scene Planets, Per-Voice Probes, Listener Comet & 3D Invader
+            draw_active_bodies_3d(d, state, invader, solar_bounds, &solar_cam, input, light);
+        }
+
+        // 12. Foreground Nearby Preset Systems (closer than active solar system center)
+        for &(idx, proj) in &projected_neighbors {
+            if proj.cz <= center_cz {
+                draw_neighbor_system(
+                    d,
+                    &state.neighbors[idx],
+                    proj,
+                    input.time,
+                    input.neighbor_strength(idx),
+                    light,
+                );
+            }
+        }
+
+        // 14. Star-Chart Typography: Active Scene Labels & Nearby Preset Labels (Collision-Free)
+        if solar_label_fade > 1e-3 {
+            d.alpha_mul = prev_alpha * input.galaxy_alpha * input.solar_alpha * solar_label_fade;
+            workspace::labels(
+                d,
+                solar_bounds,
+                &solar_cam,
+                state,
+                &projected_neighbors,
+                input,
             );
         }
     }
@@ -1353,18 +1841,17 @@ pub(crate) fn draw_expanded_galaxy(
         input.time,
         active_scene_tint,
     );
-    d.alpha_mul = prev_alpha * input.galaxy_alpha * input.solar_alpha;
 
-    // 14. Star-Chart Typography: Active Scene Labels & Nearby Preset Labels (Collision-Free)
-    draw_galaxy_labels(
-        d,
-        bounds,
-        &cam,
-        &state.neighbors,
-        &projected_neighbors,
-        input,
-        light,
-    );
+    // 14b. Subtle radial zoom-speed streaks peaking at mid-transition
+    let zoom_vel = (atlas_t * PI).sin().powi(2);
+    if zoom_vel > 0.02 {
+        let focus = (
+            bounds.0 + bounds.2 * 0.5 + (atlas_anchor.0 - (bounds.0 + bounds.2 * 0.5)) * atlas_t,
+            bounds.1 + bounds.3 * 0.5 + (atlas_anchor.1 - (bounds.1 + bounds.3 * 0.5)) * atlas_t,
+        );
+        let accent = bank_profile.as_ref().map_or(AQUA, |g| g.primary_hue);
+        draw_zoom_streaks(d, canvas, focus, zoom_vel, accent, light);
+    }
 
     // 15. Hyperspace Warp Streaks Overlay (when jumping between presets!)
     if let Some((t, _, accent)) = warp_info {
@@ -1456,29 +1943,46 @@ fn draw_deep_sky(
     warp: Option<(f32, [f32; 3], Ink)>,
     seed: u64,
 ) {
-    // 4 distant tilted background spiral galaxies positioned along the true camera horizon!
+    // Distant galaxy groups & interacting spiral pairs in deep space (subtle Star Wars horizon feel).
     let galaxies = [
-        ([-7.2, horizon_y(-14.5) + 3.6, -14.5], 38., 11.5, -0.34, rgb(172, 206, 255)),
-        ([8.2, horizon_y(-15.5) + 3.1, -15.5], 32., 9.0, 0.38, rgb(255, 208, 156)),
-        ([-8.8, horizon_y(-16.0) - 2.6, -16.0], 25., 7.4, -0.22, rgb(208, 174, 255)),
-        ([11.4, horizon_y(-15.0) - 1.2, -15.0], 30., 8.6, -0.28, rgb(146, 224, 252)),
+        // Upper-left binary spiral group
+        ([-7.4, horizon_y(-14.5) + 3.6, -14.5], 40., 12.0, -0.34, rgb(172, 206, 255)),
+        ([-6.1, horizon_y(-15.2) + 4.3, -15.2], 21., 6.8, 0.24, rgb(216, 186, 255)),
+        ([-8.5, horizon_y(-16.8) + 2.8, -16.8], 15., 4.6, -0.52, rgb(148, 224, 252)),
+        // Upper-right warm spiral cluster
+        ([8.2, horizon_y(-15.5) + 3.1, -15.5], 34., 9.6, 0.38, rgb(255, 208, 156)),
+        ([9.5, horizon_y(-16.4) + 2.3, -16.4], 18., 5.2, -0.18, rgb(255, 174, 198)),
+        // Lower-left distant edge-on nebula pair
+        ([-9.0, horizon_y(-16.2) - 2.5, -16.2], 26., 7.4, -0.22, rgb(208, 174, 255)),
+        ([-7.7, horizon_y(-17.4) - 3.1, -17.4], 14., 4.2, 0.14, rgb(162, 210, 255)),
+        // Far-right cyan galaxy group
+        ([11.2, horizon_y(-15.0) - 1.2, -15.0], 31., 8.8, -0.28, rgb(146, 224, 252)),
+        ([10.1, horizon_y(-17.2) - 2.2, -17.2], 16., 5.0, 0.42, rgb(246, 214, 152)),
     ];
     d.c.save();
     if !light {
         d.c.global_composite_operation(CompositeOperation::Lighter);
     }
-    for (pos, rx, ry, ang, col) in galaxies {
-        if let Some(p) = cam.project_world(bounds, pos) {
-            let s = (p.scale / 55.).clamp(0.55, 1.8);
-            let a = if light { 0.28 } else { 0.34 };
+    let slow_sway = (time * 0.035).sin() * 0.08;
+    let mut group_pts: [Option<(f32, f32, Ink)>; 9] = [None; 9];
+    for (idx, &(pos, rx, ry, ang, col)) in galaxies.iter().enumerate() {
+        let drifted = [
+            pos[0] + slow_sway * if idx % 2 == 0 { 1. } else { -0.7 },
+            pos[1] + (time * 0.028 + idx as f32).cos() * 0.05,
+            pos[2],
+        ];
+        if let Some(p) = cam.project_world(bounds, drifted) {
+            let s = (p.scale / 55.).clamp(0.55, 1.85);
+            let a = if light { 0.27 } else { 0.36 };
             let gc = if light { darken(col, 0.36) } else { col };
+            let rot = ang + slow_sway * 0.15;
             gas_plume(
                 d,
                 p.sx,
                 p.sy,
                 rx * s,
                 ry * s,
-                ang,
+                rot,
                 tint(gc, a * 1.15),
                 tint(gc, a * 0.38),
             );
@@ -1488,7 +1992,7 @@ fn draw_deep_sky(
                 p.sy,
                 rx * 0.55 * s,
                 ry * 0.45 * s,
-                ang,
+                rot,
                 tint(if light { gc } else { rgb(255, 248, 232) }, a * 1.35),
                 tint(gc, a * 0.30),
             );
@@ -1496,15 +2000,32 @@ fn draw_deep_sky(
                 d,
                 p.sx,
                 p.sy,
-                1.8 * s,
+                1.7 * s,
                 tint(if light { gc } else { rgb(255, 252, 244) }, a * 2.2),
                 true,
                 1.,
             );
+            group_pts[idx] = Some((p.sx, p.sy, gc));
+        }
+    }
+    // Faint tidal bridges linking paired distant galaxies inside each group.
+    for (a_i, b_i) in [(0, 1), (0, 2), (3, 4), (5, 6), (7, 8)] {
+        if let (Some((ax, ay, ac)), Some((bx, by, bc))) = (group_pts[a_i], group_pts[b_i]) {
+            let mid_col = mix_ink(ac, bc, 0.5);
+            let mx = (ax + bx) * 0.5;
+            let my = (ay + by) * 0.5 - 6.;
+            let pts = [
+                (ax, ay),
+                (ax * 0.5 + mx * 0.5, ay * 0.5 + my * 0.5),
+                (mx, my),
+                (bx * 0.5 + mx * 0.5, by * 0.5 + my * 0.5),
+                (bx, by),
+            ];
+            raw_poly(d, &pts, tint(mid_col, if light { 0.08 } else { 0.13 }), 1.2);
         }
     }
 
-    // Multi-depth interstellar starfield (320 stars spanning z = -3.8..-22, anchored to horizon_y!).
+    // Multi-depth interstellar starfield (520 stratified stars spanning z = -2.4..-25.5).
     let spectral_dark = [
         rgb(172, 212, 255),
         rgb(242, 247, 255),
@@ -1525,22 +2046,27 @@ fn draw_deep_sky(
 
     // Batch dim background stars by spectral class into 5 draw calls for high FPS.
     let mut batches: [Path; 5] = std::array::from_fn(|_| Path::new());
-    for i in 0..380u64 {
+    for i in 0..520u64 {
         let st_seed = seed.wrapping_add(i.wrapping_mul(0x517c_c1b7_2722_0a95));
         let u1 = hash_unit(st_seed, 1);
         let u2 = hash_unit(st_seed, 2);
         let u3 = hash_unit(st_seed, 3);
         let u4 = hash_unit(st_seed, 4);
 
-        // Concentrate ~60% of stars densely inside the sweeping diagonal Milky Way gas ridge!
+        // Concentrate ~62% of stars inside the sweeping diagonal Milky Way gas ridge
+        // with deeper z-stratification and subtle parallax drift.
         let in_band = i % 10 < 6;
-        let z = -(2.6 + u3 * 19.2);
+        let z = -(2.4 + u3.powf(1.15) * 23.2);
         let depth_span = (CAM_DIST - z * DEFAULT_PITCH.cos()) / CAM_DIST;
-        let x = (u1 - 0.50) * 14.2 * depth_span;
+        let drift_rate = (0.012 + 0.025 * (1. - u3)) * depth_span;
+        let x = (u1 - 0.50) * 14.8 * depth_span + (time * drift_rate + u2 * TAU).sin() * 0.09;
         // Diagonal galactic band running from lower-left (-x, -y) to upper-right (+x, +y).
         let band_slope = 0.24 * x + 0.22 * depth_span;
-        let spread = if in_band { 1.65 } else { 6.0 } * depth_span;
-        let y = horizon_y(z) + band_slope + (u2 - 0.5) * spread;
+        let spread = if in_band { 1.55 } else { 6.2 } * depth_span;
+        let y = horizon_y(z)
+            + band_slope
+            + (u2 - 0.5) * spread
+            + (time * drift_rate * 0.8 + u1 * TAU).cos() * 0.06;
 
         let Some(p) = cam.project_world(bounds, [x, y, z]) else {
             continue;
@@ -1552,10 +2078,10 @@ fn draw_deep_sky(
         {
             continue;
         }
-        let depth_fade = (1. - (p.cz - 4.) / 22.).clamp(0.24, 1.);
+        let depth_fade = (1. - (p.cz - 3.5) / 26.).clamp(0.18, 1.);
         let twinkle = 0.74 + 0.26 * (time * (0.9 + u4 * 2.5) + u1 * TAU).sin();
         let spec_idx = (i as usize) % 5;
-        let radius = (0.48 + u4.powi(3) * 2.1) * (0.58 + 0.62 * depth_fade);
+        let radius = (0.42 + u4.powi(4) * 2.15) * (0.52 + 0.64 * depth_fade);
 
         if warp_stretch > 1.2 {
             let dx = p.sx - center_x;
@@ -1663,6 +2189,28 @@ fn draw_interstellar_gases(
         (at(4.2, 2.3, -7.8), 3.1, 1.20, -0.40 + drift_b, col_gold, 0.26),
         (at(-6.2, 2.4, -9.4), 3.4, 1.40, 0.18 - drift_a, col_violet, 0.24),
     ];
+
+    // Pass A0: Deep far-plane Milky Way core haze (z = -15..-18) for extra parallax depth.
+    d.c.save();
+    if !light {
+        d.c.global_composite_operation(CompositeOperation::Lighter);
+    }
+    let far_drift_x = (time * 0.032).sin() * 0.22;
+    let far_drift_y = (time * 0.025).cos() * 0.14;
+    for &(pos, rw, rh, ang, base_col, op) in &[
+        (at(-6.8 + far_drift_x, -1.4 + far_drift_y, -16.8), 9.0, 3.6, -0.32, col_indigo, 0.22),
+        (at(-0.8 + far_drift_x * 0.8, 0.9 - far_drift_y, -17.5), 10.2, 4.0, -0.28, col_gold, 0.18),
+        (at(5.8 - far_drift_x, 2.2 + far_drift_y, -16.4), 8.8, 3.5, -0.24, col_cyan, 0.20),
+    ] {
+        if let Some(p) = cam.project_world(bounds, pos) {
+            let rx = (rw * p.scale).clamp(50., 680.);
+            let ry = (rh * p.scale).clamp(26., 340.);
+            let a = op * breath * if light { 0.45 } else { 0.85 };
+            let c = if light { darken(base_col, 0.14) } else { base_col };
+            gas_plume(d, p.sx, p.sy, rx, ry, ang, tint(c, a * 0.68), tint(c, a * 0.20));
+        }
+    }
+    d.c.restore();
 
     // Pass A: Broad luminous emission nebulae (additive in dark mode, rich watercolor wash in light).
     d.c.save();
@@ -1815,13 +2363,22 @@ fn draw_interstellar_gases(
     d.c.restore();
 }
 
+fn neighbor_strength(distance: f32, similarity: f32) -> f32 {
+    let radius = (11. + 7. * similarity).clamp(11., 20.);
+    if distance <= radius {
+        1.
+    } else {
+        0.5 * (1. - smoothstep(0., 48., distance - radius))
+    }
+}
+
 fn draw_constellation_web(
     d: &mut Draw,
     neighbors: &[NeighborStar],
     projected: &[(usize, Projected)],
     bounds: Rect,
     cam: &Camera3D,
-    hovered: Option<usize>,
+    hovered: Option<(usize, f32)>,
     light: bool,
 ) {
     // Build fast screen-position lookup for projected neighbors.
@@ -1853,28 +2410,22 @@ fn draw_constellation_web(
         }
         if let Some((j, _)) = nearest {
             if let Some((bx, by, _)) = screen_pos[j] {
-                let hot = hovered == Some(i) || hovered == Some(j);
+                let hot = hovered.filter(|&(idx, _)| idx == i || idx == j).map_or(0., |(_, k)| k);
                 let col = mix_ink(neighbors[i].color, neighbors[j].color, 0.5);
-                let alpha = if hot {
-                    if light { 0.42 } else { 0.36 }
-                } else if light {
-                    0.13
-                } else {
-                    0.10
-                };
+                let alpha = if light { 0.13 + 0.29 * hot } else { 0.10 + 0.26 * hot };
                 raw_line(
                     d,
                     (ax, ay),
                     (bx, by),
                     tint(if light { darken(col, 0.38) } else { col }, alpha),
-                    if hot { 1.15 } else { 0.75 },
+                    0.75 + 0.40 * hot,
                 );
             }
         }
     }
 
     // When hovering a nearby preset star, illuminate a curved navigation vector from our core!
-    if let Some(hi) = hovered {
+    if let Some((hi, strength)) = hovered {
         if let (Some((tx, ty, _)), Some(origin)) =
             (screen_pos.get(hi).copied().flatten(), cam.project_world(bounds, [0., 0.08, 0.]))
         {
@@ -1895,8 +2446,8 @@ fn draw_constellation_web(
                     inv * inv * origin.sy + 2. * inv * u * my + u * u * ty,
                 );
             }
-            raw_poly(d, &pts, tint(col, 0.45), 1.35);
-            raw_poly(d, &pts, tint(col, 0.14), 4.5);
+            raw_poly(d, &pts, tint(col, 0.45 * strength), 1.35);
+            raw_poly(d, &pts, tint(col, 0.14 * strength), 4.5);
         }
     }
 }
@@ -1906,9 +2457,11 @@ fn draw_neighbor_system(
     star: &NeighborStar,
     proj: Projected,
     time: f32,
-    hovered: bool,
+    hover: f32,
     light: bool,
 ) {
+    let blend = |base: f32, full: f32| base + hover * (full - base);
+    let alpha = d.alpha_mul;
     let depth_scale = (proj.scale / 145.).clamp(0.42, 1.45);
     let col = if light {
         darken(star.color, 0.32)
@@ -1923,20 +2476,52 @@ fn draw_neighbor_system(
     }
 
     // Soft circumstellar nebula haze around the preset star.
-    let glow_r = (if hovered { 34. } else { 19. }) * depth_scale;
+    let hover_pulse = 0.72 + 0.28 * (time * 2.8 + star.phase_seed).sin();
+    let glow_r = blend(19., 48. * (0.94 + 0.10 * hover_pulse)) * depth_scale;
     raw_radial_glow(
         d,
         proj.sx,
         proj.sy,
         glow_r,
-        tint(col, (if hovered { 0.48 } else { 0.24 }) * brightness),
-        tint(col, (if hovered { 0.18 } else { 0.07 }) * brightness),
+        tint(col, blend(0.24, 0.56) * brightness),
+        tint(col, blend(0.07, 0.22) * brightness),
     );
+    // Localized hover atmosphere: expanding ripple rings & ambient stardust halo around the star
+    // (purely local visual energy; never shifts the camera).
+    if hover > 0. {
+        d.alpha_mul = alpha * hover;
+        let field_r = 68. * depth_scale;
+        gas_plume(
+            d,
+            proj.sx,
+            proj.sy,
+            field_r,
+            field_r * 0.72,
+            time * 0.22 + star.phase_seed,
+            tint(col, if light { 0.16 } else { 0.24 }),
+            tint(brighten(col, 0.35), if light { 0.04 } else { 0.07 }),
+        );
+        for wave in 0..2 {
+            let phase = (time * 0.68 + wave as f32 * 0.5).fract();
+            let wr = (14. + phase * 48.) * depth_scale;
+            let wa = (1. - phase).powi(2) * if light { 0.42 } else { 0.54 };
+            raw_circle(d, proj.sx, proj.sy, wr, tint(brighten(col, 0.35), wa), false, 1.15);
+        }
+        for spark in 0..6u64 {
+            let ang = star.phase_seed + (spark as f32 / 6.) * TAU + time * (0.55 + 0.12 * spark as f32);
+            let sr = (26. + 18. * ((time * 1.4 + spark as f32).sin() * 0.5 + 0.5)) * depth_scale;
+            let sx = proj.sx + ang.cos() * sr;
+            let sy = proj.sy + ang.sin() * sr * 0.74;
+            let sa = 0.45 + 0.35 * (time * 2.2 + spark as f32 * 1.3).sin().abs();
+            raw_circle(d, sx, sy, 1.4 * depth_scale, tint(brighten(col, 0.5), sa), true, 1.);
+        }
+    }
 
     // Closer / hovered presets reveal miniature tilted orbital rings & slowly orbiting micro-planets!
-    let show_mini = hovered || (star.similarity > 0.22 && depth_scale > 0.55);
-    if show_mini {
-        let orbit_rx = (if hovered { 18. } else { 11.5 }) * depth_scale;
+    let show_mini = star.similarity > 0.22 && depth_scale > 0.55;
+    if show_mini || hover > 0. {
+        d.alpha_mul = if show_mini { alpha } else { alpha * hover };
+        let orbit_rx = blend(11.5, 18.) * depth_scale;
         let orbit_ry = orbit_rx * star.ring_tilt;
         let ring_rot = star.phase_seed * 0.5 - 0.35;
         let (sr, cr) = ring_rot.sin_cos();
@@ -1950,8 +2535,8 @@ fn draw_neighbor_system(
         raw_poly(
             d,
             &ring_pts,
-            tint(col, if hovered { 0.46 } else { 0.20 }),
-            if hovered { 1.1 } else { 0.75 },
+            tint(col, blend(0.20, 0.46)),
+            blend(0.75, 1.1),
         );
 
         let count = star.micro_planets as usize;
@@ -1973,16 +2558,17 @@ fn draw_neighbor_system(
                 d,
                 px,
                 py,
-                (if hovered { 2.0 } else { 1.3 }) * depth_scale,
-                tint(mcol, if hovered { 0.92 } else { 0.68 }),
+                blend(1.3, 2.0) * depth_scale,
+                tint(mcol, blend(0.68, 0.92)),
                 true,
                 1.,
             );
         }
     }
 
+    d.alpha_mul = alpha;
     // Crisp central preset star + 4-point diffraction cross-flare.
-    let core_r = (if hovered { 4.2 } else { 2.2 + 1.1 * brightness }) * depth_scale;
+    let core_r = blend(2.2 + 1.1 * brightness, 4.2) * depth_scale;
     raw_circle(
         d,
         proj.sx,
@@ -1996,8 +2582,8 @@ fn draw_neighbor_system(
         d,
         proj.sx,
         proj.sy,
-        (if hovered { 20. } else { 9.5 }) * depth_scale,
-        tint(col, if hovered { 0.78 } else { 0.36 * brightness }),
+        blend(9.5, 20.) * depth_scale,
+        tint(col, blend(0.36 * brightness, 0.78)),
         1.8,
     );
 
@@ -2016,28 +2602,26 @@ fn draw_neighbor_system(
 
     d.c.restore();
 
-    // Crisp orbital targeting reticle when hovered.
-    if hovered {
-        let r = (22. * depth_scale).clamp(16., 28.);
+    // Crisp animated orbital targeting reticle when hovered.
+    if hover > 0. {
+        d.alpha_mul = alpha * hover;
+        let r = (22. * depth_scale).clamp(16., 28.) * (1. + 0.045 * (time * 3.1).sin());
         let ret_col = if light { col } else { brighten(col, 0.35) };
-        raw_circle(d, proj.sx, proj.sy, r, tint(ret_col, 0.55), false, 1.15);
-        for side in [-1., 1.] {
+        raw_circle(d, proj.sx, proj.sy, r, tint(ret_col, 0.62), false, 1.2);
+        let rot = time * 0.45;
+        for q in 0..4 {
+            let a = rot + q as f32 * FRAC_PI_2;
+            let (sa, ca) = a.sin_cos();
             raw_line(
                 d,
-                (proj.sx + side * (r + 2.), proj.sy),
-                (proj.sx + side * (r + 7.), proj.sy),
-                tint(ret_col, 0.85),
-                1.3,
-            );
-            raw_line(
-                d,
-                (proj.sx, proj.sy + side * (r + 2.)),
-                (proj.sx, proj.sy + side * (r + 7.)),
-                tint(ret_col, 0.85),
-                1.3,
+                (proj.sx + ca * (r + 2.), proj.sy + sa * (r + 2.)),
+                (proj.sx + ca * (r + 8.), proj.sy + sa * (r + 8.)),
+                tint(ret_col, 0.88),
+                1.35,
             );
         }
     }
+    d.alpha_mul = alpha;
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2190,7 +2774,7 @@ fn draw_spacetime_grid(
     let mut ring = Vec::with_capacity(RING_SEGS + 1);
     for k in 0..=RING_SEGS {
         let a = (k as f32 / RING_SEGS as f32) * TAU;
-        if let Some(p) = cam.project_world(bounds, [a.cos() * 1.44, 0., a.sin() * 1.44]) {
+        if let Some(p) = cam.project_world(bounds, [a.cos() * ORBIT_RADIUS, 0., a.sin() * ORBIT_RADIUS]) {
             ring.push((p.sx, p.sy));
         }
     }
@@ -2335,7 +2919,7 @@ fn draw_3d_orbit_path(
     pad: &Pad,
     bank: &Bank,
     gravity: &[f32; SLOTS.len()],
-    amounts: &[f32; SLOTS.len()],
+    _amounts: &[f32; SLOTS.len()],
     light: bool,
 ) {
     let segs = pad.segment_count();
@@ -2343,23 +2927,34 @@ fn draw_3d_orbit_path(
         return;
     }
     let c = if light { darken(GOLD, 0.26) } else { GOLD };
-    let mut shadow_pts = Vec::with_capacity(segs * 8 + 1);
-    let mut ribbon_pts = Vec::with_capacity(segs * 8 + 1);
+    // Anchor the track to the static gravity landscape (zero live-morph amounts) and
+    // filter sub-pixel duplicate vertices so moving playback never introduces stroke kinks.
+    let static_amounts = [0.; SLOTS.len()];
+    let mut shadow_pts: Vec<(f32, f32)> = Vec::with_capacity(segs * 8 + 1);
+    let mut ribbon_pts: Vec<(f32, f32)> = Vec::with_capacity(segs * 8 + 1);
+    let push_filtered = |list: &mut Vec<(f32, f32)>, pt: (f32, f32)| {
+        if list
+            .last()
+            .is_none_or(|&(lx, ly)| (pt.0 - lx).hypot(pt.1 - ly) >= 0.85)
+        {
+            list.push(pt);
+        }
+    };
     for seg in 0..segs {
         for step in 0..8 {
             let u = step as f32 / 8.;
             let uv = pad.eval_segment(seg, u);
-            let wy = well_elevation(uv, pad, bank, gravity, amounts);
+            let wy = well_elevation(uv, pad, bank, gravity, &static_amounts);
             if let Some(ps) = cam.project_orbit(bounds, uv, wy) {
-                shadow_pts.push((ps.sx, ps.sy));
+                push_filtered(&mut shadow_pts, (ps.sx, ps.sy));
             }
             if let Some(pr) = cam.project_orbit(bounds, uv, wy + 0.085) {
-                ribbon_pts.push((pr.sx, pr.sy));
+                push_filtered(&mut ribbon_pts, (pr.sx, pr.sy));
             }
         }
     }
     let last_uv = pad.eval_segment(segs - 1, 1.);
-    let last_wy = well_elevation(last_uv, pad, bank, gravity, amounts);
+    let last_wy = well_elevation(last_uv, pad, bank, gravity, &static_amounts);
     if let Some(ps) = cam.project_orbit(bounds, last_uv, last_wy) {
         shadow_pts.push((ps.sx, ps.sy));
     }
@@ -2374,10 +2969,15 @@ fn draw_3d_orbit_path(
     // Crisp luminous 3D trajectory ribbon.
     raw_poly(d, &ribbon_pts, tint(brighten(c, 0.25), 0.88), 1.85);
 
-    // Path control knots rendered as tiny orbital buoys.
+    // Path control knots rendered as tiny orbital buoys (skip knots tightly bunched together).
+    let mut last_knot: Option<(f32, f32)> = None;
     for &v in pad.path.iter().take(pad.count as usize) {
-        let wy = well_elevation(v, pad, bank, gravity, amounts);
+        let wy = well_elevation(v, pad, bank, gravity, &static_amounts);
         if let Some(p) = cam.project_orbit(bounds, v, wy + 0.085) {
+            if last_knot.is_some_and(|(lx, ly)| (p.sx - lx).hypot(p.sy - ly) < 7.) {
+                continue;
+            }
+            last_knot = Some((p.sx, p.sy));
             let r = (2.1 * (p.scale / 210.)).clamp(1.4, 3.2);
             raw_circle(d, p.sx, p.sy, r, brighten(c, 0.35), true, 1.);
         }
@@ -2560,6 +3160,8 @@ fn draw_active_bodies_3d(
                     audio_energy,
                     input.time,
                     light,
+                    None,
+                    state.skins[i],
                 );
             }
             Body::VoiceProbe(v_idx) => {
@@ -2618,6 +3220,8 @@ fn draw_3d_planet(
     audio_energy: f32,
     time: f32,
     light: bool,
+    close_up_scale: Option<f32>,
+    skin: Option<planet::Skin>,
 ) {
     let enabled = occupied && not_disabled;
     let well_y = well_elevation(uv, pad, bank, gravity, amounts);
@@ -2636,8 +3240,13 @@ fn draw_3d_planet(
         base_ink
     };
     let persp = (p.scale / 210.).clamp(0.55, 1.55);
+    let persp = close_up_scale.unwrap_or(persp);
 
     // 1. Vertical tether & footprint halo on the warped spacetime grid.
+    let before_tether = d.alpha_mul;
+    if close_up_scale.is_some() {
+        d.alpha_mul *= 1. - smoothstep(1.5, 3., persp);
+    }
     raw_line(
         d,
         (foot.sx, foot.sy),
@@ -2654,6 +3263,9 @@ fn draw_3d_planet(
         false,
         1.0,
     );
+    {
+        d.alpha_mul = before_tether;
+    }
 
     if !enabled {
         // Empty or disabled scene slot: sleek orbital ghost beacon.
@@ -2669,6 +3281,21 @@ fn draw_3d_planet(
             1.25,
         );
         return;
+    }
+
+    if let Some(skin) = skin {
+        if hovered {
+            raw_circle(
+                d,
+                p.sx,
+                p.sy,
+                planet::radius(persp, amount) + 4.,
+                ink,
+                false,
+                1.4,
+            );
+        }
+        return planet::draw(d, skin, p, persp, amount, audio_energy, light, time);
     }
 
     // Distinct planet archetypes across the 5 scene slots!
@@ -2960,255 +3587,6 @@ fn draw_foreground_dust(
     d.c.restore();
 }
 
-fn draw_galaxy_labels(
-    d: &mut Draw,
-    bounds: Rect,
-    cam: &Camera3D,
-    neighbors: &[NeighborStar],
-    projected_neighbors: &[(usize, Projected)],
-    input: &GalaxyRenderInput<'_>,
-    light: bool,
-) {
-    // 1. Place active 5 scene planet labels first so they always take top readability priority.
-    let mut planet_nodes = [(0., 0.); SLOTS.len()];
-    for (i, node) in planet_nodes.iter_mut().enumerate() {
-        let enabled = input.bank.slots[i].is_some() && !input.pad.disabled[i];
-        let elev = planet_elevation(i, enabled, input.amounts[i], input.time);
-        *node = cam
-            .project_orbit(bounds, input.pad.nodes[i], elev)
-            .map_or_else(
-                || orbit_screen(bounds, input.pad.nodes[i]),
-                |p| (p.sx, p.sy),
-            );
-    }
-
-    let mut labels = Labels::new(bounds, planet_nodes, input.axes_rects);
-    let mut occupied_rects: Vec<Rect> = Vec::with_capacity(28);
-    if let Some(axes) = input.axes_rects {
-        occupied_rects.extend_from_slice(&axes);
-    }
-    for &(nx, ny) in &planet_nodes {
-        occupied_rects.push((nx - 18., ny - 18., 36., 36.));
-    }
-
-    // Reserve top-left current-system badge FIRST so no neighbor star label ever collides with it.
-    let sys_name = d.with_label_font(|d| d.fit_text(input.preset_name, 260., 13.5).into_owned());
-    let title_w = d.with_label_font(|d| d.text_width(&sys_name, 13.5)) + 26.;
-    let badge = (bounds.0 + 14., bounds.1 + 12., title_w, 24.);
-    occupied_rects.push((badge.0 - 4., badge.1 - 4., badge.2 + 12., badge.3 + 8.));
-
-    // Also reserve a clean star-dot buffer for every visible neighbor star so labels never sit on dots.
-    for &(_, p) in projected_neighbors {
-        occupied_rects.push((p.sx - 8., p.sy - 8., 16., 16.));
-    }
-
-    let prev_font = d.font;
-    d.font = input.bold_font;
-    let scene_size = 15.;
-    let pill_bg = if light {
-        tint(rgb(245, 243, 238), 0.78)
-    } else {
-        tint(rgb(8, 11, 20), 0.68)
-    };
-    for (i, slot) in input.bank.slots.iter().enumerate() {
-        let Some(scene) = slot else {
-            continue;
-        };
-        let enabled = !input.pad.disabled[i];
-        let ink = if enabled {
-            if light {
-                darken(SCENE[i], 0.22)
-            } else {
-                brighten(SCENE[i], 0.12)
-            }
-        } else {
-            MUTED
-        };
-        let width = d.text_width(&scene.name, scene_size);
-        let (left, top, w, h) = labels.place(i, width, scene_size);
-        let pill = (left - 5., top - 1., w + 10., h + 2.);
-        occupied_rects.push(pill);
-        d.with_raw_colors(|d| {
-            d.rounded_rect(pill.0, pill.1, pill.2, pill.3, 4., pill_bg);
-            if width <= w {
-                d.text_middle(left, top + h * 0.5, &scene.name, scene_size, ink);
-            } else {
-                let fitted = d.fit_text(&scene.name, w, scene_size);
-                d.text_middle(left, top + h * 0.5, &fitted, scene_size, ink);
-            }
-        });
-    }
-    d.font = prev_font;
-
-    // 2. Subtle star-chart labels for nearby presets in the galaxy (nearest/clearest + hovered).
-    let overlaps = |r: Rect, list: &[Rect]| {
-        list.iter().any(|&(a, b, aw, ah)| {
-            r.0 < a + aw + 4. && r.0 + r.2 + 4. > a && r.1 < b + ah + 3. && r.1 + r.3 + 3. > b
-        })
-    };
-
-    // Draw hovered neighbor label first so it is ALWAYS guaranteed to be visible & unobstructed.
-    let mut order: Vec<(usize, Projected, bool)> = Vec::with_capacity(projected_neighbors.len());
-    if let Some(hi) = input.hovered_neighbor {
-        if let Some(&(_, p)) = projected_neighbors.iter().find(|&&(idx, _)| idx == hi) {
-            order.push((hi, p, true));
-        }
-    }
-    // Then nearest presets by similarity & proximity.
-    let mut rest: Vec<(usize, Projected)> = projected_neighbors
-        .iter()
-        .copied()
-        .filter(|&(idx, _)| input.hovered_neighbor != Some(idx))
-        .collect();
-    rest.sort_by_key(|a| a.0);
-    for (idx, p) in rest.into_iter().take(18) {
-        order.push((idx, p, false));
-    }
-
-    let mut placed_neighbors = 0usize;
-    for (idx, p, hovered) in order {
-        if !hovered && placed_neighbors >= 13 {
-            break;
-        }
-        // Keep labels inside the safe inner viewport margin.
-        if p.sx < bounds.0 + 16.
-            || p.sx > bounds.0 + bounds.2 - 16.
-            || p.sy < bounds.1 + 16.
-            || p.sy > bounds.1 + bounds.3 - 16.
-        {
-            continue;
-        }
-        let star = &neighbors[idx];
-        let size = if hovered { 12.5 } else { 10.5 };
-        let label_text = d.with_label_font(|d| d.fit_text(&star.name, 140., size).into_owned());
-        let tw = d.with_label_font(|d| d.text_width(&label_text, size));
-        let lh = if hovered { 29. } else { 15. };
-        let pw = if hovered {
-            let sub = neighbor_subtitle(star);
-            let sw = d.with_label_font(|d| d.text_width(&sub, 9.5));
-            tw.max(sw) + 12.
-        } else {
-            tw + 8.
-        };
-
-        // Try placing cleanly to the right, left, above, or below the star.
-        let candidates = [
-            (p.sx + 13., p.sy - lh * 0.5),
-            (p.sx - pw - 13., p.sy - lh * 0.5),
-            (p.sx - pw * 0.5, p.sy - lh - 12.),
-            (p.sx - pw * 0.5, p.sy + 14.),
-        ];
-        let chosen = candidates.into_iter().find_map(|(lx, ly)| {
-            let r = (
-                lx.clamp(bounds.0 + 8., bounds.0 + bounds.2 - pw - 8.),
-                ly.clamp(bounds.1 + 8., bounds.1 + bounds.3 - lh - 8.),
-                pw,
-                lh,
-            );
-            (hovered || !overlaps(r, &occupied_rects)).then_some(r)
-        });
-
-        let Some(r) = chosen else {
-            continue;
-        };
-        occupied_rects.push(r);
-        if !hovered {
-            placed_neighbors += 1;
-        }
-
-        let depth_alpha = (1.12 - (p.cz - 3.) / 12.).clamp(0.55, 0.95);
-        let col = if light {
-            darken(star.color, 0.50)
-        } else {
-            brighten(star.color, if hovered { 0.42 } else { 0.28 })
-        };
-
-        d.with_raw_colors(|d| {
-            if hovered {
-                let bg = if light {
-                    tint(rgb(248, 247, 244), 0.92)
-                } else {
-                    tint(rgb(10, 14, 24), 0.86)
-                };
-                d.rounded_rect(r.0, r.1, r.2, r.3, 5., bg);
-                d.outline_rounded(r.0, r.1, r.2, r.3, 5., tint(col, 0.58), 1.);
-                let prev = d.font;
-                d.font = input.bold_font;
-                d.text(r.0 + 6., r.1 + 13., &label_text, size, col);
-                d.font = prev;
-                let sub = neighbor_subtitle(star);
-                let sub_col = if light {
-                    tint(rgb(64, 74, 88), 0.90)
-                } else {
-                    tint(rgb(176, 188, 206), 0.85)
-                };
-                d.with_label_font(|d| d.text(r.0 + 6., r.1 + 24.5, &sub, 9.5, sub_col));
-            } else {
-                let bg = if light {
-                    tint(rgb(245, 243, 238), 0.58)
-                } else {
-                    tint(rgb(6, 9, 18), 0.46)
-                };
-                d.rounded_rect(r.0, r.1, r.2, r.3, 3.5, bg);
-                d.with_label_font(|d| {
-                    d.text(
-                        r.0 + 4.,
-                        r.1 + 11.2,
-                        &label_text,
-                        size,
-                        tint(col, depth_alpha),
-                    )
-                });
-            }
-        });
-    }
-
-    // 3. Subtle top-left current system astronomical title pill (functional status: preset name).
-    d.with_raw_colors(|d| {
-        let bg = if light {
-            tint(rgb(245, 243, 238), 0.78)
-        } else {
-            tint(rgb(8, 12, 22), 0.62)
-        };
-        let border = if light {
-            tint(MUTED, 0.30)
-        } else {
-            tint(SKY, 0.24)
-        };
-        d.rounded_rect(badge.0, badge.1, badge.2, badge.3, 5., bg);
-        d.outline_rounded(badge.0, badge.1, badge.2, badge.3, 5., border, 0.9);
-        raw_circle(
-            d,
-            badge.0 + 11.,
-            badge.1 + 12.,
-            3.2,
-            if light { darken(AQUA, 0.32) } else { AQUA },
-            true,
-            1.,
-        );
-        let prev = d.font;
-        d.font = input.bold_font;
-        d.text_middle(
-            badge.0 + 20.,
-            badge.1 + 12.2,
-            &sys_name,
-            12.5,
-            if light { rgb(28, 36, 48) } else { TEXT },
-        );
-        d.font = prev;
-    });
-}
-
-fn neighbor_subtitle(star: &NeighborStar) -> String {
-    let tags = program::tags_from_mask(star.tags);
-    if tags.is_empty() {
-        format!("{} · {:.1} ly", star.bank.label(), star.distance_ly)
-    } else {
-        let shown: Vec<&str> = tags.iter().take(2).map(String::as_str).collect();
-        format!("{} · {:.1} ly", shown.join(", "), star.distance_ly)
-    }
-}
-
 pub(crate) fn neighbor_tooltip(star: &NeighborStar) -> String {
     let tags = program::tags_from_mask(star.tags);
     let tag_part = if tags.is_empty() {
@@ -3261,6 +3639,518 @@ fn draw_warp_effect(d: &mut Draw, bounds: Rect, canvas: Rect, t: f32, accent: In
     d.c.restore();
 }
 
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn draw_procedural_galaxy_orb(
+    d: &mut Draw,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    profile: &GalaxyProfile,
+    time: f32,
+    light: bool,
+    alpha: f32,
+    hovered: bool,
+    active: bool,
+) {
+    if radius < 4. || alpha <= 1e-4 {
+        return;
+    }
+    let (scx, scy) = screen_xy(d, cx, cy);
+    let sr = radius * d.s;
+    let boost = if hovered { 1.24 } else if active { 1.12 } else { 1.0 };
+    let eff_alpha = (alpha * d.alpha_mul * boost).clamp(0., 1.);
+    let (st, ct) = profile.tilt.sin_cos();
+
+    // Soft glowing tilted elliptical nebula halo matching the galaxy's 3D orientation.
+    d.c.save();
+    if !light {
+        d.c.global_composite_operation(CompositeOperation::Lighter);
+    }
+    let disc_scale = if hovered { 1.48 } else { 1.32 };
+    gas_plume(
+        d,
+        cx,
+        cy,
+        radius * disc_scale * 1.18,
+        radius * disc_scale * 0.64,
+        profile.tilt,
+        tint(brighten(profile.primary_hue, 0.35), 0.48 * eff_alpha),
+        tint(profile.secondary_hue, 0.16 * eff_alpha),
+    );
+    gas_plume(
+        d,
+        cx,
+        cy,
+        radius * 0.62,
+        radius * 0.42,
+        profile.tilt,
+        tint(brighten(profile.primary_hue, 0.60), 0.56 * eff_alpha),
+        tint(profile.primary_hue, 0.18 * eff_alpha),
+    );
+
+    // Procedural star arms / rings / elliptical clusters scaled by patch richness.
+    let density_stars = 28 + ((profile.preset_count as f32).sqrt() * 8.5) as usize;
+    let max_stars = if sr > 48. { 128 } else { 76 };
+    let star_count = density_stars.clamp(28, max_stars);
+    let spin = time * (0.04 + 0.03 * hash_unit(profile.seed, 51));
+    for i in 0..star_count {
+        let u = hash_unit(profile.seed, 100 + i as u64);
+        let j1 = hash_unit(profile.seed, 300 + i as u64) - 0.5;
+        let j2 = hash_unit(profile.seed, 500 + i as u64) - 0.5;
+        let (lx, ly) = match profile.morphology {
+            GalaxyMorphology::Spiral { arms, twist } => {
+                let arm = (i % arms.max(2) as usize) as f32;
+                let r = (0.10 + 0.90 * u.powf(0.85)) * radius;
+                let ang = (arm / arms.max(2) as f32) * TAU + u * twist + j1 * 0.55 + spin;
+                (ang.cos() * r * 1.18, ang.sin() * r * 0.54 + j2 * radius * 0.08)
+            }
+            GalaxyMorphology::BarredSpiral { arms, bar_angle } => {
+                if i < star_count / 4 {
+                    let t = (u - 0.5) * 0.95 * radius;
+                    let (sb, cb) = (bar_angle + spin * 0.4).sin_cos();
+                    (
+                        t * cb + j1 * radius * 0.10,
+                        (t * sb + j2 * radius * 0.10) * 0.55,
+                    )
+                } else {
+                    let arm = (i % arms.max(2) as usize) as f32;
+                    let r = (0.28 + 0.72 * u) * radius;
+                    let ang = bar_angle
+                        + (arm / arms.max(2) as f32) * TAU
+                        + u * 2.55
+                        + j1 * 0.48
+                        + spin;
+                    (ang.cos() * r * 1.16, ang.sin() * r * 0.52)
+                }
+            }
+            GalaxyMorphology::RingNebula => {
+                let r = (0.48 + 0.44 * u + j2 * 0.14) * radius;
+                let ang = (i as f32 / star_count as f32) * TAU + j1 * 0.25 + spin * 0.8;
+                (ang.cos() * r * 1.12, ang.sin() * r * 0.58)
+            }
+            GalaxyMorphology::EllipticalCluster => {
+                let r = u.sqrt() * 0.92 * radius;
+                let ang = hash_unit(profile.seed, 700 + i as u64) * TAU + spin * 0.35;
+                (ang.cos() * r * 1.05, ang.sin() * r * 0.64)
+            }
+        };
+        let rx = cx + lx * ct - ly * st;
+        let ry = cy + lx * st + ly * ct;
+        let col = if i % 3 == 0 {
+            brighten(profile.primary_hue, 0.35)
+        } else if i % 3 == 1 {
+            profile.secondary_hue
+        } else {
+            brightness_ink(profile.mean_brightness)
+        };
+        let star_r = (0.75 + (1. - u) * 1.45) * (radius / 48.).clamp(0.65, 1.55);
+        let star_a = (0.28 + 0.62 * (1. - u * 0.7)) * eff_alpha;
+        let (px, py) = screen_xy(d, rx, ry);
+        let mut sp = Path::new();
+        sp.circle(px, py, star_r * d.s);
+        d.c.fill_path(&sp, &Paint::color(d.raw_color(tint(col, star_a))));
+    }
+
+    // Bright galactic core nucleus + subtle diffraction flare when active or hovered.
+    let mut core = Path::new();
+    core.circle(scx, scy, (sr * 0.15).clamp(2.2, 9.5));
+    d.c.fill_path(
+        &core,
+        &Paint::color(d.raw_color(tint(
+            brighten(profile.primary_hue, 0.72),
+            (0.88 * eff_alpha).clamp(0., 1.),
+        ))),
+    );
+    if hovered || active {
+        star_flare(
+            d,
+            cx,
+            cy,
+            (radius * if hovered { 0.82 } else { 0.58 }).clamp(12., 48.),
+            tint(brighten(profile.primary_hue, 0.45), (0.65 * eff_alpha).clamp(0., 1.)),
+            1.75,
+        );
+    }
+    d.c.restore();
+
+    if hovered || active {
+        let ring_col = if hovered {
+            brighten(profile.primary_hue, 0.42)
+        } else {
+            AQUA
+        };
+        let ring_rx = radius * if hovered { 1.24 } else { 1.12 };
+        let ring_ry = ring_rx * 0.58;
+        let mut ring = [(0., 0.); 37];
+        for (k, pt) in ring.iter_mut().enumerate() {
+            let a = (k as f32 / 36.) * TAU;
+            let ex = a.cos() * ring_rx;
+            let ey = a.sin() * ring_ry;
+            *pt = (cx + ex * ct - ey * st, cy + ex * st + ey * ct);
+        }
+        raw_poly(
+            d,
+            &ring,
+            tint(ring_col, if hovered { 0.76 } else { 0.46 }),
+            if hovered { 1.25 } else { 0.95 },
+        );
+        if hovered {
+            for side in [-1., 1.] {
+                let p0 = (cx + side * (ring_rx + 3.) * ct, cy + side * (ring_rx + 3.) * st);
+                let p1 = (cx + side * (ring_rx + 9.) * ct, cy + side * (ring_rx + 9.) * st);
+                raw_line(d, p0, p1, tint(ring_col, 0.85), 1.3);
+            }
+        }
+    }
+}
+
+fn draw_3d_record_overlay(
+    d: &mut Draw,
+    bounds: Rect,
+    cam: &Camera3D,
+    rec: RecordVisual,
+    hover_uv: Option<[f32; 2]>,
+    time: f32,
+    light: bool,
+) {
+    let pulse = 0.55 + 0.45 * (time * 5.2).sin();
+    let (ring_alpha, label) = match rec {
+        RecordVisual::Armed => (0.36 + 0.34 * pulse, "REC ARM".to_owned()),
+        RecordVisual::Recording(secs) => (0.88, format!("REC  {secs:.1} s")),
+    };
+    let ink = if light { darken(ROSE, 0.14) } else { ROSE };
+
+    // Pulsing rose boundary ring on the 3D ecliptic plane.
+    let mut ring = Vec::with_capacity(65);
+    for k in 0..=64 {
+        let a = k as f32 / 64. * TAU;
+        let uv = [0.5 + 0.52 * a.cos(), 0.5 + 0.52 * a.sin()];
+        if let Some(p) = cam.project_orbit(bounds, uv, 0.02) {
+            ring.push((p.sx, p.sy));
+        }
+    }
+    if ring.len() >= 3 {
+        raw_poly(d, &ring, tint(ink, ring_alpha * 0.25), 5.5);
+        raw_poly(d, &ring, tint(ink, ring_alpha), 1.6);
+    }
+
+    // Live rose target reticle on the ecliptic under the mouse while armed.
+    if let (RecordVisual::Armed, Some(uv)) = (rec, hover_uv) {
+        if let Some(p) = cam.project_orbit(bounds, uv, 0.06) {
+            let r = (10. * (p.scale / 210.)).clamp(7., 14.);
+            raw_circle(d, p.sx, p.sy, r, tint(ink, 0.42 + 0.38 * pulse), false, 1.3);
+            raw_circle(d, p.sx, p.sy, 2.5, ink, true, 1.);
+            raw_line(d, (p.sx - r - 4., p.sy), (p.sx - r + 2., p.sy), tint(ink, 0.72), 1.2);
+            raw_line(d, (p.sx + r - 2., p.sy), (p.sx + r + 4., p.sy), tint(ink, 0.72), 1.2);
+            raw_line(d, (p.sx, p.sy - r - 4.), (p.sx, p.sy - r + 2.), tint(ink, 0.72), 1.2);
+            raw_line(d, (p.sx, p.sy + r - 2.), (p.sx, p.sy + r + 4.), tint(ink, 0.72), 1.2);
+        }
+    }
+
+    // Crisp status badge tucked directly below the Solar/Galaxy HUD pill.
+    let bw = d.text_width(&label, 11.) + 26.;
+    let bh = 22.;
+    let bx = bounds.0 + bounds.2 * 0.5 - bw * 0.5;
+    let by = 108.;
+    d.with_raw_colors(|d| {
+        let bg = if light {
+            tint(rgb(252, 244, 246), 0.90)
+        } else {
+            tint(rgb(28, 10, 16), 0.84)
+        };
+        d.rounded_rect(bx, by, bw, bh, bh * 0.5, bg);
+        d.outline_rounded(bx, by, bw, bh, bh * 0.5, tint(ink, ring_alpha), 1.1);
+        let dot_a = match rec {
+            RecordVisual::Armed => 0.35 + 0.65 * pulse,
+            RecordVisual::Recording(_) => 1.0,
+        };
+        d.circle(bx + 11., by + bh * 0.5, 3.4, tint(ink, dot_a), true);
+        d.text_middle(bx + 20., by + bh * 0.5, &label, 11., ink);
+    });
+}
+
+#[expect(clippy::too_many_arguments)]
+fn draw_3d_orbit_ghost(
+    d: &mut Draw,
+    bounds: Rect,
+    cam: &Camera3D,
+    pad: &Pad,
+    bank: &Bank,
+    gravity: &[f32; SLOTS.len()],
+    amounts: &[f32; SLOTS.len()],
+    ghost_xy: [f32; 2],
+    live_xy: [f32; 2],
+    light: bool,
+) {
+    let g_wy = well_elevation(ghost_xy, pad, bank, gravity, amounts);
+    let l_wy = well_elevation(live_xy, pad, bank, gravity, amounts);
+    let Some(gp) = cam.project_orbit(bounds, ghost_xy, g_wy + 0.10) else {
+        return;
+    };
+    let col = if light { darken(GOLD, 0.20) } else { GOLD };
+    if let Some(lp) = cam.project_orbit(bounds, live_xy, l_wy + 0.10) {
+        let dist = (gp.sx - lp.sx).hypot(gp.sy - lp.sy);
+        if dist > 8. {
+            raw_line(d, (lp.sx, lp.sy), (gp.sx, gp.sy), tint(col, 0.36), 1.15);
+        }
+    }
+    let r = (7.2 * (gp.scale / 210.)).clamp(4.5, 10.);
+    raw_circle(d, gp.sx, gp.sy, r, tint(col, 0.62), false, 1.3);
+    raw_circle(d, gp.sx, gp.sy, 2.2, tint(brighten(col, 0.3), 0.78), true, 1.);
+}
+
+fn draw_zoom_streaks(
+    d: &mut Draw,
+    canvas: Rect,
+    focus: (f32, f32),
+    intensity: f32,
+    accent: Ink,
+    light: bool,
+) {
+    let max_r = canvas.2.hypot(canvas.3) * 0.56;
+    let col = if light { darken(accent, 0.24) } else { brighten(accent, 0.45) };
+    d.c.save();
+    if !light {
+        d.c.global_composite_operation(CompositeOperation::Lighter);
+    }
+    for i in 0..28 {
+        let h1 = hash_unit(0x5a00_9911, i);
+        let h2 = hash_unit(0x5a00_9911, i + 71);
+        let angle = h1 * TAU;
+        let r0 = max_r * (0.14 + 0.42 * h2);
+        let len = max_r * (0.09 + 0.16 * h1) * intensity;
+        let (sa, ca) = angle.sin_cos();
+        let p0 = (focus.0 + ca * r0, focus.1 + sa * r0);
+        let p1 = (focus.0 + ca * (r0 + len), focus.1 + sa * (r0 + len));
+        raw_line(d, p0, p1, tint(col, 0.24 * intensity * (0.5 + 0.5 * h2)), 1.15);
+    }
+    d.c.restore();
+}
+
+#[expect(clippy::too_many_arguments)]
+fn draw_intergalactic_atlas(
+    d: &mut Draw,
+    state: &GalaxyState,
+    bounds: Rect,
+    cam: &Camera3D,
+    input: &GalaxyRenderInput<'_>,
+    light: bool,
+    atlas_t: f32,
+    label_alpha: f32,
+) {
+    // Compute gentle 3D sway & subtle figure-eight binary interaction for very close galaxy pairs.
+    let mut world_positions: Vec<[f32; 3]> = state
+        .galaxies
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let p = g.atlas_world_pos;
+            let phase = hash_unit(g.seed, 91) * TAU;
+            let drift_x = (input.time * 0.14 + phase).sin() * 0.032;
+            let drift_y = (input.time * 0.11 + phase * 1.3 + i as f32).cos() * 0.024;
+            let drift_z = (input.time * 0.09 + phase * 0.7).sin() * 0.028;
+            [p[0] + drift_x, p[1] + drift_y, p[2] + drift_z]
+        })
+        .collect();
+    let mut close_pairs: Vec<(usize, usize, f32)> = Vec::new();
+    for i in 0..state.galaxies.len() {
+        for j in (i + 1)..state.galaxies.len() {
+            let a = state.galaxies[i].atlas_world_pos;
+            let b = state.galaxies[j].atlas_world_pos;
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let dz = b[2] - a[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist < 2.25 {
+                let proximity = (1. - dist / 2.25).clamp(0., 1.);
+                let t = input.time * (0.28 + 0.18 * proximity)
+                    + hash_unit(state.galaxies[i].seed ^ state.galaxies[j].seed, 63) * TAU;
+                // Subtle 3D figure-eight (Lissajous) binary dance at close range.
+                let amp = 0.065 * proximity;
+                let fx = t.sin() * amp;
+                let fy = (2. * t).sin() * 0.5 * amp;
+                let fz = t.cos() * 0.75 * amp;
+                world_positions[i][0] += fx;
+                world_positions[i][1] += fy;
+                world_positions[i][2] += fz;
+                world_positions[j][0] -= fx;
+                world_positions[j][1] -= fy;
+                world_positions[j][2] -= fz;
+                close_pairs.push((i, j, proximity));
+            }
+        }
+    }
+
+    let mut projected: Vec<(usize, Projected)> = world_positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pos)| Some((i, cam.project_world(bounds, pos)?)))
+        .collect();
+    if projected.is_empty() {
+        return;
+    }
+
+    let other_alpha = smoothstep(0.10, 0.58, atlas_t);
+    let web_alpha = smoothstep(0.28, 0.85, atlas_t);
+
+    // Faint curved intergalactic cosmic-web filaments linking neighboring galaxies.
+    if web_alpha > 1e-3 {
+        for a_idx in 0..projected.len() {
+            let (ia, pa) = projected[a_idx];
+            let ga = &state.galaxies[ia];
+            for &(ib, pb) in projected.iter().skip(a_idx + 1) {
+                let gb = &state.galaxies[ib];
+                let dx = world_positions[ia][0] - world_positions[ib][0];
+                let dy = world_positions[ia][1] - world_positions[ib][1];
+                let dz = world_positions[ia][2] - world_positions[ib][2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist < 2.65 {
+                    let focus =
+                        input.hovered_atlas == Some(ia) || input.hovered_atlas == Some(ib);
+                    let fade = (1. - dist / 2.65).clamp(0., 1.);
+                    let alpha = fade * web_alpha * if focus { 0.42 } else { 0.14 };
+                    let col = mix_ink(ga.primary_hue, gb.primary_hue, 0.5);
+                    let mid_x = (pa.sx + pb.sx) * 0.5;
+                    let mid_y = (pa.sy + pb.sy) * 0.5 - 12. * fade;
+                    let pts = [
+                        (pa.sx, pa.sy),
+                        (pa.sx * 0.5 + mid_x * 0.5, pa.sy * 0.5 + mid_y * 0.5),
+                        (mid_x, mid_y),
+                        (pb.sx * 0.5 + mid_x * 0.5, pb.sy * 0.5 + mid_y * 0.5),
+                        (pb.sx, pb.sy),
+                    ];
+                    d.poly(&pts, tint(col, alpha), if focus { 1.35 } else { 0.9 });
+                }
+            }
+        }
+        // Subtle 3D tidal star stream bridging very close interacting galaxies.
+        d.c.save();
+        if !light {
+            d.c.global_composite_operation(CompositeOperation::Lighter);
+        }
+        for &(ia, ib, prox) in &close_pairs {
+            let (Some((_, pa)), Some((_, pb))) = (
+                projected.iter().find(|&&(i, _)| i == ia),
+                projected.iter().find(|&&(i, _)| i == ib),
+            ) else {
+                continue;
+            };
+            let col = mix_ink(state.galaxies[ia].primary_hue, state.galaxies[ib].primary_hue, 0.5);
+            let dx = pb.sx - pa.sx;
+            let dy = pb.sy - pa.sy;
+            let nx = -dy * 0.14;
+            let ny = dx * 0.14;
+            let mut stream = [(0., 0.); 17];
+            for (k, pt) in stream.iter_mut().enumerate() {
+                let u = k as f32 / 16.;
+                let wave = (u * TAU).sin() * (0.65 + 0.35 * (input.time * 0.45).sin());
+                *pt = (
+                    pa.sx + dx * u + nx * wave,
+                    pa.sy + dy * u + ny * wave,
+                );
+            }
+            raw_poly(
+                d,
+                &stream,
+                tint(brighten(col, 0.3), web_alpha * prox * if light { 0.18 } else { 0.30 }),
+                1.6,
+            );
+            for k in 0..5 {
+                let u = ((k as f32 / 5.) + input.time * 0.05).fract();
+                let wave = (u * TAU).sin();
+                let sx = pa.sx + dx * u + nx * wave;
+                let sy = pa.sy + dy * u + ny * wave;
+                raw_circle(
+                    d,
+                    sx,
+                    sy,
+                    1.2,
+                    tint(brighten(col, 0.5), web_alpha * prox * 0.55),
+                    true,
+                    1.,
+                );
+            }
+        }
+        d.c.restore();
+    }
+
+    // Back-to-front depth sort (larger cz = farther away).
+    projected.sort_by(|a, b| b.1.cz.total_cmp(&a.1.cz));
+
+    let bg_cx = bounds.0 + bounds.2 * 0.5;
+    let bg_cy = bounds.1 + bounds.3 * 0.45;
+    let bg_r = bounds.2.min(bounds.3) * 0.52;
+
+    for &(idx, proj) in &projected {
+        let g = &state.galaxies[idx];
+        let dragging_this = input.dragging_bank == Some(idx);
+        let hovered = !dragging_this && input.hovered_atlas == Some(idx) && atlas_t > 0.75;
+        let active = &g.bank == input.active_bank;
+        let atlas_r = atlas_radius(g, proj.scale);
+        let depth_alpha = (1. - (proj.cz - 3.5) / 14.).clamp(0.45, 1.0);
+
+        let (draw_x, draw_y, draw_r, draw_a) = if active {
+            // Seamlessly morph between enveloping deep-background galaxy (atlas_t = 0)
+            // and crisp Atlas orb (atlas_t = 1).
+            let sx = bg_cx + (proj.sx - bg_cx) * atlas_t;
+            let sy = bg_cy + (proj.sy - bg_cy) * atlas_t;
+            let r = bg_r + (atlas_r - bg_r) * atlas_t;
+            let a = (0.24 + (depth_alpha - 0.24) * atlas_t).clamp(0.24, 1.0);
+            (sx, sy, r, a)
+        } else {
+            if other_alpha <= 1e-3 {
+                continue;
+            }
+            (proj.sx, proj.sy, atlas_r, depth_alpha * other_alpha)
+        };
+
+        if dragging_this {
+            // Darken and softly diffuse the origin galaxy while it is being dragged so
+            // it never looks like two identical galaxies on screen.
+            gas_plume(
+                d,
+                draw_x,
+                draw_y,
+                draw_r * 1.48,
+                draw_r * 0.84,
+                g.tilt,
+                tint(darken(g.primary_hue, 0.55), 0.26 * draw_a),
+                tint(darken(g.secondary_hue, 0.65), 0.08 * draw_a),
+            );
+            gas_plume(
+                d,
+                draw_x,
+                draw_y,
+                draw_r * 0.88,
+                draw_r * 0.54,
+                g.tilt,
+                tint(darken(g.primary_hue, 0.45), 0.20 * draw_a),
+                tint(darken(g.primary_hue, 0.70), 0.04 * draw_a),
+            );
+            continue;
+        }
+
+        draw_procedural_galaxy_orb(
+            d,
+            draw_x,
+            draw_y,
+            draw_r,
+            g,
+            input.time,
+            light,
+            draw_a,
+            hovered,
+            active && atlas_t > 0.35,
+        );
+    }
+    if label_alpha > 1e-3 && !input.hud.panels.clear {
+        let before = d.alpha_mul;
+        d.alpha_mul *= label_alpha;
+        atlas::labels(d, state, bounds, &projected, input);
+        d.alpha_mul = before;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Unit Tests
 // -----------------------------------------------------------------------------
@@ -3307,9 +4197,26 @@ mod tests {
     }
 
     #[test]
+    fn neighbor_preview_never_expands_the_click_target() {
+        let mut state = GalaxyState::default();
+        state.ensure_catalog("Solar veil", &Browser::default());
+        state.neighbors.truncate(1);
+        state.neighbors[0].world_pos = [0.; 3];
+        state.neighbors[0].similarity = 0.;
+        let p = state.sky_camera().project_world(WIDE_ORBIT, [0.; 3]).unwrap();
+        let hover = |dx| state.neighbor_hover(WIDE_ORBIT, p.sx + dx, p.sy);
+        assert_eq!(hover(60.), None);
+        assert_eq!(hover(35.), Some((0, 0.25)));
+        assert!((0.49..=0.5).contains(&hover(11.1).unwrap().1));
+        assert_eq!(state.hit_neighbor(WIDE_ORBIT, p.sx + 11.1, p.sy), None);
+        assert_eq!(hover(11.), Some((0, 1.)));
+        assert_eq!(state.hit_neighbor(WIDE_ORBIT, p.sx + 11., p.sy), Some(0));
+    }
+
+    #[test]
     fn galaxy_neighbors_exclude_active_preset_and_stay_outside_heliosphere() {
         let mut state = GalaxyState::default();
-        state.ensure_neighbors("Solar veil", &[]);
+        state.ensure_catalog("Solar veil", &Browser::default());
         let stars = state.neighbors();
         assert_eq!(stars.len(), MAX_NEIGHBORS);
         assert!(stars.iter().all(|s| !s.name.eq_ignore_ascii_case("Solar veil")));
@@ -3324,13 +4231,40 @@ mod tests {
     }
 
     #[test]
+    fn procedural_galaxies_generate_organically_for_banks_and_recents() {
+        let mut state = GalaxyState::default();
+        let banks = vec![
+            PresetBank::All,
+            PresetBank::Recents,
+            PresetBank::Favourites,
+            PresetBank::Factory("Tableau"),
+            PresetBank::Factory("Pads"),
+            PresetBank::User,
+        ];
+        let mut browser = Browser::default();
+        browser.banks = banks.clone();
+        state.ensure_catalog("Initial sound", &browser);
+        assert_eq!(state.galaxies.len(), banks.len());
+        // Verify galaxies are well-separated in 3D space (not collapsed or grid-identical).
+        for i in 0..state.galaxies.len() {
+            for j in (i + 1)..state.galaxies.len() {
+                let a = state.galaxies[i].atlas_world_pos;
+                let b = state.galaxies[j].atlas_world_pos;
+                let dist = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                assert!(dist > 0.8, "galaxies {i} and {j} overlap: dist={dist}");
+            }
+        }
+    }
+
+    #[test]
     fn camera_orbit_and_zoom_respect_safe_clamps() {
         let mut cam = Camera3D::default();
         cam.orbit_by(2000., 5000.);
         assert!(cam.pitch <= MAX_PITCH && cam.pitch >= MIN_PITCH);
-        assert!(cam.yaw >= -PI && cam.yaw <= PI);
-        cam.orbit_by(0., -10000.);
+        assert!(cam.yaw.abs() <= MAX_YAW + 1e-5);
+        cam.orbit_by(-4000., -10000.);
         assert!((cam.pitch - MIN_PITCH).abs() < 1e-5);
+        assert!((cam.yaw + MAX_YAW).abs() < 1e-5);
         for _ in 0..40 {
             cam.zoom_by(10.);
         }
@@ -3342,76 +4276,73 @@ mod tests {
     }
 
     #[test]
-    fn glacial_parallax_lags_builds_momentum_on_reversals_and_overshoots_widely() {
+    fn galaxy_sizes_scale_by_patch_count_with_clamping() {
+        let make = |count: usize| GalaxyProfile {
+            bank: PresetBank::User,
+            seed: 42,
+            morphology: GalaxyMorphology::EllipticalCluster,
+            primary_hue: AQUA,
+            secondary_hue: SKY,
+            mean_brightness: 0.5,
+            preset_count: count,
+            atlas_world_pos: [0., 0., -4.],
+            tilt: 0.,
+        };
+        let r0 = atlas_radius(&make(0), 200.);
+        let r5 = atlas_radius(&make(5), 200.);
+        let r40 = atlas_radius(&make(40), 200.);
+        let r200 = atlas_radius(&make(200), 200.);
+        let r10000 = atlas_radius(&make(10_000), 200.);
+        assert!(r0 >= 16., "empty galaxy stays visible and clickable: {r0}");
+        assert!(r5 > r0 + 4., "5-patch galaxy should be larger than empty: {r5} vs {r0}");
+        assert!(r40 > r5 + 4., "40-patch galaxy should be larger than 5-patch: {r40} vs {r5}");
+        assert!(r200 > r40 + 4., "200-patch galaxy should be larger than 40-patch: {r200} vs {r40}");
+        assert!(
+            (r10000 - r200).abs() < 1.0 && r10000 <= 86.,
+            "huge patch counts clamp cleanly: r200={r200}, r10000={r10000}"
+        );
+    }
+
+    #[test]
+    fn cinematic_parallax_is_heavy_sluggish_and_non_oscillatory() {
         let dt = 1. / 60.;
         let mut g = GalaxyState::default();
-        // Enter at center then move to right edge (+1.0).
-        g.step_parallax([0., 0.], true, dt);
+        // Rapid jump to right edge (+1.0): first 0.5s should barely budge (heavy inertia).
         for _ in 0..30 {
-            // First 0.5s: response should still be glacially slow (far behind +1.0).
-            g.step_parallax([1., 0.], true, dt);
+            g.step_parallax([1., 0.], dt);
         }
         assert!(
-            g.parallax[0] > 0.01 && g.parallax[0] < 0.35,
-            "expected glacial initial lag at 0.5s, got {}",
+            g.parallax[0] > 0.001 && g.parallax[0] < 0.06,
+            "expected very sluggish initial response at 0.5s, got {}",
             g.parallax[0]
         );
-        // Continue holding +1.0 until elastic overshoot peaks.
-        let mut peak_step = g.parallax[0];
-        for _ in 0..300 {
-            g.step_parallax([1., 0.], true, dt);
-            peak_step = peak_step.max(g.parallax[0]);
+        // Holding +1.0 for 20s settles smoothly near +1.0 with practically zero overshoot.
+        let mut peak = 0.0f32;
+        for _ in 0..1200 {
+            g.step_parallax([1., 0.], dt);
+            peak = peak.max(g.parallax[0]);
+            assert!(g.parallax_vel[0].abs() <= PARALLAX_MAX_VEL + 1e-5);
         }
         assert!(
-            peak_step > 1.25,
-            "expected wide elastic overshoot past +1.0, got peak {peak_step}"
+            peak <= 1.01,
+            "cinematic pan should not bounce past target, got peak {peak}"
+        );
+        assert!(
+            (g.parallax[0] - 1.0).abs() < 0.04,
+            "expected smooth settle near +1.0, got {}",
+            g.parallax[0]
         );
 
-        // Now test rapid direction reversals building momentum and wider elasticity.
-        let mut g_rev = GalaxyState::default();
-        g_rev.step_parallax([-0.8, 0.], true, dt);
-        for step in 0..40 {
-            let t = step as f32 / 39.;
-            g_rev.step_parallax([-0.8 + 1.6 * t, 0.], true, dt);
-        }
-        let mom_before = g_rev.parallax_momentum;
-        let pos_at_turn = g_rev.parallax[0];
-        // Reverse sharply back to -0.8.
-        let mut max_right_lag = pos_at_turn;
-        let mut max_left_swing = 0.0f32;
-        for step in 0..36 {
-            let t = step as f32 / 35.;
-            g_rev.step_parallax([0.8 - 1.6 * t, 0.], true, dt);
-            max_right_lag = max_right_lag.max(g_rev.parallax[0]);
+        // Quick mouse flick back and forth should barely disturb the heavy camera.
+        let mut g_flick = GalaxyState::default();
+        for step in 0..18 {
+            let target = if step < 9 { 1.0 } else { -1.0 };
+            g_flick.step_parallax([target, 0.], dt);
         }
         assert!(
-            g_rev.parallax_momentum > mom_before + 0.15,
-            "direction reversal should build momentum: before={mom_before}, after={}",
-            g_rev.parallax_momentum
-        );
-        // Lag-behind: camera continues drifting right even after mouse reverses left.
-        assert!(
-            max_right_lag > pos_at_turn + 0.05,
-            "expected lag-behind carry-through right after reversal: start={pos_at_turn}, peak={max_right_lag}"
-        );
-        // Then swings widely past -0.8 on the rebound.
-        for _ in 0..360 {
-            g_rev.step_parallax([-0.8, 0.], true, dt);
-            max_left_swing = max_left_swing.min(g_rev.parallax[0]);
-        }
-        assert!(
-            max_left_swing < -1.15,
-            "expected wide elastic rebound past -0.8, got {max_left_swing}"
-        );
-        // Eventually settles cleanly toward -0.8 with finite state.
-        for _ in 0..1800 {
-            g_rev.step_parallax([-0.8, 0.], true, dt);
-        }
-        assert!(
-            (g_rev.parallax[0] - (-0.8)).abs() < 0.05 && g_rev.parallax_vel[0].abs() < 0.05,
-            "expected stable settle at -0.8, got pos={} vel={}",
-            g_rev.parallax[0],
-            g_rev.parallax_vel[0]
+            g_flick.parallax[0].abs() < 0.03,
+            "quick cursor flick should barely move heavy camera, got {}",
+            g_flick.parallax[0]
         );
     }
 
@@ -3432,6 +4363,29 @@ mod tests {
         assert!(
             d_near > d_mid * 2.5 && d_mid > d_far * 2.0,
             "expected strong depth parallax separation: far={d_far:.1}, mid={d_mid:.1}, near={d_near:.1}"
+        );
+    }
+
+    #[test]
+    fn solar_to_galaxy_transition_eases_in_out_and_redirects_smoothly() {
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 1e-5);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+        assert!(ease_in_out_cubic(0.25) < 0.25, "ease-in should start slower than linear");
+        assert!(ease_in_out_cubic(0.75) > 0.75, "ease-out should decelerate near end");
+
+        let mut g = GalaxyState::default();
+        assert_eq!(g.atlas_progress(false), 0.0);
+        assert_eq!(g.atlas_progress(true), 1.0);
+        g.start_atlas_transition(true);
+        assert!(g.atlas_animating());
+        let p0 = g.atlas_progress(true);
+        assert!((0.0..=1.0).contains(&p0));
+        g.start_atlas_transition(false);
+        let p1 = g.atlas_progress(false);
+        assert!(
+            (p1 - p0).abs() < 0.15,
+            "mid-flight redirect should start smoothly from current progress: p0={p0}, p1={p1}"
         );
     }
 }

@@ -81,6 +81,9 @@ impl Patch {
     // Audition and commit use the same depth. A source dropped on the
     // upper limit of a pad must have room to move into the shape.
     pub fn drop_depth(&self, key: usize) -> f32 {
+        if key == AMP_LINK {
+            return if self.knobs[key] > 0.5 { -self.knobs[key] } else { 1. - self.knobs[key] };
+        }
         let pad_axis = matches!(
             key,
             22 | 24 | 26 | 48 | BLEND_X | BLEND_Y | MODE | MODE2 | MODE3
@@ -429,6 +432,7 @@ impl Shared {
         gate: bool,
         dt: f32,
         fade_s: f32,
+        orbit_manual: Option<[f32; 2]>,
         settings: &Settings,
         right: bool,
         input_mod: [f32; 2],
@@ -479,8 +483,15 @@ impl Shared {
             .pad
             .advance(self.orbit, dt, orbit_k, settings.bpm);
         let orbit_xy = if mixer.orbit {
-            let base_xy = settings.design.pad.base_xy(orbit_k, self.orbit, self.note);
-            let glide_xy = self.orbit_glide.step(base_xy, dt, fade_s);
+            let glide_xy = self.orbit_glide.step_orbit(
+                &settings.design.pad,
+                orbit_k,
+                self.orbit,
+                self.note,
+                orbit_manual,
+                dt,
+                fade_s,
+            );
             let [jx, jy] =
                 crate::studio::Pad::jitter_offset(self.orbit, self.note, orbit_k[209]);
             let xy = [glide_xy[0] + jx, glide_xy[1] + jy];
@@ -545,11 +556,10 @@ impl Shared {
             lfo.advance(phase, dt * hz);
         }
         let k = &self.drivers;
+        let speeds = crate::voice::contour_speeds(k, dt);
         for (i, envelope) in self.envelopes.iter_mut().enumerate() {
             if i != 0 || gate || envelope.level > 0. {
-                let a = ADSR[i];
-                let speed = [a, a + 1, a + 3].map(|key| dt / seconds(k[key]));
-                envelope.advance(speed, k[a + 2]);
+                envelope.advance(i, &speeds, k, dt);
             }
         }
     }
@@ -642,7 +652,7 @@ fn is_eco_dest(i: usize) -> bool {
 }
 
 fn is_adsr_dest(i: usize) -> bool {
-    ADSR.iter().any(|&a| i == a || i == a + 1 || i == a + 3)
+    CONTOURS.iter().any(|&a| i == a || i == a + 1 || i == a + 3)
 }
 
 fn is_osc_dest(osc: usize, i: usize) -> bool {

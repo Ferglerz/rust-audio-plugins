@@ -18,29 +18,6 @@ pub(crate) fn clamp_scale(scale: f64) -> Option<f64> {
     (scale.is_finite() && (MIN_SCALE..=MAX_SCALE).contains(&scale)).then_some(scale)
 }
 
-/// Fit both host dimensions, including windows smaller than the resize handle's
-/// preferred minimum. Rejecting those sizes leaves an oversized, clipped editor.
-/// `window` is measured before user scaling, as reported by Vizia.
-pub(crate) fn scale_from_host_resize(
-    artwork: (u32, u32),
-    window: (u32, u32),
-    user_scale: f64,
-) -> Option<f64> {
-    if artwork.0 == 0
-        || artwork.1 == 0
-        || window.0 == 0
-        || window.1 == 0
-        || !user_scale.is_finite()
-        || user_scale <= 0.0
-    {
-        return None;
-    }
-    let fit = (f64::from(window.0) / f64::from(artwork.0))
-        .min(f64::from(window.1) / f64::from(artwork.1));
-    let scale = user_scale * fit;
-    (scale.is_finite() && scale > 0.0).then_some(scale)
-}
-
 pub(crate) fn load_scale(plugin_id: &str) -> Option<f64> {
     let path = scale_path(plugin_id)?;
     let text = fs::read_to_string(path).ok()?;

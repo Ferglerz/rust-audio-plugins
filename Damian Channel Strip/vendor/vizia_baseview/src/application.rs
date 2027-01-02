@@ -150,6 +150,8 @@ where
 
 pub(crate) struct ApplicationRunner {
     context: Context,
+    #[cfg(target_os = "macos")]
+    fullscreen: bool,
     pub(crate) keyboard: crate::keyboard::TextInputKeyboard,
     should_redraw: bool,
 
@@ -181,6 +183,8 @@ impl ApplicationRunner {
 
         ApplicationRunner {
             keyboard,
+            #[cfg(target_os = "macos")]
+            fullscreen: false,
             should_redraw: true,
 
             use_system_scaling,
@@ -195,6 +199,13 @@ impl ApplicationRunner {
     /// Handle all reactivity within a frame. The window instance is used to resize the window when
     /// needed.
     pub fn on_frame_update(&mut self, window: &mut Window) {
+        #[cfg(target_os = "macos")]
+        if let Some(request) = self.context.data::<crate::Fullscreen>() {
+            if request.active() != self.fullscreen {
+                self.fullscreen = window.set_fullscreen(request.active());
+                request.set(self.fullscreen);
+            }
+        }
         let mut cx = BackendContext::new_with_event_manager(&mut self.context);
 
         while let Some(event) = queue_get() {
@@ -216,10 +227,20 @@ impl ApplicationRunner {
             // The user scale factor is not part of the HiDPI scaling, so baseview should treat it
             // as part of our logical size. This call with trigger a baseview window resize event,
             // where the actual stored sizes are updated.
-            window.resize(baseview::Size {
+            let size = baseview::Size {
                 width: self.current_window_size.width as f64 * self.current_user_scale_factor,
                 height: self.current_window_size.height as f64 * self.current_user_scale_factor,
-            });
+            };
+            // A fit can leave the physical rectangle unchanged. In that case
+            // no further native resize event will arrive to refresh the DPI.
+            cx.set_scale_factor(self.window_scale_factor * self.current_user_scale_factor);
+            cx.set_window_size(
+                (size.width.round() * self.window_scale_factor) as f32,
+                (size.height.round() * self.window_scale_factor) as f32,
+            );
+            *cx.window_size() = self.current_window_size;
+            cx.needs_refresh();
+            window.resize(size);
         }
 
         // Force restyle on every frame for baseview backend to avoid style inheritance issues
@@ -414,6 +435,8 @@ impl ApplicationRunner {
                         *cx.window_size() = self.current_window_size;
                     } else {
                         self.current_window_size = *cx.window_size();
+                        let size = window_info.logical_size();
+                        cx.send_event(Event::new(crate::HostBounds(size.width, size.height)));
                     }
 
                     cx.needs_refresh();

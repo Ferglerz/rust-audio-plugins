@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::array;
 
 pub const FX: usize = 90;
-pub const UNITS: usize = 17;
+pub const UNITS: usize = 15;
 pub const STRIDE: usize = 7;
 pub const GLIDE: usize = FX + 7 * STRIDE;
 pub const INPUT_BASE: usize = GLIDE + 1;
@@ -71,7 +71,46 @@ pub const BODY_B_MATERIAL: usize = NOISE_END + 6;
 pub const BODY_B_TUNE: usize = NOISE_END + 7;
 pub const BODY_COUPLING: usize = NOISE_END + 8;
 pub const BODY_COUPLING_PRESS: usize = NOISE_END + 9;
-pub const N: usize = BODY_COUPLING_PRESS + 1;
+pub const EQ_BASE: usize = BODY_COUPLING_PRESS + 1;
+pub const BUS_EQ_PRE: usize = EQ_BASE;
+pub const BUS_EQ_POST: usize = EQ_BASE + STRIDE;
+pub const DELAY_PRE_EQ: usize = EQ_BASE + 2 * STRIDE;
+pub const REVERB_PRE_EQ: usize = EQ_BASE + 3 * STRIDE;
+pub const EQ_END: usize = EQ_BASE + 4 * STRIDE;
+pub const AMP_LINK: usize = EQ_END;
+pub const LINK_ADSR: usize = AMP_LINK + 1;
+pub const N: usize = LINK_ADSR + 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EqBus {
+    PreFx,
+    PostFx,
+    DelayPre,
+    ReverbPre,
+}
+
+pub const fn eq_base(slot: EqBus) -> usize {
+    match slot {
+        EqBus::PreFx => BUS_EQ_PRE,
+        EqBus::PostFx => BUS_EQ_POST,
+        EqBus::DelayPre => DELAY_PRE_EQ,
+        EqBus::ReverbPre => REVERB_PRE_EQ,
+    }
+}
+
+pub fn eq_parameter(key: usize) -> Option<(EqBus, usize)> {
+    if !(EQ_BASE..EQ_END).contains(&key) {
+        return None;
+    }
+    let offset = key - EQ_BASE;
+    let slot = match offset / STRIDE {
+        0 => EqBus::PreFx,
+        1 => EqBus::PostFx,
+        2 => EqBus::DelayPre,
+        _ => EqBus::ReverbPre,
+    };
+    Some((slot, offset % STRIDE))
+}
 
 pub const fn matrix_key(group: usize, to: usize, from: usize) -> usize {
     if to == 3 {
@@ -272,6 +311,14 @@ pub const ORBIT_MOTION_SOURCES: [usize; 6] = [
 ];
 pub const AMP_SOURCES: [usize; 4] = [2, 5, 6, ENV4_SOURCE];
 pub const ADSR: [usize; 4] = [ATTACK, ENV2, ENV2 + 4, 276];
+pub const CONTOURS: [usize; 5] = [ADSR[0], ADSR[1], ADSR[2], ADSR[3], LINK_ADSR];
+
+/// Edit the shared contour only at the linked endpoint. Modulation never
+/// changes the edit target under a gesture.
+pub fn editing_linked(k: &[f32; N]) -> bool {
+    k[AMP_LINK] >= 1. - f32::EPSILON
+}
+
 #[cfg(test)]
 pub fn link_adsr<T: Copy>(k: &mut [T; N]) {
     for start in ADSR.into_iter().skip(1) {
@@ -362,7 +409,7 @@ pub fn voice_value(count: usize) -> f32 {
     (count.clamp(1, 16) - 1) as f32 / 15.
 }
 
-pub const GROUPS: [(usize, &str); 53] = [
+pub const GROUPS: [(usize, &str); 56] = [
     (0, "Osc A"),
     (14, "A · Sampler"),
     (28, "A · Additive / scan"),
@@ -384,40 +431,43 @@ pub const GROUPS: [(usize, &str); 53] = [
     (217, "LFOs · Envelopes"),
     (235, "Macros"),
     (249, "Scene Orbit"),
-    (256, "Resonance"),
-    (275, "A · Drift"),
-    (282, "Waveshaper points"),
-    (291, "Cross modulation"),
-    (319, "Chorus"),
-    (326, "Phaser"),
-    (333, "Flanger"),
-    (340, "Delay"),
-    (347, "Reverb"),
-    (354, "EQ"),
-    (361, "Compressor"),
-    (368, "A · Intervals"),
-    (372, "B · Intervals"),
-    (378, "C · Intervals"),
-    (384, "B · Drift"),
-    (391, "C · Drift"),
-    (398, "Audio input"),
-    (407, "Sidechain comp"),
-    (414, "Vocoder"),
-    (421, "Spectral"),
-    (428, "Waveshaper"),
-    (435, "J Chorus"),
-    (442, "Stereoizer"),
-    (449, "Pad Halo"),
-    (456, "Vintage"),
-    (463, "Sympathy"),
-    (470, "Sustainer"),
-    (477, "A · Wave / tracking"),
-    (480, "B · Wave / tracking"),
-    (483, "C · Wave / tracking"),
-    (486, "Osc symmetry"),
-    (489, "Noise modulation"),
+    (255, "Resonance"),
+    (274, "A · Drift"),
+    (281, "Waveshaper points"),
+    (290, "Cross modulation"),
+    (318, "Chorus"),
+    (325, "Phaser"),
+    (332, "Flanger"),
+    (339, "Delay"),
+    (346, "Reverb"),
+    (353, "Compressor"),
+    (360, "A · Intervals"),
+    (364, "B · Intervals"),
+    (370, "C · Intervals"),
+    (376, "B · Drift"),
+    (383, "C · Drift"),
+    (390, "Audio input"),
+    (399, "Sidechain comp"),
+    (406, "Vocoder"),
+    (413, "Spectral"),
+    (420, "Waveshaper"),
+    (427, "Stereoizer"),
+    (434, "Pad Halo"),
+    (441, "Vintage"),
+    (448, "Sympathy"),
+    (455, "Sustainer"),
+    (462, "A · Wave / tracking"),
+    (465, "B · Wave / tracking"),
+    (468, "C · Wave / tracking"),
+    (471, "Osc symmetry"),
+    (474, "Noise modulation"),
+    (495, "Pre-FX EQ"),
+    (502, "Post-FX EQ"),
+    (509, "Delay Pre EQ"),
+    (516, "Reverb Pre EQ"),
+    (523, "Amp envelope link"),
 ];
-pub const DESTINATIONS: [usize; 509] = [
+pub const DESTINATIONS: [usize; 528] = [
     // Osc A
     0, 1, 3, 4, 49, 50, 51, 52, 53, 21, 22, 322, 175, 146,
     // A · Sampler
@@ -480,28 +530,31 @@ pub const DESTINATIONS: [usize; 509] = [
     111, 112, 113, 114, 115, 116, 117,
     // Reverb
     118, 119, 120, 121, 122, 123, 124,
-    // EQ
-    125, 126, 127, 128, 129, 130, 131,
     // Compressor
-    132, 133, 134, 135, 136, 137, 138,
+    125, 126, 127, 128, 129, 130, 131,
     // Oscillator intervals and drift
     416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434,
     435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445,
     // Audio input
     140, 141, 142, 143, IN_THRU_LEVEL, 144, 145, 449, 450,
     // Sidechain comp
-    451, 452, 453, 454, 455, 456, 457,
+    132, 133, 134, 135, 136, 137, 138,
     // Vocoder
-    458, 459, 460, 461, 462, 463, 464,
+    451, 452, 453, 454, 455, 456, 457,
     // Spectral
+    458, 459, 460, 461, 462, 463, 464,
+    // Waveshaper
     465, 466, 467, 468, 469, 470, 471,
-    472, 473, 474, 475, 476, 477, 478, // Waveshaper
-    479, 480, 481, 482, 483, 484, 485, // J Chorus
-    486, 487, 488, 489, 490, 491, 492, // Stereoizer
-    493, 494, 495, 496, 497, 498, 499, // Pad Halo
-    500, 501, 502, 503, 504, 505, 506, // Vintage
-    507, 508, 509, 510, 511, 512, 513, // Sympathy
-    514, 515, 516, 517, 518, 519, 520, // Sustainer
+    // Stereoizer
+    472, 473, 474, 475, 476, 477, 478,
+    // Pad Halo
+    479, 480, 481, 482, 483, 484, 485,
+    // Vintage
+    486, 487, 488, 489, 490, 491, 492,
+    // Sympathy
+    493, 494, 495, 496, 497, 498, 499,
+    // Sustainer
+    500, 501, 502, 503, 504, 505, 506,
     WAVE_X[0], WAVE_Y[0], OSC_TRACK[0], WAVE_X[1], WAVE_Y[1], OSC_TRACK[1], WAVE_X[2], WAVE_Y[2],
     OSC_TRACK[2], // Oscillator wave blends and keyboard tracking
     OSC_SYMMETRY[0], OSC_SYMMETRY[1], OSC_SYMMETRY[2], // Oscillator symmetry
@@ -509,6 +562,19 @@ pub const DESTINATIONS: [usize; 509] = [
     NOISE_FM, NOISE_FM + 1, NOISE_FM + 2, NOISE_FM + 3, NOISE_FM + 4, NOISE_FM + 5, NOISE_FM + 6, // Noise FM
     NOISE_RING, NOISE_RING + 1, NOISE_RING + 2, NOISE_RING + 3, NOISE_RING + 4, NOISE_RING + 5,
     NOISE_RING + 6, // Noise Ring
+    // Pre-FX EQ
+    BUS_EQ_PRE, BUS_EQ_PRE + 1, BUS_EQ_PRE + 2, BUS_EQ_PRE + 3, BUS_EQ_PRE + 4, BUS_EQ_PRE + 5,
+    BUS_EQ_PRE + 6,
+    // Post-FX EQ
+    BUS_EQ_POST, BUS_EQ_POST + 1, BUS_EQ_POST + 2, BUS_EQ_POST + 3, BUS_EQ_POST + 4,
+    BUS_EQ_POST + 5, BUS_EQ_POST + 6,
+    // Delay Pre EQ
+    DELAY_PRE_EQ, DELAY_PRE_EQ + 1, DELAY_PRE_EQ + 2, DELAY_PRE_EQ + 3, DELAY_PRE_EQ + 4,
+    DELAY_PRE_EQ + 5, DELAY_PRE_EQ + 6,
+    // Reverb Pre EQ
+    REVERB_PRE_EQ, REVERB_PRE_EQ + 1, REVERB_PRE_EQ + 2, REVERB_PRE_EQ + 3, REVERB_PRE_EQ + 4,
+    REVERB_PRE_EQ + 5, REVERB_PRE_EQ + 6,
+    AMP_LINK, LINK_ADSR, LINK_ADSR + 1, LINK_ADSR + 2, LINK_ADSR + 3,
 ];
 pub const CHANNEL: [usize; N] = {
     let mut slots = [usize::MAX; N];
@@ -645,13 +711,6 @@ pub const NAMES: [&str; N] = [
     "Reverb pre-delay",
     "Reverb mix",
     "Reverb power",
-    "EQ bass",
-    "EQ frequency",
-    "EQ gain",
-    "EQ Q",
-    "EQ treble",
-    "EQ mix",
-    "EQ power",
     "Comp threshold",
     "Comp ratio",
     "Comp attack",
@@ -659,6 +718,13 @@ pub const NAMES: [&str; N] = [
     "Comp makeup",
     "Comp mix",
     "Comp power",
+    "SC threshold",
+    "SC ratio",
+    "SC attack",
+    "SC release",
+    "SC HPF",
+    "SC mix",
+    "SC power",
     "Glide",
     "Main input gain",
     "Main input width",
@@ -971,13 +1037,6 @@ pub const NAMES: [&str; N] = [
     "C drift balance",
     "Ext Main FM",
     "Ext Aux FM",
-    "SC threshold",
-    "SC ratio",
-    "SC attack",
-    "SC release",
-    "SC HPF",
-    "SC mix",
-    "SC power",
     "Vocoder formant",
     "Vocoder attack",
     "Vocoder release",
@@ -999,13 +1058,6 @@ pub const NAMES: [&str; N] = [
     "Waveshaper output",
     "Waveshaper mix",
     "Waveshaper power",
-    "J Chorus mode",
-    "J Chorus rate",
-    "J Chorus depth",
-    "J Chorus width",
-    "J Chorus noise",
-    "J Chorus mix",
-    "J Chorus power",
     "Stereoizer delay",
     "Stereoizer high pass",
     "Stereoizer spread",
@@ -1084,10 +1136,46 @@ pub const NAMES: [&str; N] = [
     "B tune",
     "Coupling",
     "Pressure coupling",
+    "Pre-FX EQ bass",
+    "Pre-FX EQ frequency",
+    "Pre-FX EQ gain",
+    "Pre-FX EQ Q",
+    "Pre-FX EQ treble",
+    "Pre-FX EQ mix",
+    "Pre-FX EQ power",
+    "Post-FX EQ bass",
+    "Post-FX EQ frequency",
+    "Post-FX EQ gain",
+    "Post-FX EQ Q",
+    "Post-FX EQ treble",
+    "Post-FX EQ mix",
+    "Post-FX EQ power",
+    "Delay Pre EQ bass",
+    "Delay Pre EQ frequency",
+    "Delay Pre EQ gain",
+    "Delay Pre EQ Q",
+    "Delay Pre EQ treble",
+    "Delay Pre EQ mix",
+    "Delay Pre EQ power",
+    "Reverb Pre EQ bass",
+    "Reverb Pre EQ frequency",
+    "Reverb Pre EQ gain",
+    "Reverb Pre EQ Q",
+    "Reverb Pre EQ treble",
+    "Reverb Pre EQ mix",
+    "Reverb Pre EQ power",
+    "Amp envelope link",
+    "Linked attack",
+    "Linked decay",
+    "Linked sustain",
+    "Linked release",
 ];
 
 pub fn bipolar(i: usize) -> bool {
-    matches!(i, 1 | 3 | 6 | 8 | 43 | 45 |108|125|127|129)
+    if let Some((_, col)) = eq_parameter(i) {
+        return matches!(col, 0 | 2 | 4);
+    }
+    matches!(i, 1 | 3 | 6 | 8 | 43 | 45 | 108)
 }
 
 pub fn pitch_value(semitones: f32) -> f32 {
@@ -1113,6 +1201,15 @@ pub fn fade_ms(n: f32) -> f32 {
     4000. * n * n
 }
 
+pub fn fade_label(n: f32) -> String {
+    let ms = fade_ms(n);
+    if ms < 0.5 {
+        "Lightspeed".into()
+    } else {
+        time_label(ms)
+    }
+}
+
 pub fn time_label(ms: f32) -> String {
     if ms < 999.5 {
         format!("{ms:.0} ms")
@@ -1135,11 +1232,16 @@ pub fn readout(i: usize, n: f32) -> String {
         };
     }
 
+    if let Some((_, col)) = eq_parameter(i) {
+        return crate::effects::eq_readout(col, n);
+    }
+
     match variation_key(i) {
         BODY_B_MATERIAL | BODY_B_TUNE => crate::studio::label(i, n),
         i if FILTER_MODE_Y.contains(&i) => format!("{:.0}%", n * 100.),
         i if FILTER_SPREAD.contains(&i) => format!("{:.0}%", n * 100.),
         FX_EXT..FX_END => crate::effects::readout(i, n),
+        LINK_ADSR.. if i != LINK_ADSR + 2 => time_label(seconds(n) * 1000.),
         FX_END.. => format!("{:.0}%", n * 100.),
         IN_MAIN_GAIN | IN_AUX_GAIN if n <= 0.001 => "Mute".into(),
         IN_MAIN_GAIN | IN_AUX_GAIN => format!("{:+.1} dB", (n - 0.5) * 48.),
@@ -1361,13 +1463,6 @@ impl Default for Patch {
                 0.14,     // Reverb pre-delay
                 0.23,     // Reverb mix
                 0.,       // Reverb power
-                0.5,      // EQ bass
-                0.5,      // EQ frequency
-                0.5,      // EQ gain
-                0.35,     // EQ Q
-                0.5,      // EQ treble
-                1.,       // EQ mix
-                0.,       // EQ power
                 0.6,      // Comp threshold
                 0.45,     // Comp ratio
                 0.6,      // Comp attack
@@ -1375,6 +1470,13 @@ impl Default for Patch {
                 0.16,     // Comp makeup
                 1.,       // Comp mix
                 0.,       // Comp power
+                0.6,      // SC threshold
+                0.55,     // SC ratio
+                0.25,     // SC attack
+                0.45,     // SC release
+                0.15,     // SC HPF
+                1.,       // SC mix
+                0.,       // SC power
                 0.,       // Glide
                 0.5,  // Main input gain (0 dB)
                 0.5,  // Main input width (100%)
@@ -1687,13 +1789,6 @@ impl Default for Patch {
                 0.5, // Poly / unison
                 0.0,  // Ext Main FM
                 0.0,  // Ext Aux FM
-                0.6,  // SC threshold
-                0.55, // SC ratio
-                0.25, // SC attack
-                0.45, // SC release
-                0.15, // SC HPF
-                1.0,  // SC mix
-                0.0,  // SC power
                 0.5,  // Vocoder formant
                 0.25, // Vocoder attack
                 0.4,  // Vocoder release
@@ -1715,7 +1810,6 @@ impl Default for Patch {
                 0.5,  // Output (unity)
                 1.,   // Mix
                 0.,   // Power
-                0., 0.5, 0.5, 1., 0., 0.45, 0., // J Chorus
                 0.42, 0.35, 0.5, 0.5, 0.75, 0.5, 0., // Stereoizer
                 0.45, 0.55, 0.65, 0.5, 0.8, 0.45, 0., // Pad Halo
                 0.45, 0.45, 0.4, 0.25, 0.35, 0.5, 0., // Vintage
@@ -1735,6 +1829,11 @@ impl Default for Patch {
                 0.5, // Body B tune (0 st)
                 0., // Body coupling
                 0., // Body pressure-to-coupling
+                0.5, 0.5, 0.5, 0.35, 0.5, 1., 0., // Pre-FX EQ
+                0.5, 0.5, 0.5, 0.35, 0.5, 1., 0., // Post-FX EQ
+                0.5, 0.5, 0.5, 0.35, 0.5, 1., 0., // Delay Pre EQ
+                0.5, 0.5, 0.5, 0.35, 0.5, 1., 0., // Reverb Pre EQ
+                0., 0.27, 0.61, 0.64, 0.65, // Link and shared ADSR
             ],
             depth: [[0.; N]; SOURCES.len()],
         };
@@ -1817,6 +1916,9 @@ impl Patch {
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub name: String,
+    /// An unassigned scene follows its sound until a biosphere is chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub biosphere: Option<crate::biosphere::Biosphere>,
     pub sound: Patch,
 }
 
@@ -1834,14 +1936,15 @@ impl Bank {
     }
 
     pub fn save(&mut self, slot: usize, patch: &Patch) {
-        let name = self.slots[slot]
-            .take()
-            .map(|scene| scene.name)
-            .unwrap_or_else(|| format!("Scene {}", SLOTS[slot]));
-        self.slots[slot] = Some(Box::new(Scene {
-            name,
-            sound: *patch,
-        }));
+        if let Some(scene) = &mut self.slots[slot] {
+            scene.sound = *patch;
+        } else {
+            self.slots[slot] = Some(Box::new(Scene {
+                name: format!("Scene {}", SLOTS[slot]),
+                biosphere: None,
+                sound: *patch,
+            }));
+        }
     }
 
     pub fn scene(&self, slot: usize) -> Option<&Patch> {
@@ -1942,6 +2045,7 @@ impl Bank {
             }
             bank.slots[i] = Some(Box::new(Scene {
                 name: names[i].into(),
+                biosphere: None,
                 sound,
             }));
         };

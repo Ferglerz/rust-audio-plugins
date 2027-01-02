@@ -217,6 +217,10 @@ impl Draw<'_> {
 }
 
 impl Draw<'_> {
+    pub fn fullscreen_button(&mut self, r: crate::layout::Rect, editor: &nih_plug_vizia::ViziaState) {
+        self.graph_zoom_button(r, !editor.is_fullscreen(), self.is_hovered(r), true);
+    }
+
     /// Shared graph zoom/restore corner glyphs, originally drawn by Flattery.
     pub fn graph_zoom_button(
         &mut self,

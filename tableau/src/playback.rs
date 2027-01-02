@@ -14,6 +14,7 @@ pub(super) struct Playback {
     tail: bool,
     histories_changed: bool,
     keep_tails: bool,
+    orbit_phase_reset: u64,
 }
 
 impl Playback {
@@ -32,6 +33,7 @@ impl Playback {
             tail: false,
             histories_changed: true,
             keep_tails: true,
+            orbit_phase_reset: 0,
         }
     }
 
@@ -59,6 +61,16 @@ impl Playback {
         self.previous.settings.bpm = bpm;
         if let Some(enabled) = controls.keep_patch_tails.try_read() {
             self.keep_tails = *enabled;
+        }
+        if let Some(manual) = monitor.orbit_manual.try_read() {
+            self.current.set_orbit_manual(*manual);
+        }
+        let reset_gen = monitor
+            .orbit_phase_reset
+            .load(std::sync::atomic::Ordering::Acquire);
+        if reset_gen != self.orbit_phase_reset {
+            self.orbit_phase_reset = reset_gen;
+            self.current.reset_orbit_phase();
         }
         let cleanup = self.update_patch(controls, monitor);
         self.current

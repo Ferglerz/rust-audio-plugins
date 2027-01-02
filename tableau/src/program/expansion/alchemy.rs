@@ -4,7 +4,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, COMP, DELAY, FLANGER, J_CHORUS, PHASER, REVERB, SHAPER, STEREOIZER},
+    effects::{ChorusMode, CHORUS, COMP, DELAY, FLANGER, PHASER, REVERB, SHAPER, STEREOIZER},
     patch::*,
     performance::Mode,
     program::{Program, ShippedPreset},
@@ -464,7 +464,8 @@ pub(super) fn build(p: &mut Program, i: usize) {
             set_core(&mut p.live.knobs, 0, CORE_SVF_12);
             p.live.knobs[CUTOFF] = 0.48;
             set_all_adsr(&mut p.live.knobs, [180., 1800., 0.84, 1950.], [240., 2000., 0.80, 2200.], [20., 160., 0., 80.], [20., 120., 0., 60.]);
-            set_fx(&mut p.live.knobs, J_CHORUS, [0.5, 0.48, 0.56, 0.94, 0.12, 0.48]);
+            p.design.chorus_mode = ChorusMode::AnalogII;
+            set_fx(&mut p.live.knobs, CHORUS, [0.48, 0.56, 0.72, 0.94, 0.12, 0.48]);
             set_fx(&mut p.live.knobs, REVERB, [0.88, 0.84, 0.48, 0.94, 0.18, 0.38]);
         }
         21 => {

@@ -125,6 +125,8 @@ impl DereverbView {
                         };
                         self.slider_drag = Some((slider, point.0, value));
                         cx.capture();
+                    } else if point_in_rect(point.0, point.1, FULLSCREEN) {
+                        self.params.editor_state.toggle_fullscreen();
                     } else if point_in_rect(point.0, point.1, THEME) {
                         prefs().toggle();
                     } else if let Some((_, _, engine)) = ENGINE_BUTTONS

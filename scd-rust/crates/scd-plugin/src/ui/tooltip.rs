@@ -33,6 +33,7 @@ impl ScdEditorView {
                 (SAMPLES_X, SAMPLES_Y, SAMPLES_W, SAMPLES_H),
                 "Open MIDI note assignments and instrument velocity mapping.",
             ),
+            (FULLSCREEN, pleasant_ui::editor::FULLSCREEN_HELP),
             (CC_INVERT, "Reverse the hi-hat pedal response to the assigned MIDI CC."),
             (
                 CC_SELECT,

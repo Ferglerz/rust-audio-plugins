@@ -457,7 +457,7 @@ impl Surface {
         d.line(x, 535., x + w, 535., LINE, 1.);
         button(d, IMPORT_PRESET, "Import", AQUA, false);
         button(d, REFRESH, "Refresh", IRIS, false);
-        button(d, NEW_BANK, "New bank", AQUA, false);
+        button(d, NEW_BANK, "New galaxy", AQUA, false);
     }
 
     pub(super) fn library_page(&self, d: &mut Draw) {
@@ -469,7 +469,7 @@ impl Surface {
             d,
             32.,
             99.,
-            if new_bank { "Bank" } else { "Presets" },
+            if new_bank { "Galaxy" } else { "Presets" },
             17.,
             TEXT,
         );
@@ -573,8 +573,8 @@ impl Surface {
             };
             d.with_raw_colors(|d| d.text(x + 12., y + 24., &num, 11., number_ink));
 
-            // Inline tag chips (up to 3) right-aligned before the star.
-            let mut right_edge = fav_rect(i).0 - 8.;
+            // Fit the tag chips and name before the preset actions.
+            let mut right_edge = damage_marker(d, r, fav_rect(i), b, entry) - 8.;
             let mut shown_tags = 0usize;
             for (ti, &label) in program::TAGS.iter().enumerate() {
                 if (entry.tags & (1 << ti)) == 0 {
@@ -631,7 +631,7 @@ impl Surface {
                 630.,
                 message,
                 12.,
-                if matches!(message, "Saved" | "Loaded" | "Imported" | "Bank created") {
+                if matches!(message, "Saved" | "Loaded" | "Imported" | "Galaxy created") {
                     AQUA
                 } else {
                     ROSE
@@ -677,7 +677,7 @@ impl Surface {
             "Learn".to_owned()
         };
 
-        let strip = (552., 578., 302., 44.);
+        let strip = (552., 598., 302., 42.);
         d.rounded_rect(strip.0, strip.1, strip.2, strip.3, 9., BG);
         d.outline_rounded(
             strip.0 + 0.5,
@@ -688,7 +688,7 @@ impl Surface {
             if listening { tint(AQUA, 0.7) } else { LINE },
             1.,
         );
-        self.title(d, 565., 604., "MIDI", 11.5, MUTED);
+        self.title(d, 565., 623., "MIDI", 11.5, MUTED);
 
         inline_select(
             d,
@@ -876,35 +876,35 @@ impl Surface {
         channel_telemetry(d, f, master);
 
         // Subtle separator into bottom utility tier
-        d.line(552., 448., 854., 448., tint(LINE, 0.58), 1.);
+        d.line(552., 442., 854., 442., tint(LINE, 0.58), 1.);
 
         // 3. Tuning (360° real scale-degree pitch wheel + quiet inline actions)
-        tuning_wheel(d, 579., 508., 25., setup.scale.as_ref());
-        self.title(d, 618., 483., "Tuning", 14., TEXT);
-        d.text_right(854., 483., "A4 440 Hz", 10.5, MUTED);
+        tuning_wheel(d, 579., 484., 22., setup.scale.as_ref());
+        self.title(d, 618., 464., "Tuning", 14., TEXT);
+        d.text_right(854., 464., "A4 440 Hz", 10.5, MUTED);
         if f.voices > 0 {
             let hz = 440. * ((f.note - 69.) / 12.).exp2();
-            d.text_right(786., 483., &format!("{hz:.1} Hz"), 10.5, IRIS);
+            d.text_right(786., 464., &format!("{hz:.1} Hz"), 10.5, IRIS);
         }
         if let Some(message) = self.assets.error {
-            d.text(618., 507., message, 12., ROSE);
+            d.text(618., 485., message, 12., ROSE);
         } else {
             let (name, size) = setup.scale.as_ref().map_or(("Equal temperament", 12), |s| {
                 (s.name.as_str(), s.degrees.len())
             });
             d.with_label_font(|d| {
                 let name = d.fit_text(name, 236., 12.).into_owned();
-                d.text(618., 507., &name, 12., TEXT);
+                d.text(618., 485., &name, 12., TEXT);
             });
-            d.text(618., 534., &format!("{size} steps"), 10.5, MUTED);
+            d.text(618., 509., &format!("{size} steps"), 10.5, MUTED);
         }
         inline_action(d, SCALE, "Load .scl", IRIS, setup.scale.is_some());
         inline_action(d, EQUAL, "12-TET", IRIS, setup.scale.is_none());
 
         // 4. Probabilistic Excitation (compact toggle + target + rate + behavior row)
-        d.line(552., 554., 854., 554., tint(LINE, 0.58), 1.);
+        d.line(552., 524., 854., 524., tint(LINE, 0.58), 1.);
         let pe = self.controls.design.read().prob_excite.sanitized();
-        self.title(d, 552., 580., "Excite", 14., TEXT);
+        self.title(d, 552., 550., "Excite", 14., TEXT);
         inline_action(
             d,
             PROB_EXCITE_ON,

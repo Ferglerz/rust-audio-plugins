@@ -154,7 +154,7 @@ impl Surface {
                 }
                 if point_in_rect(x, y, editor.plot) {
                     self.history.staged =
-                        Some(Box::new(crate::program::Program::capture(&self.controls)));
+                        Some(crate::program::Edit::sound(&self.controls));
                     if editor.draw_to(self, x, y) {
                         cx.capture();
                     } else {

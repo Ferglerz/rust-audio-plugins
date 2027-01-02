@@ -2,7 +2,7 @@
 use super::helpers::*;
 use crate::{
     assets::{NoiseColor, Source::*},
-    effects::{CHORUS, COMP, EQ, J_CHORUS, PHASER, REVERB},
+    effects::{ChorusMode, CHORUS, COMP, PHASER, REVERB},
     patch::*,
     performance::Mode,
     program::{Program, ShippedPreset},
@@ -141,7 +141,8 @@ fn build_organ(p: &mut Program, i: usize) {
     p.live.depth[12][effect(REVERB) + 5] = 0.30;
 
     set_fx(&mut p.live.knobs, CHORUS, [0.36, 0.34, 0.42, 0.85, 0.08, 0.24]);
-    set_fx(&mut p.live.knobs, EQ, [0.54, 0.44, 0.58, 0.38, 0.48, 0.8]);
+    p.live.knobs[BUS_EQ_POST..BUS_EQ_POST + 7]
+        .copy_from_slice(&[0.54, 0.44, 0.58, 0.38, 0.48, 0.8, 1.]);
     set_fx(&mut p.live.knobs, REVERB, [if i == 6 { 0.90 } else { 0.54 }, if i == 6 { 0.86 } else { 0.52 }, 0.52, 0.90, 0.12, wet_rev]);
 
     finish_expansion(p, PRESETS[i], GAIN[i], |slot, s| {
@@ -246,8 +247,9 @@ fn build_strings(p: &mut Program, i: usize) {
         p.live.depth[12][RELEASE] = 0.22;
     }
 
-    // Authentic triple-BBD ensemble: J Chorus + Phaser + Reverb!
-    set_fx(&mut p.live.knobs, J_CHORUS, [0.5, 0.55, 0.62, 0.96, if tape { 0.18 } else { 0. }, 0.56]);
+    // Authentic triple-BBD ensemble: Analog II Chorus + Phaser + Reverb!
+    p.design.chorus_mode = ChorusMode::AnalogII;
+    set_fx(&mut p.live.knobs, CHORUS, [0.55, 0.62, 0.72, 0.96, if tape { 0.18 } else { 0. }, 0.56]);
     set_fx(&mut p.live.knobs, PHASER, [0.16, 0.58, 0.44, 0.72, 0.48, if i == 6 { 0.56 } else { 0.22 }]);
     set_fx(&mut p.live.knobs, REVERB, [0.78, 0.76, 0.52, 0.94, 0.16, 0.34]);
 
@@ -255,7 +257,7 @@ fn build_strings(p: &mut Program, i: usize) {
         let sk = &mut s.knobs;
         match slot {
             1 => {
-                sk[effect(J_CHORUS) + 5] = 0.22;
+                sk[effect(CHORUS) + 5] = 0.22;
                 sk[effect(PHASER) + 5] = 0.0;
                 sk[CUTOFF] = (sk[CUTOFF] - 0.12).max(0.12);
                 sk[POS_A + 4] *= 0.80;

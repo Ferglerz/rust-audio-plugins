@@ -102,6 +102,7 @@ impl DereverbView {
             self.paint_slider(d, ParamSlider::Dryness);
         }
         d.appearance_button(THEME, prefs().label());
+        d.fullscreen_button(FULLSCREEN, &self.params.editor_state);
         self.paint_curve(d);
         let (input, output) = self.shared.snapshot();
         let input_power = recent_power(&input);
