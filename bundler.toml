@@ -27,3 +27,6 @@ name = "Dereverb"
 
 [automixer]
 name = "Automixer"
+
+[marxophone]
+name = "Marxophone"
